@@ -1,17 +1,20 @@
 # metrics — A7 Metrik & Kök Neden
 
-Başarı tanımı motoru, kural tabanlı kök neden (RCA) sınıflandırıcısı ve
-plateau dedektörü. A4 (JSBSim Koşumcu) ve A6'nın (PX4 SITL) ürettiği
-`flight_summary` kayıtlarını, `contracts/schemas/metrics.schema.json`
-sözleşmesine uygun nesil metriklerine çevirir.
+Başarı tanımı motoru, kural tabanlı kök neden (RCA) sınıflandırıcısı,
+plateau dedektörü ve uyarlanabilir strateji katmanı. A4 (JSBSim Koşumcu)
+ve A6'nın (PX4 SITL) ürettiği `flight_summary` kayıtlarını,
+`contracts/schemas/metrics.schema.json` sözleşmesine uygun nesil
+metriklerine çevirir.
 
 - **Plan referansları:** plan.md §14.1 A7 satırı; başarı ölçümü §6;
   kararlar §2 #8 (başarısızlık tanımı), #9 (go-around = yarı başarı),
-  #16 (başarı hedefi), #17 (plateau/durma kriteri).
+  #16 (başarı hedefi), #17 (plateau/durma kriteri); uyarlanabilir strateji
+  §7-§8 (hedef başarı oranı, durgunlukta adım büyüme).
 - **Üretir:** `metrics` sözlüğü (`metrics.json`), `rca` etiketleri
   (`rca_report.json` girdisi), `plateau` karar kaydı (`plateau_flag.json`
   girdisi), kök neden → evrim aksiyonu önerileri (`recommend`, A2/A5
-  girdisi) — tüketici A1 (Orkestratör), A2 (Gövde), A5 (PX4 İkizi),
+  girdisi), uyarlanmış aksiyon ağırlıkları (`adapt_actions`, A1 boost
+  kararı) — tüketici A1 (Orkestratör), A2 (Gövde), A5 (PX4 İkizi),
   A8 (Snapshot & Veri).
 - **Tüketir:** `flight_summary` kayıtları (A4 Tier-1 / A6 Tier-2);
   opsiyonel senaryo araması `scenario_id → scenario`
@@ -41,6 +44,11 @@ gerçek tanımlar `metrics.engine` içindedir.
 | `ActionType`, `Direction` | `StrEnum` | Aksiyon türü ve artır/azalt yönü |
 | `ACTION_TABLE` | sabit tablo | RCA etiketi → 1-3 aksiyon; engine etiketleriyle birebir |
 | `RCA_ALIASES` | sabit harita | Kısaltma takma adları (ör. `tailstrike` → `tailstrike_high_weight`) |
+| `StrategyInput` | frozen dataclass | Uyarlama girdisi: oran geçmişi, G geçmişi, plateau durumu, güncel ağırlıklar |
+| `adapt_actions` | `(actions, StrategyInput) -> AdaptiveActions` | Durgunluk boost'u + iniş önceliği eğimi (ağırlık dönüşümü) |
+| `stagnant_rounds`, `boost_factor`, `landing_mass_share` | saf fonksiyonlar | Durgun tur sayacı, boost merdiveni, iniş kütle payı |
+| `next_objective_focus` | `(metrics) -> str` | İnsan-okur hedef metni: başarı oranı asıl, G ikincil (karar 16) |
+| `PLATEAU_STATUS_*` | sabitler | `plateau_check` durum dizgeleriyle birebir karine |
 
 ## Metrik tanımları (plan.md §6)
 
@@ -219,11 +227,117 @@ Evrim aksiyon özeti (5 aksiyon):
 5. Yetersiz geçmişte (kayıt sayısı `< 2·window`) muhafazakâr sonuç:
    `detected: false` — evrim sürer, plateau iddia edilmez.
 
+## Uyarlanabilir Strateji (`metrics.strategy`)
+
+**Bulgudan doğdu:** 18 Aralık 2026 gece koşusunda gen_000→gen_002 zinciri
+max G'yi **%53.9** düşürdü (3.323 → 1.552 → 1.531) ama tam başarı oranını
+**%0.00'da** tuttu ve zincir plateau kararıyla erken durdu
+(`n_planned=5, completed=3, stopped_reason="plateau"`). Ölçüm G
+iyileşmesini öne çıkarıyor, döngü ise başarıyı kapatamıyordu; adım boyu
+her turda aynı küçük bantta (A2: ±%2-5·weight, A5: ±%10·weight) kalınca
+arama komşuluğu genişleyemedi.
+
+Modül iki mekanizmayla yanıt verir ve **donmuş sözleşmeye dokunmaz**
+(`EvolutionAction`'a alan eklenmez; `ACTION_TABLE` ve `recommend` çıktısı
+değişmez — dönüşüm geçicidir ve her turda yeniden hesaplanır):
+
+### 1) Adım-boyu boost'u (plan.md §7-§8)
+
+Adım apply katmanında ağırlıkla ölçeklenir (`signed_step = yön × weight ×
+adım sabiti`; wing ±%2·weight, gear/tail/rudder ±%5·weight, ikiz kazançlar
+±%10·weight) — dolayısıyla boost ağırlık üzerinden verilir. "Durgun tur" =
+ardışık iki neslin tam başarı iyileşmesi **%2 pp**'nin altında
+(`STAGNATION_IMPROVEMENT_PCT`).
+
+| ardışık durgun tur | boost | anlam |
+|---|---|---|
+| 0 (iyileşme ≥ %2 pp) | ×1.0 | geri adım: `current_action_weights` yok sayılır, tablo ağırlıkları aynen döner |
+| 1 | ×2.0 | plateau ya da evolving-ama-durgun (ilk yanıt) |
+| 2 | ×3.0 | 2 durgun turdan sonra |
+| ≥3 | ×4.0 | tavan (`BOOST_CEILING`; patolojik adıma karşı) |
+
+Kurallar: `plateau_state="plateau"` otoritatiftir (en az 1 durgun tur);
+`"insufficient"` boost'u engellemez — durgunluk sinyali oranlardan
+bağımsız okunur, oran da yoksa boost **verilmez** (varsayım yok).
+Ağırlık alanı apply katmanlarıyla aynıdır, **(0, 1]**: çarpan sonrası ham
+tavan 1.0'ı aşarsa tüm ağırlıklar `1/ham_tavan` ile ölçeklenir — göreli
+öncelikler korunur, en güçlü aksiyon tam 1.0'da kalır.
+
+### 2) Öncelik eğimi (iniş-lehine kaynak kaydırma)
+
+Koşul: iniş-kritik kök nedenler (kural 1 `rudder_saturation_crosswind` =
+pistten çıkma; kural 3/3′ `wind_shear_energy_mgmt`/`late_flare` = sert
+iniş) aksiyon ağırlık kütlesinin **≥ %50**'sidir
+(`DOMINANCE_MASS_SHARE`). Koşul sağlanınca hedef sınıfı bazlı geçici
+dönüşüm:
+
+| hedef sınıfı | çarpan | gerekçe + kaynak (RCA) |
+|---|---|---|
+| `landing_gear.*` | ×1.25 | iniş geometrisi; kural 2 hattı (tailstrike) |
+| `approach.*` | ×1.25 | yaklaşma enerji marjı; kural 3 (shear, sert iniş) |
+| `flare*` | ×1.25 | flare kontrolü; kural 3′ (geç flare, sert iniş) |
+| `cruise*` | ×0.75 | seyir verimliliği ertelenir; bugünkü tabloda karşılığı yok, Faz 3 çok-amaçlı J hedefleri için kanal hazır |
+| diğer (ör. `yaw_pid.kp`, `tail.volume_ratio`) | ×1.00 | nötr — eğim hedef tarafında okunur, kök neden tarafı yalnız baskınlık ölçümüne girer |
+
+Gerekçe: gece zincirinde başarısızlık karışımı iniş evresinde toplandı
+(sert iniş + pistten çıkma; kaza yok) — başarı kapanana kadar bütçe iniş
+güvencesine kaydırılır.
+
+### API akışı (A1 kullanımı)
+
+```python
+from metrics import StrategyInput, adapt_actions, next_objective_focus, recommend
+from snapshots.ledger import build_ledger, plateau_check  # A8, salt oku
+
+rows = build_ledger(run_root)                      # defter satırları
+verdict = plateau_check(rows)                      # plateau | evolving | insufficient
+rates = [r.success_rate for r in rows if r.success_rate is not None]
+actions = recommend(evidence)                      # statik tablo önerisi
+strategy = StrategyInput(
+    recent_success_rates=rates,                    # eskiden yeniye
+    recent_max_g=[r.max_g_p99 for r in rows],
+    plateau_state=verdict.status,
+    current_action_weights={},                     # boş = tablo ağırlıkları temel
+)
+adapted = adapt_actions(actions, strategy)         # boost + eğim uygulanmış
+print(next_objective_focus(metrics_dict))          # A1 raporu hedef metni
+```
+
+`current_action_weights` sabit değildir: A1 isterse önceki turun
+uyarlanmış ağırlıklarını geri besler (durgunlukta göreli öncelikler turdan
+tura taşınır); boost 1.0'a düştüğünde harita yok sayılır ve tablo
+ağırlıklarına tam geri adım yapılır (kalıcı şişme birikmez).
+`adapt_actions` `rationale`/`source_cause` alanlarını değiştirmez;
+`AdaptiveActions.notes` Türkçe gerekçeleri, `boost_factor`/
+`stagnant_rounds`/`landing_dominant`/`rescale_factor` ise karar kanıtını
+taşır.
+
+### Örnek (gerçek zincir, `python -m metrics.strategy`)
+
+gen_002 plateau noktasında (3 oran %0.00 → durgun tur 2 → **×3**; iniş
+kütle payı %79.2 → eğim devrede):
+
+```text
+hedef                       temel boost  eğim   sonra       Δ
+flare_pid.kp                 0.90   3.0  1.25   1.000  +0.100   ← iniş-lehine ↑
+approach.speed_margin_kt     0.90   3.0  1.25   1.000  +0.100   ← iniş-lehine ↑
+tail.volume_ratio            0.90   3.0  1.00   0.800  -0.100
+engine_out.recovery_block    0.90   3.0  1.00   0.800  -0.100
+yaw_pid.kp                   0.80   3.0  1.00   0.711  -0.089
+flare.trigger_altitude_m     0.60   3.0  1.25   0.667  +0.067   ← iniş-lehine ↑
+...
+```
+
+Uyarlanmış ağırlıklar A2/A5'e aynen geçebilir (bant (0, 1] korunur);
+adım etkisi ör. `flare_pid.kp`: %10×1.00 = **%10/nesil** (tablo ağırlığıyla
+%9 olurdu), `wing.area`: %2×0.356 = %0.71/nesil.
+
 ## Çalıştırma
 
 ```bash
 python -c "import metrics"
 python -m metrics.engine   # 5 uydurma uçuş özeti + 6 nesillik geçmiş demosu
+python -m metrics.strategy # GERÇEK gen_000→gen_002 zinciri: boost + eğim + hedef metni
 python -c "from metrics.actions import recommend; print(recommend({'root_causes': ['tailstrike'], 'success_rate': 0.97}))"
 ```
 
@@ -245,4 +359,10 @@ python -c "from metrics.actions import recommend; print(recommend({'root_causes'
 - **Aksiyon ağırlıkları:** Tablo statik önceliklerdir (0.90/0.60/0.40);
   `success_rate`, plateau durumu ve nesil geçmişiyle kanıt-temelli
   ağırlık kalibrasyonu Faz 2/3'te tabloya bağlanacaktır (bugün sessiz
-  ağırlık değişimi yoktur — çıktı replay edilebilir kalır).
+  ağırlık değişimi yoktur — çıktı replay edilebilir kalır). İlk adım
+  atıldı: `metrics.strategy` kalibrasyonu statik tablonun ÜSTÜNDE geçici
+  bir dönüşüm olarak uygular (durgunluk boost'u + iniş eğimi); tablo ve
+  `recommend` çıktısı değişmediği için replay-edilebilirlik korunur.
+  Faz 2/3'te dönüşüm kanıta (uçuş telemetrisi, aksiyon başına kader
+  kaydı) bağlanacak ve `cruise*` hedefleri çok-amaçlı J ile tabloya
+  girecektir.

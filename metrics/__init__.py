@@ -5,7 +5,10 @@
 sınıflandırması (fiziksel/kontrol etiketleri) ve plateau dedektörü sunar
 (plan.md §2 karar 17). ``actions`` modülü kök neden etiketlerini plan.md
 §4 Adım 6'daki evrim aksiyonlarına haritalar: fiziksel kök neden gövdeye
-(A2), kontrol kök neden otopilota (A5) gider. RCA kuralları Faz 2'de
+(A2), kontrol kök neden otopilota (A5) gider. ``strategy`` modülü ise
+gece koşusu bulgusuna (G −%53.9, başarı ±0.0) yanıt olarak aksiyon
+ağırlıklarını uyarlar: durgunlukta adım boost'u ve iniş-lehine öncelik
+eğimi (plan.md §7-§8; karar 16-17). RCA kuralları Faz 2'de
 ML/istatistikle rafine edilecektir (plan.md §11 Faz 2).
 
 Dışa açılan isimler tembel yüklenir (PEP 562); böylece
@@ -46,12 +49,43 @@ _ACTION_NAMES: tuple[str, ...] = (
     "recommend",
 )
 
+_STRATEGY_NAMES: tuple[str, ...] = (
+    "BOOST_CEILING",
+    "BOOST_FIRST",
+    "BOOST_SECOND",
+    "CRUISE_TILT_DOWN",
+    "DOMINANCE_MASS_SHARE",
+    "LANDING_TILT_UP",
+    "MAX_G_LIMIT",
+    "PLATEAU_STATUS_EVOLVING",
+    "PLATEAU_STATUS_INSUFFICIENT",
+    "PLATEAU_STATUS_PLATEAU",
+    "STAGNATION_IMPROVEMENT_PCT",
+    "SUCCESS_TARGET_RATE",
+    "AdaptiveActions",
+    "StrategyInput",
+    "adapt_actions",
+    "boost_factor",
+    "next_objective_focus",
+    "stagnant_rounds",
+)
+
 # PLE0605: __all__ statik liste literal'i olmalı; sıralama (üst harf önce)
 # ruff/geliştirme geleneğiyle uyumludur ve elle korunur.
 __all__ = [
     "ACTION_TABLE",
+    "BOOST_CEILING",
+    "BOOST_FIRST",
+    "BOOST_SECOND",
+    "CRUISE_TILT_DOWN",
+    "DOMINANCE_MASS_SHARE",
     "FAILURE_REASONS",
+    "LANDING_TILT_UP",
+    "MAX_G_LIMIT",
     "OUTCOMES",
+    "PLATEAU_STATUS_EVOLVING",
+    "PLATEAU_STATUS_INSUFFICIENT",
+    "PLATEAU_STATUS_PLATEAU",
     "PLATEAU_THRESHOLD_PCT",
     "PLATEAU_WINDOW",
     "RCA_ALIASES",
@@ -61,21 +95,31 @@ __all__ = [
     "RCA_TAILSTRIKE_HIGH_WEIGHT",
     "RCA_TRAJECTORY_TRACKING_WEAKNESS",
     "RCA_WIND_SHEAR_ENERGY_MGMT",
+    "STAGNATION_IMPROVEMENT_PCT",
+    "SUCCESS_TARGET_RATE",
     "ActionType",
+    "AdaptiveActions",
     "Direction",
     "EvolutionAction",
     "MetricsEngine",
+    "StrategyInput",
+    "adapt_actions",
+    "boost_factor",
     "classify_root_cause",
     "detect_plateau",
     "evaluate",
     "explain",
+    "next_objective_focus",
     "recommend",
+    "stagnant_rounds",
 ]
 
-# Dışa açık isimler iki modülden gelir: metrics.engine ve metrics.actions.
+# Dışa açık isimler üç modülden gelir: metrics.engine, metrics.actions ve
+# metrics.strategy.
 _EXPORT_MODULES: dict[str, str] = (
     {name: ".engine" for name in _ENGINE_NAMES}
     | {name: ".actions" for name in _ACTION_NAMES}
+    | {name: ".strategy" for name in _STRATEGY_NAMES}
 )
 
 
