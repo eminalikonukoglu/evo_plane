@@ -6,8 +6,10 @@ aksiyon → uygulama zincirinin SAYILARI (apply/clamp/skip dağılımı),
 ``gen_evolved`` olay kaydı ve ``gen_001`` paket kurgusu geçici dizinde
 doğrulanır:
 
-* tüm 6 kök neden kanıtı → A7 ``recommend`` 14 birleşik aksiyon → 11
-  uygulandı (4 gövde + 5 kazanç + 2 blok) / 0 kırpıldı / 3 atlandı
+* tüm 6 kök neden kanıtı → A7 ``recommend`` 14 birleşik aksiyon → 12
+  uygulandı (4 gövde + 5 kazanç + 2 blok + 1 profil) / 0 kırpıldı / 2 atlandı
+* evrilmiş görev profili ``profile.json`` izine yazılır (A3 ``apply_profile_
+  actions`` bacağı; YAKLASMA hızı 180 → 184.5 kt, ``owner="a3-mission"``)
 * evrilmiş tanım/otopilot izleri: ``jet_f16class_g001`` / ``gen001-evolved``,
   malzelenmiş kazançlar ve yapı blokları stub runner'a ulaşır
 * ``gen_001`` paketi (SnapshotWriter) + ``evolution_ledger.txt`` +
@@ -32,7 +34,12 @@ from metrics.engine import (
     RCA_WIND_SHEAR_ENERGY_MGMT,
 )
 from orchestrator import run0
-from orchestrator.run0 import EVOLVE_EVENT, EVOLVE_FAILED_EVENT, evolve_generation
+from orchestrator.run0 import (
+    EVOLVE_EVENT,
+    EVOLVE_FAILED_EVENT,
+    PROFILE_TRACE_FILENAME,
+    evolve_generation,
+)
 from px4_twin.controller import DEFAULT_GAINS
 from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
 
@@ -188,7 +195,7 @@ def _read_events(out_root: Path) -> list[dict[str, Any]]:
 def test_evolve_generation_full_turn_numbers_event_and_package(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Kanıt→aksiyon→uygulama zinciri: 14 aksiyon → 11/0/3 dağılım + olay + paket."""
+    """Kanıt→aksiyon→uygulama zinciri: 14 aksiyon → 12/0/2 dağılım + olay + paket."""
     runners, flight_calls = _install_stubs(monkeypatch)
     out_root = tmp_path / "run"
     source = _write_source(out_root)
@@ -197,14 +204,16 @@ def test_evolve_generation_full_turn_numbers_event_and_package(
         source_run_dir=source, count=1, seed=43, use_twin=True, out_root=out_root
     )
 
-    # Aksiyon dağılımı: 14 birleşik aksiyon → 11 uygulandı / 0 kırpıldı / 3 skip.
+    # Aksiyon dağılımı: 14 birleşik aksiyon → 12 uygulandı / 0 kırpıldı / 2 skip.
+    # (Doğrulama: _action_fates zinciri stub kanıtla koşuldu — mission_profile
+    # hedefleri artık A3 bacağına gider; approach.speed_margin_kt uygulanır.)
     assert summary["mode"] == "evolve"
     assert summary["source_generation"] == 0
     assert summary["target_generation"] == 1
     assert summary["actions_total"] == 14
-    assert summary["actions_applied"] == 11
+    assert summary["actions_applied"] == 12
     assert summary["actions_clamped"] == 0
-    assert summary["actions_skipped"] == 3
+    assert summary["actions_skipped"] == 2
 
     fates = {record["target_param"]: record for record in summary["actions"]}
     assert len(fates) == 14
@@ -212,16 +221,29 @@ def test_evolve_generation_full_turn_numbers_event_and_package(
         target
         for target, record in fates.items()
         if record["fate"] == "skipped"
-    } == {"payload.margin_kg", "engine_out.glide_profile", "approach.speed_margin_kt"}
+    } == {"payload.margin_kg", "engine_out.glide_profile"}
     gear = fates["landing_gear.height"]
     assert gear["fate"] == "applied" and gear["owner"] == "a2-airframe"
     assert "geometry.gear_height_m" in gear["detail"]
     yaw = fates["yaw_pid.kp"]
     assert yaw["fate"] == "applied" and yaw["owner"] == "a5-autopilot"
     assert "gains.fw_yaw_rate_kp" in yaw["detail"]
+    approach_fate = fates["approach.speed_margin_kt"]
+    assert approach_fate["fate"] == "applied" and approach_fate["owner"] == "a3-mission"
+    assert "profile.YAKLASMA" in approach_fate["detail"]
+    assert "184.5" in approach_fate["detail"]
     payload_skip = fates["payload.margin_kg"]
     assert payload_skip["fate"] == "skipped"
     assert "payload marjı" in payload_skip["detail"]
+    glide_skip = fates["engine_out.glide_profile"]
+    assert glide_skip["fate"] == "skipped" and glide_skip["owner"] == "-"
+    assert "eşlenmedi" in glide_skip["detail"]
+
+    # Profil bacağı özeti: 1 uygulama (YAKLAŞMA hızı) + 1 skip (glide_profile).
+    assert summary["profile_applied"] == 1
+    assert summary["profile_skipped"] == 1
+    assert "YAKLASMA 180→184.5 kt" in summary["profile_line"]
+    assert summary["profile_changes"]["base"] == "FULL_MISSION"
 
     # Evrilmiş kimlikler + koşuma ulaşan tanım/otopilot.
     assert summary["aircraft_id"] == "jet_f16class_g001"
@@ -265,14 +287,34 @@ def test_evolve_generation_full_turn_numbers_event_and_package(
     assert plan["autopilot"] == "gen001-evolved"
     assert "Gen 1" in plan["notes"]
 
+    # Evrilmiş görev profilinin iz dosyası: A3 bacağı profil yazdı; kanonik 6
+    # faz korunur ve YAKLASMA hızı profil aksiyonuyla 184.5 kt'a taşınır.
+    trace_path = Path(summary["profile_trace_path"])
+    assert trace_path.name == PROFILE_TRACE_FILENAME and trace_path.is_file()
+    profile_trace = _read_json(trace_path)
+    assert "apply_profile_actions" in profile_trace["source"]
+    assert profile_trace["total_s"] == pytest.approx(760.0)  # toplam süre korunur
+    assert len(profile_trace["phases"]) == 6
+    approach_phase = next(
+        phase for phase in profile_trace["phases"] if phase["name"] == "YAKLASMA"
+    )
+    assert approach_phase["speed_kt"] == pytest.approx(184.5)  # 180 + 0.90 × 5.0
+    others = [
+        phase for phase in profile_trace["phases"] if phase["name"] != "YAKLASMA"
+    ]
+    assert all(phase["speed_kt"] != pytest.approx(184.5) for phase in others)
+
     # Olay günlüğü: tek satır gen_evolved, aksiyon dağılımı metinle taşınır.
     (event,) = _read_events(out_root)
     assert event["event"] == EVOLVE_EVENT == "gen_evolved"
     assert event["source_generation"] == "000"
     assert event["target_generation"] == "001"
-    assert event["actions_total"] == "14 (11 uygulandı, 0 kırpıldı, 3 atlandı)"
+    assert event["actions_total"] == "14 (12 uygulandı, 0 kırpıldı, 2 atlandı)"
     assert "landing_gear.height:applied" in event["actions"]
+    assert "approach.speed_margin_kt:applied" in event["actions"]
     assert "payload.margin_kg:skipped" in event["actions"]
+    assert "engine_out.glide_profile:skipped" in event["actions"]
+    assert event["profile"] == "YAKLASMA 180→184.5 kt"
     assert event["twin_mode"] == "real"
     assert event["source_success_rate"] == "0.2500"
 
