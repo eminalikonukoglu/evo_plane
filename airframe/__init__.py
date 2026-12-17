@@ -13,9 +13,10 @@ Modüller:
 - ``designer``: optimizasyon kabuğu (Faz 3 stub) + ``apply_limit_box``.
 - ``conversion``: F-16 → F-16U insansızlaştırma dönüşüm hattı (plan.md §2
   karar 29, §5 Gen 1): ``ConversionSpec``, ``convert``, ``compare``.
-- ``xml_export``: JSBSim XML üretimi (Faz 1 stub) + ``jsbsim_model_name`` +
-  kütle-denge/reset payload XML şablonları (parametrik XML üreticinin ilk
-  parçaları).
+- ``xml_export``: Faz 1 parametrik JSBSim XML üreticisi (gerçek üretim:
+  ``locate_f16_xml`` + ``export_f16_variant`` + ``verify_variant``), stub
+  ``export_jsbsim_xml`` + ``jsbsim_model_name`` + kütle-denge/reset payload
+  XML şablonları.
 - ``_lazy``: AeroSandbox tembel import yardımcısı (kurulu olsa da olmasa da
   çekirdek modüller import edilebilir kalır).
 
@@ -29,10 +30,13 @@ from .definition import AircraftDefinition, Engine, Geometry, Mass
 from .designer import AirframeDesigner, apply_limit_box
 from .limit_box import DEFAULT_LIMIT_BOX, LimitBox
 from .xml_export import (
+    export_f16_variant,
     export_jsbsim_xml,
     jsbsim_model_name,
+    locate_f16_xml,
     mass_balance_xml,
     reset_payload_xml,
+    verify_variant,
 )
 
 __all__ = [
@@ -47,8 +51,11 @@ __all__ = [
     "apply_limit_box",
     "compare",
     "convert",
+    "export_f16_variant",
     "export_jsbsim_xml",
     "jsbsim_model_name",
+    "locate_f16_xml",
     "mass_balance_xml",
     "reset_payload_xml",
+    "verify_variant",
 ]
