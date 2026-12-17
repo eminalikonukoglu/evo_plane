@@ -128,6 +128,69 @@ küçüldü, aynı), toplam boyut farkı ve metrics alan farkları (ör.
 `..` içeren (paket kökünden kaçmaya çalışan) yollar Türkçe `ValueError` ile
 reddedilir — manifest yolları paket kökünün dışına çıkamaz.
 
+## Nesil Defteri (`snapshots/ledger.py`)
+
+Okuma katmanının üzerine kurulan **tek kaynak tablo**: `run_root` altındaki
+tüm `gen_NNN` paketleri keşfedilir, her biri için `snapshots.reader` API'leri
+(`verify_hashes` + `load_manifest` + `resolve_manifest_paths`) ve
+`metrics.json` alanları okunarak bir `GenerationRow` satırı üretilir.
+Plateau teyidi, A1 nesil raporu ve README özetleri paket başına ayrı ayrı
+dosya okumaz; bu tabloyu kullanır (A8 → A1 tüketimi, plan.md §14.1).
+Yazma hakkı yine yalnızca `snapshots/` klasöründedir; defter **salt okur**
+çalışır, hiçbir paketi değiştirmez.
+
+| Üye | İş |
+|---|---|
+| `build_ledger(run_root)` | `gen_NNN` paketlerini keşfeder (ad deseni `gen_<≥3 hane>`, yazıcı biçimiyle aynı), satırları nesil sırasına göre döndürür |
+| `plateau_check(rows, *, window=3, threshold_pct=0.05)` | Plan.md §2 karar 17 kuralını defter üzerinde oynatır; `PlateauVerdict` döndürür |
+| `ledger_table(rows)` | Türkçe hizalı tablo metni (A1 raporu + bu README'ye kopyalanacak biçim) |
+| CLI: `python -m snapshots.ledger <run_root>` | Tablo + plateau kararı (kök dizin yoksa çıkış kodu 2) |
+
+**`GenerationRow` alanları:** `generation` (manifest; okunamazsa dizin adı),
+`run_dir`, `sha_short` (manifest `sha256` ilk 12 hane), `success_rate`
+(`metrics.json` → `full_success_rate`), `crash_rate`, `max_g_p99`, `rca_top`
+(en sık kök neden), `file_count` / `total_bytes` (manifestin listelediği
+içerik dosyaları ve doğrulanabilen bayt toplamı), `created_utc`,
+`valid` + `note`.
+
+**Bozuk paket atlanmaz:** manifesti yok/yok-sözleşmeye aykırı/bütünlüğü
+bozuk/metrics'i okunamayan paket `valid=False` + Türkçe `note` ile satır
+olarak defterde KALIR (defter arşivin dürüst aynasıdır; sessiz eleme yok).
+Manifest `generation` ile dizin adı uyuşmazsa da `note`'a yazılır.
+`rca_top` seçim kuralı: sözleşme etiketleri tekil küme taşıdığından önce
+fiziksel etiketler (fiziksel kök neden gövdeye gider — plan.md §4 Adım 6),
+frekans eşitliğinde alfabetik ilk etiket.
+
+**Plateau kuralı (plan.md §2 karar 17 — birebir):** son `window` (3) GEÇERLİ
+nesilde tam başarı oranı **net iyileşmesi** (pencerenin en yeni − en eski
+oranı, yüzde puanı) eşik `0.05` pp'nin altında/EŞİTSE plateau ilan edilir
+(A7 `detect_plateau` semantiği: `<=`); gerileme de "iyileşme yok" sayılır.
+Geçerli satır pencereyi doldurmuyorsa karar VERİLMEZ: `status="insufficient"`
+— `detected=False` (evrim sürüyor) varsayımı yapılmaz. `plateau_check`
+yalnızca doğrulanmış veriyle karar verir: `valid=False` satırlar ve
+`success_rate`'i ölçülemeyen satırlar pencereye girmez. Pencere (3) ve eşik
+(%0.05 pp) A7'den `PLATEAU_WINDOW` / `PLATEAU_THRESHOLD_PCT` sabitleriyle
+alınır — eşik tek yerde yaşar. İki uygulayıcının farkı bilinçlidir: A7
+koşum anında iki bitişik pencerenin en iyi oranlarını kıyaslar (en az 6
+kayıt), defter arşiv üzerinde pencerenin net iyileşmesini ölçer.
+
+**Gerçek koşum çıktısı** (`python -m snapshots.ledger artifacts/gen0_run`;
+tek nesillik Gen 0 taban çizgisi — plateau kararı verilemez):
+
+```
+== A8 Nesil Defteri (snapshots.ledger, plan.md §8) ==
+Kök: artifacts\gen0_run
+Nesil  Paket SHA (12)  Tam başarı   Kaza  MaxG p99  Kök neden (en sık)      Dosya      Bayt  Zaman (UTC)       Durum
+-----  --------------  ----------  -----  --------  ----------------------  -----  --------  ----------------  -----
+  000  5a7faa930643        %33.33  %0.00     2.771  wind_shear_energy_mgmt      4  17227398  2026-12-17 16:45  OK
+
+== Plateau Kararı (plan.md §2 karar 17: 3 ardışık nesilde <%0.05 iyileşme) ==
+Durum   : YETERSİZ VERİ — KARAR VERİLEMEDİ
+Pencere : 3 geçerli nesil, eşik 0.05 pp
+İyileşme: — (hesaplanamadı)
+Not     : plateau kararı için en az 3 geçerli nesil gerekli; defterde 1 ölçülebilir geçerli satır var (gen_000)
+```
+
 ## Sahiplik ve demo
 
 - Yazma sahipliği: **a8** = `snapshots/*` (`contracts/OWNERSHIP.toml`, plan.md §14.2);

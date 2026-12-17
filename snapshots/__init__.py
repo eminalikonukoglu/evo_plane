@@ -16,7 +16,11 @@ indeksi ``snapshot_manifest.json``.
 Okuma tarafı ``snapshots.reader`` modülündedir: ``load_manifest`` (manifest
 doğrulama), ``verify_hashes`` (SHA-256 bütünlük) ve ``diff_generation`` (iki
 nesil arası fark) — A9 timelapse'in ve A1 orkestratörün güvenebileceği
-salt-okur API (plan.md §14.1).
+salt-okur API (plan.md §14.1). ``snapshots.ledger`` ise bu okuma katmanının
+üzerine kurulan **nesil defteridir**: ``gen_NNN`` paketlerini keşfedip tek
+kaynak tabloya (``GenerationRow`` satırları) indirger, plan.md §2 karar 17
+plateau kuralını defter üzerinde oynatır (``plateau_check``) ve Türkçe
+hizalı tabloyu üretir (``ledger_table``).
 
 Dışa aktarımlar PEP 562 ile gecikmelidir: ``snapshots.writer`` ve
 ``snapshots.reader`` paket içe aktarılırken yüklenmez; böylece
@@ -56,15 +60,20 @@ _LAZY_EXPORTS: dict[str, str] = {
     "DiffReport": "snapshots.reader",
     "FieldDelta": "snapshots.reader",
     "FileDiff": "snapshots.reader",
+    "GenerationRow": "snapshots.ledger",
     "HAS_PYARROW": "snapshots.writer",
     "MANIFEST_FILENAME": "snapshots.writer",
     "ManifestDict": "snapshots.reader",
     "ManifestFilesDict": "snapshots.reader",
+    "PlateauVerdict": "snapshots.ledger",
     "SnapshotWriter": "snapshots.writer",
     "VerifyReport": "snapshots.reader",
+    "build_ledger": "snapshots.ledger",
     "combined_sha256": "snapshots.writer",
     "diff_generation": "snapshots.reader",
+    "ledger_table": "snapshots.ledger",
     "load_manifest": "snapshots.reader",
+    "plateau_check": "snapshots.ledger",
     "verify_hashes": "snapshots.reader",
 }
 
@@ -76,13 +85,18 @@ __all__ = [
     "DiffReport",
     "FieldDelta",
     "FileDiff",
+    "GenerationRow",
     "ManifestDict",
     "ManifestFilesDict",
+    "PlateauVerdict",
     "SnapshotWriter",
     "VerifyReport",
+    "build_ledger",
     "combined_sha256",
     "diff_generation",
+    "ledger_table",
     "load_manifest",
+    "plateau_check",
     "verify_hashes",
 ]
 
