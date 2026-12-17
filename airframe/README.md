@@ -12,6 +12,7 @@ gradyan-tabanlı optimizasyon ve XML + mesh üretimi.
 | `limit_box.py` | ✅ gerçek | Sabit geometri limit kutusu (plan.md §2 karar 15) + `clamp()` (düz/iç içe sözlük, girdiyi değiştirmez). |
 | `designer.py` | ✅/ stub | `apply_limit_box()` gerçek ve bugün kullanılabilir; `AirframeDesigner.optimize()` Faz 3 stub'ı (NotImplementedError; docstring'de algoritma anahattı). |
 | `xml_export.py` | ✅ gerçek | **Faz 1 parametrik üretici (scan §5 madde 2):** `locate_f16_xml()` (kurulu jsbsim paketinden gerçek f16.xml) + `export_f16_variant()` (gerçek üretim: metrics/mass_balance patch, self-contained dizin, reset00 türevi reset, sha256 manifest, deterministik baytlar) + `verify_variant()` (well-formed + imza + patch kanıtı). `jsbsim_model_name()`, `mass_balance_xml()` ve `reset_payload_xml()` şablonları gerçek; `export_jsbsim_xml()` (sıfırdan üretim) hâlâ Faz 1 stub'ı. |
+| `evolve.py` | ✅ gerçek | **Faz 2 aksiyon katmanı (RCA→aksiyon→gövde→XML zincirinin gövde tarafı):** `ACTION_TARGET_MAP` (A7 16 hedefin tam kapsam kaydı) + `apply_actions()` (ağırlıkla ölçekli küçük göreli adım, sabit limit kutusu kırpması `clamped`'e raporlu, sahiplik dışı aksiyon `skipped`'e gerekçeyle) + `ApplyResult` (applied/clamped/skipped + yeni tanım; girdi değişmez) + `coverage_table()` + `roundtrip_verify()` (export_f16_variant → verify_variant → XML alan kanıtı → gerçek `load_model`, `jsbsim_loaded` bayrağı). |
 | `_lazy.py` | ✅ gerçek | `require_aerosandbox()` tembel import; aerosandbox yoksa `"pip install -e '.[sim]'"` yönlendirmeli Türkçe ImportError. |
 
 ## F-16U Dönüşüm Hattı
@@ -188,6 +189,114 @@ Bu üç bulgu üreticinin tasarımını belirler ve dokümante edilmiştir:
    kendi alt dizinlerinden ister; eksikte `load_model` başarısız olur.
    `export_f16_variant` bu yüzden `engine/` ve `Systems/` kopyaları yazar.
 
+## Aksiyon → Gövde Uygulaması (Faz 2)
+
+plan.md §4/§7 zincirinin gövde tarafındaki kapanışı (`evolve.py`): A7
+`metrics.recommend` kök neden kanıtından `EvolutionAction` listesi üretir;
+`apply_actions` bu aksiyonları **gerçekten** `AircraftDefinition` alanlarına
+uygular; `roundtrip_verify` sonucu JSBSim XML geri-dönüşümüyle kanıtlar:
+
+```
+metrics.recommend (A7) ──► apply_actions (A2, evolve.py) ──► AircraftDefinition'
+   root_causes               gear.height +%4.5 (w=0.90)             │
+   "tailstrike"              wing.area  +%1.2 (w=0.60)              ▼
+                             payload.margin → skip (alan yok)   export_f16_variant
+                                                                    │
+                                                                    ▼
+                                              JSBsim load_model ✔ (jsbsim_loaded=True)
+```
+
+**Etki büyüklüğü kuralı:** `signed_step = yön × ağırlık × adım_boyu` ve
+`yeni = current × (1 + signed_step)`. Adım boyları bilinçli **küçüktür**
+(kanat alanı ±%2, iniş takımı/kuyruk hacmi/kontrol yüzeyi ±%5) — "küçük
+adımlar, evrim yakınsaması": (1) Monte Carlo metrik gürültüsü aksiyon
+etkisini maskelemez, (2) Faz 3 gradyan optimizasyonu güncel adaya yakın
+başlar, (3) kötü aksiyon ters yönde küçük adımla düzeltilebilir. Ağırlık
+(0–1) bu bandı ölçekler; `recommend` birleşmesi aynı hedefi tek aksiyonda
+topladığından etkiler üst üste binmez. Sabit limit kutusu (plan.md §2
+karar 15) **aşılamaz**: kutuya çarpan adım kırpılır ve istenen/applied
+değer ikilisiyle `clamped`'e raporlanır.
+
+### Kapsam tablosu — A7 tablosundaki 16 aksiyonun durumu
+
+`coverage_table()` çıktısının insan-okur hâli (statik kapsamın makine
+kaynağı modüldedir; `clamped` dinamik bir sonuçtur, yalnız istenen değer
+kutu sınırının dışına taşarsa oluşur):
+
+| # | Kök neden (A7) | Tür | Hedef (`target_param`) | w | Durum | Gövde karşılığı |
+|---|---|---|---|---|---|---|
+| 1 | engine_out_recovery_insufficient | autopilot_structure | `engine_out.recovery_block` | 0.90 | skip → A5 | PX4 kontrol yapı ağacı |
+| 2 | engine_out_recovery_insufficient | mission_profile | `engine_out.glide_profile` | 0.60 | skip → A3/A1 | görev tanımı |
+| 3 | engine_out_recovery_insufficient | autopilot_gain | `yaw_pid.kp` | 0.40 | skip → A5 | ikiz kazanç ağacı |
+| 4 | late_flare | autopilot_gain | `flare_pid.kp` | 0.90 | skip → A5 | ikiz kazanç ağacı |
+| 5 | late_flare | autopilot_structure | `flare.trigger_altitude_m` | 0.60 | skip → A5 | PX4 kontrol yapı ağacı |
+| 6 | rudder_saturation_crosswind | airframe_geometry | `tail.volume_ratio` | 0.90 | **apply** | `geometry.tail_volume_ratio` ±%5 (0.5–1.2) |
+| 7 | rudder_saturation_crosswind | airframe_geometry | `rudder.area` | 0.60 | **apply** | `geometry.control_surface_scale` ±%5 (0.6–1.6; karar 14 proxy'si) |
+| 8 | rudder_saturation_crosswind | autopilot_gain | `yaw_pid.kp` | 0.40 | skip → A5 | ikiz kazanç ağacı |
+| 9 | tailstrike_high_weight | airframe_geometry | `landing_gear.height` | 0.90 | **apply** | `geometry.gear_height_m` ±%5 (1.2–2.6) |
+| 10 | tailstrike_high_weight | airframe_geometry | `wing.area` | 0.60 | **apply** | `geometry.wing_area_m2` ±%2 (20–40) |
+| 11 | tailstrike_high_weight | weight_budget | `payload.margin_kg` | 0.40 | skip → Faz 2+ | sözleşmede alan yok; kütle bütçesi A3'te `mass_kg` ile tüketilir |
+| 12 | trajectory_tracking_weakness | autopilot_gain | `roll_pid.kp` | 0.90 | skip → A5 | ikiz kazanç ağacı |
+| 13 | trajectory_tracking_weakness | autopilot_gain | `heading_pid.kp` | 0.60 | skip → A5 | ikiz kazanç ağacı |
+| 14 | wind_shear_energy_mgmt | mission_profile | `approach.speed_margin_kt` | 0.90 | skip → A3/A1 | görev tanımı |
+| 15 | wind_shear_energy_mgmt | autopilot_gain | `throttle_pid.kp` | 0.60 | skip → A5 | ikiz kazanç ağacı |
+| 16 | wind_shear_energy_mgmt | airframe_geometry | `wing.area` | 0.40 | **apply** | `geometry.wing_area_m2` ±%2 |
+
+Özet: **5 aksiyon uygulanabilir** (4 ayrık gövde alanına; `wing.area` iki
+kök nedende ortak), **10 aksiyon başka agent'ta** (8 × A5 otopilot,
+2 × A3/A1 görev), **1 aksiyon sözleşme alanı bekler** (`payload.margin_kg`).
+Donmuş sözleşmeye alan **eklenmez** (plan.md §14.3); A7 tablosuna yeni hedef
+gelirse `_validate_map` import anında eksik kaydı yakalar.
+
+### Örnek akış — tailstrike önerisinden XML kanıtına
+
+```python
+from airframe import (
+    AircraftDefinition, apply_actions, coverage_table, roundtrip_verify,
+)
+from metrics.actions import explain, recommend
+
+# Kapsamı listele (yukarıdaki tablonun makine kaynağı):
+for row in coverage_table():
+    print(row["status"], row["target_param"], row["detail"])
+
+# 1) A7 kök neden -> aksiyon (metrics/actions.py):
+actions = recommend({"root_causes": ["tailstrike"], "success_rate": 0.97})
+print(explain(actions))    # gear.height ARTIR (0.90), wing.area ARTIR (0.60),
+                           # payload.margin_kg AZALT (0.40)
+
+# 2) Gövde uygulaması: girdi DEĞİŞMEZ, yeni tanım döner.
+base = AircraftDefinition.example()
+result = apply_actions(base, actions)
+for a in result.applied:
+    print(a.field_path, a.before, "->", a.after)   # 2.05 -> 2.14225 | 27.87 -> 28.20444
+for s in result.skipped:
+    print(s.target_param, "->", s.reason)          # sözleşmede alan yok (Faz 2+)
+
+# 3) XML geri-dönüşüm kanıtı (jsbsim kuruluysa gerçek load_model dahil):
+proof = roundtrip_verify(base, result.definition)
+assert proof["ok"] and proof["xml_visible"]
+print(proof["export"]["model"], proof["export"]["patched_count"])
+```
+
+### Doğrulanmış kanıt (bu venv, JSBSim 1.3.3, 17 Aralık 2026)
+
+Yukarıdaki örnek akışın gerçek koşum çıktısı — RCA→aksiyon→gövde→XML
+zincirinin uçuş kanıtı:
+
+| Kanıt kalemi | Değer |
+|---|---|
+| `applied` | `geometry.gear_height_m` 2.05 → **2.14225** (+%4.5, w=0.90) · `geometry.wing_area_m2` 27.87 → **28.20444** (+%1.2, w=0.60) |
+| `clamped` | 0 (örnek kutu içinde); sınır örneği: gear 2.55 → istenen 2.6647 → **2.6**'ya kırpılır (`bound=high`) |
+| `skipped` | `payload.margin_kg` — sözleşmede payload marjı alanı yok (Faz 2+ kararı bekler) |
+| `export` | model `jet_f16class_g000`, *self-contained* dizin, `patched_count=4`, `verify_variant_ok=True` |
+| XML kanıtı | `metrics/wingarea` **300 → 303.5901 ft²** (beklenti = 28.20444 m² × 10.76391, birebir); `gear_height_m` XML'de görünmez (Faz 1 patch kapsamı dışı — aero/gear tabloları Faz 2'de bağlanır, gövdede uygulanmıştır) |
+| JSBSim | `FGFDMExec` + `set_aircraft_path` + `load_model("jet_f16class_g000", False)` → **`jsbsim_loaded=True`**, `ok=True` |
+
+Bu koşumun ürettiği model dizini (`evolve_roundtrip_*`) diskte kanıt olarak
+bırakılır (`cleanup=False` varsayılanı); gece koşularında `cleanup=True`
+ile otomatik silinebilir.
+
 ## Sınırlar
 
 - **Sabit limit kutusu:** Geometri alanları (`wingspan_m`, `wing_area_m2`,
@@ -201,6 +310,14 @@ Bu üç bulgu üreticinin tasarımını belirler ve dokümante edilmiştir:
   moment analiziyle rafine edilir (docs/jet_model_scan.md §4 Risk 2).
 - **Kapsam dışı:** "Kontrol" kök neden etiketleri A5'e aittir; bu modül
   yalnızca fiziksel etiketlere tepki verir (plan.md §4).
+- **Aksiyon kapsamı (`evolve`):** `AUTOPILOT_GAIN`/`AUTOPILOT_STRUCTURE`
+  aksiyonları A5'e, `MISSION_PROFILE` aksiyonları A3/A1'e aittir —
+  `apply_actions` bunları gövdeye uygulamaz, `skipped` listesine gerekçesiyle
+  düşer (sayıları nesil günlüğüne taşınır). `payload.margin_kg` için
+  donmuş sözleşmede alan yoktur; alan eklemek yerine Faz 2+ karar beklenir.
+  XML'de alan kanıtı yalnız Faz 1 patch kapsamındakiler için verilebilir
+  (`metrics` + `mass_balance`); gear/aero tablolarının parametrik bağlanması
+  Faz 2'dedir — bakınız "Aksiyon → Gövde Uygulaması" kanıt tablosu.
 - AeroSandbox ara temsilleri (mesh, aero model) sözleşme yapılarına
   sızdırılmaz; yalnızca snapshot'taki `aircraft_mesh.json` üzerinden dışa
   açılır (plan.md §8).
@@ -220,6 +337,12 @@ Parametrik XML üretimi (`locate_f16_xml` / `export_f16_variant`) için
 jsbsim zorunludur; modüller onsuz da **import edilebilir**, ilgili
 fonksiyonlar yalnızca çağrı anında jsbsim'i tembel import eder ve yoksa
 `pip install -e '.[sim]'` ipuçlu Türkçe `ValueError` fırlatır.
+
+`evolve.roundtrip_verify` de jsbsim'i tembel import eder; jsbsim yoksa
+sözlük dönmeye devam eder (`jsbsim_loaded=False`, ayrıntıda kurulum ipucu)
+— XML üretimi ve `verify_variant` kanıtı onsuz da tamdır, yalnız gerçek
+`load_model` kanıtı eksik kalır. `apply_actions` ve `coverage_table`
+jsbsim'e hiç ihtiyaç duymaz.
 
 Import her zaman `airframe._lazy.require_aerosandbox()` üzerinden yapılır;
 modül düzeyinde aerosandbox importu yasaktır (kural 4).

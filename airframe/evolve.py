@@ -1,0 +1,879 @@
+"""Evrim aksiyonunu gövdeye uygulama + XML geri-dönüşüm kanıtı — A2 (Faz 2).
+
+plan.md §4/§7 zincirinin gövde tarafındaki kapanışı: A7 ``recommend`` kök
+neden kanıtından ``EvolutionAction`` listesi üretir (metrics/actions.py);
+bu modül o aksiyonları **gerçekten** ``AircraftDefinition`` alanlarına
+uygular ve sonucu JSBSim XML geri-dönüşümüyle kanıtlar::
+
+    RCA (metrics.engine) → aksiyon (metrics.actions) → gövde (bu modül)
+        → export_f16_variant → JSBSim load_model → XML'de alan kanıtı
+
+Kapsam:
+
+* ``ACTION_TARGET_MAP`` — A7 hedef dizgesi (``EvolutionAction.target_param``)
+  → gövde alan yolu eşlemesi; A7 ``ACTION_TABLE``'ındaki 16 aksiyonun **tam
+  kapsamını** taşır: gövde hedefleri bugün uygulanır, otopilot hedefleri
+  A5'e, görev profili hedefleri A3/A1'e aittir, kütle bütçesi hedefi sözleşme
+  alanı bekler (Faz 2+). ``coverage_table()`` bu kapsamı makine-okur listeler.
+* ``apply_actions`` — ağırlığa göre ölçeklenen **küçük** göreli adımlarla
+  alan güncellemesi; sabit limit kutusu (plan.md §2 karar 15) aşılamaz,
+  kırpmalar ``ApplyResult.clamped``'e raporlanır, sahiplik dışı aksiyonlar
+  ``ApplyResult.skipped``'e gerekçesiyle düşer.
+* ``roundtrip_verify`` — uygulanan tanımı ``export_f16_variant`` ile gerçek
+  f16.xml şablonundan *self-contained* JSBSim model dizinine aktarır, yazılan
+  XML'i alan beklentileriyle doğrular (``verify_variant``) ve jsbsim
+  kuruluysa ``load_model`` ile gerçekten yükler (``jsbsim_loaded`` kanıtı).
+
+Adım boyu gerekçesi ("küçük adımlar, evrim yakınsaması"): nesil başına
+geometri değişimi %2-%5 bandında sınırlandırılır — (1) Monte Carlo metrik
+gürültüsü aksiyon etkisini maskelemez ya da tersine çevirmez, (2) Faz 3
+gradyan optimizasyonu her nesilde güncel adaya yakın bir noktadan başlar,
+(3) kötü bir aksiyon bir sonraki nesilde ters yönde küçük adımla
+düzeltilebilir. Ağırlık (0-1) adımı yalnızca bu banda içinde ölçekler:
+birincil aksiyon (0.90) bandın tepesine yakın, yardımcı (0.40) dibine yakın
+etkir; ``recommend`` birleşmesi aynı hedefi tek aksiyonda topladığından
+etkiler üst üste binmez.
+
+Sahiplik: A2 (plan.md §14.1); yazma hakkı yalnızca ``airframe/`` klasöründe.
+"""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+import xml.etree.ElementTree as ET
+from collections.abc import Sequence
+from dataclasses import dataclass, fields, replace
+from math import isclose
+from pathlib import Path
+from typing import Any
+
+from metrics.actions import (
+    ACTION_TABLE,
+    ActionType,
+    Direction,
+    EvolutionAction,
+)
+
+from .definition import AircraftDefinition, Engine, Geometry, Mass
+from .limit_box import DEFAULT_LIMIT_BOX, LimitBox
+from .xml_export import export_f16_variant, jsbsim_model_name, verify_variant
+
+__all__ = [
+    "ACTION_TARGET_MAP",
+    "AppliedAction",
+    "ApplyResult",
+    "ClampedAction",
+    "SkippedAction",
+    "TargetSpec",
+    "apply_actions",
+    "coverage_table",
+    "roundtrip_verify",
+]
+
+#: xml_export ile aynı birim sabitleri (JSBSim İngiliz birimleri ↔ sözleşme SI).
+#: Burada yerel tutulur; xml_export'un özel (alt çizgili) adları import edilmez.
+_FT2_PER_M2: float = 1.0 / 0.09290304  # m² başına feet²
+_FT_PER_M: float = 1.0 / 0.3048  # metre başına feet
+_KG_PER_LB: float = 1.0 / 0.45359237  # kg başına pound
+
+#: Delta eşikleri: mutlak/karşılıklı toleranslar (float gürültüsüne karşı).
+_DELTA_ABS_TOL: float = 1e-12
+_XML_REL_TOL: float = 1e-4  # XML değerleri 4 ondalık basamağa yazılır
+_XML_ABS_TOL: float = 1e-3
+
+
+@dataclass(frozen=True, slots=True)
+class TargetSpec:
+    """A7 hedef dizgesinin gövde karşılığı (``ACTION_TARGET_MAP`` kaydı).
+
+    Attributes:
+        target_param: A7 ``EvolutionAction.target_param`` dizgesi.
+        owner: Sahip yönlendirme etiketi (plan.md §14.1): ``"a2-airframe"``,
+            ``"a2-a1-budget"``, ``"a5-autopilot"``, ``"a3-mission"``.
+        field_path: ``AircraftDefinition`` üzerinde alan yolu (ör.
+            ``"geometry.wing_area_m2"``); bugün uygulanamayan hedefler için
+            ``None`` — donmuş sözleşmeye (plan.md §14.3) alan **eklenmez**,
+            kapsamı bu kayıt raporlar.
+        step_fraction: Birim ağırlık başına göreli adım boyu (ör. 0.02 =
+            weight 1.0'da ±%2). Yalnızca ``field_path``'li kayıtlarda anlamlı.
+        note: Kapsam notu; ``coverage_table`` ve skip gerekçesi buna düşer.
+    """
+
+    target_param: str
+    owner: str
+    field_path: str | None
+    step_fraction: float
+    note: str
+
+
+#: A7 hedef dizgesi → gövde alan yolu eşlemesi. ``metrics.ACTION_TABLE``
+#: (6 kök neden × 1-3 aksiyon = 16 aksiyon) içindeki **tüm ayrık hedeflerin**
+#: kaydı buradadır: 4 gövde alanı bugün uygulanır; kalan hedeflerin sahipliği
+#: ya da sözleşme alanı bekleme durumu ``TargetSpec`` üzerinde raporlanır.
+ACTION_TARGET_MAP: dict[str, TargetSpec] = {
+    # --- Bugün uygulanan gövde hedefleri (A2 sahipliği) ---------------------
+    "wing.area": TargetSpec(
+        target_param="wing.area",
+        owner="a2-airframe",
+        field_path="geometry.wing_area_m2",
+        step_fraction=0.02,
+        note=(
+            "Kanat alanı ±%2/nesil (limit kutusu 20-40 m²); XML'de "
+            "metrics/wingarea (FT2) olarak görünür."
+        ),
+    ),
+    "landing_gear.height": TargetSpec(
+        target_param="landing_gear.height",
+        owner="a2-airframe",
+        field_path="geometry.gear_height_m",
+        step_fraction=0.05,
+        note=(
+            "İniş takımı boyu ±%5/nesil (limit kutusu 1.2-2.6 m); XML gear "
+            "tabloları Faz 2'de parametrik bağlanır."
+        ),
+    ),
+    "tail.volume_ratio": TargetSpec(
+        target_param="tail.volume_ratio",
+        owner="a2-airframe",
+        field_path="geometry.tail_volume_ratio",
+        step_fraction=0.05,
+        note=(
+            "Kuyruk hacim oranı ±%5/nesil (limit kutusu 0.5-1.2); XML aero "
+            "tabloları Faz 2'de parametrik bağlanır."
+        ),
+    ),
+    "rudder.area": TargetSpec(
+        target_param="rudder.area",
+        owner="a2-airframe",
+        field_path="geometry.control_surface_scale",
+        step_fraction=0.05,
+        note=(
+            "Karar 14: kontrol yüzeyi boyutu evrimleşir; dümen alanına "
+            "orantılı tek kol geometry.control_surface_scale (0.6-1.6)."
+        ),
+    ),
+    # --- Faz 2+ bekleyen A2/A1 hedefleri ------------------------------------
+    "payload.margin_kg": TargetSpec(
+        target_param="payload.margin_kg",
+        owner="a2-a1-budget",
+        field_path=None,
+        step_fraction=0.0,
+        note=(
+            "Sözleşmede payload marjı alanı yok; kütle bütçesi A3 "
+            "senaryolarında mass_kg ile tüketilir (Faz 2+ kararı bekler)."
+        ),
+    ),
+    # --- A5 (PX4 ikizi) sahipliğindeki hedefler -----------------------------
+    "yaw_pid.kp": TargetSpec(
+        target_param="yaw_pid.kp",
+        owner="a5-autopilot",
+        field_path=None,
+        step_fraction=0.0,
+        note="PX4 ikiz kazanç ağacı (autopilot_def) — A5 sahipliği.",
+    ),
+    "roll_pid.kp": TargetSpec(
+        target_param="roll_pid.kp",
+        owner="a5-autopilot",
+        field_path=None,
+        step_fraction=0.0,
+        note="PX4 ikiz kazanç ağacı (autopilot_def) — A5 sahipliği.",
+    ),
+    "heading_pid.kp": TargetSpec(
+        target_param="heading_pid.kp",
+        owner="a5-autopilot",
+        field_path=None,
+        step_fraction=0.0,
+        note="PX4 ikiz kazanç ağacı (autopilot_def) — A5 sahipliği.",
+    ),
+    "flare_pid.kp": TargetSpec(
+        target_param="flare_pid.kp",
+        owner="a5-autopilot",
+        field_path=None,
+        step_fraction=0.0,
+        note="PX4 ikiz kazanç ağacı (autopilot_def) — A5 sahipliği.",
+    ),
+    "throttle_pid.kp": TargetSpec(
+        target_param="throttle_pid.kp",
+        owner="a5-autopilot",
+        field_path=None,
+        step_fraction=0.0,
+        note="PX4 ikiz kazanç ağacı (autopilot_def) — A5 sahipliği.",
+    ),
+    "flare.trigger_altitude_m": TargetSpec(
+        target_param="flare.trigger_altitude_m",
+        owner="a5-autopilot",
+        field_path=None,
+        step_fraction=0.0,
+        note="PX4 kontrol yapı ağacı (blok ekleme) — A5 sahipliği.",
+    ),
+    "engine_out.recovery_block": TargetSpec(
+        target_param="engine_out.recovery_block",
+        owner="a5-autopilot",
+        field_path=None,
+        step_fraction=0.0,
+        note="PX4 kontrol yapı ağacı (blok ekleme) — A5 sahipliği.",
+    ),
+    # --- A3/A1 sahipliğindeki hedefler ---------------------------------------
+    "engine_out.glide_profile": TargetSpec(
+        target_param="engine_out.glide_profile",
+        owner="a3-mission",
+        field_path=None,
+        step_fraction=0.0,
+        note="Görev tanımı A3 üretir, A1 onaylar — gövde kapsamı dışı.",
+    ),
+    "approach.speed_margin_kt": TargetSpec(
+        target_param="approach.speed_margin_kt",
+        owner="a3-mission",
+        field_path=None,
+        step_fraction=0.0,
+        note="Görev tanımı A3 üretir, A1 onaylar — gövde kapsamı dışı.",
+    ),
+}
+
+#: Bu modülün (gövde tarafının) sahiplik türleri; diğer türler skip'e düşer.
+_AIRFRAME_OWNED_TYPES: frozenset[ActionType] = frozenset(
+    {ActionType.AIRFRAME_GEOMETRY, ActionType.WEIGHT_BUDGET}
+)
+
+#: Sahiplik dışı aksiyon türleri için skip gerekçeleri (plan.md §4 dalı).
+_FOREIGN_REASONS: dict[ActionType, str] = {
+    ActionType.AUTOPILOT_GAIN: "otopilot kazancı A5 (PX4 ikizi) sahipliğindedir",
+    ActionType.AUTOPILOT_STRUCTURE: "otopilot yapısı A5 (PX4 ikizi) sahipliğindedir",
+    ActionType.MISSION_PROFILE: "görev profili A3 üretir, A1 onaylar",
+}
+
+#: Uygulanabilir bölümler ve veri sınıfları (alan adı doğrulaması için).
+_SECTIONS: dict[str, type[Geometry | Mass | Engine]] = {
+    "geometry": Geometry,
+    "mass": Mass,
+    "engine": Engine,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class AppliedAction:
+    """Limit kutusuna çarpmadan uygulanan tek aksiyonun kaydı.
+
+    Attributes:
+        target_param: A7 hedef dizgesi.
+        field_path: Güncellenen alan yolu (ör. ``"geometry.wing_area_m2"``).
+        action_type: Aksiyon türü (A7 ``ActionType``).
+        direction: Uygulanan yön (A7 ``Direction``).
+        weight: Aksiyon ağırlığı (0-1).
+        signed_step: Etkili işaretli göreli adım (yön × ağırlık × adım boyu).
+        before: Uygulama öncesi alan değeri.
+        after: Uygulama sonrası alan değeri (limit kutusu içinde).
+    """
+
+    target_param: str
+    field_path: str
+    action_type: ActionType
+    direction: Direction
+    weight: float
+    signed_step: float
+    before: float
+    after: float
+
+
+@dataclass(frozen=True, slots=True)
+class ClampedAction:
+    """Sabit limit kutusuna çarpıp kırpılan tek aksiyonun kaydı.
+
+    İstenen değer kutu sınırının dışındaysa değer sessizce kenara itilmez:
+    istenen ve uygulanan değer ikisi de raporlanır (plan.md §2 karar 15'in
+    "ihlal sessizce sıkıştırılmaz" ilkesinin uygulama tarafındaki karşılığı).
+
+    Attributes:
+        target_param: A7 hedef dizgesi.
+        field_path: Güncellenen alan yolu.
+        action_type: Aksiyon türü (A7 ``ActionType``).
+        direction: Uygulanan yön (A7 ``Direction``).
+        weight: Aksiyon ağırlığı (0-1).
+        signed_step: Etkili işaretli göreli adım.
+        before: Uygulama öncesi alan değeri.
+        requested: Limit kutusu öncesi istenen değer (kutu dışı olabilir).
+        applied: Kutu sınırına kırpılmış uygulanan değer.
+        bound: Hangi sınırın vurulduğuğu: ``"low"`` ya da ``"high"``.
+    """
+
+    target_param: str
+    field_path: str
+    action_type: ActionType
+    direction: Direction
+    weight: float
+    signed_step: float
+    before: float
+    requested: float
+    applied: float
+    bound: str
+
+
+@dataclass(frozen=True, slots=True)
+class SkippedAction:
+    """Uygulanamayan tek aksiyonun kaydı (gerekçe zorunlu).
+
+    Sahiplik dışı türler (``AUTOPILOT_*`` → A5, ``MISSION_PROFILE`` → A3/A1)
+    ve sözleşme alanı bekleyen hedefler buraya düşer; sayıları
+    ``ApplyResult.skipped`` üzerinden nesil günlüğüne taşınır.
+
+    Attributes:
+        target_param: A7 hedef dizgesi.
+        action_type: Aksiyon türü (A7 ``ActionType``).
+        direction: İstenen yön (A7 ``Direction``).
+        weight: Aksiyon ağırlığı (0-1).
+        reason: Türkçe gerekçe (sahiplik / sözleşme alanı bekleniyor).
+    """
+
+    target_param: str
+    action_type: ActionType
+    direction: Direction
+    weight: float
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class ApplyResult:
+    """``apply_actions`` çıktısı: kayıt listeleri + sonuç tanımı.
+
+    Attributes:
+        applied: Limit kutusuna çarpmadan uygulanan aksiyonlar.
+        clamped: Kutu sınırına kırpılan aksiyonlar (istenen/applied ikilisiyle).
+        skipped: Uygulanamayan aksiyonlar (gerekçeyle).
+        definition: Aksiyonların uygulandığı **yeni** tanım; girdi tanımı
+            değiştirilmez (girdiyle hiçbir alt nesne paylaşılmaz).
+    """
+
+    applied: tuple[AppliedAction, ...]
+    clamped: tuple[ClampedAction, ...]
+    skipped: tuple[SkippedAction, ...]
+    definition: AircraftDefinition
+
+
+def _as_definition(value: AircraftDefinition | dict[str, Any], arg: str) -> AircraftDefinition:
+    """Tanım girdisini normalleştirir: sözlükse katı biçimde ayrıştırır."""
+    if isinstance(value, AircraftDefinition):
+        return value
+    if isinstance(value, dict):
+        return AircraftDefinition.from_dict(value)
+    raise TypeError(
+        f"{arg} AircraftDefinition ya da şema sözlüğü olmalı; gelen: {type(value).__name__}"
+    )
+
+
+def _validate_map() -> None:
+    """Haritayı içe aktarımda doğrular (A7 tablosu + alan yolu düzeni).
+
+    1. A7 ``ACTION_TABLE``'ındaki her hedef dizgesi haritada kayıtlı olmalı —
+       A7 yeni hedef eklediğinde eksik kayıt import anında yakalanır.
+    2. Her ``field_path`` bilinen bir bölümde (``geometry``/``mass``/``engine``)
+       var olan bir veri alanına işaret etmelidir; ``definition.py`` alan
+       adları buradan çapraz denetlenir (hedef: "alan adını TESPİT ET").
+    """
+    table_targets = {action.target_param for row in ACTION_TABLE.values() for action in row}
+    missing = table_targets - set(ACTION_TARGET_MAP)
+    if missing:
+        raise RuntimeError(
+            f"ACTION_TARGET_MAP A7 tablosundaki hedefleri eksik biliyor: {sorted(missing)}"
+        )
+    for spec in ACTION_TARGET_MAP.values():
+        if spec.field_path is None:
+            continue
+        section, _, field = spec.field_path.partition(".")
+        if (
+            section not in _SECTIONS
+            or not field
+            or field not in (f.name for f in fields(_SECTIONS[section]))
+        ):
+            raise RuntimeError(
+                f"ACTION_TARGET_MAP[{spec.target_param!r}] alan yolu tanımsız: {spec.field_path!r}"
+            )
+
+
+def _delta_map(
+    definition_before: AircraftDefinition, definition_after: AircraftDefinition
+) -> dict[str, dict[str, Any]]:
+    """İki tanım arasındaki alan deltalarını sözleşme yollarıyla döndürür.
+
+    Yalnızca değişen alanlar kaydedilir; sayısal alanlarda ``delta`` anahtarı
+    taşınır (``after − before``), dizge alanlarında ``delta`` ``None``'dır.
+    Kimlik alanları (``aircraft_id``/``generation``/``base_model``) evrim
+    yükü taşımadığından dışlanır.
+    """
+    deltas: dict[str, dict[str, Any]] = {}
+    for section in _SECTIONS:
+        before_obj = getattr(definition_before, section)
+        after_obj = getattr(definition_after, section)
+        for f in fields(before_obj):
+            before = getattr(before_obj, f.name)
+            after = getattr(after_obj, f.name)
+            if before == after:
+                continue
+            path = f"{section}.{f.name}"
+            if isinstance(before, (int, float)) and isinstance(after, (int, float)):
+                deltas[path] = {
+                    "before": before,
+                    "after": after,
+                    "delta": after - before,
+                }
+            else:
+                deltas[path] = {"before": before, "after": after, "delta": None}
+    return deltas
+
+
+def apply_actions(
+    definition: AircraftDefinition | dict[str, Any],
+    actions: Sequence[EvolutionAction],
+    limit_box: LimitBox | None = None,
+) -> ApplyResult:
+    """Evrim aksiyonlarını gövde tanımına uygular (plan.md §4 Adım 6, A2 tarafı).
+
+    Her aksiyon için etki büyüklüğü **ağırlıkla ölçeklenen küçük bir göreli
+    adımdır**: ``signed_step = yön × ağırlık × adım_boyu`` ve yeni değer
+    ``current × (1 + signed_step)``. Adım boyları ``ACTION_TARGET_MAP``'ten
+    gelir (kanat alanı ±%2, iniş takımı ±%5, kuyruk hacmi ±%5, kontrol yüzeyi
+    ±%5); gerekçe modül docstring'indedir ("küçük adımlar, evrim yakınsaması").
+    Aksiyonlar **sırayla** uygulanır: aynı hedefe birden fazla aksiyon
+    gelirse ikincisi birincinin çıktısı üzerinden hesaplanır (``recommend``
+    birleşmesi zaten aynı hedefi tek aksiyonda toplar).
+
+    Kural zinciri:
+
+    1. ``action_type`` gövde sahipliğinde değilse (``AUTOPILOT_GAIN``/
+       ``AUTOPILOT_STRUCTURE`` → A5, ``MISSION_PROFILE`` → A3/A1) aksiyon
+       ``skipped``'e gerekçesiyle düşer — gövdeye dokunulmaz.
+    2. Hedefin sözleşme alanı yoksa (ör. ``payload.margin_kg``) aksiyon
+       ``skipped``'e düşer; donmuş sözleşmeye alan **eklenmez** (plan.md
+       §14.3 — değişiklik yalnız sürüm artışıyla).
+    3. Uygulanabilir aksiyonun istenen değeri sabit limit kutusunun dışına
+       çıkarsa kutu sınırına kırpılır ve ``clamped``'e raporlanır: istenen
+       değer, uygulanan değer ve vurulan sınır birlikte taşınır.
+
+    Args:
+        definition: Uygulanacak baz tanım (``AircraftDefinition`` ya da şema
+            sözlüğü); **değiştirilmez**.
+        actions: A7 aksiyon listesi (genelde ``metrics.actions.recommend``
+            çıktısı); ``EvolutionAction`` dışı öğe reddedilir.
+        limit_box: Uygulanacak kutu; ``None`` ise ``DEFAULT_LIMIT_BOX``
+            (plan.md §2 karar 15: kutu nesiller arası sabittir).
+
+    Returns:
+        ``ApplyResult``: ``applied``/``clamped``/``skipped`` kayıt demetleri ve
+        ``definition`` alanında aksiyonların işlendiği yeni tanım. Kimlik
+        alanları (``aircraft_id``/``generation``) korunur; nesil artışı
+        çağırana (A1) aittir.
+
+    Raises:
+        TypeError: ``definition`` sözlük/tanım değilse, ``actions`` liste/
+            demet değilse ya da öğeler ``EvolutionAction`` değilse.
+        ValueError: Aksiyon ağırlığı (0, 1] bandı dışındaysa.
+        RuntimeError: Sonuç tanımı yine de limit kutusu dışına çıkarsa
+            (iç değişmez; kutu kırpması bunu normalde imkânsız kılar).
+    """
+    base = _as_definition(definition, "definition")
+    if isinstance(actions, (str, bytes)) or not isinstance(actions, Sequence):
+        raise TypeError(f"actions liste/demet olmalı; gelen: {type(actions).__name__}")
+    box = limit_box if limit_box is not None else DEFAULT_LIMIT_BOX
+    if not isinstance(box, LimitBox):
+        raise TypeError(f"limit_box LimitBox olmalı; gelen: {type(box).__name__}")
+
+    applied: list[AppliedAction] = []
+    clamped: list[ClampedAction] = []
+    skipped: list[SkippedAction] = []
+    updates: dict[str, float] = {}
+    box_fields = set(box.field_names())
+
+    for action in actions:
+        if not isinstance(action, EvolutionAction):
+            raise TypeError(f"aksiyon EvolutionAction olmalı: {action!r}")
+        spec = ACTION_TARGET_MAP.get(action.target_param)
+        if spec is None:
+            skipped.append(
+                SkippedAction(
+                    target_param=action.target_param,
+                    action_type=action.action_type,
+                    direction=action.direction,
+                    weight=action.weight,
+                    reason="bilinmeyen hedef: ACTION_TARGET_MAP'te kayıt yok",
+                )
+            )
+            continue
+        if action.action_type not in _AIRFRAME_OWNED_TYPES:
+            skipped.append(
+                SkippedAction(
+                    target_param=action.target_param,
+                    action_type=action.action_type,
+                    direction=action.direction,
+                    weight=action.weight,
+                    reason=_FOREIGN_REASONS[action.action_type],
+                )
+            )
+            continue
+        if spec.field_path is None:
+            skipped.append(
+                SkippedAction(
+                    target_param=action.target_param,
+                    action_type=action.action_type,
+                    direction=action.direction,
+                    weight=action.weight,
+                    reason=spec.note,
+                )
+            )
+            continue
+        if not 0.0 < action.weight <= 1.0:
+            raise ValueError(f"{action.target_param}: ağırlık (0, 1] dışında: {action.weight}")
+
+        section, field = spec.field_path.split(".")
+        source = getattr(base, section)
+        current = updates[spec.field_path] if spec.field_path in updates else getattr(source, field)
+        if current is None:
+            skipped.append(
+                SkippedAction(
+                    target_param=action.target_param,
+                    action_type=action.action_type,
+                    direction=action.direction,
+                    weight=action.weight,
+                    reason=f"{spec.field_path} opsiyonel alan ve atanmamış",
+                )
+            )
+            continue
+
+        sign = 1.0 if action.direction is Direction.INCREASE else -1.0
+        signed_step = sign * action.weight * spec.step_fraction
+        requested = current * (1.0 + signed_step)
+        final_value = requested
+        bound: str | None = None
+        if field in box_fields:
+            low, high = getattr(box, field)
+            clipped = min(max(requested, low), high)
+            if clipped != requested:  # min/max aynı nesneyi döndürür: kırpma yoksa eşit
+                final_value = clipped
+                bound = "low" if requested < low else "high"
+        updates[spec.field_path] = final_value
+
+        common: dict[str, Any] = {
+            "target_param": action.target_param,
+            "field_path": spec.field_path,
+            "action_type": action.action_type,
+            "direction": action.direction,
+            "weight": action.weight,
+            "signed_step": signed_step,
+            "before": current,
+        }
+        if bound is None:
+            applied.append(AppliedAction(**common, after=final_value))
+        else:
+            clamped.append(
+                ClampedAction(**common, requested=requested, applied=final_value, bound=bound)
+            )
+
+    section_changes: dict[str, dict[str, float]] = {}
+    for path, value in updates.items():
+        section, field = path.split(".")
+        section_changes.setdefault(section, {})[field] = value
+    resulting = replace(
+        base,
+        geometry=replace(base.geometry, **section_changes.get("geometry", {})),
+        mass=replace(base.mass, **section_changes.get("mass", {})),
+        engine=replace(base.engine, **section_changes.get("engine", {})),
+    )
+    violations = resulting.validate_limits(box)
+    if violations:  # iç değişmez: kutu kırpması bunu imkânsız kılar
+        raise RuntimeError(f"uygulama sonrası limit kutusu ihlali: {violations}")
+    return ApplyResult(
+        applied=tuple(applied),
+        clamped=tuple(clamped),
+        skipped=tuple(skipped),
+        definition=resulting,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _XmlProofSpec:
+    """Değişen bir sözleşme alanının XML karşılığı (Faz 1 patch kapsamı).
+
+    Attributes:
+        field_path: Sözleşme alan yolu (``_delta_map`` anahtar biçimi).
+        xml_field: Üretilen aircraft XML'inde ``ElementTree.find`` yolu.
+        factor: Sözleşme (SI) değerini XML birimine çeviren çarpan.
+        note: Kanıtın geçerlilik koşulu notu.
+    """
+
+    field_path: str
+    xml_field: str
+    factor: float
+    note: str
+
+
+#: Faz 1'de XML'e doğrudan patch'lenen alanların kanıt bağları. ``empty_kg``
+#: bağının geçerlilik koşulu: nokta-kütle ekleri olmayan dışa aktarım —
+#: ``roundtrip_verify`` her zaman payload/avionics 0 ile üretir.
+_XML_PROOF_SPECS: tuple[_XmlProofSpec, ...] = (
+    _XmlProofSpec(
+        field_path="geometry.wing_area_m2",
+        xml_field="metrics/wingarea",
+        factor=_FT2_PER_M2,
+        note="wing_area_m2 → metrics/wingarea (FT2); Faz 1 patch kapsamı.",
+    ),
+    _XmlProofSpec(
+        field_path="geometry.wingspan_m",
+        xml_field="metrics/wingspan",
+        factor=_FT_PER_M,
+        note="wingspan_m → metrics/wingspan (FT); Faz 1 patch kapsamı.",
+    ),
+    _XmlProofSpec(
+        field_path="mass.empty_kg",
+        xml_field="mass_balance/emptywt",
+        factor=_KG_PER_LB,
+        note=(
+            "empty_kg → mass_balance/emptywt (LBS); nokta-kütle ekleri "
+            "yoksa geçerli (roundtrip export payload/avionics=0 kullanır)."
+        ),
+    ),
+)
+
+
+def _xml_proofs(deltas: dict[str, dict[str, Any]], aircraft_xml: Path) -> list[dict[str, Any]]:
+    """Değişen alanların XML kanıtlarını üretir (değişiklik görünür mü?)."""
+    root = ET.parse(aircraft_xml).getroot()
+    proofs: list[dict[str, Any]] = []
+    for path, change in sorted(deltas.items()):
+        spec = next((s for s in _XML_PROOF_SPECS if s.field_path == path), None)
+        if spec is None:
+            proofs.append(
+                {
+                    "field_path": path,
+                    "xml_field": None,
+                    "before": change["before"],
+                    "after": change["after"],
+                    "visible": False,
+                    "note": (
+                        "Faz 1 XML patch kapsamı dışı; parametrik bağlama "
+                        "Faz 2'de (aero/gear/FCS tabloları)"
+                    ),
+                }
+            )
+            continue
+        node = root.find(spec.xml_field)
+        if node is None:
+            proofs.append(
+                {
+                    "field_path": path,
+                    "xml_field": spec.xml_field,
+                    "before": change["before"],
+                    "after": change["after"],
+                    "visible": False,
+                    "note": f"{spec.xml_field} düğümü üretilen XML'de yok",
+                }
+            )
+            continue
+        try:
+            actual = float((node.text or "").strip())
+        except ValueError:
+            proofs.append(
+                {
+                    "field_path": path,
+                    "xml_field": spec.xml_field,
+                    "before": change["before"],
+                    "after": change["after"],
+                    "visible": False,
+                    "note": f"{spec.xml_field} metni sayısal değil",
+                }
+            )
+            continue
+        expected_after = change["after"] * spec.factor
+        expected_before = change["before"] * spec.factor
+        matches_after = isclose(actual, expected_after, rel_tol=_XML_REL_TOL, abs_tol=_XML_ABS_TOL)
+        differs_from_before = not isclose(
+            actual, expected_before, rel_tol=_XML_REL_TOL, abs_tol=_XML_ABS_TOL
+        )
+        proofs.append(
+            {
+                "field_path": path,
+                "xml_field": spec.xml_field,
+                "before": change["before"],
+                "after": change["after"],
+                "expected_xml": expected_after,
+                "actual_xml": actual,
+                "visible": matches_after and differs_from_before,
+                "note": spec.note,
+            }
+        )
+    return proofs
+
+
+def _load_model_in_jsbsim(out_dir: Path, model: str) -> tuple[bool, bool, str]:
+    """Üretilen modeli gerçek JSBSim'de yüklemeyi dener.
+
+    Yükleme tarifi ``export_f16_variant`` raporundaki ``load_recipe``'ın
+    aynısıdır (README "Parametrik JSBSim XML Üretimi" kanıtının yolu).
+
+    Returns:
+        ``(denendi, yüklendi, ayrıntı)`` — ``denendi=False`` yalnız jsbsim
+        kurulu değilken; ``yüklendi`` ``load_model`` bool değeri; ``ayrıntı``
+        boş dizge = sorunsuz.
+    """
+    try:
+        # Tembel import kasıtlıdır; jsbsim yalnızca [sim] extra'sındadır.
+        import jsbsim
+    except ImportError as exc:
+        return (
+            False,
+            False,
+            (
+                f"jsbsim kurulu değil ({exc}); geri-dönüşüm yükleme kanıtı için "
+                "\"pip install -e '.[sim]'\" ile kurulur"
+            ),
+        )
+    try:
+        fdm = jsbsim.FGFDMExec(None)  # None = tekerleğin paket-içi veri kökü
+        fdm.set_debug_level(0)  # model yükleyici dökümünü susturur (A4 geleneği)
+        fdm.set_root_dir(str(Path(jsbsim.__file__).resolve().parent))
+        fdm.set_aircraft_path(str(out_dir))
+        loaded = bool(fdm.load_model(model, False))
+        if not loaded:
+            return True, False, "load_model False döndürdü"
+        return True, True, ""
+    except Exception as exc:  # noqa: BLE001 — yükleyici her hata türünde kanıtla raporlanır
+        return True, False, f"JSBSim yüklemesi hata verdi: {exc}"
+
+
+def roundtrip_verify(
+    definition_before: AircraftDefinition | dict[str, Any],
+    definition_after: AircraftDefinition | dict[str, Any],
+    *,
+    work_dir: str | Path | None = None,
+    cleanup: bool = False,
+) -> dict[str, Any]:
+    """Uygulanan tanımın gerçek XML geri-dönüşümünü kanıtlar (RCA→XML zinciri).
+
+    Zincir: alan deltaları hesaplanır → ``definition_after``
+    ``export_f16_variant`` ile **gerçek** f16.xml şablonundan
+    *self-contained* JSBSim model dizinine aktarılır → ``verify_variant``
+    self-check'i koşar → değişen alanların XML beklentileri yazılan dosyada
+    aranır → jsbsim kuruluysa model ``load_model`` ile **gerçekten** yüklenir.
+    Dışa aktarım payload/avionics 0 ile yapılır (kütle kanadı bozulmaz).
+
+    Faz 1 dikkat notu: XML patch kapsamı yalnız ``metrics`` (wingarea/
+    wingspan/chord) ve ``mass_balance``'tır; gear/aero tabloları Faz 2'de
+    parametrik bağlanır. Bu yüzden örn. ``gear_height_m`` deltası
+    ``visible=False`` raporlanır — gövdede uygulanmıştır, XML karşılığı
+    beklemektedir; ``jsbsim_loaded`` kanıtı bu bileşik durumu yine de taşır.
+
+    Args:
+        definition_before: Aksiyon öncesi tanım (sözlük kabul edilir).
+        definition_after: Aksiyon sonrası tanım (sözlük kabul edilir).
+        work_dir: Üretim dizini; ``None`` ise ``tempfile`` altında yeni dizin
+            açılır. Kanıt dosyaları burada kalır (diskte incelenebilir).
+        cleanup: ``True`` ise üretim dizini kanıt üretildikten sonra silinir
+            (gece koşuları için); varsayılan ``False`` — kanıt diskte kalır.
+
+    Returns:
+        Makine-okur kanıt sözlüğü (anahtarlar İngilizce, ``compare`` geleneği):
+
+        * ``before_aircraft_id`` / ``after_aircraft_id``: kimlikler.
+        * ``deltas``: değişen alan yolları → ``{"before", "after", "delta"}``.
+        * ``changed_fields``: delta anahtar listesi.
+        * ``export``: ``{"model", "out_dir", "aircraft_xml", "reset_xml",
+          "patched_count"}`` — üretim özeti.
+        * ``verify_variant_ok`` / ``verify_error``: self-check sonucu.
+        * ``xml_proofs``: alan bazlı kanıt kayıtları (``visible`` bayrağı:
+          beklenti XML'de gerçekten görünüyor mu?).
+        * ``xml_visible``: en az bir değişen alan XML'de kanıtlandı mı.
+        * ``jsbsim_attempted`` / ``jsbsim_loaded`` / ``jsbsim_detail``:
+          gerçek yükleme kanıtı (jsbsim kurulu değilse ``jsbsim_loaded=False``,
+          ayrıntıda kurulum ipucu).
+        * ``ok``: ``verify_variant_ok and jsbsim_loaded`` — kapı (gate) bayrağı.
+
+    Raises:
+        TypeError: Girdiler tanım/sözlük değilse; ``export_f16_variant``'ın
+            şablona bağlı ``ValueError``'ları geçilir (şablon bozuksa üretim
+            zaten yalanlanmalıdır).
+    """
+    before = _as_definition(definition_before, "definition_before")
+    after = _as_definition(definition_after, "definition_after")
+    deltas = _delta_map(before, after)
+
+    out_dir = (
+        Path(work_dir)
+        if work_dir is not None
+        else Path(tempfile.mkdtemp(prefix="evolve_roundtrip_"))
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report = export_f16_variant(
+        after,
+        out_dir,
+        reset_name=jsbsim_model_name(after.to_dict()),
+    )
+    aircraft_xml = Path(report["paths"]["aircraft"])
+
+    try:
+        verify_ok = bool(verify_variant(report))
+        verify_error = ""
+    except (ValueError, KeyError) as exc:
+        verify_ok, verify_error = False, str(exc)
+
+    proofs = _xml_proofs(deltas, aircraft_xml)
+    attempted, loaded, detail = _load_model_in_jsbsim(out_dir, str(report["model"]))
+    if cleanup:
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+    return {
+        "before_aircraft_id": before.aircraft_id,
+        "after_aircraft_id": after.aircraft_id,
+        "deltas": deltas,
+        "changed_fields": sorted(deltas),
+        "export": {
+            "model": report["model"],
+            "out_dir": report["out_dir"],
+            "aircraft_xml": report["files"]["aircraft_xml"],
+            "reset_xml": report["files"]["reset_xml"],
+            "patched_count": report["patched_count"],
+        },
+        "verify_variant_ok": verify_ok,
+        "verify_error": verify_error,
+        "xml_proofs": proofs,
+        "xml_visible": any(proof["visible"] for proof in proofs),
+        "jsbsim_attempted": attempted,
+        "jsbsim_loaded": loaded,
+        "jsbsim_detail": detail,
+        "ok": verify_ok and loaded,
+    }
+
+
+def coverage_table() -> list[dict[str, Any]]:
+    """A7 tablosundaki 16 aksiyonun bugünkü gövde kapsamını listeler.
+
+    Her satır bir ``EvolutionAction``'a karşılık gelir (A7 ``ACTION_TABLE``
+    sırası korunur; aynı hedef iki kök nedende görünürse iki satır olur).
+    ``status`` değerleri: ``"apply"`` (bugün uygulanır), ``"foreign"``
+    (sahiplik başka agent'ta), ``"pending"`` (sözleşme alanı bekler —
+    Faz 2+). README'deki kapsam tablosunun makine kaynağıdır.
+    """
+    rows: list[dict[str, Any]] = []
+    for label, actions in ACTION_TABLE.items():
+        for action in actions:
+            spec = ACTION_TARGET_MAP[action.target_param]
+            owned = action.action_type in _AIRFRAME_OWNED_TYPES
+            if owned and spec.field_path is not None:
+                status, detail = "apply", spec.field_path
+            elif not owned:
+                status, detail = "foreign", _FOREIGN_REASONS[action.action_type]
+            else:
+                status, detail = "pending", spec.note
+            rows.append(
+                {
+                    "root_cause": label,
+                    "action_type": str(action.action_type),
+                    "target_param": action.target_param,
+                    "direction": str(action.direction),
+                    "weight": action.weight,
+                    "owner": spec.owner,
+                    "status": status,
+                    "detail": detail,
+                }
+            )
+    return rows
+
+
+_validate_map()

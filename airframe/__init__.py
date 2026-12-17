@@ -17,6 +17,10 @@ Modüller:
   ``locate_f16_xml`` + ``export_f16_variant`` + ``verify_variant``), stub
   ``export_jsbsim_xml`` + ``jsbsim_model_name`` + kütle-denge/reset payload
   XML şablonları.
+- ``evolve``: Faz 2 aksiyon uygulama katmanı (plan.md §4/§7 zincirinin gövde
+  tarafı): A7 ``EvolutionAction``'larını tanıma uygular (``apply_actions``),
+  hedef kapsamını raporlar (``ACTION_TARGET_MAP``, ``coverage_table``) ve
+  JSBSim XML geri-dönüşümünü kanıtlar (``roundtrip_verify``).
 - ``_lazy``: AeroSandbox tembel import yardımcısı (kurulu olsa da olmasa da
   çekirdek modüller import edilebilir kalır).
 
@@ -28,6 +32,17 @@ from __future__ import annotations
 from .conversion import ConversionSpec, compare, convert
 from .definition import AircraftDefinition, Engine, Geometry, Mass
 from .designer import AirframeDesigner, apply_limit_box
+from .evolve import (
+    ACTION_TARGET_MAP,
+    AppliedAction,
+    ApplyResult,
+    ClampedAction,
+    SkippedAction,
+    TargetSpec,
+    apply_actions,
+    coverage_table,
+    roundtrip_verify,
+)
 from .limit_box import DEFAULT_LIMIT_BOX, LimitBox
 from .xml_export import (
     export_f16_variant,
@@ -40,22 +55,31 @@ from .xml_export import (
 )
 
 __all__ = [
+    "ACTION_TARGET_MAP",
     "DEFAULT_LIMIT_BOX",
     "AircraftDefinition",
     "AirframeDesigner",
+    "AppliedAction",
+    "ApplyResult",
+    "ClampedAction",
     "ConversionSpec",
     "Engine",
     "Geometry",
     "LimitBox",
     "Mass",
+    "SkippedAction",
+    "TargetSpec",
+    "apply_actions",
     "apply_limit_box",
     "compare",
     "convert",
+    "coverage_table",
     "export_f16_variant",
     "export_jsbsim_xml",
     "jsbsim_model_name",
     "locate_f16_xml",
     "mass_balance_xml",
     "reset_payload_xml",
+    "roundtrip_verify",
     "verify_variant",
 ]
