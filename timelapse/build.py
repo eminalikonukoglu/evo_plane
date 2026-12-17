@@ -18,8 +18,20 @@ Parquet notu: ``champion_flight`` için yalnızca ``.parquet`` bulursak satırla
 boş bırakılır (Faz 1'de pyarrow okuması eklenecek; yalnız-stdlib kuralı).
 O nesil alt-sol panelde açıklayıcı metinle gösterilir.
 
+``--from-run <run_dir>`` (Faz 2): ``orchestrator run-gen0`` gibi GERÇEK koşum
+çıktı kökünü okur (ör. ``artifacts/gen0_run``). ``gen_NNN`` paketleri
+manifest üzerinden keşfedilir (``snapshots.reader.load_manifest`` — A8 okuma
+API'si; bozuk paket Türkçe uyarıyla atlanır). 3. panel şampiyon
+``champion_flight.jsonl`` gerçek zaman serisinden irtifa-zaman + yatay
+sapma-zaman alt grafiklerini çizer (alan adları dosyadan tespit edilir);
+uydurma (demo) referans eğrisi biçim karşılaştırması için üstte örtülür.
+4. panel ``metrics.json`` gerçek sayılarını gösterir (sonuç yığını çubuğu,
+max G p99, RCA dağılımı). Tel kafes/şema yer tutucu kalırsa panelde
+"yer tutucu — A2/A5 devrede olunca gerçek" rozeti görünür.
+
 Sahiplik: A9 (plan.md §14.2) — yazma hakkı yalnızca ``timelapse/`` klasöründe;
-``--demo`` yalnızca gitignored ``artifacts/preview_a9/`` altına yazar.
+``--demo`` yalnızca gitignored ``artifacts/preview_a9/``, ``--from-run``
+varsayılanı gitignored ``artifacts/preview_a9_real/`` altına yazar.
 """
 
 from __future__ import annotations
@@ -34,6 +46,13 @@ from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
 from typing import Any
+
+from snapshots.reader import (
+    ManifestDict,
+    load_manifest,
+    resolve_manifest_paths,
+    verify_hashes,
+)
 
 #: Oynatıcının kullandığı tek dış bağımlılık: Mermaid 11 CDN (blok şemaları).
 #: Yüklenemezse (offline) 2. panel ham ``.mmd`` metnini ``<pre>`` ile gösterir.
@@ -65,6 +84,44 @@ _DEMO_RCA_CONTROL: tuple[tuple[str, ...], ...] = (
     ("geç flare",),
     (),
 )
+
+# ---- Gerçek koşum (--from-run) sabitleri -----------------------------------
+
+#: ``--from-run`` çıktısının varsayılan dizini (gitignored ``artifacts/``).
+_RUN_DEFAULT_OUT: str = "artifacts/preview_a9_real"
+
+#: HTML'e gömülen gerçek zaman serisinin en fazla nokta sayısı (boyut bütçesi).
+_REAL_MAX_POINTS: int = 600
+
+#: Zaman alanı adayları (ilk bulunan kullanılır — dosyadan tespit kuralı).
+_TIME_FIELDS: tuple[str, ...] = ("t_s", "t", "time_s", "time", "timestamp")
+
+#: İrtifa alanı adayları; ``*_ft`` → birim ft, ``*_m`` → birim m.
+_ALT_FIELDS: tuple[str, ...] = (
+    "alt_ft",
+    "alt_m",
+    "alt",
+    "altitude",
+    "agl_ft",
+    "agl_m",
+    "agl",
+)
+
+#: Yatay sapma alanı adayları (inişte pist merkez hattı sapması).
+_CROSS_FIELDS: tuple[str, ...] = (
+    "cross_m",
+    "cross_track_m",
+    "dev_m",
+    "lat_m",
+    "x_m",
+    "y_m",
+)
+
+#: ``run0`` yer tutucu ``autopilot_graph.mmd`` imzası (A5 gelince kalkar).
+_GRAPH_PLACEHOLDER_MARKERS: tuple[str, ...] = ("kazançları:", "yer tutucu")
+
+#: Eski (``collect``) yolun HTML üst bilgisindeki kaynak etiketi.
+_LEGACY_SOURCE_LABEL: str = "evolution_snapshots/gen_NNN (A8)"
 
 
 # Tip: ham dize — JS içindeki "\n" kaçışları Python tarafından yorumlanmaz.
@@ -104,11 +161,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                   background: #0b111c; border-radius: 6px; }
   .mermaid-view svg { max-width: 100%; height: auto; }
   .mmd-pre { white-space: pre-wrap; font-size: 11px; color: #9fb4d0; margin: 0; }
+  .ph-badge { display: inline-block; font-size: 10px; color: #ffd166;
+              background: #2a2410; border: 1px solid #5a4a1e;
+              border-radius: 6px; padding: 1px 7px; margin-left: 6px;
+              vertical-align: middle; }
+  .ph-badge[hidden] { display: none; }
   svg .axis { stroke: #33415e; stroke-width: 1; }
   svg .axis-note { fill: #8fa3bd; font-size: 11px; }
   svg .flight-ghost { stroke: #8aa0b8; stroke-width: 1.3; opacity: 0.35;
                       fill: none; }
   svg .flight-active { stroke: #ffb347; stroke-width: 2.6; fill: none; }
+  svg .flight-ref { stroke: #8aa0b8; stroke-width: 1.4; opacity: 0.6;
+                    fill: none; stroke-dasharray: 5 3; }
+  svg .zero-line { stroke: #4a5a78; stroke-width: 1; stroke-dasharray: 3 3; }
+  svg .warn-note { fill: #ffd166; font-size: 10px; }
   svg .succ-line { stroke: #34d399; stroke-width: 2.2; fill: none; }
   svg .g-line { stroke: #f87171; stroke-width: 2.2; fill: none; }
   svg .dot-succ { fill: #34d399; }
@@ -134,19 +200,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <h1>&#9992; KOVAN 2.0 — Evrim Timelapse Oynatıcısı</h1>
   <p class="sub">Kapalı döngü eş-tasarım: gövde ve otopilot nesil nesil
     evriliyor (plan.md §9 — dört ekran senkron akar).</p>
-  <p class="stamp">Üretim: %%BUILD_STAMP%% · Kaynak:
-    evolution_snapshots/gen_NNN (A8) · Oynatıcı: A9</p>
+  <p class="stamp">Üretim: %%BUILD_STAMP%% · Kaynak: %%SOURCE_LABEL%% ·
+    Oynatıcı: A9</p>
 </header>
 <main>
   <section class="panel" id="panel-mesh">
-    <h2>1 · 3D Jet Morfolojisi <span class="where">üst sol</span></h2>
+    <h2>1 · 3D Jet Morfolojisi <span class="where">üst sol</span><span
+        class="ph-badge" id="badge-mesh" hidden>yer tutucu — A2/A5 devrede
+        olunca gerçek</span></h2>
     <canvas id="mesh-canvas" width="560" height="300"></canvas>
     <div class="legend"><span class="sw current"></span>Aktif nesil
       <span class="sw ghost"></span>Önceki nesil (hayalet)</div>
     <div id="mesh-info" class="info"></div>
   </section>
   <section class="panel" id="panel-graph">
-    <h2>2 · Otopilot Mimari Evrimi <span class="where">üst sağ</span></h2>
+    <h2>2 · Otopilot Mimari Evrimi <span class="where">üst sağ</span><span
+        class="ph-badge" id="badge-graph" hidden>yer tutucu — A2/A5 devrede
+        olunca gerçek</span></h2>
     <div id="mermaid-view" class="mermaid-view"></div>
     <div id="mmd-store" hidden>%%MMD_ATTRS%%</div>
   </section>
@@ -217,7 +287,10 @@ APP_JS = r"""(function () {
   function makeMap(meshes, w, h) {
     var proj = [];
     meshes.forEach(function (m) {
-      (m.points || []).forEach(function (p) { proj.push(iso(p)); });
+      /* Gerçek koşum yer tutucu mesh'i "nodes" anahtarını kullanabilir. */
+      ((m && m.points) || (m && m.nodes) || []).forEach(function (p) {
+        proj.push(iso(p));
+      });
     });
     if (!proj.length) return null;
     var x0 = 1e9, xa = -1e9, y0 = 1e9, ya = -1e9;
@@ -273,7 +346,7 @@ APP_JS = r"""(function () {
     if (prev) drawWire(ctx, prev, map, "#8aa0b8", 0.35, true);
     drawWire(ctx, cur, map, "#4fd1c5", 1.0, false);
     drawDots(ctx, cur, map, "#ffd166");
-    var meta = cur.meta || {};
+    var meta = cur.meta || cur;   /* gerçek paket alanları üst düzeydedir */
     var span = num(meta.wing_span_m) ? meta.wing_span_m.toFixed(1) + " m" : "—";
     info.textContent = "Gen " + GEN[idx].generation +
       " · kanat açıklığı ≈ " + span;
@@ -317,7 +390,7 @@ APP_JS = r"""(function () {
     return e;
   }
 
-  /* ---- 3. panel: şampiyon iniş karşılaştırması (X=mesafe, Y=irtifa) ---- */
+  /* ---- 3. panel: şampiyon iniş — gerçek zaman serisi + uydurma overlay -- */
   var FL = { padL: 46, padR: 14, padT: 16, padB: 34, w: 460, h: 280 };
   function extents() {
     var mx = 1, my = 1;
@@ -329,12 +402,15 @@ APP_JS = r"""(function () {
     });
     return [mx, my];
   }
-  function drawFlight() {
+  function drawFlightLegacy(note) {
     var svg = document.getElementById("flight-svg");
     svg.textContent = "";
     var l = FL.padL, r = FL.w - FL.padR, t = FL.padT, b = FL.h - FL.padB;
     var pw = r - l, ph = b - t;
     var hasData = GEN.some(function (g) { return (g.flight || []).length > 0; });
+    if (note) {
+      svgEl("text", { x: l, y: 12, "class": "warn-note" }, svg, note);
+    }
     if (!hasData) {
       svgEl("text", { x: FL.w / 2, y: FL.h / 2, "text-anchor": "middle",
         "class": "axis-note" }, svg,
@@ -372,7 +448,128 @@ APP_JS = r"""(function () {
       svg, "turuncu: aktif nesil · gri: diğer nesiller");
   }
 
-  /* ---- 4. panel: performans ve risk eğrisi (X=nesil, dikey imleç) ---- */
+  /* Gerçek mod: irtifa-zaman (üst) + yatay sapma-zaman (alt) alt grafikleri. */
+  function hasReal(g) {
+    return !!(g.real && g.real.points && g.real.points.length > 1);
+  }
+  function drawFlightReal() {
+    var svg = document.getElementById("flight-svg");
+    svg.textContent = "";
+    var l = 54, r = FL.w - 12;
+    var aT = 30, aB = 124;   /* üst alt grafik: irtifa-zaman */
+    var cT = 168, cB = 240;  /* alt alt grafik: yatay sapma-zaman */
+    var act = GEN[idx].real;
+    var schema = act.schema || {};
+    var meta = act.meta || {};
+    var tMax = 1, altMax = 1, crAbs = 0;
+    GEN.forEach(function (g) {
+      if (!hasReal(g)) return;
+      (g.real.points || []).forEach(function (p) {
+        if (num(p[0])) tMax = Math.max(tMax, p[0]);
+        if (num(p[1])) altMax = Math.max(altMax, p[1]);
+        if (num(p[2])) crAbs = Math.max(crAbs, Math.abs(p[2]));
+      });
+    });
+    if (crAbs < 0.5) crAbs = 0.5;
+    function xT(tt) { return l + (tt / tMax) * (r - l); }
+    function yA(v) { return aB - (v / altMax) * (aB - aT); }
+    function yC(v) {
+      return (cT + cB) / 2 - (v / crAbs) * ((cB - cT) / 2) * 0.88;
+    }
+    svgEl("text", { x: l, y: 13, "class": "axis-note" }, svg,
+      "GERÇEK alanlar: " + (meta.fields || "?") + " · " +
+      meta.raw_rows + " satır → " + act.points.length + " nokta (~" +
+      Math.round(meta.sample_rate_hz || 0) + " Hz)");
+    /* --- üst alt grafik eksenleri --- */
+    svgEl("line", { x1: l, y1: aT, x2: l, y2: aB, "class": "axis" }, svg);
+    svgEl("line", { x1: l, y1: aB, x2: r, y2: aB, "class": "axis" }, svg);
+    svgEl("text", { x: 13, y: (aT + aB) / 2, "text-anchor": "middle",
+      transform: "rotate(-90 13 " + (aT + aB) / 2 + ")",
+      "class": "axis-note" }, svg, "İrtifa (" + (schema.alt_unit || "?") + ")");
+    [0, 0.5, 1].forEach(function (f) {
+      svgEl("text", { x: l - 5, y: aB - f * (aB - aT) + 4, "text-anchor": "end",
+        "class": "axis-note" }, svg, String(Math.round(f * altMax)));
+    });
+    svgEl("text", { x: r, y: aT - 4, "text-anchor": "end",
+      "class": "axis-note" }, svg,
+      "turuncu: GERÇEK · gri kesik: uydurma referans (ölçekli)");
+    /* --- uydurma referans overlay (biçim karşılaştırması, ölçekli) --- */
+    var ref = GEN[idx].flight || [];
+    var refOk = ref.filter(function (rr) { return num(rr.t) && num(rr.alt); });
+    if (refOk.length > 1) {
+      var rMax = 1;
+      refOk.forEach(function (rr) { rMax = Math.max(rMax, rr.alt); });
+      var rp = refOk.map(function (rr) {
+        var fx = rr.t / refOk[refOk.length - 1].t;
+        var fy = aB - 0.45 * (rr.alt / rMax) * (aB - aT);
+        return (l + fx * (r - l)).toFixed(1) + "," + fy.toFixed(1);
+      }).join(" ");
+      svgEl("polyline", { points: rp, "class": "flight-ref" }, svg);
+    }
+    /* --- gerçek irtifa eğrileri: aktif turuncu, diğerleri hayalet --- */
+    GEN.forEach(function (g, i) {
+      if (!hasReal(g)) return;
+      var ptsStr = g.real.points.filter(function (p) {
+        return num(p[0]) && num(p[1]);
+      }).map(function (p) {
+        return xT(p[0]).toFixed(1) + "," + yA(p[1]).toFixed(1);
+      }).join(" ");
+      if (!ptsStr) return;
+      svgEl("polyline", { points: ptsStr, "class": i === idx ?
+        "flight-active" : "flight-ghost" }, svg);
+    });
+    /* --- alt alt grafik: yatay sapma --- */
+    svgEl("text", { x: 13, y: (cT + cB) / 2, "text-anchor": "middle",
+      transform: "rotate(-90 13 " + (cT + cB) / 2 + ")",
+      "class": "axis-note" }, svg, "Yatay sapma (m)");
+    if (schema.cross) {
+      svgEl("line", { x1: l, y1: cT, x2: l, y2: cB, "class": "axis" }, svg);
+      svgEl("line", { x1: l, y1: cB, x2: r, y2: cB, "class": "axis" }, svg);
+      svgEl("line", { x1: l, y1: yC(0), x2: r, y2: yC(0),
+        "class": "zero-line" }, svg);
+      [[-1, -crAbs], [0, 0], [1, crAbs]].forEach(function (tick) {
+        svgEl("text", { x: l - 5, y: yC(tick[1]) + 4, "text-anchor": "end",
+          "class": "axis-note" }, svg, tick[1].toFixed(1));
+      });
+      GEN.forEach(function (g, i) {
+        if (!hasReal(g)) return;
+        var ptsStr = g.real.points.filter(function (p) {
+          return num(p[0]) && num(p[2]);
+        }).map(function (p) {
+          return xT(p[0]).toFixed(1) + "," + yC(p[2]).toFixed(1);
+        }).join(" ");
+        if (!ptsStr) return;
+        svgEl("polyline", { points: ptsStr, "class": i === idx ?
+          "flight-active" : "flight-ghost" }, svg);
+      });
+      svgEl("text", { x: r, y: cT - 4, "text-anchor": "end",
+        "class": "axis-note" }, svg,
+        "iniş anı sapması: " + (function () {
+          var last = act.points[act.points.length - 1];
+          return num(last[2]) ? last[2].toFixed(1) + " m" : "—";
+        })());
+    } else {
+      svgEl("text", { x: (l + r) / 2, y: (cT + cB) / 2,
+        "text-anchor": "middle", "class": "axis-note" }, svg,
+        "yatay sapma alanı bulunamadı (alanlar: " + (meta.fields || "?") + ")");
+    }
+    /* --- ortak zaman ekseni --- */
+    [0, 0.5, 1].forEach(function (f) {
+      svgEl("text", { x: l + f * (r - l), y: cB + 16, "text-anchor": "middle",
+        "class": "axis-note" }, svg, String(Math.round(f * tMax)) + " s");
+    });
+    svgEl("text", { x: (l + r) / 2, y: FL.h - 8, "text-anchor": "middle",
+      "class": "axis-note" }, svg, "Zaman (sn) — tam görev");
+  }
+  function drawFlight() {
+    if (hasReal(GEN[idx])) { drawFlightReal(); return; }
+    var note = GEN[idx].mode === "real" ?
+      "GERÇEK champion_flight dosyası yok — uydurma referans gösteriliyor" :
+      null;
+    drawFlightLegacy(note);
+  }
+
+  /* ---- 4. panel: performans — gerçek mod (yığın + RCA + nesil eğrisi) --- */
   var PF = { padL: 46, padR: 52, padT: 20, padB: 34, w: 460, h: 280 };
   function badge() {
     var m = GEN[idx].metrics || {};
@@ -381,7 +578,7 @@ APP_JS = r"""(function () {
     var g = num(m.max_g_p99) ? m.max_g_p99.toFixed(1) : "—";
     return "Gen " + GEN[idx].generation + " · başarı " + s + " · max G " + g;
   }
-  function drawPerf() {
+  function drawPerfLegacy() {
     var svg = document.getElementById("perf-svg");
     svg.textContent = "";
     var l = PF.padL, r = PF.w - PF.padR, t = PF.padT, b = PF.h - PF.padB;
@@ -438,6 +635,165 @@ APP_JS = r"""(function () {
     svgEl("text", { x: r, y: t - 6, "text-anchor": "end",
       "class": "axis-note" }, svg, badge());
   }
+  function drawPerfReal() {
+    var svg = document.getElementById("perf-svg");
+    svg.textContent = "";
+    var l = 46, r = PF.w - 30;
+    var m = GEN[idx].metrics || {};
+    /* 1) sonuç dağılım yığını çubuğu (metrics.json gerçek oranları) */
+    var by0 = 18, by1 = 40;
+    var full = num(m.full_success_rate) ? m.full_success_rate : 0;
+    var part = num(m.partial_success_rate) ? m.partial_success_rate : 0;
+    var crash = num(m.crash_rate) ? m.crash_rate : 0;
+    var other = Math.max(0, 1 - full - part - crash);
+    var segs = [
+      ["tam", full, "#34d399"], ["kısmi", part, "#fbbf24"],
+      ["kaza", crash, "#f87171"], ["diğer başarısız", other, "#55617a"],
+    ];
+    var x = l;
+    segs.forEach(function (s) {
+      if (s[1] <= 0) return;
+      var w = (r - l) * s[1];
+      svgEl("rect", { x: x.toFixed(1), y: by0, width: w.toFixed(1),
+        height: (by1 - by0).toFixed(1), fill: s[2], stroke: "#0e1420",
+        "stroke-width": 1 }, svg);
+      if (s[1] >= 0.12) {
+        svgEl("text", { x: (x + w / 2).toFixed(1), y: (by0 + by1) / 2 + 4,
+          "text-anchor": "middle", "font-size": "11", "font-weight": "600",
+          fill: "#0e1420" }, svg, "%" + Math.round(100 * s[1]));
+      }
+      x += w;
+    });
+    svgEl("text", { x: l, y: by1 + 13, "class": "axis-note" }, svg,
+      segs.map(function (s) {
+        return s[0] + " %" + Math.round(100 * s[1]);
+      }).join(" · ") + "  (GERÇEK success_rate)");
+    /* 2) istatistik rozetleri */
+    var chips = [];
+    if (num(m.max_g_p99)) {
+      chips.push("max G p99 " + m.max_g_p99.toFixed(2) + " g");
+    }
+    if (num(m.tailstrike_rate)) {
+      chips.push("tailstrike %" + (100 * m.tailstrike_rate).toFixed(1));
+    }
+    if (m.plateau && typeof m.plateau.detected === "boolean") {
+      chips.push("plateau: " + (m.plateau.detected ? "evet" : "hayır"));
+    }
+    svgEl("text", { x: l, y: 66, "class": "axis-note" }, svg,
+      chips.join(" · "));
+    /* 3) RCA dağılımı (varsa) */
+    var rca = m.rca || {};
+    var rows = [];
+    (rca.physical || []).sort().forEach(function (lab) {
+      rows.push([lab, "fiziksel"]);
+    });
+    (rca.control || []).sort().forEach(function (lab) {
+      rows.push([lab, "kontrol"]);
+    });
+    svgEl("text", { x: l, y: 82, "class": "axis-note" }, svg,
+      "RCA dağılımı — turuncu: fiziksel · mavi: kontrol");
+    if (!rows.length) {
+      svgEl("text", { x: l, y: 98, "class": "axis-note" }, svg,
+        "RCA kaydı yok");
+    }
+    var maxCount = 1;
+    var agg = {};
+    rows.forEach(function (item) {
+      var key = item[1] + ":" + item[0];
+      agg[key] = (agg[key] || 0) + 1;
+      maxCount = Math.max(maxCount, agg[key]);
+    });
+    var keys = Object.keys(agg).sort().slice(0, 6);
+    keys.forEach(function (key, i) {
+      var kind = key.split(":")[0];
+      var lab = key.slice(kind.length + 1);
+      var count = agg[key];
+      var yy = 92 + i * 15;
+      var shown = lab.length > 28 ? lab.slice(0, 27) + "…" : lab;
+      var bar = svgEl("text", { x: l, y: yy, "class": "axis-note" }, svg,
+        shown);
+      var tip = document.createElementNS(NSVG, "title");
+      tip.textContent = lab + " (" + kind + ") ×" + count;
+      bar.appendChild(tip);
+      var bw = ((r - l - 60) * count / maxCount).toFixed(1);
+      svgEl("rect", { x: (l + 160).toFixed(1), y: (yy - 8).toFixed(1),
+        width: bw, height: 9, rx: 2,
+        fill: kind === "fiziksel" ? "#ff9f5a" : "#60a5fa" }, svg);
+      svgEl("text", { x: (l + 164 + Number(bw)).toFixed(1), y: yy,
+        "class": "axis-note" }, svg, "×" + count);
+    });
+    if (Object.keys(agg).length > 6) {
+      svgEl("text", { x: l, y: 92 + 6 * 15, "class": "axis-note" }, svg,
+        "+" + (Object.keys(agg).length - 6) + " RCA daha…");
+    }
+    /* 4) nesil-arası eğri (tek nesilde tek nokta + bekleniyor notu) */
+    var ct = 180, cb = 246;
+    svgEl("line", { x1: l, y1: ct, x2: l, y2: cb, "class": "axis" }, svg);
+    svgEl("line", { x1: l, y1: cb, x2: r, y2: cb, "class": "axis" }, svg);
+    svgEl("text", { x: r, y: ct - 4, "text-anchor": "end",
+      "class": "axis-note" }, svg,
+      "yeşil: tam başarı ↑ · kırmızı: max G p99 (ters eksen)");
+    var n = GEN.length;
+    function gx(i) {
+      return n === 1 ? (l + r) / 2 : l + (i / (n - 1)) * (r - l);
+    }
+    var gMax = 0;
+    GEN.forEach(function (g) {
+      var v = (g.metrics || {}).max_g_p99;
+      if (num(v)) gMax = Math.max(gMax, v);
+    });
+    if (!gMax) gMax = 1;
+    function yS(v) { return cb - v * (cb - ct); }
+    function yG(v) { return ct + (v / gMax) * (cb - ct); }
+    var succ = [], gser = [];
+    GEN.forEach(function (g, i) {
+      var mm = g.metrics || {};
+      var on = i === idx ? " dot-on" : "";
+      if (num(mm.full_success_rate)) {
+        succ.push(gx(i).toFixed(1) + "," + yS(mm.full_success_rate).toFixed(1));
+        svgEl("circle", { cx: gx(i).toFixed(1),
+          cy: yS(mm.full_success_rate).toFixed(1), r: 3.2,
+          "class": "dot-succ" + on }, svg);
+      }
+      if (num(mm.max_g_p99)) {
+        gser.push(gx(i).toFixed(1) + "," + yG(mm.max_g_p99).toFixed(1));
+        svgEl("circle", { cx: gx(i).toFixed(1),
+          cy: yG(mm.max_g_p99).toFixed(1), r: 3.2, "class": "dot-g" + on }, svg);
+      }
+      if (n <= 16) {
+        svgEl("text", { x: gx(i).toFixed(1), y: cb + 15,
+          "text-anchor": "middle", "class": "axis-note" }, svg,
+          "Gen " + g.generation);
+      }
+    });
+    if (succ.length > 1) {
+      svgEl("polyline", { points: succ.join(" "), "class": "succ-line" }, svg);
+    }
+    if (gser.length > 1) {
+      svgEl("polyline", { points: gser.join(" "), "class": "g-line" }, svg);
+    }
+    if (n === 1) {
+      var mc = GEN[0].metrics || {};
+      svgEl("text", { x: (l + r) / 2, y: ct + 14, "text-anchor": "middle",
+        "class": "warn-note" }, svg,
+        "Gen 1 bekleniyor — nesil-arası eğri en az 2 nesilde çizilir");
+      if (num(mc.full_success_rate)) {
+        svgEl("text", { x: (gx(0) + 7).toFixed(1),
+          y: (yS(mc.full_success_rate) - 5).toFixed(1),
+          "class": "axis-note" }, svg,
+          "%" + Math.round(100 * mc.full_success_rate));
+      }
+      if (num(mc.max_g_p99)) {
+        svgEl("text", { x: (gx(0) + 7).toFixed(1),
+          y: (yG(mc.max_g_p99) + 4).toFixed(1), "class": "axis-note" }, svg,
+          mc.max_g_p99.toFixed(2) + " g");
+      }
+    }
+  }
+  function drawPerf() {
+    if (GEN[idx].mode === "real") { drawPerfReal(); return; }
+    drawPerfLegacy();
+  }
 
   /* ---- senkronizasyon: slider + Oynat/Duraklat (setInterval) ---- */
   function setIndex(i) {
@@ -445,6 +801,10 @@ APP_JS = r"""(function () {
     slider.value = String(idx);
     label.textContent = "Gen " + GEN[idx].generation +
       " · " + (idx + 1) + "/" + N;
+    var badgeMesh = document.getElementById("badge-mesh");
+    var badgeGraph = document.getElementById("badge-graph");
+    if (badgeMesh) badgeMesh.hidden = !GEN[idx].mesh_placeholder;
+    if (badgeGraph) badgeGraph.hidden = !GEN[idx].graph_placeholder;
     drawMesh();
     drawFlight();
     drawPerf();
@@ -541,6 +901,11 @@ class PlayerBuilder:
                     "mmd": self._load_mmd(gen_dir),
                     "flight_rows": rows,
                     "flight_source": source,
+                    # Eski (legacy) yol: uydurma/demo şemasında çizim yapılır.
+                    "mode": "demo",
+                    "real": None,
+                    "mesh_placeholder": False,
+                    "graph_placeholder": False,
                 }
             )
         return payloads
@@ -564,15 +929,61 @@ class PlayerBuilder:
             ValueError: Hiç uygun nesil payload'ı toplanamadıysa.
         """
         payloads = self.collect()
+        return self._render_and_write(payloads, out_path, _LEGACY_SOURCE_LABEL)
+
+    def build_from_run(
+        self, run_dir: Path, out_path: Path
+    ) -> tuple[Path, list[dict[str, Any]]]:
+        """GERÇEK koşum kökünden oynatıcı üretir; rapor için payload döner.
+
+        Args:
+            run_dir: Koşum çıktı kökü (ör. ``artifacts/gen0_run``); altındaki
+                ``gen_NNN`` paketleri manifest üzerinden keşfedilir.
+            out_path: Çıktı HTML dosyası (veya ``index.html`` yazılacak dizin).
+
+        Returns:
+            ``(yazılan HTML yolu, nesil payload sözlükleri)``.
+
+        Raises:
+            FileNotFoundError: ``run_dir`` dizini yoksa.
+            ValueError: Geçerli hiçbir nesil payload'ı toplanamadıysa.
+        """
+        payloads = self.collect_from_run(run_dir)
+        if not payloads:
+            raise ValueError(
+                f"{run_dir} altında timelapse'e alınabilir gen_NNN paketi yok"
+            )
+        source = f"{run_dir} (GERÇEK koşum — orchestrator run-gen0)"
+        return self._render_and_write(payloads, out_path, source), payloads
+
+    def _render_and_write(
+        self, payloads: list[dict[str, Any]], out_path: Path, source_label: str
+    ) -> Path:
+        """Payload'ları şablona gömüp yazar (``build``/``build_from_run`` ortak).
+
+        Args:
+            payloads: ``collect``/``collect_from_run`` çıktısı nesil payload'ları.
+            out_path: Çıktı HTML dosyası (veya ``index.html`` yazılacak dizin).
+            source_label: Üst bilgiye yazılan veri kaynağı etiketi.
+
+        Returns:
+            Yazılan HTML dosyasının gerçek yolu.
+
+        Raises:
+            ValueError: Hiç uygun nesil payload'ı toplanamadıysa.
+        """
         if not payloads:
             raise ValueError("Timelapse için en az bir nesil snapshot gerekli")
-
         data = [
             {
                 "generation": p["generation"],
                 "metrics": p["metrics"],
                 "mesh": p["mesh"],
                 "flight": p["flight_rows"],
+                "mode": p.get("mode", "demo"),
+                "real": p.get("real"),
+                "mesh_placeholder": bool(p.get("mesh_placeholder")),
+                "graph_placeholder": bool(p.get("graph_placeholder")),
             }
             for p in payloads
         ]
@@ -591,6 +1002,7 @@ class PlayerBuilder:
             HTML_TEMPLATE
             .replace("%%MERMAID_CDN%%", MERMAID_CDN_URL)
             .replace("%%BUILD_STAMP%%", _utc_stamp())
+            .replace("%%SOURCE_LABEL%%", escape(source_label, quote=True))
             .replace("%%GEN_MAX%%", str(len(payloads) - 1))
             .replace("%%MMD_ATTRS%%", "\n".join(attrs))
             .replace("%%APP_JS%%", APP_JS.rstrip())
@@ -691,6 +1103,173 @@ class PlayerBuilder:
             return [], "parquet"
         return [], "yok"
 
+    # ------------------------------------------------------- gerçek koşum (--from-run)
+
+    def collect_from_run(self, run_dir: Path) -> list[dict[str, Any]]:
+        """GERÇEK koşum kökündeki ``gen_NNN`` paketlerini manifestle keşfeder.
+
+        Keşif ve yol çözümü A8 okuma API'siyledir (
+        ``snapshots.reader.load_manifest`` + ``resolve_manifest_paths``);
+        bütünlük ``verify_hashes`` ile yeniden hesaplanır. Manifesti okunamayan,
+        bütünlüğü bozulan veya ``metrics.json``'u okunamayan paket **Türkçe
+        uyarıyla tamamen atlanır** (uydurma veriyle doldurulmaz).
+
+        Payload alanları ``collect()`` ile ortaktır; gerçek koşuma özgü olanlar::
+
+            "mode": "real"
+            "real": {"schema": {...}, "points": [[t, alt, cross]...],
+                     "meta": {...}} | None
+            "flight": list[dict]     # uydurma referans (overlay karşılaştırma)
+            "mesh_placeholder": bool
+            "graph_placeholder": bool
+
+        Args:
+            run_dir: Koşum çıktı kökü (ör. ``artifacts/gen0_run``).
+
+        Returns:
+            Dizin adına göre artan sırada nesil payload sözlükleri.
+
+        Raises:
+            FileNotFoundError: ``run_dir`` dizini hiç yoksa.
+        """
+        if not run_dir.is_dir():
+            raise FileNotFoundError(
+                f"Koşum kök dizini bulunamadı: {run_dir.resolve()}"
+            )
+        payloads: list[dict[str, Any]] = []
+        gen_dirs = sorted(
+            p for p in run_dir.iterdir()
+            if p.is_dir() and p.name.startswith("gen_")
+        )
+        for gen_dir in gen_dirs:
+            try:
+                manifest: ManifestDict = load_manifest(gen_dir)
+                report = verify_hashes(gen_dir)
+                paths = resolve_manifest_paths(manifest, gen_dir)
+            except (OSError, TypeError, ValueError) as exc:
+                print(
+                    f"UYARI: {gen_dir.name} paketi atlandı "
+                    f"(manifest/bütünlük hatası: {exc})",
+                    file=sys.stderr,
+                )
+                continue
+            if not report.valid:
+                print(
+                    f"UYARI: {gen_dir.name} paketi atlandı — SHA-256 bütünlüğü "
+                    f"bozuk (eksik {len(report.missing)}, şüpheli "
+                    f"{len(report.broken)} dosya).",
+                    file=sys.stderr,
+                )
+                continue
+            metrics = self._read_run_metrics(paths)
+            if metrics is None:
+                print(
+                    f"UYARI: {gen_dir.name}/metrics.json yok/bozuk — "
+                    "nesil timelapse'e alınmadı.",
+                    file=sys.stderr,
+                )
+                continue
+            mesh, mesh_placeholder = self._read_run_mesh(gen_dir, paths)
+            mmd, graph_placeholder = self._read_run_mmd(gen_dir, paths)
+            rows = self._read_run_flight(gen_dir, paths)
+            real = _extract_real_series(rows) if rows else None
+            if rows and real is None:
+                print(
+                    f"UYARI: {gen_dir.name} champion_flight satırlarında "
+                    "tanınan zaman/irtifa alanı yok — gerçek seri kullanılmayacak.",
+                    file=sys.stderr,
+                )
+            payloads.append(
+                {
+                    "generation": int(manifest["generation"]),
+                    "directory": gen_dir.name,
+                    "manifest": dict(manifest),
+                    "metrics": metrics,
+                    "mesh": mesh,
+                    "mmd": mmd,
+                    # Uydurma referans: gerçek eğriyle biçim karşılaştırması.
+                    "flight_rows": _demo_flight_rows(
+                        min(int(manifest["generation"]), _DEMO_GENERATIONS - 1)
+                    ),
+                    "flight_source": "jsonl" if rows else "yok",
+                    "mode": "real",
+                    "real": real,
+                    "mesh_placeholder": mesh_placeholder,
+                    "graph_placeholder": graph_placeholder,
+                }
+            )
+        return payloads
+
+    def _read_run_metrics(
+        self, paths: dict[str, Path]
+    ) -> dict[str, Any] | None:
+        """Manifestle çözülen ``metrics.json`` yolunu okur; bozuksa ``None``."""
+        path = paths.get("metrics")
+        loaded = _safe_json(path) if path is not None else None
+        return loaded if isinstance(loaded, dict) else None
+
+    def _read_run_mesh(
+        self, gen_dir: Path, paths: dict[str, Path]
+    ) -> tuple[dict[str, Any], bool]:
+        """Gerçek ``aircraft_mesh.json`` okur; yer tutucu rozet bayrağı üretir."""
+        path = paths.get("aircraft_mesh")
+        loaded = _safe_json(path) if path is not None else None
+        if isinstance(loaded, dict):
+            return loaded, _mesh_is_placeholder(loaded)
+        print(
+            f"UYARI: {gen_dir.name}/aircraft_mesh.json yok/bozuk — "
+            "boş tel kafes kullanılacak (yer tutucu rozeti gösterilir).",
+            file=sys.stderr,
+        )
+        return {"points": [], "edges": []}, True
+
+    def _read_run_mmd(
+        self, gen_dir: Path, paths: dict[str, Path]
+    ) -> tuple[str, bool]:
+        """Gerçek ``autopilot_graph.mmd`` okur; yer tutucu imzasını arar."""
+        path = paths.get("autopilot_graph")
+        if path is None or not path.is_file():
+            print(
+                f"UYARI: {gen_dir.name}/autopilot_graph.mmd yok — "
+                "panel boş (yer tutucu rozeti gösterilir).",
+                file=sys.stderr,
+            )
+            return "", True
+        text = path.read_text(encoding="utf-8")
+        return text, _mmd_is_placeholder(text)
+
+    def _read_run_flight(
+        self, gen_dir: Path, paths: dict[str, Path]
+    ) -> list[dict[str, Any]]:
+        """Gerçek ``champion_flight.jsonl`` satırlarını okur (yoksa boş liste).
+
+        ``.parquet`` yalnız-stdlib kuralı gereği okunamaz; uyarıyla boş liste
+        döner ve panelde uydurma referans notu gösterilir.
+        """
+        path = paths.get("champion_flight")
+        if path is None:
+            print(
+                f"UYARI: {gen_dir.name} manifest'te champion_flight kaydı "
+                "yok — gerçek seri yerine uydurma referans gösterilecek.",
+                file=sys.stderr,
+            )
+            return []
+        if not path.is_file():
+            print(
+                f"UYARI: {gen_dir.name} champion_flight dosyası diskte yok — "
+                "gerçek seri yerine uydurma referans gösterilecek.",
+                file=sys.stderr,
+            )
+            return []
+        if path.suffix.lower() == ".parquet":
+            print(
+                f"UYARI: {gen_dir.name} champion_flight .parquet — satır "
+                "okuma Faz 1'de (pyarrow); uydurma referans gösterilecek.",
+                file=sys.stderr,
+            )
+            return []
+        return _read_jsonl_rows(path)
+
 
 # --------------------------------------------------------------------- yardımcı
 
@@ -732,6 +1311,135 @@ def _read_jsonl_rows(path: Path) -> list[dict[str, Any]]:
         if isinstance(loaded, dict):
             rows.append(loaded)
     return rows
+
+
+def _detect_series_schema(rows: list[dict[str, Any]]) -> dict[str, str | None] | None:
+    """Satırlardan zaman/irtifa/sapma alan adlarını dosyadan tespit eder.
+
+    Alan adı zincirleri sabitlerde listelenir (ör. irtifa: ``alt_ft`` →
+    ``alt_m`` → ``alt`` → ...); ilk tipi sayısal olan aday kazanır. Zaman ve
+    irtifa zorunludur; yatay sapma bulunamazsa ``cross=None`` döner ve 3.
+    panelin alt grafik yerine açıklama notu göstermesi istenir.
+
+    Args:
+        rows: ``champion_flight.jsonl`` sözlük satırları (ilk ~50 satır taranır).
+
+    Returns:
+        ``{"t": ..., "alt": ..., "alt_unit": "ft"|"m"|"", "cross": ...|None}``
+        ya da hiç tanınan alan yoksa ``None``.
+    """
+    for row in rows[:50]:
+        if not isinstance(row, dict):
+            continue
+        t_field = next(
+            (f for f in _TIME_FIELDS if isinstance(row.get(f), (int, float))),
+            None,
+        )
+        alt_field = next(
+            (f for f in _ALT_FIELDS if isinstance(row.get(f), (int, float))),
+            None,
+        )
+        if t_field is None or alt_field is None:
+            continue
+        cross_field = next(
+            (f for f in _CROSS_FIELDS if isinstance(row.get(f), (int, float))),
+            None,
+        )
+        alt_unit = "ft" if alt_field.endswith("_ft") else (
+            "m" if alt_field.endswith("_m") else ""
+        )
+        return {
+            "t": t_field,
+            "alt": alt_field,
+            "alt_unit": alt_unit,
+            "cross": cross_field,
+        }
+    return None
+
+
+def _extract_real_series(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Gerçek zaman serisini tespit edip HTML bütçesine göre seyreltir.
+
+    100 Hz telemetri (ör. 76.000 satır) tarayıcıya gömmek için uniform
+    adımla ``_REAL_MAX_POINTS`` civarına seyreltilir; ilk ve son satır her
+    zaman korunur (kalkış ve temas anları). Sonuç biçimi::
+
+        {"schema": {"t": "t_s", "alt": "alt_ft", "alt_unit": "ft",
+                    "cross": "cross_m"},
+         "points": [[t, alt, cross], ...],          # seyreltilmiş
+         "meta": {"raw_rows": int, "sample_rate_hz": float | None,
+                  "fields": "t_s, alt_ft, cross_m", "stride": int}}
+
+    Args:
+        rows: Ham JSONL satırları (``_read_jsonl_rows`` çıktısı).
+
+    Returns:
+        Yukarıdaki sözlük; tanınan alan yoksa ya da 2'den az nokta kaldıysa
+        ``None`` (arayan Türkçe uyarı basar).
+    """
+    schema = _detect_series_schema(rows)
+    if schema is None:
+        return None
+    stride = max(1, math.ceil(len(rows) / _REAL_MAX_POINTS))
+    picked = rows[::stride]
+    if rows and picked[-1] is not rows[-1]:
+        picked.append(rows[-1])
+    t_key, alt_key, cross_key = schema["t"], schema["alt"], schema["cross"]
+    points: list[list[float | None]] = []
+    for row in picked:
+        t_value = row.get(t_key)
+        alt_value = row.get(alt_key)
+        if not isinstance(t_value, (int, float)):
+            continue
+        if not isinstance(alt_value, (int, float)):
+            continue
+        cross_value = row.get(cross_key) if cross_key else None
+        points.append(
+            [
+                round(float(t_value), 2),
+                round(float(alt_value), 1),
+                round(float(cross_value), 2)
+                if isinstance(cross_value, (int, float))
+                else None,
+            ]
+        )
+    if len(points) < 2:
+        return None
+    span = points[-1][0] - points[0][0]
+    rate = round(len(rows) / span, 1) if isinstance(span, float) and span > 0 else None
+    fields_note = f"{t_key}, {alt_key}" + (f", {cross_key}" if cross_key else "")
+    return {
+        "schema": schema,
+        "points": points,
+        "meta": {
+            "raw_rows": len(rows),
+            "sample_rate_hz": rate,
+            "fields": fields_note,
+            "stride": stride,
+        },
+    }
+
+
+def _mesh_is_placeholder(mesh: dict[str, Any]) -> bool:
+    """Tel kafesin yer tutucu olup olmadığını sussuz biçimde saptar.
+
+    Kural: ``source`` alanında "yer tutucu"/"placeholder" imzası varsa ya da
+    çizilebilir geometri (``points``/``edges``) hiç yoksa yer tutucudur.
+    """
+    source = str(mesh.get("source", "")).lower()
+    if "yer tutucu" in source or "placeholder" in source:
+        return True
+    return not mesh.get("points") and not mesh.get("edges")
+
+
+def _mmd_is_placeholder(text: str) -> bool:
+    """Mermaid metninin ``run0`` yer tutucu türetimi olup olmadığını saptar.
+
+    ``orchestrator.run0`` kazanç özetini ``"kazançları:"`` düğümüyle yazar;
+    A5'in gerçek şema üreticisi devreye girdiğinde bu imza kaybolur ve rozet
+    kendiliğinden kalkar (sezgisel tespit — timelapse/README'de belgeli).
+    """
+    return any(marker in text for marker in _GRAPH_PLACEHOLDER_MARKERS)
 
 
 def _utc_stamp() -> str:
@@ -928,8 +1636,48 @@ def _run_demo(out: Path | None) -> int:
     return 0
 
 
+def _run_from_run(run_dir: Path, out: Path | None) -> int:
+    """``--from-run``: gerçek koşum paketlerinden oynatıcı üretir ve raporlar.
+
+    Rapor satırları: yazılan ``index.html`` boyutu ve nesil başına panel
+    durumları (tel kafes/şema: yer tutucu mu, uçuş: gerçek satır→nokta
+    seyreltmesi ve tespit edilen alanlar, metrik: gerçek).
+    """
+    builder = PlayerBuilder()
+    target, payloads = builder.build_from_run(
+        run_dir, out if out is not None else Path(_RUN_DEFAULT_OUT)
+    )
+    size_kb = target.stat().st_size / 1024
+    print(
+        f"Timelapse oynatıcı (GERÇEK) üretildi: {target.resolve()} "
+        f"({size_kb:.1f} KB)"
+    )
+    for payload in payloads:
+        real = payload.get("real")
+        if real:
+            meta = real["meta"]
+            flight_note = (
+                f"GERÇEK ({meta['raw_rows']} satır → {len(real['points'])} "
+                f"nokta; alanlar: {meta['fields']})"
+            )
+        else:
+            flight_note = "gerçek dosya yok — uydurma referans"
+        mesh_note = "yer tutucu" if payload["mesh_placeholder"] else "gerçek"
+        graph_note = "yer tutucu" if payload["graph_placeholder"] else "gerçek"
+        print(
+            f"  {payload['directory']}: panel1(mesh)={mesh_note} · "
+            f"panel2(graph)={graph_note} · panel3(uçuş)={flight_note} · "
+            "panel4(metrics)=GERÇEK"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Komut satırı arayüzü (plan.md §9: nesiller bitince tek komutla üretim)."""
+    # Windows konsolları (cp1254) Türkçe/ok karakterlerinde patlamasın:
+    # repo deseni snapshots.reader.main ile aynıdır.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(
         prog="timelapse.build",
         description=(
@@ -944,6 +1692,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Çıktı HTML yolu; dizin verilirse içine index.html yazılır.",
     )
     parser.add_argument(
+        "--from-run",
+        dest="from_run",
+        type=Path,
+        default=None,
+        metavar="RUN_DIR",
+        help=(
+            "GERÇEK koşum kökü (ör. artifacts/gen0_run): gen_NNN paketleri "
+            "manifest üzerinden keşfedilir, 3. ve 4. panel gerçek veriyle "
+            "çizilir. Varsayılan çıktı: artifacts/preview_a9_real/"
+        ),
+    )
+    parser.add_argument(
         "--demo",
         action="store_true",
         help="artifacts/preview_a9 altına 3 uydurma nesil yazıp oynatıcı üretir.",
@@ -951,6 +1711,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.demo:
         return _run_demo(args.out)
+    if args.from_run is not None:
+        return _run_from_run(args.from_run, args.out)
     builder = PlayerBuilder()
     out = args.out if args.out is not None else Path("timelapse/index.html")
     print(f"Timelapse oynatıcı üretildi: {builder.build(out).resolve()}")

@@ -57,6 +57,42 @@ minimum manifest kurulur; mesh/mmd eksikse ilgili panel boş geçilir.
 `[]` bırakılır ve 3. panelde "satır okuma Faz 1'de eklenir" notu gösterilir;
 pyarrow okuması Faz 1'de eklenecek (yalnız-stdlib kuralı).
 
+## Gerçek koşum verisi (`--from-run`, Faz 2)
+
+`orchestrator run-gen0` gibi gerçek koşumların çıktı kökü (ör.
+`artifacts/gen0_run/`) `--from-run` ile oynatıcıya bağlanır:
+
+```bash
+# gerçek Gen 0 koşumundan oynatıcı (varsayılan çıktı: artifacts/preview_a9_real/)
+python -m timelapse.build --from-run artifacts/gen0_run --out artifacts/preview_a9_real
+```
+
+Keşif **A8 okuma API'siyle** yapılır: her `gen_NNN` paketi
+`snapshots.reader.load_manifest` ile doğrulanır, SHA-256 bütünlüğü
+`verify_hashes` ile yeniden hesaplanır; manifesti okunamayan, bütünlüğü
+bozuk veya `metrics.json`'u okunamayan paket **Türkçe uyarıyla tamamen
+atlanır** (uydurma veriyle doldurulmaz). CLI sonunda `index.html` boyutu ve
+nesil başına panel durumları raporlanır.
+
+### Panel davranışı gerçek modda
+
+| Panel | Gerçek mod davranışı |
+|---|---|
+| 1 · 3D Jet Morfolojisi | Paket tel kafesi yer tutucuysa (çizilebilir geometri yok veya `source`'ta "yer tutucu" imzası) panelde **"yer tutucu — A2/A5 devrede olunca gerçek"** rozeti görünür; `nodes` noktaları yine de basit nokta bulutu olarak çizilir |
+| 2 · Otopilot Mimari Evrimi | `run0` yer tutucu türetim imzası (`kazançları:` düğümü) bulunursa rozet görünür; A5'in gerçek üreticisi devreye girip imzayı kaldırdığında rozet kendiliğinden kalkar (sezgisel tespit) |
+| 3 · Temsili Görev Karşılaştırması | `champion_flight.jsonl` gerçek zaman serisi okunur; **alan adları dosyadan tespit edilir** (zaman: `t_s`→`t`→…, irtifa: `alt_ft`→`alt_m`→`alt`→`agl_ft`→…, sapma: `cross_m`→`cross_track_m`→`x_m`→…). Üst alt grafik **irtifa-zaman**, alt alt grafik **yatay sapma-zaman**; uydurma demo referansı biçim karşılaştırması için üstte ölçekli gri kesikli örtülür. Gerçek dosya yoksa eski tek grafik (uydurma referans) + sarı dürüstlük notu gösterilir |
+| 4 · Performans ve Risk Eğrisi | `metrics.json` gerçek sayıları: sonuç yığını çubuğu (tam/kısmi/kaza/diğer başarısız), `max_g_p99` + `tailstrike_rate` + `plateau` rozetleri, **RCA dağılımı** (fiziksel/kontrol sayımları — varsa). Nesil sayısı 1 ise eğri yerine tek nokta + **"Gen 1 bekleniyor"** notu |
+
+Büyük gerçek telemetri (ör. 76.000 satır × 100 Hz) tarayıcıya gömülmeden
+önce uniform adımla ≈600 noktaya seyreltilir (ilk ve son satır daima
+korunur); panel üst notunda ham satır sayısı, seyreltme ve tespit edilen
+alan adları **açıkça** yazılır — verinin gerçekliği sayfalarda iddia
+edilmez, kanıtlanır. Örnek Gen 0 kanıtı: iniş anı sapması 17.3 m (A4
+`flight_summaries.json`'daki `runway_deviation_m` ile birebir aynı).
+
+HTML çıktısı gitignored `artifacts/` altına yazılır; repoya büyük dosya
+girmez.
+
 ## Sahiplik (plan.md §14.2, §14.4)
 
 Sahip: **a9**. Yazma hakkı yalnızca `timelapse/` klasöründedir; `git`
@@ -69,6 +105,9 @@ kopyalanmaz; düz dosyalar elle yazılır).
 ```bash
 # demo: 3 uydurma nesil + oynatıcı üret, çıktı yolunu yazdır
 python -m timelapse.build --demo
+
+# gerçek koşum verisi: gen0_run paketlerinden oynatıcı (Faz 2)
+python -m timelapse.build --from-run artifacts/gen0_run --out artifacts/preview_a9_real
 
 # gerçek snapshot arşivinden üret (varsayılan çıktı: timelapse/index.html)
 python -m timelapse.build
@@ -85,4 +124,5 @@ python -c "import timelapse; print(timelapse.PlayerBuilder)"
 
 API özeti: `PlayerBuilder(snapshots_root=Path("evolution_snapshots"))`;
 `collect() -> list[dict]`, `build(out_path: Path) -> Path` (payload boşsa
-`ValueError`).
+`ValueError`); gerçek koşum için `collect_from_run(run_dir) -> list[dict]` ve
+`build_from_run(run_dir, out_path) -> tuple[Path, list[dict]]`.
