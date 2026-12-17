@@ -61,7 +61,7 @@ Geleneksel döngüde uçak tasarlanır, sonra otopilot "uydurulur". Sınırda bi
 | 🔬 Tier-1 | ~1.000.000 koşu/nesil | Grid köşeleri + MC ile uç-durum kapsaması |
 | ✅ Tier-2 | 30–50.000 koşu/nesil | Gerçek PX4 ile kanıt |
 | 🎯 Hedef | %99 görev başarısı, max G ≤ 3.0 | Plan §2 karar 16 |
-| ⏱️ Nesil | ~8–14 saat (5 çekirdek, gece koşusu) | Sabah timelapse ile izleme |
+| ⏱️ Nesil | hedef 8–14 saat · ölçülen fizik üst sınır ~65 saat → [hız kolları](plan.md) Faz 2'de devrede | Gerçek smoke kalibrasyonu: 0,02 ms/adım |
 | 💾 Depolama | ~50–100 MB / 20 nesil | Snapshot-only politika |
 | 🧠 Otopilot havuzu | PID · LQR · MPC(CasADi) · uyarlamalı | Plan §2 karar 10 |
 
