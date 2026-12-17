@@ -13,7 +13,13 @@ Modüller:
 - ``designer``: AeroSandbox köprüsü — ``analyze_wing`` (gerçek VLM analizi,
   iki AoA noktası: CL_α/CL0/CD0/indüklenmiş direnç) + ``sensitivity_check``
   (kanat alanı ±%2 evrim adımının VLM duyarlılık kanıtı) + ``apply_limit_box``;
-  ``AirframeDesigner.optimize()`` Faz 3 stub'ı (NotImplementedError).
+  ``AirframeDesigner.optimize()`` RCA-ağırlıklı çok-amaçlı sürüm için stub
+  (NotImplementedError).
+- ``optimizer``: Faz 3 gradyan kanat optimizasyonu (plan.md §7 adım 1) —
+  ``objective``/``objective_report`` (seyir verimliliği: J = CDi(CL_cruise) +
+  ε·CD0), ``optimize_wing`` (VLM-in-the-loop projeksiyonlu gradyan döngüsü,
+  casadi opti adım alt-problemi, sabit limit kutusu) + ``apply_optimized``
+  (direkt tanım yazımı + kutu onayı).
 - ``conversion``: F-16 → F-16U insansızlaştırma dönüşüm hattı (plan.md §2
   karar 29, §5 Gen 1): ``ConversionSpec``, ``convert``, ``compare``.
 - ``xml_export``: Faz 1 parametrik JSBSim XML üreticisi (gerçek üretim:
@@ -47,6 +53,16 @@ from .evolve import (
     roundtrip_verify,
 )
 from .limit_box import DEFAULT_LIMIT_BOX, LimitBox
+from .optimizer import (
+    ApplyOptimizedResult,
+    ClampedField,
+    FieldChange,
+    OptimizeResult,
+    apply_optimized,
+    objective,
+    objective_report,
+    optimize_wing,
+)
 from .xml_export import (
     export_f16_variant,
     export_jsbsim_xml,
@@ -63,18 +79,23 @@ __all__ = [
     "AircraftDefinition",
     "AirframeDesigner",
     "AppliedAction",
+    "ApplyOptimizedResult",
     "ApplyResult",
     "ClampedAction",
+    "ClampedField",
     "ConversionSpec",
     "Engine",
+    "FieldChange",
     "Geometry",
     "LimitBox",
     "Mass",
+    "OptimizeResult",
     "SkippedAction",
     "TargetSpec",
     "analyze_wing",
     "apply_actions",
     "apply_limit_box",
+    "apply_optimized",
     "compare",
     "convert",
     "coverage_table",
@@ -83,6 +104,9 @@ __all__ = [
     "jsbsim_model_name",
     "locate_f16_xml",
     "mass_balance_xml",
+    "objective",
+    "objective_report",
+    "optimize_wing",
     "reset_payload_xml",
     "roundtrip_verify",
     "sensitivity_check",

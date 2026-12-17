@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from types import ModuleType
 
-__all__ = ["require_aerosandbox"]
+__all__ = ["require_aerosandbox", "require_casadi"]
 
 
 def require_aerosandbox() -> ModuleType:
@@ -41,3 +41,31 @@ def require_aerosandbox() -> ModuleType:
             '"pip install -e \'.[sim]\'" (plan.md §7, pyproject.toml [sim] extra).'
         ) from exc
     return aerosandbox
+
+
+def require_casadi() -> ModuleType:
+    """casadi'yı tembel olarak içe aktarır ve modülü döndürür.
+
+    Gradyan optimizasyonun adım alt-problemi (``optimizer.optimize_wing``)
+    casadi ``opti`` yığınıyla kurulur; casadi ``[sim]`` extra'sının bir
+    parçasıdır (aerosandbox ile birlikte kurulur) ve asla modül düzeyinde
+    import edilmez — çekirdek iş akışı casadi kurulu olmayan ortamlarda da
+    içe aktarılabilir kalmalıdır.
+
+    Returns:
+        İçe aktarılmış ``casadi`` modülü.
+
+    Raises:
+        ImportError: casadi kurulu değilse; mesajda kurulum komutu açıkça
+            yazılıdır.
+    """
+    try:
+        # Tembel import kasıtlıdır; casadi yalnızca gerektiğinde yüklenir.
+        import casadi
+    except ImportError as exc:
+        raise ImportError(
+            "casadi kurulu değil; gradyan adım alt-problemi bu bağımlılığı "
+            "gerektirir. Depo kökünden şununla kurun: "
+            '"pip install -e \'.[sim]\'" (plan.md §7, pyproject.toml [sim] extra).'
+        ) from exc
+    return casadi

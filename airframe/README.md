@@ -10,7 +10,8 @@ gradyan-tabanlı optimizasyon ve XML + mesh üretimi.
 | `definition.py` | ✅ gerçek | `aircraft_def.schema.json` v1.0.0 ile birebir `AircraftDefinition` (+ `Geometry` / `Mass` / `Engine`); `example()`, `to_dict()` (None alanları dışlar), `from_dict()` (eksik alan → Türkçe KeyError), şema-sözlük erişimi `d["mass"]["empty_kg"]`, `validate_limits()`. |
 | `conversion.py` | ✅ gerçek | F-16 → F-16U insansızlaştırma hattı (plan.md §2 karar 29, §5 Gen 1): `ConversionSpec`, `validate_spec`, `convert` (kütle + CG station moment dengesi, MAC kesri), `compare`, gömülü Gen 0 F-16 referansı (`F16_GEN0_SOURCE`). |
 | `limit_box.py` | ✅ gerçek | Sabit geometri limit kutusu (plan.md §2 karar 15) + `clamp()` (düz/iç içe sözlük, girdiyi değiştirmez). |
-| `designer.py` | ✅/ stub | **AeroSandbox köprüsü gerçek (Faz 3 temeli):** `analyze_wing()` — sözleşme geometrisi → yalın kanat → **gerçek VLM** (`AeroBuildup`), 2°/6° iki AoA noktasından CL_α/CL0/CD0/indüklenmiş direnç (JSON-dönüştürülebilir); `sensitivity_check()` — kanat alanı ±%2 **evrim adım boyu** iki ucunun VLM karşılaştırması + deltalar; süre ölçümü (import/VLM) solver bloğunda. `apply_limit_box()` gerçek; `AirframeDesigner.optimize()` Faz 3 stub'ı (NotImplementedError; docstring'de algoritma anahattı). |
+| `designer.py` | ✅/ stub | **AeroSandbox köprüsü gerçek (Faz 3 temeli):** `analyze_wing()` — sözleşme geometrisi → yalın kanat → **gerçek VLM** (`AeroBuildup`), 2°/6° iki AoA noktasından CL_α/CL0/CD0/indüklenmiş direnç (JSON-dönüştürülebilir); `sensitivity_check()` — kanat alanı ±%2 **evrim adım boyu** iki ucunun VLM karşılaştırması + deltalar; süre ölçümü (import/VLM) solver bloğunda. `apply_limit_box()` gerçek; `AirframeDesigner.optimize()` RCA-ağırlıklı çok-amaçlı genişleme stub'ı (NotImplementedError; tek-amaçlı çekirdek `optimizer.py`'de gerçektir). |
+| `optimizer.py` | ✅ gerçek | **Faz 3 gradyan kanat optimizasyonu (plan.md §7 adım 1):** `objective()`/`objective_report()` — seyir verimliliği hedefi `J = CDi(CL_cruise) + ε·CD0` (k/CD0 gerçek VLM polar fit'inden, CL_cruise seviye uçuş koşulundan W=MTOW); `optimize_wing()` — **VLM-in-the-loop projeksiyonlu gradyan** döngüsü (ileri-fark gradyan, casadi `opti` adım alt-problemi: kutu sınırları + CL_α doğrusallaştırılmış bant, Armijo line search, ceza adaptasyonu; her aday gerçek `analyze_wing`); `OptimizeResult` (en iyi tanım + J eğrisi + iyileşme % + süre) ve `apply_optimized()` (evolve.apply_actions yolu DEĞİL — direkt tanım kopyası + kutu onayı + clamp raporu). |
 | `xml_export.py` | ✅ gerçek | **Faz 1 parametrik üretici (scan §5 madde 2):** `locate_f16_xml()` (kurulu jsbsim paketinden gerçek f16.xml) + `export_f16_variant()` (gerçek üretim: metrics/mass_balance/ground_reactions-gear patch, self-contained dizin, reset00 türevi reset, sha256 manifest, deterministik baytlar) + `verify_variant()` (well-formed + imza + patch kanıtı). `jsbsim_model_name()`, `mass_balance_xml()` ve `reset_payload_xml()` şablonları gerçek; `export_jsbsim_xml()` (sıfırdan üretim) hâlâ Faz 1 stub'ı. |
 | `evolve.py` | ✅ gerçek | **Faz 2 aksiyon katmanı (RCA→aksiyon→gövde→XML zincirinin gövde tarafı):** `ACTION_TARGET_MAP` (A7 16 hedefin tam kapsam kaydı) + `apply_actions()` (ağırlıkla ölçekli küçük göreli adım, sabit limit kutusu kırpması `clamped`'e raporlu, sahiplik dışı aksiyon `skipped`'e gerekçeyle) + `ApplyResult` (applied/clamped/skipped + yeni tanım; girdi değişmez) + `coverage_table()` + `roundtrip_verify()` (export_f16_variant → verify_variant → XML alan kanıtı, gear z kontak tablosu dahil → gerçek `load_model`, `jsbsim_loaded` bayrağı). |
 | `_lazy.py` | ✅ gerçek | `require_aerosandbox()` tembel import; aerosandbox yoksa `"pip install -e '.[sim]'"` yönlendirmeli Türkçe ImportError. |
@@ -413,6 +414,118 @@ Komut satırı kanıtı (bu venv, 17 Aralık 2026):
   fromlist=['AircraftDefinition']).AircraftDefinition.example()), indent=2))"
 ```
 
+## Gradyan Kanat Optimizasyonu (Faz 3 — `optimizer.py`)
+
+plan.md §7 adım 1: gövde evrimi **gradyan tabanlıdır**; plan.md §2 karar 15:
+geometri **sabit limit kutusundan** çıkamaz. `optimizer.py` bu zincirin ilk
+gerçek optimizasyon çekirdeğidir: hedef → kısıt → gradyan döngüsü → tanım
+yazımı → XML/JSBSim kanıtı.
+
+### Hedef fonksiyon — neden seyir verimliliği?
+
+```
+J(S, b) = CDi(CL_cruise) + ε·CD0 = k·CL_cruise² + ε·CD0
+CL_cruise = W / (q·S)   (seviye uçuş: L = W; W = MTOW — en ağır muhafazakâr)
+k, CD0   : analyze_wing'in gerçek VLM polar fit'inden (CD = CD0 + k·CL²)
+q        : 0.5·ρ·V², V = 100 m/s ISA deniz seviyesi (VLM op noktasıyla aynı)
+ε        : 1.0 (J = toplam seyir sürükleme katsayısı; zengin hedeflerde
+           CD0 baskılanmak istenirse küçültülür)
+```
+
+plan.md §5 Gen 1: ilk gerçek hedefler **yatay tutuş** ve **sert iniş**tir;
+max-G baskısı bir kontrol/kazanç sorunudur (A5 kazanç bacağı) ve kanat
+geometrisine 1/CL_α gibi vekillerle yansıtılmaz (kontrol tarafını çift
+sayar). Bu yüzden kanat evriminin **İLK hedefi seyir verimliliğidir**;
+`CL_cruise`'un seviye uçuş koşulundan (W=MTOW) gelmesi alanı (S) hedefe
+gerçek biçimde bağlar ve açıklık (b) ile alan arasında gerilim kurar:
+b↑ → k↓ (AR↑), S↑ → CL_cruise↓ ama AR↓.
+
+### Kısıtlar (plan.md §2 karar 15 + fizik bantları)
+
+| Kısıt | Uygulama |
+|---|---|
+| Limit kutusu: `wingspan_m` 8–14 m, `wing_area_m2` 20–40 m² | casadi `opti.bounded` değişken sınırları + aday projeksiyonu + `apply_optimized`'da son onay |
+| CL_α makul bant: 2.5–4.5 /rad | adım alt-probleminde **doğrusallaştırılmış** kısıt (gradyan aynı FD ölçümlerinden bedava) + aday feasiblity filtresi |
+| `k > 0` (indüklenmiş direnç eğimi) | aday feasiblity filtresi (dejenere polar fit reddedilir) |
+| Başlangıç = verilen tanım | kutu dışıysa kırpılır ve `OptimizeResult.start_clamped`'e raporlanır |
+
+### Yöntem — VLM-in-the-loop projeksiyonlu gradyan
+
+1. Gradyan: **ileri-fark** (%1 göreli adım; ölçüm noktası feasibl değilse
+   geri-fark'a düşer) — her fark noktası gerçek `analyze_wing` koşusudur.
+2. Adım alt-problemi: casadi `opti` (ipopt, sessiz) — kuadratik model
+   `J + gᵀd + ρ/2‖d‖²`, kutu sınırları + CL_α doğrusallaştırılmış bant;
+   ceza ρ kabul/red oranına göre uyarlanır. casadi/i̇popt hata verirse yedek
+   saf en dik iniş + projeksiyon + feasiblity filtresi (döngü ölmez).
+3. Kabul: **Armijo line search** (aday kutuya projeksiyonlanır; her deneme
+   gerçek VLM). Yakınsama: göreli iyileşme ≤ 1e-6 (3 ardışık) ya da KKT
+   (alt-problem sıfır adım) ya da bütçe/stall — `exit_reason` raporlanır.
+
+Tasarım değişkenleri **yalnız** `wingspan_m` ve `wing_area_m2`'dir; kamber/
+torsiyon/süpürme yoktur (yalın dikdörtgen kanat, `analyze_wing` modeliyle
+tutarlı). aerosandbox/casadi **tembel** import edilir (`_lazy`) — çekirdek
+modül çatısı stdlib-only kalır ve test paketi yavaşlamaz.
+
+### Gerçek koşum — Gen 0 F-16 sınıfı (bu venv, 17 Aralık 2026)
+
+`optimize_wing(AircraftDefinition.example(), 60)`:
+
+| Kanıt kalemi | Değer |
+|---|---|
+| Başlangıç J | **0.060451** (CDi 0.055271 + CD0 0.005180; CL_cruise 0.6894) |
+| En iyi J | **0.025248** → iyileşme **%58.23** |
+| En iyi geometri | b = **13.999999 m**, S = **39.999995 m²** (kutu üst köşesi — beklenen fizik: yalın kanat henüz kütleyle bağlanmadığından J, b/S↑ yönünde monoton; yapısal ağırlık/max-G kısıtları Faz 3'ün ilerleyen adımlarında iç optimuma geçirecektir) |
+| En iyi aero | CL_α = **3.7026 /rad** (bant içinde), k = **0.087035**, CD0 = **0.005168** |
+| Çıkış | `converged` — 8 iterasyon (bütçe 60'ta erken yakınsama) |
+| Maliyet | **25** `analyze_wing` çağrısı (50 gerçek VLM noktası), duvar saati **1.8–3.2 s** (iki bağımsız koşum; sıcak VLM) |
+
+J eğrisi (iterasyon başına en iyi J — monoton azalan):
+
+| İter | J | b (m) | S (m²) |
+|---|---|---|---|
+| 0 | 0.060451 | 9.9600 | 27.8700 |
+| 1 | 0.048842 | 10.9501 | 29.5355 |
+| 2 | 0.037293 | 12.3578 | 32.0471 |
+| 3 | 0.028148 | 14.0000 | 35.5044 |
+| 4 | 0.025248 | 14.0000 | 39.9997 |
+| 5–8 | 0.025248 | 14.0000 | 40.0000 (yakınsama platosu) |
+
+### Tanım yazımı + JSBSim zincir kanıtı (optimize değerlerle)
+
+```python
+from airframe import AircraftDefinition, apply_optimized, optimize_wing, roundtrip_verify
+
+base = AircraftDefinition.example()
+result = optimize_wing(base, 60)          # gradyan döngüsü (gerçek VLM)
+applied = apply_optimized(result, base)   # direkt tanım yazımı + kutu onayı
+assert applied.within_box and not applied.clamped
+
+proof = roundtrip_verify(base, applied.definition)   # export → verify → load
+assert proof["ok"] and proof["xml_visible"]
+```
+
+Doğrulanmış koşum çıktısı (bu venv, 17 Aralık 2026) — fark: alan/açıklık
+artık **optimize edilmiş** değerlerdir:
+
+| Kanıt kalemi | Değer |
+|---|---|
+| `apply_optimized` | `wingspan_m` 9.96 → **13.99999902** (+4.04 m) · `wing_area_m2` 27.87 → **39.99999481** (+12.13 m²); `clamped` boş, `violations` boş (`within_box=True`); süpürme/kuyruk/takım/CG/kütle/motor **korunur** |
+| `roundtrip_verify` deltas | yalnız `geometry.wingspan_m` + `geometry.wing_area_m2` (optimize değerler); `patched_count=4`, `verify_variant_ok=True` |
+| XML kanıtı | `metrics/wingarea` 300 → **430.5564 ft²** (beklenti 40 m² × 10.76391 birebir) · `metrics/wingspan` → **45.9318 ft** (14 m × 3.28084) — ikisi de `visible=True` |
+| JSBSim | `load_model("jet_f16class_g000", False)` → **`jsbsim_loaded=True`**, `ok=True` |
+
+Komut satırı kanıtı (tek proses: aerosandbox importu bir kez ödenir):
+
+```bash
+.venv/Scripts/python -c "from airframe.definition import AircraftDefinition; \
+  from airframe.optimizer import optimize_wing, apply_optimized; \
+  from airframe.evolve import roundtrip_verify; \
+  b = AircraftDefinition.example(); r = optimize_wing(b, 60); \
+  a = apply_optimized(r, b); p = roundtrip_verify(b, a.definition); \
+  print(r.initial_objective, r.best_objective, r.improvement_pct, \
+        r.exit_reason, r.analyze_calls, r.wall_time_s, p['ok'])"
+```
+
 ## Sınırlar
 
 - **Sabit limit kutusu:** Geometri alanları (`wingspan_m`, `wing_area_m2`,
@@ -427,9 +540,21 @@ Komut satırı kanıtı (bu venv, 17 Aralık 2026):
 - **AeroSandbox köprüsü kapsamı (`analyze_wing`/`sensitivity_check`):** ilk
   tur yalın kanattır — gövde/dikey kuyruk/motor yok, profil NACA0012;
   mutlak `cd0` "temel kanat profil direnci" olarak okunmalıdır. Tüm uçağa
-  genişleme ve gradyan optimizasyonu Faz 3'tedir (`optimize` stub). Katsayılar
-  sözleşme `wing_area_m2` referanslıdır (`s_ref`); ara temsiller (mesh, op
-  noktası) çıktı sözlüğüne sızmaz — JSON-dönüştürülebilir düz sayılar.
+  genişleme RCA-ağırlıklı çok-amaçlı optimizasyona aittir
+  (`AirframeDesigner.optimize` stub); tek-amaçlı kanat çekirdeği
+  `optimizer.py`'de gerçektir. Katsayılar sözleşme `wing_area_m2`
+  referanslıdır (`s_ref`); ara temsiller (mesh, op noktası) çıktı sözlüğüne
+  sızmaz — JSON-dönüştürülebilir düz sayılar.
+- **Gradyan optimizasyon kapsamı (`optimizer.py`):** tasarım değişkenleri
+  yalnız kanat açıklığı/alanıdır (süpürme/kamber/kuyruk kanat DV'si değil);
+  hedef tek-amaçlı seyir verimliliğidir. Yalın kanat henüz kütle modeliyle
+  bağlanmadığından J kutu içinde monoton eğimlidir ve çözüm kutu üst
+  (b, S) köşesine yakınsar — bu durum docstring'de gerekçesiyle yazılıdır
+  ve koşumda olduğu gibi çıkar (iter 3–4'te sınıra oturma J eğrisinde
+  görünür); iç optimum, yapısal ağırlık ve max-G/gövde-kuyruk kısıtlarının
+  eklenmesiyle (Faz 3'ün ilerleyen adımları) gelir. CL_α bant kısıtı
+  **doğrusallaştırılmış**tır (adım alt-problemi); aday seviyesinde tam bant
+  feasiblity filtresiyle uygulanır.
 - **Kapsam dışı:** "Kontrol" kök neden etiketleri A5'e aittir; bu modül
   yalnızca fiziksel etiketlere tepki verir (plan.md §4).
 - **Aksiyon kapsamı (`evolve`):** `AUTOPILOT_GAIN`/`AUTOPILOT_STRUCTURE`
@@ -474,8 +599,9 @@ sözlük dönmeye devam eder (`jsbsim_loaded=False`, ayrıntıda kurulum ipucu)
 `load_model` kanıtı eksik kalır. `apply_actions` ve `coverage_table`
 jsbsim'e hiç ihtiyaç duymaz.
 
-Import her zaman `airframe._lazy.require_aerosandbox()` üzerinden yapılır;
-modül düzeyinde aerosandbox importu yasaktır (kural 4).
+Import her zaman `airframe._lazy.require_aerosandbox()` / `require_casadi()`
+üzerinden yapılır; modül düzeyinde aerosandbox/casadi importu yasaktır
+(kural 4).
 
 ## Sahiplik
 
