@@ -89,6 +89,11 @@ yakıt tanklarıyla enjekte edilir (taban 3.000 lb; yakıt=0 → itki=0
   süreleri. Sonuç eşleme: kaza → `failure(crash)`; temas yok →
   `partial_success`; iniş G > 3.0 → `hard_landing`; temas sonrası sapma
   > 200 m → `runway_exit`.
+- **Batış tanımı (`sink_rate_ms`):** temas anı dikey hızı — temas
+  etmeden hemen önceki ~0,2 sn (24 fizik adımı) penceresinin ortalama
+  dikey hızı, m/s, **aşağı pozitif** (flight_summary şeması: "yaklaşma/
+  iniş anındaki maksimum alçalma hızı"). Faz-4+ dalış zirvesi (~47-53
+  m/s) ayrı izleme alanıdır (`dive_sink_ms`) ve sözleşme alanına akmaz.
 
 ### CLI
 
@@ -108,11 +113,19 @@ duvar süresi yazılır.
 
 ### Referans koşum (seed=42, 3 senaryo, 2026-12-17)
 
-| Senaryo | Rüzgâr | Kütle | Arıza | Sonuç | max G | Sapma | Batış |
+| Senaryo | Rüzgâr | Kütle | Arıza | Sonuç | max G | Sapma | Batış (temas) |
 |---|---|---|---|---|---|---|---|
-| `m42-000000` | 0 kt | 6.400 kg | yok | `failure` (hard_landing) | 2,47 | 2,1 m | 2,44 m/s |
-| `m42-000001` | 1,5 kt | 7.551 kg | cg_shift | `full_success` | 2,50 | 4,2 m | 0,42 m/s |
-| `m42-000002` | 24 kt | 10.513 kg | sensor_noise | `failure` (hard_landing) | 2,77 | 17,3 m | 3,97 m/s |
+| `m42-000000` | 0 kt | 6.400 kg | yok | `failure` (hard_landing) | 2,47 | 2,1 m | 3,23 m/s |
+| `m42-000001` | 1,5 kt | 7.551 kg | cg_shift | `full_success` | 2,50 | 4,2 m | 0,85 m/s |
+| `m42-000002` | 24 kt | 10.513 kg | sensor_noise | `failure` (hard_landing) | 2,77 | 17,3 m | 4,38 m/s |
+
+Not (batış düzeltmesi, 2026-12-17): ilk teslimattaki tabloda "Batış"
+sütununda tek-örnek temas değeri (2,44/0,42/3,97) yazıyordu; CLI ise aynı
+etiketle faz-4+ dalış zirvesini (46,98/52,84/50,24) basıyordu — iki kaynak
+karışmıştı. Kök çözüm: `sink_rate_ms` artık her yerde temas öncesi ~0,2 sn
+pencere ortalamasıdır (3,23/0,85/4,38); dalış zirvesi `dive_sink_ms`
+izleme alanına taşındı. outcome/max G/sapma değişmedi (regresyon 3/3
+IDENTIK).
 
 Uçuş başına ~7-10 sn duvar süresi (120 Hz, 91.200 adım); 3 senaryo sıralı
 ~24 sn, 3 işçiyle ~15 sn. Gen-0 beklentisiyle uyumlu seyir: sakin hava

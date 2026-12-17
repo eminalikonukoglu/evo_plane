@@ -45,6 +45,7 @@ from __future__ import annotations
 import math
 import random
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +96,13 @@ RUNWAY_HALF_WIDTH_M: float = 200.0
 TAILSTRIKE_THETA_DEG: float = 12.0
 DECISION_HZ: float = 100.0
 TELEMETRY_HZ: int = 100
+TD_WINDOW_S: float = 0.2
+#: Batış tanım penceresi: temas anı batışı, temas etmeden hemen önceki bu
+#: kadarlık sürenin ORTALAMA dikey hızıdır (m/s, aşağı pozitif) — tek-örnek
+#: gürültü kırılganlığı olmasın (flight_summary şeması: "yaklaşma/iniş
+#: anındaki maksimum alçalma hızı").
+TD_WIN_SAMPLES: int = round(TD_WINDOW_S / DT)
+#: Penceredeki fizik adımı sayısı (120 Hz × 0,2 sn = 24 örnek ≈ 0,19 sn).
 
 DRIVABLE_FCS_CHANNELS: tuple[str, ...] = tuple(
     channel.name for channel in F16_CHANNEL_MAP if channel.drivable
@@ -423,7 +431,10 @@ def _eval_gate(
     """Faz kapanırken A3 kapısını kaba değerlendirir (Gen-0 izlemesi).
 
     hdot tabanlı kapılar faz-ortalaması kullanır: tek-örnek gürültü
-    kırılganlığı olmasın (phugoid ortalaması kapıyı adil ölçer).
+    kırılganlığı olmasın (phugoid ortalaması kapıyı adil ölçer). INIS
+    kapısı temas anı batışını kullanır: ``m["td_sink"]`` — temas öncesi
+    ~0,2 sn pencere ortalaması; değer ve eşik ft/s biriminde tutarlıdır
+    (kapı adındaki "fpm" yalnızca A3'ten kopya etikettir).
     """
     h_mean = m.get("h_mean")
     gates: tuple[tuple[str, Any, float], ...] = (
@@ -509,6 +520,17 @@ def run_flight(
     ``recovery_time_s``; artı izleme alanları (``gates``, ``phase_times``,
     ``td_*``, ``twin_mode``, ``twin_stub``, ``twin_fault``, ``wall_s`` ...).
 
+    Batış tanımı (``sink_rate_ms``; flight_summary şeması: "yaklaşma/iniş
+    anındaki maksimum alçalma hızı"): **temas anı dikey hızı** — yerle
+    temas etmeden hemen önceki ``TD_WINDOW_S`` (0,2 sn = 24 fizik adımı)
+    penceresinin ortalama dikey hızı; **m/s, aşağı pozitif**. Tek-örnek
+    değildir (gürültü kırılganlığı yok); temas adımının kendisi hariç
+    tutulur (takım sıkışma sivri uçusu pencereyi kirletmesin). Uçuşun
+    faz-4+ dalış zirvesi ayrı bir izleme alanıdır (``dive_sink_ms``) ve
+    sözleşme alanına AKMAZ — eski kayıtta ikisinin ``sink_rate_ms`` adı
+    altında karışması, aynı davranışta "batış"ın 10-100× farklı
+    raporlanmasının kök nedeniydi.
+
     İkiz modu (Gen-0 v1 taban çizgisi varsayılandır, davranış değişmez):
 
     * ``use_twin_commands=False`` → ``twin_mode="fallback"``: ikiz yalnızca
@@ -557,7 +579,7 @@ def run_flight(
     shear_top = float(shear["top_alt_m"]) if shear.get("enabled") else 1e9
 
     m: dict[str, Any] = {
-        "max_g": 0.0, "sink_max": 0.0, "dev_max_after_td": 0.0, "touched": False,
+        "max_g": 0.0, "dive_sink": 0.0, "dev_max_after_td": 0.0, "touched": False,
         "crashed": False, "td_sink": 0.0, "td_theta": 0.0, "td_dev": 0.0,
         "td_t": -1.0, "land_nz": 0.0, "phase_times": [0.0] * N_PHASES,
         "phase_idx": 0, "t_phase_start": 0.0, "gates": [], "cross_max": 0.0,
@@ -565,7 +587,7 @@ def run_flight(
     }
     was_airborne = False
     last_s: dict[str, float] | None = None
-    prev_hdot = 0.0
+    td_win: deque[float] = deque(maxlen=TD_WIN_SAMPLES)
     writer: _TelemetryWriter | None = None
     tele_acc = 0.0
     if telemetry_path is not None:
@@ -654,13 +676,18 @@ def run_flight(
                     end_t = t
                     break
             if m["phase_idx"] >= 4:
-                m["sink_max"] = max(m["sink_max"], max(0.0, -s2["hdot"]) * FPS2MS)
+                m["dive_sink"] = max(m["dive_sink"], max(0.0, -s2["hdot"]) * FPS2MS)
             if agl2 > 30.0:
                 was_airborne = True
             if was_airborne and not m["touched"] and agl2 < 5.6:
                 m["touched"] = True
                 m["td_t"] = t
-                m["td_sink"] = max(0.0, -prev_hdot) * FPS2MS
+                # temas anı batışı: temas ÖNCESİ ~0,2 sn penceresinin ortalama
+                # dikey hızı (m/s, aşağı pozitif); pencere bu adımın s2'sini
+                # İÇERMEZ (temas sıkışma sivri uçusu ölçümü kirletmesin).
+                m["td_sink"] = (
+                    max(0.0, sum(td_win) / len(td_win)) if td_win else 0.0
+                )
                 m["td_theta"] = math.degrees(s2["theta"])
                 m["td_dev"] = abs(cross2)
                 m["land_nz"] = nz
@@ -676,7 +703,7 @@ def run_flight(
                     m["crashed"] = True
                     end_t = t
                     break
-            prev_hdot = s2["hdot"]
+            td_win.append(-s2["hdot"] * FPS2MS)  # aşağı-pozitif dikey hız (m/s)
 
             if writer is not None:  # 100 Hz düşük-örnekleme
                 tele_acc += DT * TELEMETRY_HZ
@@ -714,8 +741,8 @@ def run_flight(
         "outcome": outcome,
         "reasons": reasons,
         "max_g": round(m["max_g"], 3),
-        "sink_rate_ms": round(m["sink_max"], 3),
-        "td_sink_ms": round(m["td_sink"], 3),
+        "sink_rate_ms": round(m["td_sink"], 3),  # temas anı batışı (şema tanımı)
+        "dive_sink_ms": round(m["dive_sink"], 3),  # izleme: faz-4+ dalış zirvesi
         "td_theta_deg": round(m["td_theta"], 2),
         "tailstrike": bool(m["td_theta"] > TAILSTRIKE_THETA_DEG),
         "runway_deviation_m": round(
