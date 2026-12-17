@@ -3,8 +3,10 @@
 ``flight_summary`` kayıtlarını nesil metriklerine çevirir
 (``contracts/schemas/metrics.schema.json``), kural tabanlı kök neden
 sınıflandırması (fiziksel/kontrol etiketleri) ve plateau dedektörü sunar
-(plan.md §2 karar 17). RCA kuralları Faz 2'de ML/istatistikle rafine
-edilecektir (plan.md §11 Faz 2).
+(plan.md §2 karar 17). ``actions`` modülü kök neden etiketlerini plan.md
+§4 Adım 6'daki evrim aksiyonlarına haritalar: fiziksel kök neden gövdeye
+(A2), kontrol kök neden otopilota (A5) gider. RCA kuralları Faz 2'de
+ML/istatistikle rafine edilecektir (plan.md §11 Faz 2).
 
 Dışa açılan isimler tembel yüklenir (PEP 562); böylece
 ``python -m metrics.engine`` demo koşumunda modül çift-import uyarısı
@@ -17,7 +19,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__all__ = [
+_ENGINE_NAMES: tuple[str, ...] = (
     "FAILURE_REASONS",
     "OUTCOMES",
     "PLATEAU_THRESHOLD_PCT",
@@ -32,10 +34,49 @@ __all__ = [
     "classify_root_cause",
     "detect_plateau",
     "evaluate",
+)
+
+_ACTION_NAMES: tuple[str, ...] = (
+    "ACTION_TABLE",
+    "RCA_ALIASES",
+    "ActionType",
+    "Direction",
+    "EvolutionAction",
+    "explain",
+    "recommend",
+)
+
+# PLE0605: __all__ statik liste literal'i olmalı; sıralama (üst harf önce)
+# ruff/geliştirme geleneğiyle uyumludur ve elle korunur.
+__all__ = [
+    "ACTION_TABLE",
+    "FAILURE_REASONS",
+    "OUTCOMES",
+    "PLATEAU_THRESHOLD_PCT",
+    "PLATEAU_WINDOW",
+    "RCA_ALIASES",
+    "RCA_ENGINE_OUT_RECOVERY_INSUFFICIENT",
+    "RCA_LATE_FLARE",
+    "RCA_RUDDER_SATURATION_CROSSWIND",
+    "RCA_TAILSTRIKE_HIGH_WEIGHT",
+    "RCA_TRAJECTORY_TRACKING_WEAKNESS",
+    "RCA_WIND_SHEAR_ENERGY_MGMT",
+    "ActionType",
+    "Direction",
+    "EvolutionAction",
+    "MetricsEngine",
+    "classify_root_cause",
+    "detect_plateau",
+    "evaluate",
+    "explain",
+    "recommend",
 ]
 
-# Dışa açık tüm isimler tek modülden gelir: metrics.engine.
-_EXPORT_MODULES: dict[str, str] = {name: ".engine" for name in __all__}
+# Dışa açık isimler iki modülden gelir: metrics.engine ve metrics.actions.
+_EXPORT_MODULES: dict[str, str] = (
+    {name: ".engine" for name in _ENGINE_NAMES}
+    | {name: ".actions" for name in _ACTION_NAMES}
+)
 
 
 def __getattr__(name: str) -> Any:

@@ -10,6 +10,7 @@ sözleşmesine uygun nesil metriklerine çevirir.
   #16 (başarı hedefi), #17 (plateau/durma kriteri).
 - **Üretir:** `metrics` sözlüğü (`metrics.json`), `rca` etiketleri
   (`rca_report.json` girdisi), `plateau` karar kaydı (`plateau_flag.json`
+  girdisi), kök neden → evrim aksiyonu önerileri (`recommend`, A2/A5
   girdisi) — tüketici A1 (Orkestratör), A2 (Gövde), A5 (PX4 İkizi),
   A8 (Snapshot & Veri).
 - **Tüketir:** `flight_summary` kayıtları (A4 Tier-1 / A6 Tier-2);
@@ -34,6 +35,12 @@ gerçek tanımlar `metrics.engine` içindedir.
 | `OUTCOMES`, `FAILURE_REASONS` | sabitler | `flight_summary` enum'larının ayna kopyası |
 | `PLATEAU_WINDOW`, `PLATEAU_THRESHOLD_PCT`, `CROSSWIND_RULE_KT` | sabitler | Varsayılan eşikler |
 | `RCA_*` | sabitler | Etiket dizgilerinin tek kaynağı |
+| `recommend` | `(evidence) -> list[EvolutionAction]` | Kök neden kanıtından ağırlığa göre sıralı evrim aksiyonları |
+| `explain` | `(actions) -> str` | Aksiyon listesinin insan-okur Türkçe özeti (A1 rapor formatı) |
+| `EvolutionAction` | frozen dataclass | Tek aksiyon: tür, hedef parametre, yön, ağırlık, gerekçe, kaynak |
+| `ActionType`, `Direction` | `StrEnum` | Aksiyon türü ve artır/azalt yönü |
+| `ACTION_TABLE` | sabit tablo | RCA etiketi → 1-3 aksiyon; engine etiketleriyle birebir |
+| `RCA_ALIASES` | sabit harita | Kısaltma takma adları (ör. `tailstrike` → `tailstrike_high_weight`) |
 
 ## Metrik tanımları (plan.md §6)
 
@@ -77,6 +84,123 @@ Fiziksel etiketler AeroSandbox gövde optimizasyonuna (A2), kontrol
 etiketleri PX4 kazanç/yapı güncellemesine (A5) yönlendirilir (plan.md §4
 kök neden analizi dalı).
 
+## Kök Neden → Aksiyon haritası (`metrics.actions`)
+
+RCA etiketlerini plan.md §4 Adım 6'daki güncelleme hedefine çeviren statik
+kural tablosu. Tanım `metrics/actions.py` içinde; etiket anahtarları
+`metrics.engine` RCA sabitlerinden alınır ve içe aktarımda birebir
+eşleşme doğrulanır (engine'e yeni etiket eklenirse tablo eksikliği import
+anında `RuntimeError` verir).
+
+**Yönlendirme (döngünün kalbi):** fiziksel kök neden → gövde (A2
+AeroSandbox), kontrol kök neden → otopilot (A5 PX4). `MISSION_PROFILE`
+görev tanımına (A3 üretir, A1 onaylar), `WEIGHT_BUDGET` kütle bütçesine
+(A2/A1) gider.
+
+**Ağırlık şeması (öncelik):** kök nedenin kendi kategorisindeki birincil
+aksiyon **0.90**, destekleyici aynı-kategori aksiyon **0.60**, kategoriler
+arası yardımcı aksiyon **0.40**. Hedef parametreler F-16 taban çizgisine
+(`docs/jet_model_scan.md`: kanat alanı 27.9 m², açıklık 30 ft, F100-PW-229
+17.8k/29k lbf) ve A2 limit kutusuna (`airframe/limit_box.py`: açıklık
+8-14 m, alan 20-40 m², kuyruk hacim oranı 0.5-1.2, takım boyu 1.2-2.6 m)
+işaret eder.
+
+| Etiket | Tür | Hedef parametre | Yön | Ağırlık | Gerekçe (özet) |
+|---|---|---|---|---|---|
+| `engine_out_recovery_insufficient` | autopilot_structure | `engine_out.recovery_block` | artır | 0.90 | Süzülme + güvenli iniş alanı bloğu kontrol yapısına eklenir (karar 12) |
+| | mission_profile | `engine_out.glide_profile` | artır | 0.60 | Motor kaybı süzülme profili görev tanımına yazılır |
+| | autopilot_gain | `yaw_pid.kp` | artır | 0.40 | Asimetrik itki yaw bozulması bastırılır (crosswind etiketiyle birleşir) |
+| `late_flare` | autopilot_gain | `flare_pid.kp` | artır | 0.90 | Flare pitch kazancı erken güçlenir; sert inişin kontrol kaynağı (kural 3′) |
+| | autopilot_structure | `flare.trigger_altitude_m` | artır | 0.60 | Tetikleme irtifası yükseltilerek flare'e erken başlanır |
+| `rudder_saturation_crosswind` | airframe_geometry | `tail.volume_ratio` | artır | 0.90 | Kuyruk hacmi limit kutusu (0.5-1.2) üst bandına büyür; 25+ kt yetkisi |
+| | airframe_geometry | `rudder.area` | artır | 0.60 | Dümen yüzeyi büyütülür (karar 14: kontrol yüzeyi evrimi) |
+| | autopilot_gain | `yaw_pid.kp` | artır | 0.40 | Yardımcı: doyum eşiği geç erişilir; gövde aksiyonları öncelikli |
+| `tailstrike_high_weight` | airframe_geometry | `landing_gear.height` | artır | 0.90 | Takım boyu limit kutusu (1.2-2.6 m) üst bandına uzatılır |
+| | airframe_geometry | `wing.area` | artır | 0.60 | 27.9 m² taban alan ağır kütlede yetersiz; 20-40 m² bandında artış |
+| | weight_budget | `payload.margin_kg` | azalt | 0.40 | Kütle marjı/dağılımı (CG dahil) yeniden değerlendirilir (F-16U hattı) |
+| `trajectory_tracking_weakness` | autopilot_gain | `roll_pid.kp` | artır | 0.90 | İç döngü yan kanal kazancı (kural 4) |
+| | autopilot_gain | `heading_pid.kp` | artır | 0.60 | Dış döngü rota kazancı; iç-dış çifti PX4 ikiz kazanç ağacına işaret eder |
+| `wind_shear_energy_mgmt` | mission_profile | `approach.speed_margin_kt` | artır | 0.90 | Yaklaşma hızına shear payı eklenir (enerji tamponu) |
+| | autopilot_gain | `throttle_pid.kp` | artır | 0.60 | Gaz kanalı tepkisi hızlanır (F100 29k lbf yetki bandı) |
+| | airframe_geometry | `wing.area` | artır | 0.40 | Kaldırma marjı (`tailstrike_high_weight` ile aynı hedefi paylaşır) |
+
+**Birleştirme kuralı:** iki kök neden aynı (tür, hedef) çiftini işaret
+ederse tek aksiyonda birleşir — ağırlıklar toplanır (tavan 1.0), gerekçeler
+` | ` ile birleşir, `source_cause` etiketleri ` + ` ile birleşir. Aynı
+hedefte çelişen yön tabloda yoktur; görülürse `ValueError` fırlatır.
+
+**Takma adlar (`RCA_ALIASES`):** `tailstrike`, `wind_shear`/`shear`,
+`crosswind`, `flare`, `tracking`, `engine_out`. Tam etiketler de kabul
+edilir; **bilinmeyen etiket `ValueError`** fırlatır — sessiz boş aksiyon
+listesi döngüyü yanlış iyimser yapmaz (engine'in "bilinmeyene varsayım
+yok" ilkesi, `evaluate`'in bilinmeyen `outcome` davranışıyla aynı).
+
+**Kanıt sözlüğü (`recommend(evidence)`):** `root_causes` (düz etiket
+listesi) ya da `rca` (`evaluate` çıktısındaki
+`{"physical": [...], "control": [...]}` kaydı; ikisi birden verilirse
+birleştirilir) gerekir; `success_rate`/`full_success_rate` (0-1) opsiyonel
+bağlamdır — bugün doğrulanır ama ağırlıkları değiştirmez (tablo statiktir;
+Faz 2'de kanıt-temelli kalibrasyon girdisi olacaktır).
+
+**Sözleşme notu:** `EvolutionAction` bilinçli olarak
+`metrics.schema.json`'a eklenmemiştir (donmuş sözleşme; değişiklik = sürüm
+artışı + A1 onayı). A7 iç yapısıdır; A1/A2/A5 `recommend`/`explain`
+üzerinden okur.
+
+### Örnek (gerçek çıktı)
+
+```python
+from metrics.actions import recommend, explain
+
+recommend({"root_causes": ["tailstrike"], "success_rate": 0.97})
+```
+
+```json
+[
+  {
+    "action_type": "airframe_geometry",
+    "target_param": "landing_gear.height",
+    "direction": "increase",
+    "weight": 0.9,
+    "rationale": "MTOW+%20 kütlede rotasyonda kuyruk teması: iniş takımı boyu limit kutusunun (1.2-2.6 m) üst bandına uzatılarak rotasyon sırasında kuyruğa yerden kontrol açısı kazandırılır.",
+    "source_cause": "tailstrike_high_weight"
+  },
+  {
+    "action_type": "airframe_geometry",
+    "target_param": "wing.area",
+    "direction": "increase",
+    "weight": 0.6,
+    "rationale": "27.9 m² taban kanat alanı ağır kütlede yetersiz kaldırma üretir ve rotasyonu geciktirir: limit kutusu (20-40 m²) içinde alan artışı erken rotasyon sağlar.",
+    "source_cause": "tailstrike_high_weight"
+  },
+  {
+    "action_type": "weight_budget",
+    "target_param": "payload.margin_kg",
+    "direction": "decrease",
+    "weight": 0.4,
+    "rationale": "Kütle bileşeninden katkı: MTOW+%20 bandında payload marjı ve kütle dağılımı (CG dahil) yeniden değerlendirilir; F-16U dönüşümünde (pilot -136 kg / otonomi +45 kg) tailstrike dostu yöne çekilir.",
+    "source_cause": "tailstrike_high_weight"
+  }
+]
+```
+
+İki kök neden birlikte verildiğinde `wing.area` birleşir (0.6 + 0.4 →
+tavan 1.0) ve öne çıkar:
+
+```python
+recommend({"rca": {"physical": ["tailstrike_high_weight", "wind_shear_energy_mgmt"], "control": []}})
+print(explain(recommend({"root_causes": ["tailstrike_high_weight", "wind_shear_energy_mgmt"]})))
+```
+
+```text
+Evrim aksiyon özeti (5 aksiyon):
+ 1. [GÖVDE -> A2 (AeroSandbox)] wing.area ARTIR (ağırlık 1.00) 27.9 m² taban kanat alanı ağır kütlede yetersiz kaldırma üretir ve rotasyonu geciktirir: limit kutusu (20-40 m²) içinde alan artışı erken rotasyon sağlar. | Kaldırma marjı: alan artışı aynı yaklaşımda daha düşük hıza izin verir; tailstrike_high_weight kök nedeni aynı hedefi paylaşır ve birleşir. [kaynak: tailstrike_high_weight + wind_shear_energy_mgmt]
+ 2. [GÖVDE -> A2 (AeroSandbox)] landing_gear.height ARTIR (ağırlık 0.90) MTOW+%20 kütlede rotasyonda kuyruk teması: iniş takımı boyu limit kutusunun (1.2-2.6 m) üst bandına uzatılarak rotasyon sırasında kuyruğa yerden kontrol açısı kazandırılır. [kaynak: tailstrike_high_weight]
+ 3. [GÖREV PROFİLİ -> A3/A1] approach.speed_margin_kt ARTIR (ağırlık 0.90) Shear katmanında enerji marjı: yaklaşma hızına rüzgâr kesmesi payı eklenerek ani enerji kaybına karşı hız tamponu korunur. [kaynak: wind_shear_energy_mgmt]
+ 4. [OTOPİLOT-KAZANÇ -> A5 (PX4)] throttle_pid.kp ARTIR (ağırlık 0.60) Gaz kanalı tepkisi hızlandırılır; ani enerji kayıplarında itki düzeltmesi gecikmeden devreye girer (F100 29k lbf yetki bandı). [kaynak: wind_shear_energy_mgmt]
+ 5. [KÜTLE BÜTÇESİ -> A2/A1] payload.margin_kg AZALT (ağırlık 0.40) Kütle bileşeninden katkı: MTOW+%20 bandında payload marjı ve kütle dağılımı (CG dahil) yeniden değerlendirilir; F-16U dönüşümünde (pilot -136 kg / otonomi +45 kg) tailstrike dostu yöne çekilir. [kaynak: tailstrike_high_weight]
+```
+
 ## Plateau kuralı (plan.md §2 karar 17)
 
 `detect_plateau(history, window=3, threshold_pct=0.05)`:
@@ -100,6 +224,7 @@ kök neden analizi dalı).
 ```bash
 python -c "import metrics"
 python -m metrics.engine   # 5 uydurma uçuş özeti + 6 nesillik geçmiş demosu
+python -c "from metrics.actions import recommend; print(recommend({'root_causes': ['tailstrike'], 'success_rate': 0.97}))"
 ```
 
 ## Faz 2 rafinasyon notları
@@ -117,3 +242,7 @@ python -m metrics.engine   # 5 uydurma uçuş özeti + 6 nesillik geçmiş demos
 - **Plateau:** Bitişik iki pencere karşılaştırması kullanılır; yumuşatılmış
   (EMA) ve çok-pencereli varyantlar Faz 6'da (tam ölçek gece koşuları)
   değerlendirilecek.
+- **Aksiyon ağırlıkları:** Tablo statik önceliklerdir (0.90/0.60/0.40);
+  `success_rate`, plateau durumu ve nesil geçmişiyle kanıt-temelli
+  ağırlık kalibrasyonu Faz 2/3'te tabloya bağlanacaktır (bugün sessiz
+  ağırlık değişimi yoktur — çıktı replay edilebilir kalır).
