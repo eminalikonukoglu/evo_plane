@@ -8,6 +8,12 @@
 
 > Nihai hedef: evrim geçirmiş, **kanıtlanmış bir jet + otopilot çifti** — görev başarısı ≥ %99, max G ≤ 3.0.
 
+## Tanıtım Videosu
+
+<video src="assets/evolution_concept.mp4" controls muted width="720"></video>
+
+*Video görüntülenmezse: [assets/evolution_concept.mp4](assets/evolution_concept.mp4)* — yapay zeka ile üretilmiş kavramsal görsel (Gemini).
+
 ## Nasıl Çalışır?
 
 ```
