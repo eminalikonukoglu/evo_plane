@@ -30,6 +30,29 @@ yalnızca import edilir. Dürüstlük ilkesi: hiçbir aksiyon uygulanmasa bile t
 tamamlanır ve durum raporlanır — ilk turun amacı MEKANİZMANIN döndüğünün
 kanıtıdır; ölçüm değişimi bonustur.
 
+Gradyan kanat bacağı (``use_gradient=True``, A2 ``airframe.optimizer`` zinciri):
+kanat hedefi (``wing.area``) aksiyonlarda VARSA kanat yazımı artık kör ±%2
+küçük adımı değildir — ``optimize_wing`` (VLM-in-the-loop gradyan döngüsü,
+``budget_iters=20``) koşulur ve ``apply_optimized`` sonucu sabit limit kutusu
+onayıyla tanıma yazar; açıklık/alan deltaları ``gradient_optimizer`` fark
+bloğuna (iterasyon, iyileşme %, süre, clamp raporu, dürüst köşe notu)
+taşınır. Optimizer patlarsa (casadi/ipopt sorunları) Türkçe
+``gen_gradient_fallback`` olayı yazılır ve tur eski küçük-adım yoluyla sürer
+(gerileme yok); aerosandbox/casadi kurulu değilse (``ImportError``, ``[sim]``
+extra'sı olmadan) düşüş sessizdir ve nedeni diff bloğunda raporlanır.
+``use_gradient=False`` bugünkü davranışı birebir sürer (bayt-uyumluluk).
+
+Uyarlanabilir strateji bacağı (``strategy_input``, A7 ``metrics.strategy``
+bağlantısı): ``recommend`` her tur aynı statik tablo ağırlıklarını ürettiği
+için durgunluk yanıtı ÇAĞIRAN katmandadır — ``adapt_actions`` ağırlıkları
+override eder (adım boost merdiveni ×1/×2/×3/×4; iniş baskınlığında
+landing-lehine/seyir-aleyhine eğim) ve uyarlanmış aksiyonlar o turun
+apply bacaklarına geçer; ``strategy_applied`` olayı (boost, durgun tur,
+rescale sayısı) her tur kanıtı yazar, bloktaki ``action_weights`` çok-
+nesilli sürücüde zincir hafızası olur (sonraki turun
+``current_action_weights``'i). ``strategy_input=None`` (varsayılan)
+bugünkü davranışı birebir sürer (bayt-uyumluluk).
+
 Çıktı düzeni (``out_root`` varsayılanı: geçerli çalışma dizini)::
 
     artifacts/gen0_run/               — gen 0 mini koşumu (run_mini_generation)
@@ -70,8 +93,10 @@ from typing import Any
 from airframe.definition import AircraftDefinition
 from airframe.evolve import ApplyResult, apply_actions
 from airframe.limit_box import DEFAULT_LIMIT_BOX
+from airframe.optimizer import ApplyOptimizedResult, apply_optimized, optimize_wing
 from metrics.actions import ActionType, EvolutionAction, explain, recommend
 from metrics.engine import evaluate
+from metrics.strategy import AdaptiveActions, StrategyInput, adapt_actions
 from orchestrator.gen0 import Gen0Plan, build_plan, to_json, validate_plan
 from orchestrator.state import EVENTS_FILENAME, append_event
 from px4_twin.evolve import GainApplyResult, apply_gain_actions
@@ -99,10 +124,14 @@ __all__ = [
     "EVOLVE_EVENT",
     "EVOLVE_FAILED_EVENT",
     "GEN0_RUN_DIRNAME",
+    "GRADIENT_BUDGET_ITERS",
+    "GRADIENT_FALLBACK_EVENT",
     "PROFILE_TRACE_FILENAME",
+    "STRATEGY_APPLIED_EVENT",
     "WORKERS_CEILING",
     "evolution_preview",
     "evolve_generation",
+    "gradient_line",
     "run_generation",
     "run_mini_generation",
 ]
@@ -135,6 +164,32 @@ PROFILE_TRACE_FILENAME = "profile.json"
 #: Evrilmiş görev profilinin run dizinine yazılan iz dosyası (A3 → A4/A6
 #: zincirinin sözleşme taşıyıcısı; ``gen_mission_scenarios(profile=...)``
 #: girdisinin kalıcı kanıtı; zincirde bir sonraki turun tabanı).
+
+_WING_TARGET_PARAM = "wing.area"
+#: Gradyan bacağını tetikleyen A7 hedefi (RCA ``wing.area``); A2
+#: ``optimize_wing`` tasarımsal olarak (wingspan_m, wing_area_m2) ikilisini
+#: yönetir (``airframe.optimizer._DV_NAMES``).
+
+GRADIENT_BUDGET_ITERS = 20
+#: Evrim turu gradyan bacağına verilen iterasyon bütçesi (sıcak VLM ile
+#: saniyeler mertebesinde koşum; A1 zincir bağlama kararı).
+
+GRADIENT_FALLBACK_EVENT = "gen_gradient_fallback"
+#: Gradyan optimizer patladığında yazılan olay: Türkçe gerekçe + eski
+#: küçük-adım yola güvenli düşüş (gerileme yok) kanıtı.
+
+STRATEGY_APPLIED_EVENT = "strategy_applied"
+#: A7 uyarlanabilir stratejinin tur başına uygulama olayı (boost çarpanı,
+#: durgun tur sayısı, rescale sayısı) — çok-nesilli zincirde her evrim turu
+#: için yazılır; ``strategy_input=None`` turlarda yazılmaz (bayt-uyumluluk).
+
+_GRADIENT_NOTE: str = (
+    "Dürüst not: yalın kanat modeli kütle modeline henüz bağlanmadığından J, "
+    "kutu içinde (açıklık, alan) artış yönünde eğimlidir ve optimum kutu üst "
+    "köşesine yaklaşır (airframe/optimizer.py docstring); yapısal ağırlık "
+    "cezası Faz 3 devamında optimumu iç bölgeye çekecektir."
+)
+#: ``gradient_optimizer`` bloğuna taşınan dürüstlük notu (kutu üst köşesi).
 
 _SOURCE_DIR_PATTERN = re.compile(r"^gen_(\d{3,})$")
 #: Kaynak nesil paketi dizin adı deseni (yazıcı ``gen_{generation:03d}``).
@@ -746,6 +801,256 @@ def _profile_changes_line(changes: dict[str, Any]) -> str:
     )
 
 
+def _clamp_rows(records: Sequence[Any]) -> list[dict[str, Any]]:
+    """``ClampedField`` kayıtlarını JSON-dönüştürülebilir satırlara çevirir."""
+    return [
+        {
+            "field_path": str(item.field_path),
+            "requested": float(item.requested),
+            "applied": float(item.applied),
+            "bound": str(item.bound),
+        }
+        for item in records
+    ]
+
+
+def _change_rows(changes: Sequence[Any]) -> list[dict[str, Any]]:
+    """``FieldChange`` kayıtlarını JSON-dönüştürülebilir satırlara çevirir."""
+    return [
+        {
+            "field_path": str(item.field_path),
+            "before": float(item.before),
+            "after": float(item.after),
+            "delta": float(item.delta),
+        }
+        for item in changes
+    ]
+
+
+def _has_wing_target(actions: Sequence[EvolutionAction]) -> bool:
+    """Aksiyon listesinde kanat hedefi (``wing.area``) var mı?"""
+    return any(action.target_param == _WING_TARGET_PARAM for action in actions)
+
+
+def _wing_gradient_leg(
+    source_definition: AircraftDefinition,
+    events_path: Path,
+    source_generation: int,
+    target_generation: int,
+) -> tuple[dict[str, Any], ApplyOptimizedResult | None]:
+    """Gradyan kanat bacağını koşar: ``optimize_wing`` → ``apply_optimized``.
+
+    A2 çekirdeği (``airframe.optimizer``) import edilir, DEĞİŞTİRİLMEZ
+    (plan.md §14.2); iterasyon bütçesi ``GRADIENT_BUDGET_ITERS``. Optimizer
+    patlarsa (casadi/ipopt sorunları) Türkçe ``gen_gradient_fallback`` olayı
+    yazılır ve ``(düşüş bloğu, None)`` döndürülür — çağıran küçük-adım
+    ``apply_actions`` sonucuyla sürer (gerileme yok). Aerosandbox/casadi
+    kurulu değilse (``ImportError``, ``[sim]`` extra'sı yok) ortam durumu
+    Crash değildir: olay satırı yazılmaz, düşüş yalnız blokta raporlanır
+    (bağımlılıksız CI ortamları bugünkü tek olay düzenini korur).
+
+    Args:
+        source_definition: Optimizer başlangıcı (küçük-adım sonrası tanım;
+            ``optimize_wing`` girdiyi değiştirmez).
+        events_path: Olay günlüğü (``gen_events.jsonl``).
+        source_generation: Kaynak nesil numarası (olay kaydı için).
+        target_generation: Hedef nesil numarası (olay kaydı için).
+
+    Returns:
+        ``(gradient_optimizer bloğu, apply_optimized sonucu)``; sonuç
+        ``None`` = düşüş modu (blok ``ran: False`` taşır).
+    """
+    t0 = time.perf_counter()
+    try:
+        result = optimize_wing(source_definition, budget_iters=GRADIENT_BUDGET_ITERS)
+        applied = apply_optimized(result, source_definition)
+    except Exception as exc:  # noqa: BLE001 — her hata türünde güvenli eski yola düşüş
+        wall_failed = round(time.perf_counter() - t0, 3)
+        if not isinstance(exc, ImportError):  # bağımlılık yokluğu ortam durumu, crash değil
+            try:
+                append_event(
+                    events_path,
+                    GRADIENT_FALLBACK_EVENT,
+                    {
+                        "source_generation": f"{source_generation:03d}",
+                        "target_generation": f"{target_generation:03d}",
+                        "budget_iters": str(GRADIENT_BUDGET_ITERS),
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                        "fallback": (
+                            "apply_actions küçük-adım kanat yoluna düşüldü (gerileme yok)"
+                        ),
+                    },
+                )
+            except OSError:
+                pass  # olay günlüğü yazılamazsa düşüş yine de blokla raporlanır
+        return (
+            {
+                "enabled": True,
+                "ran": False,
+                "budget_iters": GRADIENT_BUDGET_ITERS,
+                "wall_time_s": wall_failed,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "fallback": "apply_actions küçük-adım kanat yolu (gerileme yok)",
+            },
+            None,
+        )
+
+    wall = round(time.perf_counter() - t0, 3)
+    deltas: dict[str, dict[str, float]] = {}
+    for change in applied.changes:
+        deltas[str(change.field_path).removeprefix("geometry.")] = {
+            "before": float(change.before),
+            "after": float(change.after),
+            "delta": float(change.delta),
+        }
+    return (
+        {
+            "enabled": True,
+            "ran": True,
+            "budget_iters": GRADIENT_BUDGET_ITERS,
+            "iterations": int(result.iterations),
+            "exit_reason": str(result.exit_reason),
+            "improvement_pct": float(result.improvement_pct),
+            "initial_objective": float(result.initial_objective),
+            "best_objective": float(result.best_objective),
+            "wall_time_s": wall,
+            "analyze_calls": int(result.analyze_calls),
+            "objective_spec": str(result.objective_spec),
+            "method": str(result.method),
+            "changes": _change_rows(applied.changes),
+            "clamped": _clamp_rows(applied.clamped),
+            "start_clamped": _clamp_rows(result.start_clamped),
+            "wingspan_m": deltas.get("wingspan_m"),
+            "wing_area_m2": deltas.get("wing_area_m2"),
+            "within_box": bool(applied.within_box),
+            "note": _GRADIENT_NOTE,
+        },
+        applied,
+    )
+
+
+def gradient_line(block: dict[str, Any] | None) -> str:
+    """``gradient_optimizer`` bloğunu tek satırlık Türkçe özete indirger.
+
+    Olay günlüğü (``gen_evolved.gradient``), CLI özeti ve çok-nesilli zincir
+    raporu aynı kaynağı kullanır; ``None``/boş blok ``-`` döner (bacak o
+    turda devrede değildi) ve düşüş modunda eski yola dönüş gerekçesiyle
+    birlikte raporlanır.
+    """
+    if not isinstance(block, dict) or not block:
+        return "-"
+
+    def _move(delta: dict[str, Any] | None, unit: str) -> str:
+        if not isinstance(delta, dict):
+            return "değişim yok"
+        return (
+            f"{float(delta.get('before', 0.0)):.4g}→"
+            f"{float(delta.get('after', 0.0)):.4g} {unit}"
+        )
+
+    if not block.get("ran", False):
+        return (
+            f"optimize_wing patladı → küçük-adım yolu "
+            f"({block.get('error_type', '?')}: {block.get('error', '?')})"
+        )
+    return (
+        f"optimize_wing iter={block.get('iterations', '?')}, "
+        f"J %{float(block.get('improvement_pct', 0.0)):.1f} iyileşme, "
+        f"{float(block.get('wall_time_s', 0.0)):.2f} sn; "
+        f"açıklık {_move(block.get('wingspan_m'), 'm')}, "
+        f"alan {_move(block.get('wing_area_m2'), 'm²')}"
+    )
+
+
+def _patch_wing_fate(
+    fates: list[dict[str, Any]],
+    applied: ApplyOptimizedResult,
+    block: dict[str, Any],
+) -> None:
+    """Gradyan bacağı devredeyken ``wing.area`` kader kaydını gerçek sonuçla günceller.
+
+    Küçük-adım ``apply_actions`` kaydındaki ara değerler (optimizer'ın
+    başlangıcı) yerine gradyan bacağının ürettiği gerçek değer geçişi yazılır:
+    RCA'nın wing hedefi artık kör ±%2 adımı değil, ``optimize_wing``
+    gradyanıyla yön bulur. Kayıt sayısı ve fate dağılımı değişmez (bayt-
+    uyumluluk); yalnız ``detail`` gerçeği taşır.
+    """
+    for record in fates:
+        if record.get("target_param") != _WING_TARGET_PARAM:
+            continue
+        changes = {str(item.field_path): item for item in applied.changes}
+        if changes:
+            moves = "; ".join(
+                f"{path} {item.before:.4g}→{item.after:.4g}" for path, item in sorted(changes.items())
+            )
+            record["detail"] = (
+                f"gradyan optimize_wing (iter={block.get('iterations', '?')}, "
+                f"J %{float(block.get('improvement_pct', 0.0)):.1f}, "
+                f"{float(block.get('wall_time_s', 0.0)):.2f} sn): {moves}"
+            )
+        else:
+            record["detail"] = (
+                "gradyan optimize_wing: değişim yok (başlangıç zaten optimum)"
+            )
+        return
+
+
+def _weights_line(weights: dict[str, float]) -> str:
+    """Etkin ağırlık sözlüğünü olay günlüğü için tek satıra indirger."""
+    if not weights:
+        return "-"
+    return "; ".join(
+        f"{target}={weight:.3g}" for target, weight in sorted(weights.items())
+    )
+
+
+def _apply_strategy(
+    actions: list[EvolutionAction],
+    strategy_input: StrategyInput,
+) -> tuple[list[EvolutionAction], dict[str, Any]]:
+    """A7 uyarlanabilir stratejisini ``recommend`` çıktısına uygular (boost'u çağıran yazar).
+
+    ``recommend`` her tur aynı statik tablo ağırlıklarını üretir; durgunluk
+    yanıtı (adım boost merdiveni + iniş eğimi) çağıran katmanda devreye
+    girer: ``adapt_actions`` ağırlıkları nesil durumuna göre override eder ve
+    dönen aksiyonlar O turun apply bacaklarına (A2/A5/A3) geçer. Bloktaki
+    ``action_weights`` zincir hafızasıdır: çok-nesilli sürücü bunu bir
+    sonraki turun ``StrategyInput.current_action_weights``'ine taşır
+    (durgunlukta boost temeli; iyileşmede tabloya geri adım).
+
+    Args:
+        actions: ``recommend`` çıktısı (statik tablo ağırlıkları).
+        strategy_input: A7 ``StrategyInput`` (defter/plateau/hafıza girdisi).
+
+    Returns:
+        ``(uyarlanmış aksiyon listesi, strategy bloğu)``; blok olay günlüğü,
+        özet ve fark akışına taşınmak üzere hazırdır.
+    """
+    adapted: AdaptiveActions = adapt_actions(actions, strategy_input)
+    base_weights = {action.target_param: float(action.weight) for action in actions}
+    rescaled = sum(
+        1
+        for action in adapted.actions
+        if float(action.weight) != base_weights.get(action.target_param, action.weight)
+    )
+    block: dict[str, Any] = {
+        "applied": True,
+        "boost_factor": float(adapted.boost_factor),
+        "stagnant_rounds": int(adapted.stagnant_rounds),
+        "plateau_state": str(strategy_input.plateau_state),
+        "landing_dominant": bool(adapted.landing_dominant),
+        "rescale_factor": float(adapted.rescale_factor),
+        "rescaled_actions": int(rescaled),
+        "action_weights": {
+            str(action.target_param): float(action.weight) for action in adapted.actions
+        },
+        "notes": [str(note) for note in adapted.notes],
+    }
+    return list(adapted.actions), block
+
+
 def _action_fates(
     actions: list[EvolutionAction],
     air: ApplyResult,
@@ -965,7 +1270,9 @@ def evolution_preview(source_run_dir: str | Path) -> dict[str, Any]:
     Returns:
         Önizleme sözlüğü: ``source_run_dir``, ``source_generation``,
         ``target_generation``, ``root_causes``, ``actions_total``,
-        ``profile_actions_total``, ``profile_targets`` ve ``actions_text``
+        ``profile_actions_total``, ``profile_targets``, ``gradient_planned``
+        (``use_gradient=True`` iken ``optimize_wing`` bacağı devreye girecek
+        mi — ``wing.area`` hedefi var mı) ve ``actions_text``
         (Türkçe aksiyon özeti).
 
     Raises:
@@ -980,6 +1287,7 @@ def evolution_preview(source_run_dir: str | Path) -> dict[str, Any]:
     profile_actions = [
         action for action in actions if action.action_type == ActionType.MISSION_PROFILE
     ]
+    wing_planned = _has_wing_target(actions)
     return {
         "source_run_dir": str(source),
         "source_generation": generation,
@@ -991,6 +1299,7 @@ def evolution_preview(source_run_dir: str | Path) -> dict[str, Any]:
         "actions_total": len(actions),
         "profile_actions_total": len(profile_actions),
         "profile_targets": sorted({item.target_param for item in profile_actions}),
+        "gradient_planned": wing_planned,
         "actions_text": explain(actions),
     }
 
@@ -1001,15 +1310,22 @@ def evolve_generation(
     seed: int = 43,
     use_twin: bool = True,
     out_root: Path | None = None,
+    *,
+    use_gradient: bool = True,
+    strategy_input: StrategyInput | None = None,
 ) -> dict[str, Any]:
     """Kaynak neslin gerçek sonuçlarından bir sonraki nesli üretir (evrim turu).
 
     plan.md §5-§8 döngüsünün TAM bir turu, ilk kez otomatik::
 
         kaynak metrics.json (evidence) → A7 recommend → aksiyon listesi →
+        [strategy_input verilmişse: A7 adapt_actions ile ağırlık override —
+        boost merdiveni + iniş eğimi; strategy_applied olayı] →
         A2 apply_actions (sabit limit kutusu) + A5 apply_gain_actions +
         A3 apply_profile_actions (mission_profile bacağı; profil zinciri
         tabanı kaynak ``profile.json`` izinden devralınır) →
+        [use_gradient ve wing hedefi varsa: A2 optimize_wing →
+        apply_optimized — kanat hedefi artık gradyanla yön bulur] →
         evrilmiş tanım/otopilot/profille GERÇEK koşum (run_generation,
         twin real) → gen_N+1 paketi (SnapshotWriter) → gen_N↔gen_N+1
         defter + fark özeti → ``gen_evolved`` olayı
@@ -1034,6 +1350,21 @@ def evolve_generation(
         use_twin: ``True`` → PX4 ikiz komutları tüketilir (twin real mod).
         out_root: Çıktı kökü; ``None`` ise geçerli çalışma dizini. Yeni
             nesil ``<out_root>/artifacts/genN_run/`` altına yazılır.
+        use_gradient: ``True`` (varsayılan) → kanat hedefi (``wing.area``)
+            aksiyonlarda varsa A2 ``optimize_wing`` (``budget_iters=20``)
+            koşulur ve ``apply_optimized`` sonucu tanıma yazar; açıklık/
+            alan deltaları ``gradient_optimizer`` diff bloğuna taşınır.
+            Optimizer patlarsa Türkçe ``gen_gradient_fallback`` olayı
+            yazılır ve küçük-adım yola düşülür (gerileme yok).
+            ``False`` → bugünkü davranış birebir (bayt-uyumluluk).
+        strategy_input: A7 ``StrategyInput`` (``metrics.strategy``); çok-
+            nesilli sürücü her turdan önce defter + plateau kararı + zincir
+            hafızasıyla kurar. Verilirse ``recommend``'ın statik tablo
+            ağırlıkları ``adapt_actions`` ile override edilir (durgunlukta
+            adım boost merdiveni: ×2/×3/×4; iniş baskınlığında eğim) ve
+            uyarlanmış aksiyonlar o turun apply bacaklarına geçer; blok
+            ``strategy_applied`` olayına ve özetin ``strategy`` alanına
+            taşınır. ``None`` (varsayılan) → tablo ağırlıkları aynen.
 
     Returns:
         Evrim turu özeti: aksiyon sayıları (``actions_applied`` /
@@ -1043,7 +1374,12 @@ def evolve_generation(
         ``profile_skipped``/``profile_changes``/``profile_trace_path``),
         iki neslin ``success_rate`` / ``max_g_p99`` değerleri ve deltaları,
         evrilmiş tanım/otopilot izleri, defter/fark dosya yolları ve
-        plateau kararı.
+        plateau kararı. Gradyan bacağı devredeyse ek olarak
+        ``gradient_optimizer`` (iter, iyileşme %, süre, deltalar, clamp
+        raporu) ve ``gradient_wall_s``; strateji bacağı devredeyse
+        ``strategy`` (boost_factor, stagnant_rounds, plateau_state,
+        landing_dominant, rescale_factor, rescaled_actions, action_weights —
+        zincir hafızası — ve Türkçe notlar) anahtarları taşınır.
 
     Raises:
         FileNotFoundError: Kaynak paket/metrics.json yoksa.
@@ -1060,6 +1396,33 @@ def evolve_generation(
         source_generation = _source_generation(source, evidence)
         target_generation = source_generation + 1
         actions = recommend(evidence)
+        # A7 uyarlanabilir strateji (boost'u çağıran uygular): recommend her
+        # tur aynı statik tabloyu üretir; durgunluk yanıtı ağırlık override
+        # ile çağıran katmandadır. Uyarlanmış aksiyonlar o turun apply
+        # bacaklarına geçer; action_weights zincir hafızasına (sonraki turun
+        # current_action_weights'i) sürücü tarafından taşınır.
+        strategy_block: dict[str, Any] | None = None
+        if strategy_input is not None:
+            actions, strategy_block = _apply_strategy(actions, strategy_input)
+            try:
+                append_event(
+                    events_path,
+                    STRATEGY_APPLIED_EVENT,
+                    {
+                        "source_generation": f"{source_generation:03d}",
+                        "target_generation": f"{target_generation:03d}",
+                        "boost_factor": f"{strategy_block['boost_factor']:.1f}",
+                        "stagnant_rounds": str(strategy_block["stagnant_rounds"]),
+                        "plateau_state": str(strategy_block["plateau_state"]),
+                        "landing_dominant": str(strategy_block["landing_dominant"]),
+                        "rescale_factor": f"{strategy_block['rescale_factor']:.4f}",
+                        "rescaled_actions": str(strategy_block["rescaled_actions"]),
+                        "weights": _weights_line(strategy_block["action_weights"]),
+                        "notes": " | ".join(strategy_block["notes"]),
+                    },
+                )
+            except OSError:
+                pass  # olay günlüğü yazılamazsa tur kendi hata katmanıyla raporlanır
         # Sahiplik ayrıştırması: mission_profile hedefleri A3'e, kalanlar
         # A2/A5'e gider — kayıtlar çakışmaz, sessiz kayıp oluşmaz.
         profile_actions = [
@@ -1073,6 +1436,24 @@ def evolve_generation(
         air_result = apply_actions(
             AircraftDefinition.example(), other_actions, limit_box=DEFAULT_LIMIT_BOX
         )
+        # Gradyan kanat bacağı: wing hedefi varsa ve gradyan açıksa kanat
+        # yazımı kör ±%2 küçük adımı değil, A2 optimize_wing gradyanıyla yön
+        # bulur; sonuç apply_optimized ile (kutu onayı + clamp raporu) tanıma
+        # yazılır ve air_result.definition üzerine bindirilir. Optimizer
+        # patlarsa _wing_gradient_leg zaten eski yola düşmüş olur (gerileme yok).
+        gradient_block: dict[str, Any] | None = None
+        gradient_wall_s: float | None = None
+        wing_applied: ApplyOptimizedResult | None = None
+        if use_gradient and _has_wing_target(other_actions):
+            gradient_block, wing_applied = _wing_gradient_leg(
+                air_result.definition,
+                events_path,
+                source_generation,
+                target_generation,
+            )
+            gradient_wall_s = float(gradient_block["wall_time_s"])
+            if wing_applied is not None:
+                air_result = replace(air_result, definition=wing_applied.definition)
         evolved_aircraft = replace(
             air_result.definition,
             generation=target_generation,
@@ -1086,6 +1467,8 @@ def evolve_generation(
         )
         evolved_autopilot["generation"] = target_generation
         fates = _action_fates(actions, air_result, ap_result, profile_result)
+        if wing_applied is not None and gradient_block is not None:
+            _patch_wing_fate(fates, wing_applied, gradient_block)
         # Profil zinciri: devralınan ya da bu turda evrilen profil koşuma
         # verilir ve ``profile.json`` izine yazılır; ne devralma ne uygulama
         # varsa ``None`` — ``run_generation`` FULL_MISSION'a düşer (Gen-0
@@ -1224,6 +1607,16 @@ def evolve_generation(
                 "note": verdict.note,
             },
         }
+        if gradient_block is not None:
+            # Gradyan bacağı bu turda devreye girdi: açıklık/alan deltaları,
+            # iter/iyileşme/süre ve clamp raporu fark özetine ayrı blokla
+            # taşınır (RCA'nın wing hedefi artık gradyanla yön buldu).
+            diff["gradient_optimizer"] = gradient_block
+        if strategy_block is not None:
+            # A7 strateji bacağı bu turda devreye girdi: boost/durgunluk/
+            # eğim kararı ve ETKİN ağırlıklar (zincir hafızasının paket-içi
+            # kanıtı) fark özetine ayrı blokla taşınır.
+            diff["strategy"] = strategy_block
         diff_path = target_root / "evolution_diff.json"
         _write_json(diff_path, diff)
 
@@ -1268,31 +1661,35 @@ def evolve_generation(
                 "plateau": diff["plateau"],
             }
         )
-        append_event(
-            events_path,
-            EVOLVE_EVENT,
-            {
-                "source": str(source),
-                "target_package": str(core["snapshot_dir"]),
-                "source_generation": f"{source_generation:03d}",
-                "target_generation": f"{target_generation:03d}",
-                "actions_total": (
-                    f"{len(fates)} ({applied} uygulandı, {clamped} kırpıldı, "
-                    f"{skipped} atlandı)"
-                ),
-                "actions": _fates_line(fates),
-                "profile": _profile_changes_line(profile_changes),
-                "source_success_rate": f"{source_rate:.4f}",
-                "target_success_rate": f"{target_rate:.4f}",
-                "success_rate_delta": f"{target_rate - source_rate:+.4f}",
-                "max_g_p99": f"{source_p99:.3f} → {target_p99:.3f}",
-                "twin_mode": "real" if use_twin else "fallback",
-                "manifest": str(core["manifest_path"]),
-                "sha256": str(core["manifest_sha256"]),
-                "wall_s": f"{wall_total:.2f}",
-                "diff": str(diff_path),
-            },
-        )
+        if gradient_block is not None:
+            summary["gradient_optimizer"] = gradient_block
+            summary["gradient_wall_s"] = gradient_wall_s
+        if strategy_block is not None:
+            summary["strategy"] = strategy_block
+        event_payload: dict[str, Any] = {
+            "source": str(source),
+            "target_package": str(core["snapshot_dir"]),
+            "source_generation": f"{source_generation:03d}",
+            "target_generation": f"{target_generation:03d}",
+            "actions_total": (
+                f"{len(fates)} ({applied} uygulandı, {clamped} kırpıldı, "
+                f"{skipped} atlandı)"
+            ),
+            "actions": _fates_line(fates),
+            "profile": _profile_changes_line(profile_changes),
+            "source_success_rate": f"{source_rate:.4f}",
+            "target_success_rate": f"{target_rate:.4f}",
+            "success_rate_delta": f"{target_rate - source_rate:+.4f}",
+            "max_g_p99": f"{source_p99:.3f} → {target_p99:.3f}",
+            "twin_mode": "real" if use_twin else "fallback",
+            "manifest": str(core["manifest_path"]),
+            "sha256": str(core["manifest_sha256"]),
+            "wall_s": f"{wall_total:.2f}",
+            "diff": str(diff_path),
+        }
+        if gradient_block is not None:
+            event_payload["gradient"] = gradient_line(gradient_block)
+        append_event(events_path, EVOLVE_EVENT, event_payload)
         return summary
     except Exception as exc:
         try:

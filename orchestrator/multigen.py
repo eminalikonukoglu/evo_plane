@@ -4,13 +4,19 @@ Gece koşusunun kalbi: ``run_generations``, Gen 0 taban çizgisinden başlayan
 nesil zincirini TEK çağrıda koşar::
 
     gen_000 (run_generation) → döngü: evolve_generation(son sağlam paket) →
-    build_ledger → plateau_check → plateau ise ERKEN DUR
+    build_ledger → plateau_check → durgunlukta A7 boost merdiveni →
+    tavan adımdan sonra da durgunsa ERKEN DUR
 
 Durma kuralları:
 
-* **Plateau** (plan.md §2 karar 17) — son ``PLATEAU_WINDOW`` (3) geçerli
-  neslin tam başarı oranı net iyileşmesi ``PLATEAU_THRESHOLD_PCT`` (%0.05 pp)
-  eşiğinin altında/eşitte olduğunda döngü ERKEN DURAR. Karar
+* **Plateau** (plan.md §2 karar 17, A7 bağlantısıyla) — son
+  ``PLATEAU_WINDOW`` (3) geçerli neslin tam başarı oranı net iyileşmesi
+  ``PLATEAU_THRESHOLD_PCT`` (%0.05 pp) eşiğinin altında/eşitte olduğunda
+  plateau kararı VERİLİR ama zinciri ANINDA durdurmaz: A7 boost merdiveni
+  (×2/×3/×4) adım komşuluğunu büyütüp plateau kırma şansını kullanır.
+  Zincir yalnız merdiven TAVANI (×4 = ≥3 ardışık durgun tur) çalıştıktan
+  sonra da durgunluk sürerse erken durur; plan tükendiğinde durgunluk hâlâ
+  sürüyorsa kapanış nedeni yine ``plateau``'dur. Karar
   ``snapshots.ledger.plateau_check``'ten gelir; pencereyi dolduracak kadar
   geçerli nesil yoksa karar ``insufficient``'tir ve koşum SÜRER (varsayım
   yok — yetersiz veri plateau sayılmaz).
@@ -26,6 +32,20 @@ Tohum politikası: her nesil kendi senaryo havuzu tohumuyla koşar
 (``seed = base_seed + generation``); ardışık nesillerin havuzları farklı
 olduğundan nesiller arası oran kıyası göstergeseldir — ``evolve_generation``
 dürüstlük notuyla aynı ilke.
+
+Gradyan kanat bacağı zincirde AKTİFTİR: ``evolve_generation`` varsayılanı
+``use_gradient=True`` olduğundan kanat hedefi (``wing.area``) taşıyan her
+evrim turu A2 ``optimize_wing`` (bütçe 20 iter) koşar; nesil başına ek
+maliyet zincir kaydının ``gradient_wall_s`` alanında ayrıca raporlanır.
+
+A7 adaptif strateji zincirde AKTİFTİR: her evrim turu öncesi ``StrategyInput``
+(zincirin tam oran/max_g geçmişi + plateau kararı + önceki turun etkin
+ağırlıkları) kurulur; boost merdiveni durgunlukta adımları büyütür ve her
+turun ``strategy_applied`` olayı + zincir kaydındaki ``strategy_boost``
+alanı kanıttır. Tam geçmiş beslendiği için merdivenin ×4 tavanı (≥3 ardışık
+durgun tur) ≥5-nesilli zincirde ulaşılabilirdir; plateau kararı A7'de en az
+×2'yi garanti eder ve plateau artık anında duruş değil, merdivenin
+tetikleyicisidir.
 
 Sürücü yalnızca orkestra şefidir: A2/A4/A5/A7/A8 kodları değiştirilmez,
 yalnızca import edilir (plan.md §14.2 tek yazar kuralı). Olay günlüğü
@@ -43,7 +63,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from orchestrator.run0 import evolve_generation, run_generation
+from metrics.strategy import StrategyInput
+from orchestrator.run0 import evolve_generation, gradient_line, run_generation
 from orchestrator.state import EVENTS_FILENAME, append_event
 from snapshots.ledger import (
     GenerationRow,
@@ -53,6 +74,7 @@ from snapshots.ledger import (
 )
 
 __all__ = [
+    "BOOST_TOP_STAGNANT",
     "DEFAULT_BASE_SEED",
     "DEFAULT_COUNT",
     "DEFAULT_MAX_MINUTES",
@@ -96,13 +118,25 @@ STOP_COMPLETED = "completed"
 #: Durma nedeni: planlanan tüm nesiller koşuldu.
 
 STOP_PLATEAU = "plateau"
-#: Durma nedeni: plateau kararı → erken duruş (plan.md §2 karar 17).
+#: Durma nedeni: plateau kararına RAĞMEN boost merdiveni tavanında (×4) da
+#: durgunluk sürdü → erken duruş; ya da plan tükendi ve durgunluk hâlâ
+#: sürüyor (plan.md §2 karar 17, A7 bağlantısı).
 
 STOP_TIME_BUDGET = "time_budget"
 #: Durma nedeni: toplam süre bütçesi doldu → kibar duruş.
 
 STOP_BASE_FAILED = "base_generation_failed"
 #: Durma nedeni: gen_000 patladı; zincir kurulamadı (evrim kaynağı yok).
+
+BOOST_TOP_STAGNANT = 3
+#: A7 boost merdiveninin tavan eşiği: bir evrim turu ``stagnant_rounds >= 3``
+#: ile (boost ×4 = ``metrics.strategy.BOOST_CEILING``) koştuktan sonra da
+#: plateau kararı sürüyorsa zincir erken durur ("tavanında da durgunlukta
+#: dur"). Daha küçük durgunlukta zincir DEVAM EDER: merdiven adım
+#: komşuluğunu büyütüp plateau kırma şansını kullanır — anında duruş,
+#: adaptif yanıtı boğar (18 Aralık gece koşusunun dürüst bulgusu). Sayı
+#: multigen'de tekrarlanmaz: eşik A7 ``boost_factor`` merdiveninin tavan
+#: turuyla (≥3 → ×4) birebir eşleşir.
 
 _STATUS_OK = "ok"
 #: Zincir kaydı durumu: nesil sağlam tamamlandı.
@@ -137,6 +171,16 @@ def _completed_payload(summary: dict[str, Any], plateau_status: str) -> dict[str
         payload["actions"] = (
             f"{int(summary['actions_applied'])} uygulandı / "
             f"{int(summary['actions_skipped'])} atlandı"
+        )
+    gradient = summary.get("gradient_optimizer")
+    if isinstance(gradient, dict):  # gradyan bacağı bu turda devredeydi
+        payload["gradient"] = gradient_line(gradient)
+    strategy = summary.get("strategy")
+    if isinstance(strategy, dict):  # A7 adaptif strateji bu turda devredeydi
+        payload["strategy"] = (
+            f"boost ×{float(strategy['boost_factor']):.1f} "
+            f"(durgun {int(strategy['stagnant_rounds'])} tur, "
+            f"{int(strategy['rescaled_actions'])} ağırlık yeniden ölçeklendi)"
         )
     return payload
 
@@ -177,6 +221,15 @@ def _ok_record(summary: dict[str, Any], plateau_status: str) -> dict[str, Any]:
                 "actions_skipped": int(summary["actions_skipped"]),
             }
         )
+    gradient_wall = summary.get("gradient_wall_s")
+    if gradient_wall is not None:  # gradyan bacağının zincire eklediği süre
+        record["gradient_wall_s"] = float(gradient_wall)
+    strategy = summary.get("strategy")
+    if isinstance(strategy, dict):  # A7 adaptif strateji bu turda devredeydi
+        record["strategy_boost"] = float(strategy["boost_factor"])
+        record["strategy_stagnant"] = int(strategy["stagnant_rounds"])
+        record["strategy_rescale"] = float(strategy["rescale_factor"])
+        record["strategy_rescaled"] = int(strategy["rescaled_actions"])
     return record
 
 
@@ -233,6 +286,48 @@ def _verdict_to_dict(verdict: PlateauVerdict) -> dict[str, Any]:
     }
 
 
+def _strategy_input(
+    rows: list[GenerationRow],
+    plateau_state: str,
+    memory: dict[str, float],
+) -> StrategyInput:
+    """Evrim turu öncesi A7 strateji girdisini kurar (defter + plateau + hafıza).
+
+    ``recent_success_rates`` / ``recent_max_g``: bu zincirin geçerli
+    nesillerinin TAM geçmişi (eskiden yeniye; ``None`` satırlar atlanır —
+    varsayım yok). Tam geçmiş, boost merdiveninin ×4 tavanına (≥3 ardışık
+    durgun tur) ulaşabilsin diye gereklidir; plateau penceresi (3 nesil)
+    yalnız ``plateau_state`` kararında kullanılır.
+
+    ``current_action_weights``: önceki turun ETKİN ağırlıkları (zincir
+    hafızası; durgunlukta ``adapt_actions`` boost temeli olarak okunur,
+    iyileşmede yok sayılır ve tabloya geri adım olur; ilk turda boş).
+
+    Args:
+        rows: Zincirin ürettiği nesillerin defter satırları (artan sıralı).
+        plateau_state: ``plateau_check`` durumu (``plateau``/``evolving``/
+            ``insufficient``) — StrategyInput'a aynen geçer; boost kararı
+            A7 merdiveninindir (çağıran özel durum eklemez).
+        memory: Önceki turun etkin ağırlık sözlüğü (``action_weights``).
+
+    Returns:
+        ``adapt_actions``'a verilecek ``StrategyInput``.
+
+    Raises:
+        ValueError: ``plateau_state`` bilinmiyorsa (A7 doğrulaması).
+    """
+    return StrategyInput(
+        recent_success_rates=tuple(
+            row.success_rate for row in rows if row.success_rate is not None
+        ),
+        recent_max_g=tuple(
+            row.max_g_p99 for row in rows if row.max_g_p99 is not None
+        ),
+        plateau_state=plateau_state,
+        current_action_weights=dict(memory),
+    )
+
+
 def run_generations(
     n_generations: int = DEFAULT_N_GENERATIONS,
     count: int = DEFAULT_COUNT,
@@ -245,10 +340,22 @@ def run_generations(
     Akış (plan.md §8 gece koşusu): gen_000 ``run_generation`` ile koşulur;
     ardından her turda ``evolve_generation(son sağlam paket)`` yeni nesli
     üretir, üretilen köklerden ``build_ledger`` ile defter kurulur ve
-    ``plateau_check`` karar verir: plateau ise döngü ERKEN DURAR, süre
-    bütçesi aşılmışsa YENİ nesil başlatılmaz, bir nesil patlarsa zincir son
-    sağlam paketten SÜRER. Evrim turları twin real moddadır
+    ``plateau_check`` karar verir: plateau kararı zinciri ANINDA durdurmaz —
+    A7 boost merdiveni devreye girer; yalnız tavan adımdan (×4) sonra da
+    durgunluk sürerse ERKEN DURAR, süre bütçesi aşılmışsa YENİ nesil
+    başlatılmaz, bir nesil patlarsa zincir son sağlam paketten SÜRER.
+    Evrim turları twin real moddadır
     (``evolve_generation`` varsayılanı; kazanç aksiyonları uçuşu değiştirir).
+
+    A7 adaptif strateji (``metrics.strategy`` import edilir, değiştirilmez):
+    her evrim çağrısından ÖNCE defter + ``plateau_check`` kararı + zincir
+    hafızası (önceki turun etkin ağırlıkları) ile ``StrategyInput`` kurulur;
+    ``recommend``'ın statik tablo ağırlıkları ``adapt_actions`` ile override
+    edilir — durgun tur sayısına göre boost merdiveni (×1/×2/×3/×4 tavan),
+    iniş baskınlığında landing-lehine/seyir-aleyhine eğim. Her turun
+    uyarlaması ``strategy_applied`` olayına ve zincir kaydının boost
+    alanlarına yazılır; tur çıktısı bir sonraki turun hafızası olur
+    (durgunlukta adım büyür, iyileşmede tabloya geri adım).
 
     Args:
         n_generations: Toplam nesil sayısı (gen_000 dahil); en az 1.
@@ -264,7 +371,10 @@ def run_generations(
         Sürücü raporu: ``n_planned`` / ``count`` / ``base_seed`` /
         ``max_minutes``, nesil başına ``generations`` zinciri (``success_rate``,
         ``max_g_p99``, ``max_g_peak``, ``wall_s``, plateau durumu; evrim
-        turlarında aksiyon sayıları), ``errors`` hata listesi, ``completed``
+        turlarında aksiyon sayıları, ``gradient_wall_s`` ve adaptif strateji
+        alanları ``strategy_boost``/``strategy_stagnant``/``strategy_rescale``
+        /``strategy_rescaled``), ``errors`` hata
+        listesi, ``completed``
         / ``failed`` sayıları, son ``plateau`` kararı, ``stopped_reason``
         (``completed`` | ``plateau`` | ``time_budget`` |
         ``base_generation_failed``), toplam ``wall_s`` ve ``events_path``.
@@ -290,6 +400,10 @@ def run_generations(
     produced_roots: list[Path] = []
     verdict = plateau_check([])  # nötr başlangıç: yetersiz veri, karar yok
     stopped_reason = STOP_COMPLETED
+    strategy_weights: dict[str, float] = {}
+    # A7 zincir hafızası: önceki turun ETKİN ağırlıkları (adapt_actions
+    # çıktısındaki action_weights); ilk evrim turunda boş — tablo ağırlıkları
+    # boost temeli olur (varsayım yok).
 
     # ---- gen_000: zincirin tabanı (evrim turlarının kanıt kaynağı) --------
     gen_t0 = time.perf_counter()
@@ -327,6 +441,14 @@ def run_generations(
                 stopped_reason = STOP_TIME_BUDGET
                 break
             seed = base_seed + generation
+            # A7 adaptif strateji: her evrim çağrısından ÖNCE defter +
+            # plateau kararı + zincir hafızası → StrategyInput; boost kararı
+            # A7 merdivenindir (insufficient/evolving'de oranlar yönetir,
+            # plateau'da merdiven otoritatiftir — çağıran özel durum eklemez).
+            pre_rows = _merge_ledger(produced_roots)
+            strategy_si = _strategy_input(
+                pre_rows, plateau_check(pre_rows).status, strategy_weights
+            )
             gen_t0 = time.perf_counter()
             append_event(
                 events_path,
@@ -335,7 +457,12 @@ def run_generations(
             )
             try:
                 summary = evolve_generation(
-                    prev_package, count=count, seed=seed, out_root=root
+                    prev_package,
+                    count=count,
+                    seed=seed,
+                    out_root=root,
+                    use_gradient=True,  # kanat hedefi varsa optimize_wing bacağı devrede
+                    strategy_input=strategy_si,
                 )
             except Exception as exc:  # noqa: BLE001 — zincir son sağlam paketten sürer
                 generations.append(
@@ -355,9 +482,33 @@ def run_generations(
                 _completed_payload(summary, verdict.status),
             )
             prev_package = Path(summary["snapshot_dir"])
-            if verdict.detected is True:
+            # Zincir hafızası: bu turun ETKİN ağırlıkları sonraki turun
+            # current_action_weights'i olur (durgunlukta boost birikir,
+            # iyileşmede tabloya geri adım — A7 semantiği).
+            strategy_block = summary.get("strategy")
+            if isinstance(strategy_block, dict) and strategy_block.get("action_weights"):
+                strategy_weights = {
+                    str(target): float(weight)
+                    for target, weight in strategy_block["action_weights"].items()
+                }
+            # Plateau kararı zinciri ANINDA durdurmaz (A7 bağlantısı): boost
+            # merdiveni adım komşuluğunu büyüterek şansını kullanır. Yalnız
+            # tavan adımdan (×4 = ≥3 durgun tur) sonra da durgunluk sürerse
+            # erken dur — daha yukarıda dur; plateau kırılırsa (başarı ↑)
+            # normal akış sürer ve merdiven geri adım yapar.
+            stagnant_used = (
+                int(strategy_block.get("stagnant_rounds", 0))
+                if isinstance(strategy_block, dict)
+                else 0
+            )
+            if verdict.detected is True and stagnant_used >= BOOST_TOP_STAGNANT:
                 stopped_reason = STOP_PLATEAU
                 break
+
+    if stopped_reason == STOP_COMPLETED and verdict.detected is True:
+        # Plan tükendi ama durgunluk sürüyor: kapanış nedeni dürüstçe
+        # plateau (merdiven tavana ulaşamadıysa bile son durum plateau).
+        stopped_reason = STOP_PLATEAU
 
     completed = sum(1 for row in generations if row["status"] == _STATUS_OK)
     failed = len(errors)

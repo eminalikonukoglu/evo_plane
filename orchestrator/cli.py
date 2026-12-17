@@ -25,8 +25,10 @@ TAM turu): ``artifacts/gen0_run/gen_000`` paketinin gerçek
 ``metrics.json`` sonuçları kanıt olur, A7 ``recommend`` aksiyonları A2
 (gövde), A5 (otopilot) ve A3 (görev profili) uygulayıcılarına gider,
 evrilmiş tanım/otopilot/profille ``gen_001`` GERÇEK koşulur (twin real
-mod) ve gen_000↔gen_001 defter/fark özeti yazılır. ``--dry-run`` bu
-turun önizlemesini basar.
+mod) ve gen_000↔gen_001 defter/fark özeti yazılır. Kanat hedefi
+(``wing.area``) aksiyonlarda varsa A2 ``optimize_wing`` gradyan bacağı
+devrededir (varsayılan; düşüşte küçük-adım yolu raporlanır). ``--dry-run``
+bu turun önizlemesini basar.
 
 ``run-gens`` (Faz 3) çok-nesilli otomatik koşu sürücüsüdür — gece koşusunun
 kalbi (plan.md §8): gen_000 taban koşumu → döngüde evrim turu → defter +
@@ -471,7 +473,7 @@ def _evolve_command(args: argparse.Namespace) -> int:
     Returns:
         Süreç çıkış kodu (başarı 0, bilinen hata 2).
     """
-    from orchestrator.run0 import GEN0_RUN_DIRNAME, evolve_generation
+    from orchestrator.run0 import GEN0_RUN_DIRNAME, evolve_generation, gradient_line
 
     source = Path(args.root) / "artifacts" / GEN0_RUN_DIRNAME / "gen_000"
     count = int(args.count)
@@ -496,6 +498,14 @@ def _evolve_command(args: argparse.Namespace) -> int:
         print(
             f"Profil bacağı   : {preview['profile_actions_total']} mission_profile "
             f"aksiyonu ({', '.join(preview['profile_targets']) or '-'})"
+        )
+        print(
+            "Gradyan bacağı  : "
+            + (
+                "devrede — optimize_wing (bütçe 20 iter) wing.area hedefiyle koşacak"
+                if preview.get("gradient_planned")
+                else "yok (wing.area hedefi üretilmedi)"
+            )
         )
         print(
             f"Hedef koşum     : gen_{preview['target_generation']:03d} "
@@ -524,6 +534,9 @@ def _evolve_command(args: argparse.Namespace) -> int:
             f"  - {record['target_param']} [{record['fate']}] "
             f"ağırlık={record['weight']:.2f} {record['detail']}"
         )
+    gradient = summary.get("gradient_optimizer")
+    if isinstance(gradient, dict):
+        print(f"Gradyan bacağı  : {gradient_line(gradient)}")
     print(f"Profil değişimi : {summary['profile_line']}")
     print(
         f"Tam başarı      : %{summary['source_success_rate'] * 100:.1f} → "
@@ -568,12 +581,18 @@ def _chain_row(record: dict[str, Any]) -> str:
             f"  (aksiyon: {record['actions_applied']} uygulandı /"
             f" {record['actions_skipped']} atlandı)"
         )
+        gradient_wall = record.get("gradient_wall_s")
+        if gradient_wall is not None:  # gradyan bacağının nesil süresine katkısı
+            line += f" +grad {float(gradient_wall):.1f}sn"
+        boost = record.get("strategy_boost")
+        if boost is not None:  # A7 adaptif strateji sütunu (durgun tur sayısıyla)
+            line += f" boost ×{float(boost):.1f}/{int(record.get('strategy_stagnant', 0))}durgun"
     return line
 
 
 _STOP_REASON_LABELS: dict[str, str] = {
     "completed": "planlanan nesiller tamamlandı",
-    "plateau": "plateau → erken duruş (insan onayı: sonuç incelemesi)",
+    "plateau": "plateau sürdü → boost merdiveni tavanında (×4) da durgunluk",
     "time_budget": "süre bütçesi doldu → kibar duruş",
     "base_generation_failed": "taban nesil başarısız → zincir kurulamadı",
 }
@@ -587,8 +606,10 @@ def _run_gens_command(args: argparse.Namespace) -> int:
     kuralı, süre bütçesi) basar; koşmaz, dosya yazmaz, olay kaydetmez.
     Gerçek modda ``orchestrator.multigen.run_generations`` çağrılır: gen_000
     taban koşumu, ardından her nesilde evrim turu + defter + plateau
-    kararı; plateau veya süre bütçesinde erken duruş, tekil nesil
-    hatalarında zincirin son sağlam paketten sürdürülmesi. Çıkış kodu:
+    kararı; plateau kararında A7 boost merdiveni devreye girer ve yalnız
+    tavan adımdan (×4) sonra da durgunluk sürerse — ya da süre bütçesi
+    dolarsa — erken duruş olur; tekil nesil hatalarında zincir son sağlam
+    paketten sürdürülür. Çıkış kodu:
     taban nesil patlarsa 2 (zincir kurulamaz), aksi halde 0 — nesil
     hataları raporda listelenir; sürücü görevini yine de tamamlamıştır.
 
@@ -620,7 +641,8 @@ def _run_gens_command(args: argparse.Namespace) -> int:
         print(f"Süre bütçesi     : {max_minutes:g} dk (yumuşak; nesil ortasında kesilmez)")
         print(
             f"Plateau kuralı   : son {PLATEAU_WINDOW} geçerli nesilde net iyileşme "
-            f"< %{PLATEAU_THRESHOLD_PCT:g} → dur (plan.md §2 karar 17)"
+            f"< %{PLATEAU_THRESHOLD_PCT:g} → A7 boost merdiveni (×2/×3/×4); "
+            f"×4 tavanında da durgunsa dur (plan.md §2 karar 17)"
         )
         print(
             f"Koşmak için      : python -m orchestrator.cli run-gens "
