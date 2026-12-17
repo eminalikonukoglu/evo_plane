@@ -1,0 +1,322 @@
+# Self-Evolving UAV — Kapalı Döngü Eş-Tasarım (Co-Design) Motoru
+
+> **Durum:** v0.4 — 30 karar + 10-Agent paralel yürütme mimarisi (17 Aralık 2026)
+> **Bir sonraki adım:** Dalga 0 — depo kurulumu + iskelet + sözleşmeler (Bölüm 11 ve 14)
+
+## 1. Vizyon
+
+Sistem, tek yönlü bir test aracı değildir; her nesilde (jenerasyonda) **uçağın aerodinamik gövdesini** ve **otopilot kontrol yasalarını birlikte** evrimleştiren bir Kapalı Döngü Eş-Tasarım (Closed-Loop Co-Design) Motorudur.
+
+Havacılık mühendisliğinde *Control Co-Design (CCD)* adı verilen bu yaklaşımda uçak ve otopilot birbirinden bağımsız değildir; birbirinin sınırlarını telafi ederek birlikte gelişir.
+
+**Başlangıç noktası:** JSBSim'deki hazır bir **jet** modeli; gövde AeroSandbox ile yeniden-parametreleştirilip evrime açılır.
+
+**Hedef:** Evrim geçirmiş, milyonlarca ekstrem senaryodan kanıtlanmış, **"efsane" bir jet uçağı + otopilot çifti** — kaza oranı ~0, sert rüzgârda ve arıza yükünde jilet gibi görev tamamlayan bir uçak.
+
+## 2. Karar Kaydı (30 Soruluk Anket Sonucu)
+
+### A. Uçak ve Senaryo Tanımı
+
+| # | Konu | Karar |
+|---|------|-------|
+| 1 | Başlangıç uçağı | **JSBSim hazır jet modeli**; amac evrimle efsane bir jet. Aday taraması Faz 0'da: **F-16 (önerilen)**, T-38 sınıfı jet trainer, 737 sınıfı yolcu uçağı |
+| 2 | Sınıf/ölçek | Başlangıç modelinin sınıfı belirler (F-16 → ~9–12 t; 737 → 40–80 t; nesil süreleri buna göre değişir) |
+| 3 | Senaryo kapsamı | **Tam görev profili** (kalkış → tırmanış → seyir → yaklaşma → iniş) |
+| 4 | Arıza türleri | **Hepsi:** motor (turbofan) arızası, flap/iniş takımı arızası, CG kayması/aşırı yük, sensör gürültüsü/gecikme |
+| 5 | Rüzgâr aralığı | **0–40 kt** (sabit yan, baş, karma) + gust + **shear katmanı** (Dryden türbülansı yok) |
+| 6 | Ağırlık/CG | **MTOW + %20 aşırı yük** + ileri/geri CG kaymaları |
+| 7 | Senaryo üretimi | **Grid + Monte Carlo hibrit** |
+| 8 | Başarısızlık tanımı | **Hepsi:** kaza, sert iniş (G > 3.0), pistten çıkma, görev hedefi kaçırma |
+| 9 | Go-around politikası | **Yarı başarı** (go-around yapan uçuş tam başarı sayılmaz; nihai hâlâ iniş zorunlu) |
+
+### B. Otopilot ve Evrim Döngüsü
+
+| # | Konu | Karar |
+|---|------|-------|
+| 10 | Otopilot yarış havuzu | **Modern yöntemler dahil:** PID, LQR, MPC/uyarlamalı, PX4 tabanlı |
+| 11 | Otopilot platformu | **Gerçek PX4 SITL** |
+| 12 | Otopilot evrim düzeyi | **Kazanç + yapı** (parametre + kontrol bloğu ekleme/çıkarma) |
+| 13 | Gövde optimizasyonu | **Gradyan tabanlı** (AeroSandbox) |
+| 14 | Evrimleşecek geometriler | **Hepsi:** kanat açıklığı/alanı, kuyruk hacmi/alanı, iniş takımı boyu, ok açısı, CG, kontrol yüzeyi boyutları |
+| 15 | Geometri kısıtları | **Sabit limit kutusu** (jet için cömert tutulur; hedef "efsane jet") |
+| 16 | Başarı hedefi | **%99 görev başarı + max G ≤ 3.0** |
+| 17 | Durma kriteri | **Plateau: 3 ardışık nesilde < %0.05 iyileşme → dur** |
+| 18 | Tier-1 eleme kontrolcüsü | **PX4 ikizi** — şampiyon PX4 kontrol yasalarının yüksek sadakatli hızlı Python replikası (~1M koşu hızı korunur) |
+| 19 | Tier-2 doğrulama hacmi | **30–50k+ koşu / nesil** (gerçek PX4 SITL) |
+| 20 | MPC/uyarlamalı araç seti | **CasADi** |
+
+### C. Operasyon
+
+| # | Konu | Karar |
+|---|------|-------|
+| 21 | Veri saklama | **Sadece snapshotlar** |
+| 22 | Timelapse formatı | **Tek sayfalık interaktif HTML oynatıcı** |
+| 23 | Çalışma ortamı | **Windows Python** (PX4 SITL gerekirse WSL2 katmanı; bkz. Bölüm 10 risk) |
+| 24 | Paralelleştirme | **Python multiprocessing** (5 çekirdek → 5 süreç) |
+| 25 | İnsan onayı | **Tam otomatik gece koşuları**; timelapse sabah izlenir |
+| 26 | Donanım | **16 GB RAM** → Tier-2'de **2–3 eşzamanlı PX4 süreci** |
+| 27 | Depo | Klasör adı düzeltildi: `self_evolving_uav` |
+| 28 | İlk çıktı | **Faz 0+1:** iskelet + Gen 0 taban çizgisi |
+
+## 3. Mimari Kural: Hesap ve İzleme Ayrık
+
+- Tüm testler **headless**, 5 çekirdekte tam hızda akar (Windows Python + multiprocessing).
+- Canlı dashboard **yok**; nesil sonunda yalnızca hafif "Evrim Özeti Paketi" (snapshot) diske yazılır.
+- Süreç bitince tek tıkla çalışan **Evrim Timelapse Oynatıcısı** (HTML) tüm gelişimi film gibi izletir.
+- İzleme, hesaplamayı %1 bile yavaşlatmaz (~200 MB RAM, yalnız açıkken).
+- Koşular **tam otomatiktir**; insan onayı yalnızca plateau sonrası sonuç incelemesinde girer.
+
+## 4. Evrim Döngüsü (Nesil Başına Akış)
+
+Gerçek PX4 SITL uçuş başına pahalıdır; milyonluk senaryoyu doğrudan onunla koşmak pratik değildir. Çözüm: **iki kademeli huni (funnel)**. Tier-1'de şampiyon PX4 kontrol yasalarının **yüksek sadakatli Python ikizi** uçurulur (hız korunur, eleme gerçekçidir); Tier-2'de sınırda kalanlar **gerçek PX4 SITL** ile doğrulanır.
+
+```
+   [ NESİL N: UÇAK TASARIMI (AeroSandbox) ]
+   Kanat açıklığı/alanı, kuyruk hacmi, iniş takımı boyu, ok açısı, CG, kontrol yüzeyleri
+   (Baz: JSBSim hazır jet modeli — yeniden-parametreleştirme, sabit limit kutusu)
+                         │
+                         ▼  (Yeni uçak fiziği JSBSim XML'e aktarılır)
+   [ SENARYO HAVUZU: Grid + Monte Carlo ]
+   Tam görev profili · 0–40 kt + gust + shear · MTOW+%20 · 4 arıza türü
+                         │
+                         ▼
+   [ TIER-1: HIZLI ELEME (JSBSim + PX4 İKİZİ, 5 çekirdek, ~1M koşu) ]
+   Şampiyon kontrol yasalarının yüksek sadakatli Python replikasıyla uçurulur
+                         │
+                         ▼  (Sınırda hayatta kalanlar + rastgele örneklem)
+   [ TIER-2: GERÇEK PX4 SITL DOĞRULAMASI (30–50k koşu, 2–3 eşzamanlı süreç) ]
+   Aday otopilotlar: PID / LQR / MPC(CasADi) / uyarlamalı kazanç+yapı varyantları
+                         │
+                         ▼  (En kötü başarısızlar ayıklanır)
+   [ KÖK NEDEN ANALİZİ (Hata Ayrıştırıcı) ]
+   ├─► Sorun Fiziksel mi? (rudder doyumu, tailstrike, kaldırma yetersizliği)
+   │      └──► AeroSandbox gövdeyi gradyan-tabanlı yeniden optimize eder ──┐
+   │                                                                        │
+   └─► Sorun Kontrol Mü? (salınım, geç flare, arıza sonrası toparlanma)     │
+          └──► PX4 kazançları ve kontrol yapısı güncellenir ─────────────────┤
+                         │
+                         ▼
+   [ SNAPSHOT KAYDI ] ──►  (NESİL N+1 BAŞLAR)
+```
+
+| Adım | Araç | Çıktı |
+|---|---|---|
+| 1. Gövde yeniden-parametreleştirme + optimizasyon | AeroSandbox (gradyan tabanlı) | Geometri + aero katsayılar → JSBSim XML |
+| 2. Senaryo havuzu üretimi | Grid + Monte Carlo üretici | ~1M senaryoluk havuz |
+| 3. Tier-1 hızlı eleme | JSBSim + **PX4 ikizi** (Python) | Hayatta kalan + sınırda olanlar |
+| 4. Tier-2 PX4 SITL doğrulama | PX4 SITL + JSBSim köprüsü (2–3 süreç) | Gerçek otopilot sonuçları |
+| 5. Kök neden analizi | Hata ayrıştırıcı | Fiziksel mi / kontrol mü etiketi |
+| 6. Güncelleme | AeroSandbox veya PX4 tarafı | Yeni gövde veya yeni kontrol yasası |
+| 7. Snapshot | Kaydedici | `gen_NNN/` paketi → sonraki nesil |
+
+## 5. Nesil Projeksiyonu (Beklenen Evrim Hikâyesi)
+
+- **Gen 0 — Hazır jet + PX4 varsayılan kazançlar:** Seçilen JSBSim jet modeli geometrisi olduğu gibi; PX4 varsayılan parametreleriyle tam görev profili taraması. *Beklenen sonuç:* Sakin havada görev başarılı; 40 kt yan rüzgârda pistten çıkma, MTOW+%20'de tailstrike, turbofan arızasında yetersiz toparlanma.
+- **Gen 1 — Gövde evrimi:** Tier verisi fiziksel kök nedenleri gösterir. Kanat açıklığı/alanı, kuyruk hacmi, iniş takımı boyu, ok açısı ve kontrol yüzeyleri **sabit limit kutusu** içinde gradyan-tabanlı optimize edilir.
+- **Gen 2 — Otopilot evrimi (gövde sabit):** Yeni atalet momenti eski kazançları hantal bırakır. PID / LQR / MPC(CasADi) / uyarlamalı adayları Tier-2'de yarışır; kazanç **ve** yapı değişiklikleri evrilir.
+- **Gen N — Uç durum mükemmelleşmesi:** Görev başarısı %99'a ve G ≤ 3.0'a yaklaştıkça iyileşme yavaşlar; **3 ardışık nesilde < %0.05 iyileşme** görülünce evrim durur ve timelapse üretilir.
+
+## 6. Senaryo Tanımı ve Başarı Ölçümü
+
+**Görev profili (tam görev):** kalkış → tırmanış → seyir → yaklaşma → iniş.
+
+**Parametre aralıkları:**
+
+| Parametre | Aralık |
+|---|---|
+| Rüzgâr hızı | 0–40 kt (yan, baş, karma) + gust + irtifa-bağımlı shear katmanı |
+| Kütle | Boş ağırlık → MTOW + %20 |
+| CG | İleri/geri kayma (limit dahili ve sınır aşımı denemeleri) |
+| Arıza enjeksiyonu | Motor, flap/iniş takımı, CG/aşırı yük, sensör gürültüsü/gecikme |
+| Üretim yöntemi | Kritik köşeler grid + boşluklar Monte Carlo |
+
+**Başarısızlık kriterleri (herhangi biri = başarısız):** kaza · iniş G > 3.0 · pistten çıkma/kabul edilemez sapma · görev hedefi kaçırma.
+
+**Go-around:** Yapılan go-around **yarı başarı** olarak kaydedilir (tam başarı sayılmaz); raporlarda tam/yarı başarı ayrı sayaçlarla izlenir.
+
+**Metrikler:** tam görev başarı %, yarı başarı %, kaza oranı, max G, sink rate, tailstrike oranı, pist sapması, yaklaşım sapması, arıza sonrası toparlanma süresi.
+
+**Hedef:** tam görev başarısı **≥ %99**, max G **≤ 3.0**.
+
+## 7. Teknik Bileşenler
+
+| Bileşen | Görev |
+|---|---|
+| Python orkestratör | Nesil döngüsünü yönetir; Windows Python üzerinde, tam otomatik |
+| AeroSandbox | Hazır jet modelini yeniden-parametreleştirir, gradyan-tabanlı optimize eder |
+| JSBSim | Fizik motoru; Tier-1 headless toplu koşum |
+| **PX4 ikizi** | Tier-1 kontrolcüsü: şampiyon PX4 yasalarının yüksek sadakatli hızlı Python replikası |
+| PX4 SITL + JSBSim köprüsü | Tier-2 gerçek otopilot doğrulaması (16 GB'da 2–3 eşzamanlı süreç) |
+| CasADi | MPC/uyarlamalı otopilot adaylarının modelleme araç seti |
+| Senaryo üretici | Grid + Monte Carlo havuz üretimi (rüzgâr+k gust+shear, kütle, CG, arızalar) |
+| Hata ayrıştırıcı | Başarısızlıkları fiziksel/kontrol olarak sınıflandırır |
+| Snapshot yazıcı | Nesil sonunda 4 dosyalık özet paketi yazar |
+| Timelapse oynatıcı | Tek sayfalık HTML oynatıcı |
+
+## 8. Snapshot Spesifikasyonu (Nesil Başına ~Birkaç MB)
+
+```
+evolution_snapshots/
+├── gen_000/
+│   ├── aircraft_mesh.json       # O nesildeki uçağın 3D kanat/gövde koordinatları (AeroSandbox)
+│   ├── autopilot_graph.mmd      # PX4 kontrol yapısı: blok şeması + kazanç özeti (Mermaid)
+│   ├── champion_flight.parquet  # O neslin en zorlu senaryodaki örnek görev kaydı (100 Hz)
+│   └── metrics.json             # Tam/yarı başarı %, max G, rüzgar limiti, tailstrike oranı
+├── gen_001/
+│   ...
+└── gen_010/
+```
+
+## 9. Evrim Timelapse Oynatıcısı (HTML)
+
+Tüm nesiller tamamlandığında çalışır; altta **Generation Slider** (Gen 0 ──●── Gen N) ve **Oynat** butonu bulunur. Oynatınca 4 ekran senkronize akar:
+
+1. **3D Jet Morfolojisi (üst sol):** Kanat açıklığının, kuyruk boyutunun, ok açısının ve gövde oranlarının nesiller boyu morphing geçişiyle evrimi (ghost overlay ile kıyaslama).
+2. **Otopilot Mimari/Kod Evrimi (üst sağ):** PX4 kontrol yapısındaki eklenen dallar, değişen kazançlar, blok diyagram evrimi (Mermaid/Graphviz).
+3. **Temsili Görev Karşılaştırması (alt sol):** Birebir aynı ekstrem senaryoda (ör. 35 kt yan rüzgâr + shear + MTOW+%20 + motor arızası) her neslin görev yörüngesi üst üste.
+4. **Performans ve Risk Eğrisi (alt sağ):** Tam başarı yüzdesi tırmanışı ve max G düşüşü.
+
+## 10. Kaynak Bütçesi, Riskler ve Süre
+
+> Sayılar tahmindir; Faz 1'deki gerçek hız ölçümüyle kalibre edilecek.
+
+| Kalem | Değer |
+|---|---|
+| Tier-1 eleme | ~1M JSBSim + PX4 ikizi koşusu |
+| Tier-2 doğrulama | 30–50k gerçek PX4 SITL koşusu (2–3 eşzamanlı süreç, 16 GB RAM) |
+| 1 nesil (toplam) | Hedef 8–14 saat (Tier-2 hacmine göre); kesintisiz gece koşusu |
+| 1 hafta | ~5–7 nesil |
+| Snapshot arşivi (20 nesil) | ~50–100 MB |
+| İzleme yükü | Sıfır CPU; yalnız oynatma sırasında ~200 MB RAM |
+
+**Bilinen riskler ve önlemler:**
+
+1. **PX4 SITL Windows uyumu:** PX4 SITL Windows'ta doğrudan çalışmazsa WSL2 katmanı kullanılır; orkestratör Windows Python'da kalmaya devam eder, sadece Tier-2 süreçleri WSL2'de koşar. Faz 0'da erken doğrulanacak.
+2. **30–50k Tier-2 hacmi:** 16 GB RAM'de nesil süresini uzatabilir. Faz 1'de PX4 koşum hızı ölçülür; gerekirse Tier-2 örnekleme stratejisi (sınırda senaryoların önceliklendirilmesi) ayarlanır.
+3. **PX4 ikizi sadakati:** İkiz ile gerçek PX4 arasında davranış farkı kalabilir; ikizin parametreleri her nesilde gerçek PX4 sonuçlarıyla yeniden hizalanır (kalibrasyon adımı).
+4. **Jet ölçeği:** F-16 gibi büyük modellerde uçuş süreleri uzundur; senaryo üreticisi görev fazı kısaltmaları (örn. seyir fazının hızlandırılması) destekleyecek şekilde yazılır.
+
+## 11. Yol Haritası
+
+> Her fazın paralel agent dalgalarıyla (Dalga 0–3) eşleşmesi **Bölüm 14**'tedir.
+
+- **Faz 0 — İskelet:** Klasör yapısı + Python orkestratör iskeleti + JSBSim jet modeli aday taraması (F-16 / T-38 sınıfı / 737 sınıfı → seçim) + PX4 SITL ↔ JSBSim köprü doğrulaması (Windows/WSL2).
+- **Faz 1 — Gen 0 taban çizgisi:** Tam görev profili test düzeneği; senaryo üretici (rüzgâr+gust+shear / kütle / CG / 4 arıza türü); metrik motoru; Tier-1 ve Tier-2 hız ölçümü + kalibrasyon.
+- **Faz 2 — Analiz:** Kök neden ayrıştırıcı (fiziksel/kontrol) + snapshot yazıcı.
+- **Faz 3 — Gövde evrim döngüsü:** AeroSandbox gradyan-tabanlı optimizasyon döngüye girer (sabit limit kutusu).
+- **Faz 4 — Otopilot evrimi:** PX4 kazanç + yapı evrimi; PID/LQR/MPC(CasADi)/uyarlamalı yarışı.
+- **Faz 5 — Prototip:** 3 nesillik (Gen 0 → Gen 2) uçtan uca akış + HTML timelapse oynatıcı.
+- **Faz 6 — Ölçekleme:** Tam ölçek (~1M Tier-1 + 30–50k Tier-2), çok nesilli otomatik gece koşuları, plateau tespiti.
+
+## 12. Şu Ana Alınmış Tasarım Kararlarının Gerekçeleri
+
+- **Hazır jet modeli + evrim hedefi:** "Efsane bir jet" hayali için sıfırdan tasarım yerine, gerçek veriye sahip bir jetin evrimleştirilmesi daha güvenilir ve daha hızlı kanıt üretir; AeroSandbox geometriyi yine de cömertçe yeniden şekillendirir.
+- **PX4 ikizi (Tier-1):** Kaba bir PID yerine şampiyon yasaların birebir ikizi kullanılarak eleme hem hızlı hem gerçekçi kalır; 1M koşu hızı korunur.
+- **Go-around = yarı başarı:** Otopilotun güvenli kaçış kararı yok sayılmaz ama nihai hedef gerçek iniş olduğu için tam başarıda sayılmaz.
+- **Sadece snapshot saklama:** Depolama ve I/O minimumda; timelapse arşivi yeterli kanıt sunar.
+- **Tam otomatik koşu:** Gece boyu insan müdahalesi olmadan nesiller ilerler; sabah timelapse ile değerlendirme yapılır.
+
+## 13. Kalan Küçük Kararlar (Faz 0'da Netleştirilecek)
+
+1. **Jet modeli seçimi:** F-16 / T-38 sınıfı trainer / 737 sınıfı adaylarının JSBSim veri kalitesi ve koşum hızına göre taranıp seçilmesi (öneri: F-16).
+2. **PX4 sürümü:** Hangi PX4 LTS/main sürümü baz alınacak.
+3. **Tier-2 kalibrasyonu:** Faz 1 ölçümleriyle 30–50k hedefinin kesinleştirilmesi.
+
+---
+
+## 14. 10-Agent Paralel Yürütme Mimarisi
+
+Hız iki kaynaktan gelir: (1) bağımsız modüllerin paralel geliştirilmesi, (2) uzun hesap koşularının (JSBSim/PX4) geliştirme ajanlarından ayrı akması. Çakışmayı önleyen tek kural ailesi: **tek yazar + donmuş sözleşmeler + QA kapısı**.
+
+### 14.1 Agent Kadrosu
+
+| ID | Agent | Sorumluluk | Yazma Sahipliği | Ürettiği | Tüketdiği |
+|----|-------|-----------|------------------|----------|-----------|
+| A1 | **Orkestratör** | Nesil döngüsü durum makinesi, config, CLI, gen dizin yönetimi, agent dağıtımı | `orchestrator/` | `gen_state.json` | tüm sözleşmeler (oku) |
+| A2 | **Gövde (AeroSandbox)** | Jet modelinin yeniden-parametreleştirilmesi, gradyan optimizasyonu, XML + mesh üretimi | `airframe/` | `aircraft_def.json`, `aircraft.xml`, `aircraft_mesh.json` | `metrics.json`, `rca_report.json` |
+| A3 | **Senaryo Üretici** | Grid+MC havuzlar, rüzgâr+gust+shear modeli, 4 arıza türü, tohum/yinelenebilirlik | `scenarios/` | `scenario_pool.parquet`, `scenario.spec.json` | `config.json` |
+| A4 | **JSBSim Koşumcu** | Tier-1 toplu koşum, tam görev düzeneği, multiprocessing (5 süreç), watchdog | `runner_jsbsim/` | `flight_result*.parquet`, `flight_summary.json` | `aircraft.xml`, `scenario_pool.parquet`, `autopilot_def.json` |
+| A5 | **PX4 İkizi** | Şampiyon PX4 yasalarının yüksek sadakatli Python replikası; her nesilde gerçek PX4'e kalibrasyon | `px4_twin/` | `autopilot_def.json` (ikiz kazançları) | `metrics.json` (kalibrasyon) |
+| A6 | **PX4 SITL Katmanı** | WSL2/Windows kurulumu, JSBSim köprüsü, 2–3 eşzamanlı süreç yöneticisi, Tier-2 koşumu | `px4_sitl/` | `flight_result*.parquet` (Tier-2), `flight_summary.json` | `aircraft.xml`, `scenario_pool.parquet`, aday `autopilot_def.json`'lar |
+| A7 | **Metrik & Kök Neden** | Başarı tanımı motoru (kaza, G>3, pist çıkışı, hedef kaçırma, go-around yarı başarı), RCA sınıflandırıcı, plateau dedektörü | `metrics/` | `metrics.json`, `rca_report.json`, `plateau_flag.json` | `flight_result*.parquet`, `flight_summary.json` |
+| A8 | **Snapshot & Veri** | 4 dosyalık paket şemaları, yazıcı, arşiv, `evolution_snapshots/` | `snapshots/` | `gen_NNN/` paketleri, `snapshot_manifest.json` | `metrics.json`, `rca_report.json`, `aircraft_mesh.json` |
+| A9 | **Timelapse Oynatıcı** | Tek sayfalık HTML oynatıcı: 4 ekran, slider, morphing | `timelapse/` | `timelapse/index.html` | `snapshot_manifest.json` |
+| A10 | **QA & Entegrasyon** | Sözleşme şemaları + sahiplik linti, determinizm/replay testleri, faz kapıları (gate), PR onayı | `contracts/`, `tests/` | `contracts/*.schema.json`, test raporları, gate sonuçları | tüm sözleşmeler |
+
+### 14.2 Klasör Sahipliği Haritası
+
+```
+self_evolving_uav/
+├── contracts/            ← A10 yazar (değişiklik yalnız sürüm artışıyla)
+├── orchestrator/         ← A1
+├── airframe/             ← A2
+├── scenarios/            ← A3
+├── runner_jsbsim/        ← A4
+├── px4_twin/             ← A5
+├── px4_sitl/             ← A6
+├── metrics/              ← A7
+├── snapshots/            ← A8 (yazıcı kodu)
+├── timelapse/            ← A9
+├── tests/                ← A10
+├── artifacts/            ← koşum çıktıları; yalnız üreten agent yazar, herkes okur
+│   ├── gen_NNN/aircraft.xml, scenario_pool.parquet, flight_result*.parquet, ...
+└── evolution_snapshots/  ← A8 çıktısı (A9 okur)
+```
+
+### 14.3 Donmuş Sözleşmeler (Contracts)
+
+Faz 0'da A10 yazar, sürümü kilitlenir; değişiklik ancak sürüm artışı + A1 onayı ile:
+
+1. `aircraft_def.schema.json` — parametrik gövde tanımı (A2 → A4, A6)
+2. `scenario.schema.json` — senaryo kaydı: rüzgâr, kütle, CG, arıza, faz profili (A3 → A4, A6)
+3. `autopilot_def.schema.json` — otopilot adayı: kazanç seti + yapı ağacı (A5 → A4, A6)
+4. `flight_result.schema.json` — uçuş telemetri parquet şeması (A4/A6 → A7)
+5. `flight_summary.schema.json` — görev sonucu: başarı etiketi, G, sink rate, tailstrike... (A4/A6 → A7)
+6. `metrics.schema.json` — nesil metrikleri + RCA etiketleri + plateau durumu (A7 → A1, A2, A5, A8)
+7. `snapshot_manifest.schema.json` — timelapse'in okuyacağı paket indeksi (A8 → A9)
+
+### 14.4 Çakışma Önleme Kuralları
+
+1. **Tek yazar:** Bir dosyaya yazma hakkı yalnızca sahibi agent'ta. Diğerleri yalnızca okur.
+2. **Sözleşme değişikliği = sürüm artışı:** `contracts/` altında küçük bir değişiklik bile sürüm yükseltme + A1 onayı ister; tüketen agent'lar eski sürümü desteklemeyi bir sürüm boyunca sürdürür (back-compat penceresi).
+3. **PR + QA kapısı:** Her agent kendi dalında (`agent/a1-orkestrator` ... `agent/a10-qa`) çalışır; main'e merge ancak A10'un gate testlerini geçen PR ile olur.
+4. **Worktree izolasyonu:** Her agent kendi git worktree'sinde çalışır; aynı dosyada iki agent asla aynı anda bulunmaz.
+5. **Hesap/geliştirme ayrımı:** Uzun koşumlar (JSBSim/PX4 batch, gece koşuları) arka plan işleridir; geliştirme ajanları koşum beklerken kendi modüllerinde ilerler. Koşum çıktıları yalnızca `artifacts/` üzerinden yayınlanır; kimse başka birinin iç durumuna dokunmaz.
+6. **Yönlü bağımlılık:** Üretici → tüketici tek yönlüdür; döngüsel bağımlılık üretmek sözleşme ihlalidir (lint A10'da).
+
+### 14.5 Paralel Dalgalar (DAG)
+
+```
+DALGA 0 (temel, paralel):   A1 iskelet+repo+worktree'ler ║ A10 sözleşmeler+test çerçevesi ║ A3 senaryo şeması v1
+                              │
+DALGA 1 (motorlar, paralel): A2 gövde ║ A4 koşumcu ║ A5 PX4 ikizi ║ A6 PX4 SITL katmanı
+                              │
+DALGA 2 (analiz+izleme):     A7 metrik+RCA ║ A8 snapshot ║ A9 timelapse
+                              │
+DALGA 3 (entegrasyon):       A10 kapısı → Gen 0 taban çizgisi → Tier hız kalibrasyonu
+                              │
+STEADY-STATE (her nesil):    A2 → A3 → (A4 ∥ A5 kalibrasyon) → A6 → A7 → A8 → [A9]
+```
+
+- Dalga 0–2 içindeki agent'lar birbirini beklemez; hepsi kendi sözleşmesine uygun kodu yazar, entegrasyon Dalga 3'te tek noktada yapılır.
+- Steady-state'te sıralı adımlar tek yönlü bağımlılık zinciridir; paralelleştirilebilenler (A4 koşumu ile A5 kalibrasyonu, A9 güncellemesi) eşzamanlı koşar.
+
+### 14.6 Faz ↔ Dalga Eşlemesi
+
+| Faz | Dalgalar | Not |
+|-----|----------|-----|
+| Faz 0 | Dalga 0 + A2'nin jet modeli taraması | F-16 / T-38 sınıfı / 737 adayları A2 tarafından değerlendirilir |
+| Faz 1 | Dalga 1 tamamlanır + Dalga 3 ilk kapı | Gen 0 taban çizgisi, hız kalibrasyonu |
+| Faz 2 | Dalga 2 tamamlanır | RCA + snapshot üretimi canlı |
+| Faz 3 | Steady-state başlar (A2 aktif evrimde) | Gövde evrim döngüsü |
+| Faz 4 | Steady-state (A5/A6 aktif evrimde) | Otopilot yarışı |
+| Faz 5 | A9 timelapse tam sürüm | 3 nesillik uçtan uca prototip |
+| Faz 6 | Tam ölçek steady-state | 1M Tier-1 + 30–50k Tier-2, gece koşuları |
+
+### 14.7 Depo ve GitHub Gereksinimleri
+
+- `git init` + GitHub'da **private** repo (kök: `self_evolving_uav` üst klasörü).
+- 10 branch: `agent/a1-orkestrator` ... `agent/a10-qa`; ana dal `main`.
+- Her agent kendi worktree dizininde çalışır; merge'ler A10 QA kapısından geçer.
+- **Ön koşul:** Depo sahibinin GitHub kullanıcı adı/onayı (push hakları için). *(Not: GitHub'da "Emin Ali Konukoğlu" adına doğrulanmış bir hesap bulunamadı; benzer soyadlı hesaplar farklı kişilere ait görünüyor — kullanıcı adı teyit edilecek.)*
+
