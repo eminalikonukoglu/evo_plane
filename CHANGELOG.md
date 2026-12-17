@@ -14,6 +14,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
 - **A9:** Oynatıcı gerçek veriye bağlandı — `--from-run` (gerçek yörünge + metrik paneller; yer tutucularda dürüst rozet) (`103015c`).
 - **A10:** +75 test → **198 test** (evrim zinciri, defter, batış, ikiz polarite) (`9a4a4be`, `893e5ee`).
 
+- **A2:** **AeroSandbox 4.2.10 py3.14'te kuruldu** (wheel'ler mevcut, çakışma yok) → `designer.analyze_wing` gerçek VLM: CL_α 3,309/rad, CD0 0,00518, k≈1/(πeAR) ✓; duyarlılık kontrolü ±%2 alan; maliyet: ısınma sonrası VLM ~0,02 sn (Faz 3 maliyet verisi) (`ba3e3f4`).
+- **A4:** Seyir sıkıştırma `cruise_speedup` — 4× → **%29 duvar kazancı** (outcomes korunur; 8× G>3 nedeniyle reddedildi; speedup=1 bayt-determinizmli) (`d80a9f0`). **Karar 31:** gece Tier-1 koşularında 4×.
+- **A1:** Profil bacağı zincire bağlandı — 5/5 aksiyon uygulanıyor; `profile.json` izi + nesiller-arası profil birikimi (`3eff7ca`).
+- **A1:** `run-gens N` — çok-nesilli sürücü: plateau erken-dur, süre bütçesi, hata-toleranslı zincir; gerçek 2-nesil koşum 116 sn (`85c6c1a`).
+
 ### Fixed
 - A10'un bulduğu aliasing: `PX4Twin.step` döndüğü sözlüğü dahili durumla paylaşıyordu (`28df44f`).
 - A4'ün profil koşumunda görünen batış tutarsızlığı: iki ölçüm tek etikette birleşmişti — sözleşme alanı artık temas penceresi ortalaması (`5f40341`).

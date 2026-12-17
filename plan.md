@@ -58,6 +58,7 @@ Havacılık mühendisliğinde *Control Co-Design (CCD)* adı verilen bu yaklaş�
 | 27 | Depo | Klasör adı düzeltildi: `self_evolving_uav` |
 | 28 | İlk çıktı | **Faz 0+1:** iskelet + Gen 0 taban çizgisi |
 | 29 | Gövde hattı | **F-16 → F-16U dönüşümü:** Gen 0 = insanlı F-16 referans taban çizgisi; evrim hedefi **insansız varyant** (pilot+koltuk+kanopi kaldırılır ~136 kg, otonomi/datalink + sensör paketi eklenir, CG ileri→geri kayar, payload bölmesi 0–200 kg parametrik) — QF-16 sınıfı meşru dönüşüm hattı |
+| 31 | Tier-1 hız | **Seyir sıkıştırma `cruise_speedup=4.0`** gece Tier-1 koşularında açıkça seçilir (gerçek ölçüm: %29 duvar kazancı, outcomes korunur; 8× reddedildi — G>3 fizik ihlali; `speedup=1` yayın taban çizgisi bayt-determinizmli kalır). Kod varsayılanı 1.0; orkestratör yapılandırmasında 4.0 |
 
 ## 3. Mimari Kural: Hesap ve İzleme Ayrık
 
