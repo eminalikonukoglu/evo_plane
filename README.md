@@ -94,6 +94,21 @@ evo_plane/
 | 5 | 3 nesillik prototip + timelapse | ⏳ |
 | 6 | Tam ölçek (~1M + 30–50k), gece koşuları | ⏳ |
 
+## Teşekkürler — Faydalanılan Açık Kaynak Projeler
+
+| Proje | Lisans | Rolü |
+|-------|--------|------|
+| [JSBSim](https://github.com/JSBSim-Team/jsbsim) | LGPL-2.1 | Fizik motoru (Tier-1/Tier-2 uçuş simülasyonu) |
+| [AeroSandbox](https://github.com/peterdsharpe/AeroSandbox) | MIT | Gövde tasarımı ve gradyan optimizasyonu |
+| [PX4 Autopilot](https://github.com/PX4/PX4-Autopilot) | BSD-3-Clause | Gerçek otopilot platformu, SITL |
+| [px4-jsbsim-bridge](https://github.com/Jaeyoung-Lim/px4-jsbsim-bridge) | BSD-3-Clause | PX4 ↔ JSBSim SITL köprüsü |
+| [CasADi](https://github.com/casadi/casadi) | LGPL-2.1 | MPC/uyarlamalı otopilot altyapısı |
+| [Apache Arrow](https://github.com/apache/arrow) | Apache-2.0 | Telemetri/snapshot parquet |
+| [Plotly](https://github.com/plotly/plotly.py) | MIT | Timelapse 3D görselleştirme |
+| [Mermaid](https://github.com/mermaid-js/mermaid) | MIT | Otopilot mimari şemaları |
+
+Detaylı bildirim: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+
 ## Lisans
 
 [MIT](LICENSE)
