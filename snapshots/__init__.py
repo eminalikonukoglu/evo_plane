@@ -1,9 +1,10 @@
 """A8 — Snapshot & Veri paketi (plan.md §3, §8, §14.1).
 
 Nesil sonunda diske yazılan 4 dosyalık "Evrim Özeti Paketi"nin (plan.md §8)
-yazıcı modülü. Paket içeriği: ``aircraft_mesh.json``, ``autopilot_graph.mmd``,
-``champion_flight`` (pyarrow varsa ``.parquet``, yoksa ``.jsonl`` fallback) ve
-``metrics.json``; bunlara ek olarak paket indeksi ``snapshot_manifest.json``.
+yazıcı ve okuyucu modülleri. Paket içeriği: ``aircraft_mesh.json``,
+``autopilot_graph.mmd``, ``champion_flight`` (pyarrow varsa ``.parquet``,
+yoksa ``.jsonl`` fallback) ve ``metrics.json``; bunlara ek olarak paket
+indeksi ``snapshot_manifest.json``.
 
 * Yazma sahipliği: yalnızca ``snapshots/`` klasörü (plan.md §14.2,
   ``contracts/OWNERSHIP.toml`` içinde ``a8 = ["snapshots/*"]``).
@@ -12,16 +13,22 @@ yazıcı modülü. Paket içeriği: ``aircraft_mesh.json``, ``autopilot_graph.mm
 * Tüketilen: ``metrics.json`` (A7) ve ``aircraft_mesh.json`` (A2) — salt okuma.
 * Tüketen: A9 (Timelapse Oynatıcı) manifest üzerinden paketi okur (plan.md §14.1).
 
-Dışa aktarımlar PEP 562 ile gecikmelidir: ``snapshots.writer`` paket içe
-aktarılırken yüklenmez; böylece ``python -m snapshots.writer --demo`` koşumu
-"already in sys.modules" ``RuntimeWarning``'i olmadan, temiz çalışır. Kütüphane
-kullanımı değişmez (``from snapshots import SnapshotWriter``).
+Okuma tarafı ``snapshots.reader`` modülündedir: ``load_manifest`` (manifest
+doğrulama), ``verify_hashes`` (SHA-256 bütünlük) ve ``diff_generation`` (iki
+nesil arası fark) — A9 timelapse'in ve A1 orkestratörün güvenebileceği
+salt-okur API (plan.md §14.1).
+
+Dışa aktarımlar PEP 562 ile gecikmelidir: ``snapshots.writer`` ve
+``snapshots.reader`` paket içe aktarılırken yüklenmez; böylece
+``python -m snapshots.writer --demo`` ve ``python -m snapshots.reader``
+koşumları "already in sys.modules" ``RuntimeWarning``'i olmadan, temiz
+çalışır. Kütüphane kullanımı değişmez (``from snapshots import SnapshotWriter``).
 
 Kullanım örneği::
 
     from pathlib import Path
 
-    from snapshots import SnapshotWriter
+    from snapshots import SnapshotWriter, verify_hashes
 
     writer = SnapshotWriter(root=Path("evolution_snapshots"))
     manifest = writer.write_generation_snapshot(
@@ -31,6 +38,7 @@ Kullanım örneği::
         autopilot_graph_mmd="flowchart LR\\n    A --> B\\n",
         champion_flight_rows=[{"t_s": 0.0, "alt_m": 1500.0}],
     )
+    report = verify_hashes(writer.root / "gen_000")  # bütünlük doğrulaması (reader)
 
 Bu paket yalnızca standart kütüphaneyi kullanır; ``pyarrow`` varsa yalnızca
 parquet yazımı için opsiyonel olarak içe alınır (fallback kuralı için
@@ -45,23 +53,48 @@ __version__ = "0.1.0"
 
 _LAZY_EXPORTS: dict[str, str] = {
     "CHAMPION_FLIGHT_BASENAME": "snapshots.writer",
+    "DiffReport": "snapshots.reader",
+    "FieldDelta": "snapshots.reader",
+    "FileDiff": "snapshots.reader",
     "HAS_PYARROW": "snapshots.writer",
     "MANIFEST_FILENAME": "snapshots.writer",
+    "ManifestDict": "snapshots.reader",
+    "ManifestFilesDict": "snapshots.reader",
     "SnapshotWriter": "snapshots.writer",
+    "VerifyReport": "snapshots.reader",
+    "combined_sha256": "snapshots.writer",
+    "diff_generation": "snapshots.reader",
+    "load_manifest": "snapshots.reader",
+    "verify_hashes": "snapshots.reader",
 }
 
 # Not: ``__all__`` literalmakuldür (ruff PLE0605); _LAZY_EXPORTS ile senkron tutulur.
-__all__ = ["CHAMPION_FLIGHT_BASENAME", "HAS_PYARROW", "MANIFEST_FILENAME", "SnapshotWriter"]
+__all__ = [
+    "CHAMPION_FLIGHT_BASENAME",
+    "HAS_PYARROW",
+    "MANIFEST_FILENAME",
+    "DiffReport",
+    "FieldDelta",
+    "FileDiff",
+    "ManifestDict",
+    "ManifestFilesDict",
+    "SnapshotWriter",
+    "VerifyReport",
+    "combined_sha256",
+    "diff_generation",
+    "load_manifest",
+    "verify_hashes",
+]
 
 
 def __getattr__(name: str) -> Any:
-    """Gecikmeli dışa aktarım (PEP 562); ``snapshots.writer``'ı ilk kullanımda yükler.
+    """Gecikmeli dışa aktarım (PEP 562); ``snapshots.writer``/``.reader``'ı ilk kullanımda yükler.
 
     Args:
-        name: İstenen paket niteliği (ör. ``SnapshotWriter``).
+        name: İstenen paket niteliği (ör. ``SnapshotWriter``, ``verify_hashes``).
 
     Returns:
-        ``snapshots.writer`` modülündeki karşılık gelen sembol.
+        İlgili alt modüldeki (``_LAZY_EXPORTS`` eşlemesi) karşılık gelen sembol.
 
     Raises:
         AttributeError: İstenen ad bu pakette dışa aktarılmamışsa.
