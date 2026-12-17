@@ -8,12 +8,15 @@ plan.md §6'dan gelir: tam görev (kalkış → tırmanış → seyir → yakla�
 iniş); kaza, G > 3.0, pistten çıkma, hedef kaçırma = başarısızlık;
 go-around = ``partial_success`` (plan.md §2 karar 9).
 
-Bu iskelette gerçek JSBSim koşumu henüz yoktur (Faz 1'de etkinleşir,
-plan.md §11): ``Tier1Runner.run`` ve ``worker_entry`` stub davranır.
-Buna karşılık batching, paralelleştirme iskeleti ve sonuç eşleme
-yardımcıları (``chunked``, ``plan_batches``, ``summarize``) gerçektir ve
-test edilebilir. ``jsbsim`` içe aktarımı yalnızca ``_lazy.require_jsbsim``
-üzerinden yapılır (tembel import); bu modül jsbsim'i asla doğrudan yüklemez.
+Gerçek koşum ``flight.run_flight`` içindedir: tek senaryo = f16 + reset00
+üzerinde gerçek JSBSim fiziği (120 Hz) + PX4 ikizi çağrısı (100 Hz karar;
+Faz-4 stub'ında Gen-0 taban otopilotuna kilitlenir). ``Tier1Runner.run``
+havuzu ``plan_batches`` ile işçilere böler; her işçi ``worker_entry``
+giriş noktasıyla kendi dilimini ``batch_size`` porsiyonlara bölüp koşar;
+porsiyon başına ``timeout_s`` watchdog uygulanır — süresi aşan porsiyon
+``failure`` olarak kapatılır, gece koşusu asla kilitlenmez (plan.md §2
+karar 25). ``jsbsim`` içe aktarımı yalnızca ``_lazy.require_jsbsim``
+üzerinden yapılır (tembel import).
 
 Sahiplik: A4 (plan.md §14.2) — yazma hakkı yalnızca ``runner_jsbsim/``
 klasöründedir; koşum çıktıları ``artifacts/`` altında yayınlanır.
@@ -21,11 +24,17 @@ klasöründedir; koşum çıktıları ``artifacts/`` altında yayınlanır.
 
 from __future__ import annotations
 
+import argparse
+import json
+import multiprocessing
+import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, TypeVar
 
 from runner_jsbsim._lazy import require_jsbsim
+from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF, run_flight
 
 __all__ = [
     "DEFAULT_BATCH_SIZE",
@@ -35,6 +44,7 @@ __all__ = [
     "OUTCOMES",
     "Tier1Runner",
     "chunked",
+    "main",
     "plan_batches",
     "summarize",
     "worker_entry",
@@ -163,50 +173,117 @@ class Tier1Runner:
         scenarios: Sequence[dict[str, Any]],
         aircraft_xml_path: str,
         autopilot_def: dict[str, Any],
+        *,
+        telemetry_dir: Path | None = None,
     ) -> list[dict[str, Any]]:
-        """Tier-1 toplu koşumu yürütür — STUB, Faz 1'de etkinleşir.
+        """Tier-1 toplu koşumu yürütür (plan.md §11 Faz 1; §14.1 A4).
 
-        Faz 1 ana hatları (plan.md §11 Faz 1; §14.1 A4 üretim listesi):
+        Ana hatlar:
 
-        1. Havuz, işçi sayısına göre dengeli dilimlere bölünür; her dilim
-           ``multiprocessing.Pool(processes=self.workers)`` ile bir işçi
-           sürece gider (giriş noktası top-level ``worker_entry`` olmalıdır;
-           pickle edilebilirlik için modül seviyesindedir).
+        1. Havuz ``plan_batches`` ile işçi sayısına göre dengeli dilimlere
+           bölünür; tek işçi / tek porsiyon durumu dışında her dilim
+           ``multiprocessing.Pool`` ile işçi sürece gider (giriş noktası
+           top-level ``worker_entry``'dir; pickle edilebilirlik için modül
+           seviyesindedir).
         2. Her işçi kendi dilimini ``chunked(dilim, self.batch_size)`` ile
            porsiyonlar; her porsiyon ayrı bir havuz görevi olur.
         3. Watchdog/timeout: her görev ``apply_async`` ardından
            ``result.get(timeout=self.timeout_s)`` ile beklenir; süresi aşan
-           porsiyon düşürülür ve ilgili uçuş kaydı ``failure`` olarak
+           porsiyon düşürülür ve uçuş kayıtları ``failure`` olarak
            kapatılır — gece koşusu asla kilitlenmez (plan.md §2 karar 25).
         4. Sonuç eşleme: dönen kayıtlar ``scenario_id`` anahtarıyla havuzla
-           eşlenir; eksik/aşan sonuçlar açıkça işaretlenir.
-        5. Yazım: uçuş düzeyi ``flight_result`` kayıtları ve telemetri
-           parquet dosyaları A8'e değil ``artifacts/gen_NNN/flight_results/
-           tier1/`` altına yazılır (plan.md §14.2: koşum çıktıları yalnızca
-           ``artifacts/`` altından yayınlanır); ``flight_summary`` listesi
+           eşlenir ve havuz sırasına göre döndürülür (eksik kayıt = failure).
+        5. Yazım: ``telemetry_dir`` verilirse uçuş düzeyi ``flight_result``
+           kayıtları o dizin altına yazılır; ``flight_summary`` listesi
            çağırana döner (tüketici: A7).
 
-        Bugün: gövde boştur; çağrı ``NotImplementedError`` fırlatır.
+        Args:
+            scenarios: scenario sözleşmesi kayıtları.
+            aircraft_xml_path: Gövde tanım yolu; Tier-1 jsbsim paket-içi
+                ``f16`` kullandığından bugün bilgi amaçlıdır (Tier-2 için
+                sözleşmede tutulur).
+            autopilot_def: autopilot_def sözleşme sözlüğü (ikiz kurulumu).
+            telemetry_dir: 100 Hz telemetri CSV + flight_result yazım
+                dizini; None ise telemetri üretilmez.
+
+        Returns:
+            ``flight_summary`` sözlükleri; havuz sırasıyla.
         """
-        raise NotImplementedError(
-            "Faz 1'de etkinleşir: JSBSim headless toplu koşum (plan.md §11 Faz 1)"
-        )
+        if not scenarios:
+            return []
+        batches = plan_batches(list(scenarios))
+        tasks = [
+            (index, list(chunk))
+            for index, batch in enumerate(batches)
+            for chunk in chunked(batch, self.batch_size)
+        ]
+        summaries: dict[str, dict[str, Any]] = {}
+        if self.workers == 1 or len(tasks) <= 1:
+            # Tek işçi: süreç dotma maliyeti gereksiz; sıralı koşum.
+            for _, chunk in tasks:
+                for summary in worker_entry(
+                    chunk, aircraft_xml_path, autopilot_def, telemetry_dir=telemetry_dir
+                ):
+                    summaries[summary["scenario_id"]] = summary
+        else:
+            pool = multiprocessing.Pool(processes=min(self.workers, len(tasks)))
+            try:
+                asyncs = [
+                    (
+                        chunk,
+                        pool.apply_async(
+                            worker_entry,
+                            (chunk, aircraft_xml_path, autopilot_def, telemetry_dir),
+                        ),
+                    )
+                    for _, chunk in tasks
+                ]
+                for chunk, async_result in asyncs:
+                    try:
+                        for summary in async_result.get(timeout=self.timeout_s):
+                            summaries[summary["scenario_id"]] = summary
+                    except multiprocessing.TimeoutError:
+                        for scenario in chunk:  # watchdog: porsiyonu düşür
+                            summaries[scenario["scenario_id"]] = _dropped_summary(
+                                scenario
+                            )
+                    except Exception:  # noqa: BLE001 — porsiyon hatası izole edilir
+                        for scenario in chunk:  # gece koşusu kilitlenmez (karar 25)
+                            summaries[scenario["scenario_id"]] = _dropped_summary(
+                                scenario
+                            )
+            finally:
+                pool.terminate()
+                pool.join()
+        return [summaries[s["scenario_id"]] for s in scenarios]
+
+
+def _dropped_summary(scenario: dict[str, Any]) -> dict[str, Any]:
+    """Watchdog/istisna düşürmesi için kapanış ``flight_summary``'i üretir.
+
+    plan.md §2 karar 25: süresi aşan porsiyon düşürülür ama havuz asla
+    kilitlenmez; uçuş kaydı açıkça ``failure`` olarak kapanır. Serbest
+    metrik alanları 0/False kalır; sebep listesi boştur (süresi aşan
+    porsiyondan ölçüm gelmemiştir — uydurma sebep yazılmaz).
+    """
+    return summarize(scenario, "failure", 0.0)
 
 
 def worker_entry(
     batch: list[dict[str, Any]],
     aircraft_xml_path: str,
     autopilot_def: dict[str, Any],
+    telemetry_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Tek işçi sürecinin giriş noktası — ``Pool`` görev hedefi (Faz 1).
+    """Tek işçi sürecinin giriş noktası — ``Pool`` görev hedefi.
 
-    Faz 1'de her senaryo için JSBSim headless koşusu koşulur ve sonuç
-    ``summarize`` ile ``flight_summary`` sözlüğüne çevrilir; placeholder'a
-    elektronik sonuç ÜRETİLMEZ (yanlış ``failure`` etiketi eleme hunisini
-    zehirler). Bu iskelette fonksiyon yalnızca tembel import zincirini
-    doğrular: jsbsim kurulu değilse Türkçe ``RuntimeError``, kuruluysa
-    koşum mantığı henüz yazılmadığı için ``NotImplementedError`` fırlatır.
-    Böylece lazy-import zinciri jsbsim olmadan da test edilebilir.
+    Her senaryo için gerçek JSBSim headless koşusu koşulur
+    (``flight.run_flight``: 120 Hz fizik + PX4 ikizi 100 Hz çağrı + Gen-0
+    taban yedeği) ve sonuç ``summarize`` ile ``flight_summary`` sözlüğüne
+    çevrilir. Placeholder'a elektronik sonuç ÜRETİLMEZ. ``telemetry_dir``
+    verilirse her senaryonun 100 Hz telemetri CSV'si ve ``flight_result``
+    kaydı o dizin altına yazılır. ``aircraft_xml_path`` Tier-1'de bilgi
+    amaçlıdır (jsbsim paket-içi f16; bkz. ``Tier1Runner.run``).
     """
     try:
         require_jsbsim()
@@ -216,4 +293,99 @@ def worker_entry(
             "pip install -e '.[sim]'"
         )
         raise RuntimeError(msg) from exc
-    raise NotImplementedError("Faz 1 koşum mantığı hazır değil (plan.md §11 Faz 1)")
+    summaries: list[dict[str, Any]] = []
+    for scenario in batch:
+        telemetry_path: Path | None = None
+        if telemetry_dir is not None:
+            telemetry_path = telemetry_dir / f"{scenario['scenario_id']}.csv"
+        metrics = run_flight(scenario, autopilot_def, telemetry_path=telemetry_path)
+        if telemetry_dir is not None and "flight_result" in metrics:
+            result_path = telemetry_dir / f"{scenario['scenario_id']}.flight_result.json"
+            result_path.write_text(
+                json.dumps(metrics["flight_result"], indent=2), encoding="utf-8"
+            )
+        summaries.append(
+            summarize(
+                scenario,
+                metrics["outcome"],
+                metrics["max_g"],
+                failure_reasons=metrics["reasons"],
+                sink_rate_ms=metrics["sink_rate_ms"],
+                tailstrike=metrics["tailstrike"],
+                runway_deviation_m=metrics["runway_deviation_m"],
+                recovery_time_s=metrics["recovery_time_s"],
+            )
+        )
+    return summaries
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI: ``--smoke-gen`` gerçek 3 senaryoluk hızlı doğrulama koşumu.
+
+    ``scenarios.mission.gen_mission_scenarios(count, seed)`` ile senaryo
+    havuzu üretir, ``Tier1Runner`` ile (varsayılan tek işçi, çakışmayan
+    duvar süresi) gerçek JSBSim koşumunu yapar; her ``flight_summary``
+    JSON'unu ``--out-dir`` altına yazar, ``flight_summary.schema.json``
+    ile Draft 2020-12 doğrular ve Türkçe özet satırları + toplam duvar
+    süresini yazdırır. ``--telemetry`` verilirse 100 Hz CSV + flight_result
+    kayıtları da üretilir.
+    """
+    parser = argparse.ArgumentParser(
+        description="A4 Tier-1 gerçek JSBSim koşumcusu (plan.md §11 Faz 1)"
+    )
+    parser.add_argument("--smoke-gen", action="store_true", help="hızlı doğrulama koşumu")
+    parser.add_argument("--count", type=int, default=3, help="senaryo sayısı")
+    parser.add_argument("--seed", type=int, default=42, help="senaryo tohumu")
+    parser.add_argument("--workers", type=int, default=1, help="işçi süreç sayısı")
+    parser.add_argument("--telemetry", action="store_true", help="100 Hz telemetri üret")
+    parser.add_argument(
+        "--out-dir", type=Path, default=Path("artifacts/smoke_gen"), help="çıktı dizini"
+    )
+    args = parser.parse_args(argv)
+
+    from scenarios.mission import gen_mission_scenarios
+
+    scenarios = gen_mission_scenarios(args.count, args.seed)
+    telemetry_dir = args.out_dir / "telemetry" if args.telemetry else None
+    started = time.perf_counter()
+    runner = Tier1Runner(workers=max(1, args.workers))
+    summaries = runner.run(scenarios, "", dict(DEFAULT_AUTOPILOT_DEF), telemetry_dir=telemetry_dir)
+    wall = time.perf_counter() - started
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    schema_path = (
+        Path(__file__).resolve().parents[1] / "contracts" / "schemas" / "flight_summary.schema.json"
+    )
+    validator = None
+    try:
+        import jsonschema
+
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        validator = jsonschema.Draft202012Validator(schema)
+    except ImportError:  # jsonschema opsiyonel: doğrulama olmadan da yaz
+        pass
+
+    failures = 0
+    for summary in summaries:
+        if validator is not None:
+            errors = sorted(validator.iter_errors(summary), key=lambda e: list(e.path))
+            if errors:
+                failures += 1
+                print(f"ŞEMA HATASI {summary['scenario_id']}: {errors[0].message}")
+        args.out_dir.joinpath(f"flight_summary_{summary['scenario_id']}.json").write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        print(
+            f"{summary['scenario_id']}: outcome={summary['outcome']} "
+            f"max_g={summary['max_g']:.3f} "
+            f"sapma={summary['runway_deviation_m']:.1f} m "
+            f"batış={summary['sink_rate_ms']:.2f} m/s "
+            f"sebepler={summary['failure_reasons'] or '-'}"
+        )
+    print(f"toplam: {len(summaries)} uçuş / {wall:.2f} sn duvar süresi")
+    print(f"çıktılar: {args.out_dir}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

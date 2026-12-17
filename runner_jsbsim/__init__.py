@@ -2,10 +2,11 @@
 
 Tier-1 hızlı eleme koşumu: JSBSim headless toplu koşum + PX4 ikizi
 kontrolcüsü, ``multiprocessing`` ile 5 süreç (plan.md §2 karar 24),
-porsiyon batching'i ve watchdog. Bu iskelette koşum mantığı Faz 1'de
-etkinleşir (plan.md §11); ``chunked``, ``plan_batches`` ve ``summarize``
-yardımcıları şimdiden gerçek ve test edilebilirdir. ``smoke`` modülü Faz 1
-smoke-test koşumunu (``run_smoke``) ve Tier-1 maliyet sabiti ölçümünü
+porsiyon batching'i ve watchdog. Gerçek uçuş koşumu ``flight`` modülündedir
+(``run_flight``: tek senaryo = gerçek JSBSim fiziği + PX4 ikizi çağrısı +
+Gen-0 taban yedeği); ``runner`` modülü havuzu işçilere dağıtır ve sonuçları
+``flight_summary`` sözleşmesine eşler. ``smoke`` modülü Faz 1 smoke-test
+koşumunu (``run_smoke``) ve Tier-1 maliyet sabiti ölçümünü
 (``Tier1CostEstimate``) taşır. ``jsbsim`` içe aktarımı tembeldir:
 ``_lazy.require_jsbsim`` üzerinden yapılır.
 
@@ -18,32 +19,40 @@ from __future__ import annotations
 from typing import Any
 
 __all__ = [
+    "DEFAULT_AUTOPILOT_DEF",
     "DEFAULT_BATCH_SIZE",
     "DEFAULT_TIMEOUT_S",
     "DEFAULT_WORKERS",
+    "DRIVABLE_FCS_CHANNELS",
     "FAILURE_REASONS",
     "OUTCOMES",
     "Tier1CostEstimate",
     "Tier1Runner",
     "chunked",
+    "main",
     "plan_batches",
     "require_jsbsim",
+    "run_flight",
     "run_smoke",
     "summarize",
     "worker_entry",
 ]
 
 _EXPORT_MODULES: dict[str, str] = {
+    "DEFAULT_AUTOPILOT_DEF": ".flight",
     "DEFAULT_BATCH_SIZE": ".runner",
     "DEFAULT_TIMEOUT_S": ".runner",
     "DEFAULT_WORKERS": ".runner",
+    "DRIVABLE_FCS_CHANNELS": ".flight",
     "FAILURE_REASONS": ".runner",
     "OUTCOMES": ".runner",
     "Tier1CostEstimate": ".smoke",
     "Tier1Runner": ".runner",
     "chunked": ".runner",
+    "main": ".runner",
     "plan_batches": ".runner",
     "require_jsbsim": "._lazy",
+    "run_flight": ".flight",
     "run_smoke": ".smoke",
     "summarize": ".runner",
     "worker_entry": ".runner",

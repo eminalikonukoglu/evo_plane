@@ -27,11 +27,12 @@ yüksek sadakatli Python ikiziyle (A5) birlikte JSBSim'de headless uçurulur;
 
 | Dosya | İçerik |
 |---|---|
-| `runner.py` | `Tier1Runner` (`workers=5`, `batch_size=512`, `timeout_s=120.0`), `chunked`, `plan_batches`, `summarize`, `worker_entry` |
+| `runner.py` | `Tier1Runner` (`workers=5`, `batch_size=512`, `timeout_s=120.0`), `chunked`, `plan_batches`, `summarize`, `worker_entry`, `main` (CLI: `--smoke-gen`) |
+| `flight.py` | `run_flight` — gerçek tek-uçuş JSBSim koşumu (120 Hz fizik + PX4 ikizi 100 Hz çağrı + Gen-0 taban yedeği), `DEFAULT_AUTOPILOT_DEF`, `DRIVABLE_FCS_CHANNELS` |
 | `smoke.py` | `run_smoke` (f16 + reset00 yönetimsiz smoke koşumu), `Tier1CostEstimate`, CLI — Faz 1 hız ölçümü (plan.md §11) |
 | `_lazy.py` | `require_jsbsim()` — tembel import; jsbsim yoksa Türkçe `ImportError` |
 
-## Batching ve paralelleştirme planı (Faz 1'de etkinleşir, plan.md §11)
+## Batching ve paralelleştirme (gerçek, plan.md §11)
 
 1. `plan_batches` havuzu 5 işçiye (plan.md §2 karar 24: 5 çekirdek → 5
    süreç) dengeli dilimlere böler; bölünmeyen artış son dilimi kısaltır.
@@ -50,11 +51,69 @@ yüksek sadakatli Python ikiziyle (A5) birlikte JSBSim'de headless uçurulur;
 
 - **Gerçek ve test edilebilir:** `chunked`, `plan_batches`,
   `summarize` (enum/aralık doğrulamalı), `Tier1Runner` alan doğrulaması,
-  lazy-import zinciri.
-- **Stub:** `Tier1Runner.run` → `NotImplementedError` ("Faz 1'de
-  etkinleşir: JSBSim headless toplu koşum"); `worker_entry` yalnızca
-  jsbsim ön koşulunu doğrular, placeholder'a elektronik sonuç üretmez
-  (yanlış etiket eleme hunisini zehirler).
+  lazy-import zinciri, `run_flight` gerçek uçuş koşumu,
+  `Tier1Runner.run` / `worker_entry` gerçek toplu koşum.
+- **Stub:** `PX4Twin.step` (A5, Faz 4) — koşum bunu yakalar, ilk
+  `NotImplementedError`'da Gen-0 taban otopilotuna kilitlenir ve
+  `twin_stub=True` kaydeder; placeholder'a elektronik sonuç ÜRETİLMEZ.
+
+## Gerçek Koşum (Faz 1, plan.md §6 Tier-1)
+
+`flight.run_flight` tek bir senaryoyu gerçek JSBSim fiziğiyle uçurur:
+`f16` + `reset00` (pistten kalkış), kütle senaryonun `mass_kg`'ine göre
+yakıt tanklarıyla enjekte edilir (taban 3.000 lb; yakıt=0 → itki=0
+örnekleri bozmasın), motor ilk adımda çalıştırılır. Kontrol zinciri:
+
+- **PX4 ikizi** (`PX4Twin.from_definition` → `step`) **100 Hz** karar
+  hızında çağrılır; Faz-4 stub olduğu için ilk `NotImplementedError`'da
+  Gen-0 taban otopilotuna kilitlenir (`twin_stub=True`).
+- **Gen-0 taban otopilotu** kasıtlı olarak vasıfsızdır (plan.md §5):
+  faz-bazlı itki programı + alt/hdot tabanlı pitch yasası + merkez-hat PD
+  yatış tutuşu + yerde burun-tekeri yön tutuşu. "Orta ama gerçekçi" Gen-0
+  sonuç beklenir.
+- **Komutlar yalnızca sürülebilir kanallara** yazılır
+  (`DRIVABLE_FCS_CHANNELS`, A5 `F16_CHANNEL_MAP`): throttle/elevator/
+  aileron/rudder/steer/speedbrake `*-cmd-norm`; TEF/LEF/Hook/Canopy'ye
+  dokunulmaz. İniş takımı `gear/gear-cmd-norm`, fren `fcs/brake-cmd`
+  harita dışı yardımcı özelliklerdir.
+- **Geometri:** düz-hat görev — altı faz kalkış merkezinin uzantısında;
+  sapma = enine-iz uzaklık. Rüzgâr ( steady + 7 sn gust + yüksekliğe
+  bağlı shear) tüm ufukta birikir: 40 kt yan rüzgâr → pistten çıkma
+  beklenir. Kapılar (A3) yalnızca İZLEME amaçlıdır, sonucu etkilemez.
+- **Ölçüm:** maksimum G (agl>100 ft), iniş G'si (temas + 0,5 sn pencere),
+  dokunma batışı, tailstrike (temas theta > 12°), pist sapması, faz
+  süreleri. Sonuç eşleme: kaza → `failure(crash)`; temas yok →
+  `partial_success`; iniş G > 3.0 → `hard_landing`; temas sonrası sapma
+  > 200 m → `runway_exit`.
+
+### CLI
+
+```bash
+python -m runner_jsbsim.runner --smoke-gen            # 3 senaryo (seed=42)
+python -m runner_jsbsim.runner --smoke-gen --count 5 --seed 7
+python -m runner_jsbsim.runner --smoke-gen --workers 3
+python -m runner_jsbsim.runner --smoke-gen --telemetry --out-dir artifacts/smoke_gen
+```
+
+Çıktılar `--out-dir` altına yazılır: her senaryo için
+`flight_summary_<id>.json` (Draft 2020-12 şema doğrulaması geçer) ve
+`--telemetry` ile `telemetry/<id>.csv` (100 Hz) + `<id>.flight_result.json`
+(`flight_result` şeması geçer). Konsola Türkçe özet satırları ve toplam
+duvar süresi yazılır.
+
+### Referans koşum (seed=42, 3 senaryo, 2026-12-17)
+
+| Senaryo | Rüzgâr | Kütle | Arıza | Sonuç | max G | Sapma | Batış |
+|---|---|---|---|---|---|---|---|
+| `m42-000000` | 0 kt | 6.400 kg | yok | `failure` (hard_landing) | 2,47 | 2,1 m | 2,44 m/s |
+| `m42-000001` | 1,5 kt | 7.551 kg | cg_shift | `full_success` | 2,50 | 4,2 m | 0,42 m/s |
+| `m42-000002` | 24 kt | 10.513 kg | sensor_noise | `failure` (hard_landing) | 2,77 | 17,3 m | 3,97 m/s |
+
+Uçuş başına ~7-10 sn duvar süresi (120 Hz, 91.200 adım); 3 senaryo sıralı
+~24 sn, 3 işçiyle ~15 sn. Gen-0 beklentisiyle uyumlu seyir: sakin hava
+inişi tamamlanır (bir senaryo `full_success`), vasıflı taban otopilotun
+flare hattı iki senaryoda `hard_landing` (G > 3.0) verir — kaza yoktur,
+kapı ihlalleri (ör. ALCALMA 3000 fpm) izlemede raporlanır.
 
 ## Smoke Test & Tier-1 Maliyet Sabiti
 
