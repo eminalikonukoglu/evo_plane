@@ -1,7 +1,7 @@
 # Self-Evolving UAV — Kapalı Döngü Eş-Tasarım (Co-Design) Motoru
 
-> **Durum:** v0.5 — Dalga 0–2 tamamlandı; 10 agent modülünün 10'u repoda, testler yeşil (17 Aralık 2026)
-> **Bir sonraki adım:** Dalga 3 kapısından sonra Faz 1 — Gen 0 taban çizgisi + jet modeli taraması (Bölüm 13)
+> **Durum:** v0.6 — **Faz 1 tamamlandı: kapalı döngü gerçek.** run-gen0 uçtan uca koşuyor (gerçek JSBSim + gerçek PX4Twin + metrik + snapshot); Gen 0 taban: %33,3; ilk evrim hedefi: yatay tutuş (18 Aralık 2026 gece)
+> **Bir sonraki adım:** Faz 2 — RCA→aksiyon döngüsüyle gerçek gövde/kazanç evrimi + Tier-2 PX4 SITL kurulumu (sabah onayı)
 
 ## 1. Vizyon
 

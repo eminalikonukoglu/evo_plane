@@ -13,7 +13,7 @@
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Agents](https://img.shields.io/badge/agents-10-8A2BE2)
-![Status](https://img.shields.io/badge/status-Faz%201-brightgreen)
+![Status](https://img.shields.io/badge/status-Faz%202-evrim%20d%C3%B6ng%C3%BCs%C3%BC-orange)
 
 [Plan (30 Karar)](plan.md) · [Mimari](docs/architecture.md) · [Sözleşmeler](contracts/) · [Katkı](CONTRIBUTING.md)
 
@@ -175,7 +175,7 @@ Bileşenler birbirine kod ile değil, **sürümlü JSON sözleşmeleriyle** bağ
 | Faz | İçerik | Durum |
 |-----|--------|-------|
 | 0 | İskelet + sözleşmeler + jet modeli seçimi | ✅ tamam — **F-16** baz alındı ([tarama raporu](docs/jet_model_scan.md)) |
-| 1 | Gen 0 taban çizgisi + Tier hız kalibrasyonu | ⏳ sıradaki |
+| 1 | Gen 0 taban çizgisi + Tier hız kalibrasyonu | ✅ tamam — **kapalı döngü gerçek**: run-gen0 uçtan uca (%33,3 taban) · Tier-1 sabiti 0,02 ms/adım · ikiz gerçek PID'de |
 | 2 | Kök neden analiz + snapshot döngüsü | ✅ motorlar hazır |
 | 3 | Gövde evrim döngüsü (AeroSandbox devrede) | ⏳ |
 | 4 | Otopilot evrimi (PID/LQR/MPC yarışı) | ⏳ |

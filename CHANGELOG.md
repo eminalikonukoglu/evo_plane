@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
 
 ## [0.5.0] - 2026-12-17/18 (gece vardiyası)
 
+### Added — Faz 1 kapanışı (kapalı döngü GERÇEK)
+- **A5:** Gerçek `PX4Twin.step()` — ampirik polarite probuyla (JSBSim f16 üzerinde ölçülmüş: elevator += burun aşağı, rudder havada ters) PID hukuku; sentetik bitki doğrulaması **22/22 PASS** (`px4_twin/verification.py`); dönüş sözleşmesi: 6 drivable kanal sözlüğü (`af7ec33`).
+- **A4:** İkiz komut bağlama — `--twin real|fallback`; fallback Gen-0 v1 ile **bayt-bayt özdeş**, real modda 3/3 uçuş uçtan uca tamam; ilk ölçülmüş evrim hedefi: **yatay tutuş** (merkez hattı 246–3.292 m açılıyor, G ~2,5→1,5) (`804604c`).
+- **A1:** `run-gen0` uçtan uca mini-nesil — plan→senaryo→gerçek koşum→metrik→snapshot(sha256 doğrulandı)→olay günlüğü; Gen 0 tabanı: **%33,3 tam başarı** (`04934c6`).
+- **A10:** İş-mantığı test paketi: **21 → 123 test** (`22c4d81`).
+
 ### Added — Faz 1 (dalga 5, ajanlar paralel)
 - **A2:** F-16U dönüşüm katmanı (`ConversionSpec`/`convert`/`compare`: pilot −136 kg, aviyonik +45 kg, payload 0–200 kg, %MAC ilk-geçiş tahmini) + **parametrik f16 XML üreticisi** (`export_f16_variant`: gerçek JSBSim `f16.xml`'i patch'leyip self-contained varyant dizini yazar; JSBSim `load_model` + `load_ic` ile doğrulandı; `mass_balance_xml` çift-sayım hatası düzeltildi) (`8435263`, `bbf2e7e`).
 - **A4:** jsbsim 1.3.3 `.venv`'e kuruldu; **smoke test** (f16 + reset00, gerçek koşum) → Tier-1 maliyet sabiti: 0,019–0,020 ms/adım, tam görev ≈ 1,16 sn, 1M/5 işçi ≈ 65 saat üst sınır (dengeleyici kollar plan §10'a işlendi) (`086807a`).
