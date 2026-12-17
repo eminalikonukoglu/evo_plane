@@ -109,6 +109,61 @@ record = inject_phase("full_mission", scenario_dict)  # şema 'profile' alanın�
 - Şema `failure.onset_phase` enum'unda ayrı bir "descent" değeri yoktur;
   `PHASE_NAME_TO_ONSET_PHASE` ALCALMA'yı `cruise`a eşler.
 
+## Profil Evrimi (`scenarios.mission.apply_profile_actions`)
+
+A7 kök neden → aksiyon zincirinin **A3 bacağı**: `metrics.actions.recommend`
+çıktısındaki `mission_profile` türü aksiyonlar artık bu modülde uygulanabilir
+(A1'in evrim zinciri bu bacağı evvelce skip ediyordu). Gövde (A2) ve
+otopilot (A5) aksiyonları burada uygulanmaz; gerekçeleriyle `skipped`
+listesine düşer ve sahiplik yönlendirmesi sürer (sessiz kayıp yok).
+
+```python
+from metrics.actions import recommend
+from scenarios.mission import apply_profile_actions, gen_mission_scenarios
+
+actions = recommend({"root_causes": ["wind_shear"]})
+result = apply_profile_actions(actions)            # taban: FULL_MISSION
+pool = gen_mission_scenarios(3, profile=result.profile)  # evrilmiş profille
+```
+
+### Kurallar
+
+| Kural | Değer |
+|---|---|
+| Uygulanan hedef | `approach.speed_margin_kt` → YAKLAŞMA fazının `speed_kt`'si |
+| Adım | `yön × ağırlık × 5 kt` (birincil 0.90→4.5, destek 0.60→3.0, yardımcı 0.40→2.0) |
+| Mutlak bant | `[40, 200] kt` — alt: havuzun 0-40 kt rüzgâr bandıyla tutarlılık (en güçlü havuz rüzgârı yaklaşma hızına erişemez); üst: 200 kt tavan (taban 180 + 20 kt pay) |
+| Kırpım | Bant dışı istek sınıra kırpılır (`bound`="low"/"high", istenen≠uygulanan şeffaf); kırpım sıfır hareket üretirse aksiyon gerekçeyle `skipped` |
+| Donmuşluk | Fazlar `dataclasses.replace` ile KOPYA üzerinde değişir; `FULL_MISSION` asla değiştirilmez |
+| Skip gerekçeleri | Sahiplik dışı türler (gövde→A2, otopilot→A5, kütle→A2/A1), eşlenmeyen `mission_profile` hedefleri (ör. `engine_out.glide_profile`), ağırlık/yön ihlali, sıfır hareket |
+
+Adım boyu gerekçesi: havacılık pratiğinde hız tamponları 5 kt
+kademeleriyle konuşulur (Vref+5); shear enerji marjı tek nesilde bu
+kademiyi aşmamalı, ağırlık (0-1) ise RCA önceliğini payın büyüklüğüne
+çevirir.
+
+### Sonuç Yapısı (`ProfileActionResult`, frozen)
+
+| Alan | İçerik |
+|---|---|
+| `applied` | `ProfileAppliedAction` kayıtları: hedef, faz, yön, ağırlık, işaretli adım, `before/requested/after` (kt), `bound` |
+| `skipped` | `ProfileSkippedAction` kayıtları: hedef + Türkçe gerekçe |
+| `changed_phases` | Hızı gerçekten değişen fazların YENİ örnekleri (görev sırasını izler) |
+| `profile` | Evrilmiş profilin tamamı — `gen_mission_scenarios(profile=...)`'a doğrudan verilir |
+
+### `gen_mission_scenarios(count, seed=42, profile=None)`
+
+- `profile=None` (varsayılan) → `FULL_MISSION`; mevcut çağrılar etkilenmez.
+- Verilen profil doğrulanır: `MissionPhase` demeti, boş olamaz ve kanonik
+  6 faz adını/sırasını taşımak zorundadır (`"full_mission"` enum sözü;
+  `str`/tek faz reddedilir).
+- **Sözleşme kısıtı (dürüstlük notu):** `scenario.schema.json` 1.0.0 faz
+  detayını taşımadığı için kayıtlar profil sürümünden bağımsız kalır (bkz.
+  "Sözleşme Uyumu ve Bilinen Kısıtlar"); evrilmiş fazlar tüketiciye
+  (A4/A6) `scenarios.mission` üzerinden, A1 evrim zincirinin bağlantısıyla
+  ulaşır. Kayıtlara faz-detay alanı eklemek donmuş sözleşmeyi kırar
+  (sürüm artışı + A1 onayı gerekir).
+
 ## Doğrulama (repo kökünden)
 
 ```bash
@@ -117,6 +172,10 @@ python -m scenarios.mission --demo
 python -m scenarios.mission 50 --seed 7
 python -c "from scenarios.generator import ScenarioGenerator; \
 p = ScenarioGenerator().build_pool(1600); print(len(p)); print(p[0].to_dict())"
+python -c "from metrics.actions import recommend; \
+from scenarios.mission import apply_profile_actions; \
+r = apply_profile_actions(recommend({'root_causes': ['wind_shear']})); \
+print([(p.name, p.speed_kt) for p in r.changed_phases])"
 ```
 
 Not: `build_pool(50)` grid boyutunun (1500) altında olduğu için spec gereği

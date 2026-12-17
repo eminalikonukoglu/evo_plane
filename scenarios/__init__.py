@@ -2,9 +2,10 @@
 
 Grid + Monte Carlo hibrit senaryo havuzları; rüzgâr/gust/shear modeli,
 kütle/CG aralıkları ve 4 arıza türü. ``mission`` modülü tam görev profilini
-(kalkış → tırmanış → seyir → alçalma → yaklaşma → iniş) tanımlar. Havuz
-bellek içi ``list[Scenario]`` döner; parquet serileştirme tüketici agent'ın
-(A4) işidir.
+(kalkış → tırmanış → seyir → alçalma → yaklaşma → iniş) tanımlar ve A7'nin
+``mission_profile`` aksiyonlarını bu profil üzerinde uygular (profil
+evrimi). Havuz bellek içi ``list[Scenario]`` döner; parquet
+serileştirme tüketici agent'ın (A4) işidir.
 
 Dışa açılan isimler tembel yüklenir (PEP 562); böylece
 ``python -m scenarios.generator`` çalışırken modül çift-import uyarısı
@@ -27,9 +28,13 @@ __all__ = [
     "WIND_MAX_KT",
     "Failure",
     "MissionPhase",
+    "ProfileActionResult",
+    "ProfileAppliedAction",
+    "ProfileSkippedAction",
     "Scenario",
     "ScenarioGenerator",
     "Wind",
+    "apply_profile_actions",
     "apply_wind_scale",
     "gen_mission_scenarios",
     "inject_phase",
@@ -45,9 +50,13 @@ _EXPORT_MODULES: dict[str, str] = {
     "WIND_MAX_KT": ".mission",
     "Failure": ".models",
     "MissionPhase": ".mission",
+    "ProfileAppliedAction": ".mission",
+    "ProfileActionResult": ".mission",
+    "ProfileSkippedAction": ".mission",
     "Scenario": ".models",
     "Wind": ".models",
     "ScenarioGenerator": ".generator",
+    "apply_profile_actions": ".mission",
     "apply_wind_scale": ".mission",
     "gen_mission_scenarios": ".mission",
     "inject_phase": ".mission",

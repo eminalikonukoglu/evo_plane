@@ -30,14 +30,26 @@ etkisini tam boyutta hissettirir); tırmanış %80 (32 kt) ve alçalma %70
 düşük hız + glideslope hassasiyeti); seyir %60 (24 kt; yüksek irtifada
 gust genliği hız marjına karşı küçük kalır).
 
+Profil evrimi (``apply_profile_actions``): A7 kök neden aksiyonlarından
+``mission_profile`` türündekiler bu modülde uygulanabilir hale gelmiştir —
+``approach.speed_margin_kt`` hedefi YAKLAŞMA fazının hedef hızına rüzgâr
+kesmesi payı ekler/azaltır (adım = ağırlık × 5 kt; mutlak hız bandı
+40-200 kt, gerekçeler fonksiyon docstring'inde). Fazlar donmuş dataclass
+olduğundan değişim ``dataclasses.replace`` ile kopya üzerinde yapılır;
+``FULL_MISSION`` asla değiştirilmez. Sahiplik dışı türler (gövde → A2,
+otopilot → A5, kütle → A2/A1) gerekçeyle ``skipped`` listesine düşer.
+
 Sahiplik: A3 (plan.md §14.1); yazma hakkı yalnızca ``scenarios/`` klasöründe.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
+
+from metrics.actions import ActionType, Direction, EvolutionAction
 
 from .generator import ScenarioGenerator
 
@@ -242,6 +254,322 @@ def apply_wind_scale(phase: MissionPhase, wind_kt: float) -> MissionPhase:
     return replace(phase, effective_wind_kt=effective)
 
 
+APPROACH_PHASE_NAME: str = "YAKLASMA"
+#: Profil aksiyonlarının uygulandığı faz: rüzgâr kesmesi en çok düşük hız +
+#: glideslope hassasiyeti olan yaklaşmayı vurur (plan.md §6 faz tablosu).
+
+SPEED_MARGIN_STEP_KT: float = 5.0
+#: Tam ağırlıkta (1.0) tek aksiyonun eklediği/azalttığı hız marjı (kt).
+#: Havacılık pratiğinde hız tamponları 5 kt kademeleriyle konuşulur (Vref+5);
+#: ağırlık (0-1) RCA önceliğini payın büyüklüğüne çevirir (0.90 → 4.5 kt).
+
+APPROACH_SPEED_MIN_KT: float = WIND_MAX_KT
+#: YAKLAŞMA hızının mutlak alt sınırı (kt): havuzun 0-40 kt rüzgâr bandıyla
+#: tutarlılık — en güçlü havuz rüzgârı (40 kt) yaklaşma hızına erişiyorsa
+#: yaklaşma uçulamaz; hız bandın altına inmez.
+
+APPROACH_SPEED_MAX_KT: float = 200.0
+#: YAKLAŞMA hızının mutlak üst sınırı (kt): taban 180 + 20 kt pay. Bandı
+#: aşan istenen değer sınıra kırpılır (``bound`` alanıyla şeffaf); kırpım
+#: sıfır hareket üretirse aksiyon gerekçeyle atlanır.
+
+APPROACH_SPEED_MARGIN_TARGET: str = "approach.speed_margin_kt"
+#: Bu modülde uygulanan tek ``mission_profile`` hedefi (A7 ACTION_TABLE;
+#: A7'nin RCA_WIND_SHEAR_ENERGY_MGMT birincil aksiyonu).
+
+_FOREIGN_TYPE_REASONS: dict[ActionType, str] = {
+    # Sahiplik dışı aksiyon türlerinin Türkçe skip gerekçeleri; A7'nin A2/A5
+    # yönlendirmesi sürer, bu modülde uygulanmaz (sessiz kayıp yok).
+    ActionType.AIRFRAME_GEOMETRY: "gövde geometrisi A2 (AeroSandbox) sahipliğindedir",
+    ActionType.AUTOPILOT_GAIN: "otopilot kazancı A5 (PX4 ikizi) sahipliğindedir",
+    ActionType.AUTOPILOT_STRUCTURE: "otopilot yapısı A5 (PX4 ikizi) sahipliğindedir",
+    ActionType.WEIGHT_BUDGET: "kütle bütçesi A2/A1 sahipliğindedir",
+}
+
+_CANONICAL_PHASE_NAMES: tuple[str, ...] = tuple(
+    phase.name for phase in FULL_MISSION
+)
+#: ``profile`` enum'unun "full_mission" sözünün gerektirdiği kanonik faz
+#: adları ve sırası; profil girdileri buna göre doğrulanır.
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileAppliedAction:
+    """Uygulanan tek profil aksiyonunun kaydı (kırpım dahil, şeffaf).
+
+    Attributes:
+        target_param: A7 hedef dizgesi (``approach.speed_margin_kt``).
+        phase_name: Güncellenen faz adı (``YAKLASMA``).
+        action_type: Aksiyon türü (A7 ``ActionType``; her zaman
+            ``mission_profile``).
+        direction: Uygulanan yön (A7 ``Direction``).
+        weight: Aksiyon ağırlığı (0-1 aralığında).
+        signed_step_kt: İşaretli adım (kt): yön × ağırlık × 5.0.
+        before_kt: Uygulama öncesi faz hızı (kt).
+        requested_kt: İstenen hız (kt; mutlak bant kırpımı öncesi).
+        after_kt: Uygulanan hız (kt; mutlak bant içinde).
+        bound: Kırpım yönü: ``"high"``/``"low"``; kırpım yoksa ``None``.
+    """
+
+    target_param: str
+    phase_name: str
+    action_type: ActionType
+    direction: Direction
+    weight: float
+    signed_step_kt: float
+    before_kt: float
+    requested_kt: float
+    after_kt: float
+    bound: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileSkippedAction:
+    """Uygulanamayan tek profil aksiyonunun kaydı (gerekçe zorunlu).
+
+    Sahiplik dışı türler (gövde → A2, otopilot → A5, kütle → A2/A1), bu
+    modülde eşlenmeyen ``mission_profile`` hedefleri (ör.
+    ``engine_out.glide_profile``), ağırlık/yön ihlali ve mutlak bantta
+    sıfır hareket üreten istekler buraya düşer; sayıları nesil günlüğüne
+    ``ProfileActionResult.skipped`` üzerinden taşınır.
+
+    Attributes:
+        target_param: A7 hedef dizgesi.
+        action_type: Aksiyon türü (A7 ``ActionType``).
+        direction: İstenen yön (A7 ``Direction``).
+        weight: Aksiyon ağırlığı.
+        reason: Türkçe gerekçe (sahiplik / eşlenmeyen hedef / bant).
+    """
+
+    target_param: str
+    action_type: ActionType
+    direction: Direction
+    weight: float
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileActionResult:
+    """``apply_profile_actions`` çıktısı: kayıt listeleri + evrilmiş profil.
+
+    Attributes:
+        applied: Uygulanan aksiyon kayıtları; mutlak banda kırpılanlar da
+            buradadır, ``bound`` alanı kırpımı ayırt eder.
+        skipped: Uygulanamayan aksiyonlar (Türkçe gerekçeyle).
+        changed_phases: Hızı gerçekten değişen fazların YENİ örnekleri
+            (görev sırasını izler); hiçbir değişim yoksa boş demet.
+        profile: Evrilmiş profilin TAMAMI (girdi sırasını korur);
+            ``gen_mission_scenarios(profile=...)``'a doğrudan verilir.
+    """
+
+    applied: tuple[ProfileAppliedAction, ...]
+    skipped: tuple[ProfileSkippedAction, ...]
+    changed_phases: tuple[MissionPhase, ...]
+    profile: tuple[MissionPhase, ...]
+
+
+def _as_profile_tuple(
+    profile: Sequence[MissionPhase], arg: str
+) -> tuple[MissionPhase, ...]:
+    """Profil girdisini doğrulayıp demete çevirir (kanonik 6 faz sözleşmesi).
+
+    ``str`` de bir ``Sequence`` olduğundan (ve tek ``MissionPhase`` yaygın
+    bir karışıklık olduğundan) açıkça reddedilir. Faz adları ve sırası
+    ``FULL_MISSION`` kanonik sırasıyla birebir olmalıdır: kayıtlara yazılan
+    ``profile`` enum değeri ``"full_mission"`` sözü verir; 6 fazlı tam görev
+    olmayan bir demet bu sözü yalanlar.
+
+    Args:
+        profile: Faz demeti ya da listesi.
+        arg: Hata mesajlarında kullanılacak girdi adı.
+
+    Returns:
+        Doğrulanmış faz demeti.
+
+    Raises:
+        TypeError: Demet/liste değilse ya da öğeleri ``MissionPhase``
+            değilse.
+        ValueError: Boşsa ya da kanonik faz adları/sırası tutmuyorsa.
+    """
+    if isinstance(profile, (str, bytes, MissionPhase)):
+        raise TypeError(f"{arg} MissionPhase demeti olmalı; gelen: {type(profile).__name__}")
+    if not isinstance(profile, (list, tuple)):
+        raise TypeError(f"{arg} MissionPhase demeti olmalı; gelen: {type(profile).__name__}")
+    items = tuple(profile)
+    if not items:
+        raise ValueError(f"{arg} boş olamaz; 'full_mission' 6 fazlı tam görevdir")
+    for item in items:
+        if not isinstance(item, MissionPhase):
+            raise TypeError(f"{arg} öğeleri MissionPhase olmalı: {item!r}")
+    names = tuple(phase.name for phase in items)
+    if names != _CANONICAL_PHASE_NAMES:
+        raise ValueError(
+            f"{arg} kanonik 6 fazı taşımıyor: {names} (beklenen: {_CANONICAL_PHASE_NAMES})"
+        )
+    return items
+
+
+def apply_profile_actions(
+    actions: Sequence[EvolutionAction],
+    profile: Sequence[MissionPhase] | None = None,
+) -> ProfileActionResult:
+    """A7 evrim aksiyonlarını görev profiline uygular (mission_profile bacağı).
+
+    ``metrics.actions.recommend`` çıktısındaki aksiyonları kural tablosuyla
+    uygular; diğer uygulayıcıların (A2 gövde, A5 otopilot) sahiplik
+    desenini izler:
+
+    * ``airframe_geometry`` / ``autopilot_*`` / ``weight_budget`` → sahiplik
+      dışı; gerekçeyle ``skipped`` (A7'nin A2/A5 yönlendirmesi sürer).
+    * ``mission_profile`` + ``approach.speed_margin_kt`` → YAKLAŞMA fazının
+      ``speed_kt``'si işaretli adım kadar kaydırılır.
+    * ``mission_profile`` + diğer hedefler (ör. ``engine_out.glide_profile``)
+      → bu modülde uygulama alanı yok; gerekçeyle ``skipped``.
+
+    Adım boyu (gerekçe): ``signed_step_kt = yön × ağırlık × 5.0 kt``.
+    Havacılık pratiğinde hız tamponları 5 kt kademeleriyle konuşulur
+    (Vref+5); shear enerji marjı tek nesilde bu kademiyi aşmamalıdır.
+    Ağırlık (0-1) RCA önceliğini payın büyüklüğüne çevirir: birincil 0.90 →
+    4.5 kt, destekleyici 0.60 → 3.0 kt, yardımcı 0.40 → 2.0 kt.
+
+    Mutlak limitler: YAKLAŞMA hızı ``[APPROACH_SPEED_MIN_KT,
+    APPROACH_SPEED_MAX_KT]`` = ``[40.0, 200.0]`` kt bandında tutulur. Alt
+    sınır havuzun 0-40 kt rüzgâr bandıyla tutarlılıktır: en güçlü havuz
+    rüzgârı (40 kt) yaklaşma hızına erişiyorsa yaklaşma uçulamaz. Üst
+    sınır 200.0 kt (taban 180 + 20 kt pay). Bandı aşan istenen değer
+    sınıra kırpılır; ``bound`` alanı ve requested/after farkı kırpımı
+    şeffaf raporlar (A2 ``ClampedAction`` ilkesinin tek sınıflı
+    karşılığı). Kırpım sıfır hareket üretirse (before == after) aksiyon
+    gerekçeyle ``skipped`` olur — uygulanmamış aksiyon "applied" sayılmaz.
+
+    Donmuşluk: fazlar ``dataclasses.replace`` ile KOPYA üzerinde
+    güncellenir; girdi profili (ve ``FULL_MISSION``) asla değiştirilmez.
+    ``recommend`` aynı hedefi tek aksiyonda birleştirdiğinden tek çağrıda
+    çift uygulama beklenmez; arbitrer listelerde ardışık uygulama
+    (istifleme) çağıranın sorumluluğudur ve her adım yine bant içinde
+    kırpılır.
+
+    Args:
+        actions: A7 ``recommend`` çıktısı gibi ``EvolutionAction`` listesi.
+        profile: Uygulama tabanı profil demeti; ``None`` → ``FULL_MISSION``.
+
+    Returns:
+        ``ProfileActionResult``: uygulanan/atlanan kayıtlar, değişen fazlar
+        ve evrilmiş profil demeti.
+
+    Raises:
+        TypeError: ``actions``/``profile`` tipi uyumsuzsa.
+        ValueError: ``profile`` boş ya da kanonik 6 fazı taşımıyorsa.
+    """
+    if not isinstance(actions, (list, tuple)):
+        raise TypeError(f"actions liste olmalı; gelen: {type(actions).__name__}")
+    for item in actions:
+        if not isinstance(item, EvolutionAction):
+            raise TypeError(f"aksiyon EvolutionAction olmalı: {item!r}")
+    base = _as_profile_tuple(FULL_MISSION if profile is None else profile, "profile")
+    approach_index = next(
+        index for index, phase in enumerate(base) if phase.name == APPROACH_PHASE_NAME
+    )
+
+    phases: list[MissionPhase] = list(base)
+    applied: list[ProfileAppliedAction] = []
+    skipped: list[ProfileSkippedAction] = []
+    mutated: list[str] = []
+
+    for action in actions:
+
+        def _skip(reason: str, _action: EvolutionAction = action) -> ProfileSkippedAction:
+            return ProfileSkippedAction(
+                target_param=_action.target_param,
+                action_type=_action.action_type,
+                direction=_action.direction,
+                weight=_action.weight,
+                reason=reason,
+            )
+
+        if action.action_type != ActionType.MISSION_PROFILE:
+            skipped.append(
+                _skip(
+                    _FOREIGN_TYPE_REASONS.get(
+                        action.action_type, "bilinmeyen aksiyon türü"
+                    )
+                )
+            )
+            continue
+        if action.target_param != APPROACH_SPEED_MARGIN_TARGET:
+            skipped.append(
+                _skip(
+                    f"mission_profile hedefi bu modülde eşlenmedi: "
+                    f"{action.target_param!r} (bilinen: {APPROACH_SPEED_MARGIN_TARGET})"
+                )
+            )
+            continue
+        if not 0.0 < action.weight <= 1.0:
+            skipped.append(
+                _skip(f"ağırlık (0, 1] dışında: {action.weight}; adım hesaplanamaz")
+            )
+            continue
+        if action.direction not in (Direction.INCREASE, Direction.DECREASE):
+            skipped.append(
+                _skip(
+                    f"bilinmeyen yön: {action.direction!r} (izinli: increase/decrease)"
+                )
+            )
+            continue
+
+        phase = phases[approach_index]
+        before = phase.speed_kt
+        sign = 1.0 if action.direction == Direction.INCREASE else -1.0
+        step = round(sign * action.weight * SPEED_MARGIN_STEP_KT, 1)
+        requested = round(before + step, 1)
+        clamped = round(
+            min(max(requested, APPROACH_SPEED_MIN_KT), APPROACH_SPEED_MAX_KT), 1
+        )
+        if clamped == before:
+            if requested == before:
+                zero_reason = (
+                    f"adım yuvarlamayla sıfırlandı (ağırlık {action.weight}); "
+                    f"hız {before} kt değişmedi"
+                )
+            else:
+                side = "üst" if requested > before else "alt"
+                zero_reason = (
+                    f"istenen {requested} kt mutlak {side} sınırda sıfır hareket "
+                    f"üretir (mevcut {before} kt; bant "
+                    f"[{APPROACH_SPEED_MIN_KT}, {APPROACH_SPEED_MAX_KT}] kt)"
+                )
+            skipped.append(_skip(zero_reason))
+            continue
+        bound: str | None = None
+        if clamped != requested:
+            bound = "high" if requested > clamped else "low"
+        phases[approach_index] = replace(phase, speed_kt=clamped)
+        if phase.name not in mutated:
+            mutated.append(phase.name)
+        applied.append(
+            ProfileAppliedAction(
+                target_param=action.target_param,
+                phase_name=phase.name,
+                action_type=action.action_type,
+                direction=action.direction,
+                weight=action.weight,
+                signed_step_kt=step,
+                before_kt=before,
+                requested_kt=requested,
+                after_kt=clamped,
+                bound=bound,
+            )
+        )
+
+    changed = tuple(phase for phase in phases if phase.name in mutated)
+    return ProfileActionResult(
+        applied=tuple(applied),
+        skipped=tuple(skipped),
+        changed_phases=changed,
+        profile=tuple(phases),
+    )
+
+
 def inject_phase(profile: str, scenario: dict[str, Any]) -> dict[str, Any]:
     """Scenario sözlüğüne profil bilgisini sözleşmeye uygun biçimde yazar.
 
@@ -276,8 +604,12 @@ def inject_phase(profile: str, scenario: dict[str, Any]) -> dict[str, Any]:
     return updated
 
 
-def gen_mission_scenarios(count: int, seed: int = 42) -> list[dict[str, Any]]:
-    """Tam görev profili senaryoları üretir (grid + MC altyapısı yeniden kullanılır).
+def gen_mission_scenarios(
+    count: int,
+    seed: int = 42,
+    profile: Sequence[MissionPhase] | None = None,
+) -> list[dict[str, Any]]:
+    """Görev profili senaryoları üretir (grid + MC altyapısı yeniden kullanılır).
 
     Rüzgâr/kütle/CG/arıza örneklemesi ``ScenarioGenerator.build_pool(...,
     small_ok=True)`` ile yapılır: küçük sayılarda modüler adımlı grid alt
@@ -286,19 +618,34 @@ def gen_mission_scenarios(count: int, seed: int = 42) -> list[dict[str, Any]]:
     işlenir; kimlikler ``m{seed}-{index:06d}`` biçimindedir (generator
     havuzunun ``s{seed}-...`` kimliklerinden ayrışsın diye).
 
+    ``profile`` parametresi havuzun üretildiği profil sürümünü seçer:
+    ``None`` (varsayılan) → ``FULL_MISSION``; ``apply_profile_actions``
+    çıktısı gibi evrilmiş bir demet verilebilir (A1 evrim zinciri havuzu
+    evrilmiş profille üretir). Girdi doğrulanır: ``MissionPhase`` demeti,
+    boş olamaz ve kanonik 6 faz adını/sırasını taşımak zorundadır —
+    kayıtlara yazılan ``profile`` enum değeri ``"full_mission"`` sözü
+    verir; başka bir demet bu sözü yalanlar. Dürüstlük kısıtı: donmuş
+    ``scenario.schema.json`` faz detayını taşımadığı için kayıtlar profil
+    sürümünden bağımsızdır (bkz. ``PROFILE_CONTRACT_NOTE``); evrilmiş
+    fazlar tüketiciye (A4/A6) ``scenarios.mission`` üzerinden, A1 evrim
+    zincirinin bağlantısıyla ulaşır.
+
     Args:
         count: Üretilecek senaryo sayısı (0 → boş liste).
         seed: Örnekleme tohumu; MC alt havuzu generator kuralı gereği
             ``seed + 1`` kullanır — aynı seed aynı havuzu verir.
+        profile: Havuzun üretildiği profil; ``None`` → ``FULL_MISSION``.
 
     Returns:
         ``scenario.schema.json`` alanlarıyla birebir uyumlu sözlük listesi.
 
     Raises:
-        ValueError: ``count`` negatifse.
+        ValueError: ``count`` negatifse ya da ``profile`` doğrulamayı
+            geçmezse.
     """
     if count < 0:
         raise ValueError(f"count negatif olamaz: {count}")
+    _as_profile_tuple(FULL_MISSION if profile is None else profile, "profile")
     if count == 0:
         return []
     generator = ScenarioGenerator(seed=seed)
@@ -337,8 +684,32 @@ def _print_record(record: dict[str, Any], prefix: str = "") -> None:
     )
 
 
+def _run_profile_evolution_demo() -> None:
+    """A7 aksiyonlarının profil uygulamasını örneklendirir (recommend → apply)."""
+    from metrics.actions import recommend  # tembel import: demo hafif kalsın
+
+    actions = recommend({"root_causes": ["wind_shear"]})
+    result = apply_profile_actions(actions)
+    print("\nProfil evrimi ornegi: recommend({'root_causes': ['wind_shear']})")
+    for record in result.applied:
+        print(
+            f"  {record.target_param}: {record.before_kt} -> {record.after_kt} kt "
+            f"({record.phase_name}, adim={record.signed_step_kt:+.1f} kt, "
+            f"agirlik={record.weight:.2f})"
+        )
+    for record in result.skipped:
+        print(f"  {record.target_param}: atlandi ({record.reason})")
+    approach = next(p for p in result.profile if p.name == APPROACH_PHASE_NAME)
+    print(
+        f"  evrilmis profil: {mission_total_s(result.profile):.0f} sn, "
+        f"YAKLASMA hizi={approach.speed_kt} kt, degisen faz={len(result.changed_phases)}"
+    )
+    pool = gen_mission_scenarios(3, profile=result.profile)
+    print(f"  gen_mission_scenarios(3, profile=evrilmis): {len(pool)} kayit")
+
+
 def _run_demo() -> None:
-    """Profil tablosu + örnek senaryolar + rüzgâr ölçekleme + sözleşme notu."""
+    """Profil tablosu + örnek senaryolar + rüzgâr ölçekleme + profil evrimi."""
     total_s = mission_total_s()
     print(
         f"Tam Gorev Profili (F-16 olcegi, 6 faz, "
@@ -364,6 +735,7 @@ def _run_demo() -> None:
             f"-> etkin={scaled.effective_wind_kt:5.1f} kt"
         )
     print(f"\nSozlesme notu: {PROFILE_CONTRACT_NOTE}")
+    _run_profile_evolution_demo()
 
 
 def _run_pool(count: int, seed: int) -> None:
