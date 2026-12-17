@@ -174,7 +174,7 @@ Bileşenler birbirine kod ile değil, **sürümlü JSON sözleşmeleriyle** bağ
 
 | Faz | İçerik | Durum |
 |-----|--------|-------|
-| 0 | İskelet + sözleşmeler + jet modeli seçimi | 🟡 İskelet ✅ · jet taraması yürütülüyor |
+| 0 | İskelet + sözleşmeler + jet modeli seçimi | ✅ tamam — **F-16** baz alındı ([tarama raporu](docs/jet_model_scan.md)) |
 | 1 | Gen 0 taban çizgisi + Tier hız kalibrasyonu | ⏳ sıradaki |
 | 2 | Kök neden analiz + snapshot döngüsü | ✅ motorlar hazır |
 | 3 | Gövde evrim döngüsü (AeroSandbox devrede) | ⏳ |
@@ -197,7 +197,7 @@ Bileşenler birbirine kod ile değil, **sürümlü JSON sözleşmeleriyle** bağ
 
 <details>
 <summary><b>Başlangıç uçağı hangi jet olacak?</b></summary>
-JSBSim havuzundaki jet modelleri taranıyor (adaylar: F-16, T-38 sınıfı trainer, 737 sınıfı). Rapor: [docs/jet_model_scan.md](docs/jet_model_scan.md).
+Tarama tamamlandı: <b>F-16</b> seçildi — adayların tek <code>PRODUCTION</code> kalite etiketli JSBSim modeli; 41 Mach-bağımlı aero fonksiyonu, tam gömülü FCS ve literatürde fiili referans statüsü. Rapor: [docs/jet_model_scan.md](docs/jet_model_scan.md).
 </details>
 
 <details>

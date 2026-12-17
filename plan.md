@@ -218,7 +218,7 @@ Tüm nesiller tamamlandığında çalışır; altta **Generation Slider** (Gen 0
 
 ## 13. Kalan Küçük Kararlar (Faz 0'da Netleştirilecek)
 
-1. **Jet modeli seçimi:** F-16 / T-38 sınıfı trainer / 737 sınıfı adaylarının JSBSim veri kalitesi ve koşum hızına göre taranıp seçilmesi (öneri: F-16).
+1. ~~**Jet modeli seçimi:**~~ ✅ **F-16 seçildi** — tarama raporu: `docs/jet_model_scan.md` (2026-12-17).
 2. **PX4 sürümü:** Hangi PX4 LTS/main sürümü baz alınacak.
 3. **Tier-2 kalibrasyonu:** Faz 1 ölçümleriyle 30–50k hedefinin kesinleştirilmesi.
 
