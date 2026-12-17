@@ -7,7 +7,7 @@
     "sweep_deg": 40.0,
     "tail_volume_ratio": 0.72,
     "gear_height_m": 2.05,
-    "cg_fraction": 0.42,
+    "cg_fraction": 0.31,
     "control_surface_scale": 1.0
   },
   "mass": {
