@@ -138,7 +138,7 @@ Koşmak için    : python -m orchestrator.cli run-gen0 --count 3 --seed 42
 
 `run-gen0 --evolve`, nesil döngüsünün **tam bir turunu ilk kez otomatik**
 koşar: gen_000'ın gerçek sonuçlarını okur, RCA → aksiyon → uygulama → yeni
-nesil koşumu → defter/fark zincirini tek komutta döndürür. A2/A5/A7/A8
+nesil koşumu → defter/fark zincirini tek komutta döndürür. A2/A3/A5/A7/A8
 kodları değiştirilmez, yalnızca import edilir (plan.md §14.2):
 
 1. **Kanıt** — kaynak paket (varsayılan `artifacts/gen0_run/gen_000`)
@@ -147,35 +147,49 @@ kodları değiştirilmez, yalnızca import edilir (plan.md §14.2):
    (varsayım YOKTUR).
 2. **Aksiyon üretimi** — `metrics.actions.recommend(evidence)` kanıtı
    ağırlıklı `EvolutionAction` listesine çevirir (`--evolve --dry-run`
-   bu listeyi `explain` ile önizler; koşmaz, dosya yazmaz).
-3. **Uygulama** — `airframe.evolve.apply_actions` gövde hedeflerini
-   sabit limit kutusuyla (`airframe.limit_box.DEFAULT_LIMIT_BOX`) uygular;
-   `px4_twin.evolve.apply_gain_actions` kazanç/yapı hedeflerini
-   `autopilot_def`'e uygular. Sahiplik dışı hedefler `skipped`'e gerekçesiyle
-   düşer (sessiz kayıp yok); kader tablosu `evolution_diff.json`'dadır.
-   Kimlik alanı artışı (gen/aircraft_id/otopilot adı) çağıran A1'e aittir.
+   bu listeyi `explain` ile önizler ve profil bacağını sayar; koşmaz,
+   dosya yazmaz).
+3. **Uygulama (sahiplik ayrıştırması)** — aksiyon listesi sahipliğine göre
+   ayrıştırılır: `airframe.evolve.apply_actions` gövde hedeflerini sabit
+   limit kutusuyla (`airframe.limit_box.DEFAULT_LIMIT_BOX`),
+   `px4_twin.evolve.apply_gain_actions` kazanç/yapı hedeflerini,
+   `scenarios.mission.apply_profile_actions` mission_profile hedeflerini
+   (`owner=a3-mission`) uygular. Sahiplik dışı hedefler `skipped`'e
+   gerekçesiyle düşer (sessiz kayıp yok); kader tablosu
+   `evolution_diff.json`'dadır. Kimlik alanı artışı
+   (gen/aircraft_id/otopilot adı) çağıran A1'e aittir.
 4. **Yeni nesil koşumu** — `run_generation(generation=1, aircraft_def=...,
-   autopilot_def=..., use_twin_commands=True)` evrilmiş tanım/otopilotla
-   GERÇEK koşar: `artifacts/gen1_run/` altında plan/scenarios/summaries/
-   şampiyon telemetrisi + `gen_001` snapshot paketi. `use_twin=True`
-   (varsayılan) PX4 ikiz komutlarını TÜKETİR (twin real mod) — kazanç
-   aksiyonları uçuşu gerçekten değiştirir.
+   autopilot_def=..., profile=..., use_twin_commands=True)` evrilmiş
+   tanım/otopilot/profille GERÇEK koşar: `artifacts/gen1_run/` altında
+   plan/scenarios/summaries/şampiyon telemetrisi + `gen_001` snapshot
+   paketi + evrilmiş profelin `profile.json` izi. Profil zinciri: kaynak
+   paketin run dizininde iz varsa evrilmiş profil TABAN alınır (birikim);
+   iz yoksa `FULL_MISSION`. `use_twin=True` (varsayılan) PX4 ikiz
+   komutlarını TÜKETİR (twin real mod) — kazanç aksiyonları uçuşu
+   gerçekten değiştirir.
 5. **Defter + fark** — `snapshots.ledger.build_ledger` iki run kökünü
    birleştirir; `evolution_ledger.txt` (A8 tablo + plateau kararı) ve
    `evolution_diff.json` (metrik deltaları + aksiyon kaderleri + kazanç
-   deltaları) `artifacts/gen1_run/` altına yazılır.
-6. **Olay günlüğü** — `gen_events.jsonl`'ye aksiyonları da taşıyan tek
-   `gen_evolved` satırı eklenir; hata durumunda `gen_evolve_failed`.
+   deltaları + `profile_changes`) `artifacts/gen1_run/` altına yazılır.
+6. **Olay günlüğü** — `gen_events.jsonl`'ye aksiyon ve profil değişimini
+   taşıyan tek `gen_evolved` satırı eklenir; hata durumunda
+   `gen_evolve_failed`.
 
-### Örnek çıktı (GERÇEK koşum, 2026-12-17)
+### Örnek çıktı (GERÇEK koşum, 2026-12-17 — A3 bacağı bağlıyken)
 
 ```text
 $ python -m orchestrator.cli run-gen0 --evolve --count 3 --seed 43
 Evrim turu tamamlandı (plan.md §5-§8 tam tur: RCA → aksiyon → nesil)
 Kaynak paket    : artifacts\gen0_run\gen_000
-Aksiyonlar      : 5 üretildi → 4 uygulandı / 1 atlandı
-Tam başarı      : %33.3 → %0.0
-max G (p99)     : 2.771 → 1.574
+Aksiyonlar      : 5 üretildi → 5 uygulandı / 0 atlandı
+  - flare_pid.kp [applied] ağırlık=0.90 gains.fw_pitch_vs_kp: 0.0022 → 0.002398 (varsayılandan malzendi)
+  - approach.speed_margin_kt [applied] ağırlık=0.90 profile.YAKLASMA: 180 → 184.5 kt (adım +4.5)
+  - throttle_pid.kp [applied] ağırlık=0.60 gains.fw_throttle_kp: 0.4 → 0.424
+  - flare.trigger_altitude_m [applied] ağırlık=0.60 structure.blocks += flare_trigger_phase_gate
+  - wing.area [applied] ağırlık=0.40 geometry.wing_area_m2: 27.87 → 28.09
+Profil değişimi : YAKLASMA 180→184.5 kt
+Tam başarı      : %0.0 → %0.0
+max G (p99)     : 3.323 → 1.574
 İkiz modu       : real
 Senaryo / işçi  : 3 / 3 (seed=43)
 Şampiyon uçuş   : m43-000001
@@ -187,57 +201,79 @@ Olay günlüğü    : gen_events.jsonl
 ```
 
 Kaynak kanıt: `rca = {physical: [wind_shear_energy_mgmt],
-control: [late_flare]}` → A7 5 aksiyon üretti; 4'ü uygulandı, 1'i
-sahiplik gereği atlandı:
+control: [late_flare]}` → A7 5 aksiyon üretti; sahiplik ayrıştırmasıyla
+HEPSİ uygulandı (5/5, 0 skip):
 
-| Hedef | Tür | Kader | Kanıt |
+| Hedef | Tür | Kader (sahip) | Kanıt |
 |---|---|---|---|
-| `flare_pid.kp` | otopilot kazancı | uygulandı | `gains.fw_pitch_vs_kp`: 0.0022 → 0.002398 (+%9, varsayılandan malzendi) |
-| `throttle_pid.kp` | otopilot kazancı | uygulandı | `gains.fw_throttle_kp`: 0.4 → 0.424 (+%6) |
-| `flare.trigger_altitude_m` | otopilot yapı | uygulandı | `structure.blocks += flare_trigger_phase_gate` |
-| `wing.area` | gövde geometri | uygulandı | `geometry.wing_area_m2`: 27.87 → 28.093 (+%0.8, limit kutusu içinde) |
-| `approach.speed_margin_kt` | görev profili | atlandı | görev tanımı A3 üretir, A1 onaylar |
+| `flare_pid.kp` | otopilot kazancı | uygulandı (a5) | `gains.fw_pitch_vs_kp`: 0.0022 → 0.002398 (+%9, varsayılandan malzendi) |
+| `approach.speed_margin_kt` | görev profili | uygulandı (a3) | `profile.YAKLASMA`: 180 → 184.5 kt (adım +4.5, bant içinde) |
+| `throttle_pid.kp` | otopilot kazancı | uygulandı (a5) | `gains.fw_throttle_kp`: 0.4 → 0.424 (+%6) |
+| `flare.trigger_altitude_m` | otopilot yapı | uygulandı (a5) | `structure.blocks += flare_trigger_phase_gate` |
+| `wing.area` | gövde geometri | uygulandı (a2) | `geometry.wing_area_m2`: 27.87 → 28.09 (+%0.8, limit kutusu içinde) |
+
+Profil bacağının kalıcı izleri: `artifacts/gen1_run/profile.json` (evrilmiş
+6 fazın tamamı, `total_s` dahil — zincirde bir sonraki turun tabanı) ve
+`evolution_diff.json → profile_changes` (`base`/`changed_phases`/uygulama
+sayıları). `gen_events.jsonl`'deki `gen_evolved` satırı `profile` alanıyla
+taşınır.
 
 gen_000↔gen_001 defteri (her iki paket `OK`, bütünlük SHA-256 doğrulu):
 
 ```text
 Nesil  Paket SHA (12)  Tam başarı   Kaza  MaxG p99  Kök neden (en sık)  Durum
-  000  5a7faa930643        %33.33  %0.00     2.771  wind_shear_…        OK
+  000  f97d5e936604         %0.00  %0.00     3.323  wind_shear_…        OK
   001  8ab5695bb468         %0.00  %0.00     1.574  wind_shear_…        OK
 Plateau : insufficient (karar için en az 3 geçerli nesil gerekli)
 ```
 
 ### Dürüstlük notu (bu çıktı nasıl okunur)
 
-- **Mekanizma kanıtı gelmiştir**: kanıt → 5 aksiyon → 4 uygulama → evrilmiş
-  tanım/otopilot → GERÇEK 3+1 uçuş (twin real, `twin_stub=False
-  twin_fault=False`) → `gen_001` paketi → defter/fark → `gen_evolved` olayı.
-  Tam tur ~64 sn duvar süresiyle döndü.
+- **Mekanizma kanıtı gelmiştir**: kanıt → 5 aksiyon → 5 uygulama
+  (A2+A3+A5) → evrilmiş tanım/otopilot/profil → GERÇEK 3+1 uçuş (twin
+  real, `twin_stub=False twin_fault=False`) → `gen_001` paketi +
+  `profile.json` izi → defter/fark → `gen_evolved` olayı.
 - **Ölçüm değişimi bonus'tur, nedensel kanıt değildir**: gen_001 kendi
-  senaryo havuzuyla koştu (seed 43; gen_000 seed 42) ve gen_000'ın geri
-  dönüşü %33.3 iken gen_001 tam başarı üretmedi (%0.0; 1 yarı başarı, 2
-  başarısızlık, 0 kaza; `max_g_p99` 2.771 → 1.574). Küçük havuzda oranlar
-  gürültülüdür; tekil turun amacı mekanizmanın döndüğünü kanıtlamaktır.
-- **Tier-1 kapsamı**: koşum paket-içi f16 fizik kullanır; gövde aksiyonu
-  (`wing.area`) Tier-1 fizikte değil snapshot `aircraft_mesh.json` +
-  Tier-2 XML zincirinde görünür. Kazanç aksiyonları twin real modda
-  gerçekten komut üretimini değiştirir. Bu kapsam notu
-  `evolution_diff.json → tier1_note` alanında da taşınır.
+  senaryo havuzuyla koştu (seed 43) ve diskteki gen_000 paketi bu
+  koşumdan farklı bir havuzun ürünüdür (Faz 3 gece koşusunun bıraktığı
+  paket; tam %0.0 / kısmi %33.3). `max_g_p99` 3.323 → 1.574 düşüşü
+  havuz farkı dahil göstergeseldir; küçük havuzda oranlar gürültülüdür.
+  Tekil turun amacı mekanizmanın döndüğünü kanıtlamaktır.
+- **Profil bacağının Tier-1 kapsamı** (donmuş şema sözleşmesi): A3
+  aksiyonu GERÇEKTEN uygulandı (YAKLASMA 180 → 184.5 kt) ve evrilmiş
+  profil `profile.json`'a yazıldı; ancak `scenario.schema.json` faz
+  detayı taşımadığı için senaryo kayıtları profil sürümünden
+  bağımsızdır (`inject_phase` yalnızca `profile` enum string'i yazar) ve
+  Tier-1 koşumcu faz hedeflerini paket-içi `FULL_MISSION` sabitinden
+  alır — bu turda da koşum paketi aynı sha ile yeniden üretildi
+  (`8ab5695bb468`). Evrilmiş hızın fizikte etkisi A4/A6 tüketicilerinin
+  profili `scenarios.mission` üzerinden okumasıyla gerçekleşir
+  (sahiplik notu, `evolution_diff.json → tier1_note`).
+- **Tier-1 kapsamı (gövde/kazanç)**: koşum paket-içi f16 fizik kullanır;
+  gövde aksiyonu (`wing.area`) Tier-1 fizikte değil snapshot
+  `aircraft_mesh.json` + Tier-2 XML zincirinde görünür. Kazanç
+  aksiyonları twin real modda gerçekten komut üretimini değiştirir. Bu
+  kapsam notu `evolution_diff.json → tier1_note` alanında da taşınır.
 
 ### API
 
 - `orchestrator.run0.run_generation(count, seed, out_root, *, generation,
-  aircraft_def, autopilot_def, use_twin_commands, plan_overrides,
+  aircraft_def, autopilot_def, profile, use_twin_commands, plan_overrides,
   complete_event, failed_event, error_label)` — parametreli nesil koşumu
-  çekirdeği; `run_mini_generation` bu çekirdeğin Gen 0 ince sarmalayıcısıdır
-  (v1 imza/davranış birebir korunur).
+  çekirdeği; `run_mini_generation` bu çekirdeğin Gen 0 ince
+  sarmalayıcısıdır (v1 imza/davranış birebir korunur; `profile=None`
+  varsayılanı `FULL_MISSION`'a düşer). Profil verilirse havuz o profille
+  doğrulanır ve faz detayı `profile.json` izine yazılır.
 - `orchestrator.run0.evolve_generation(source_run_dir, count=3, seed=43,
   use_twin=True, out_root=None)` — evrim turu; dönen sözlükte
   `actions_total/actions_applied/actions_skipped`, aksiyon başına `fate`
-  kayıtları, `source_/target_success_rate`, `max_g_p99_delta`,
+  kayıtları (`owner`: `a2-airframe`/`a5-autopilot`/`a3-mission`),
+  profil bacağı (`profile_applied/profile_skipped/profile_changes/
+  profile_trace_path`), `source_/target_success_rate`, `max_g_p99_delta`,
   `gains_delta`, `blocks_added`, `plateau` ve tüm dosya yolları bulunur.
 - `orchestrator.run0.evolution_preview(source_run_dir)` — `--dry-run`
-  önizlemesinin veri kaynağı (koşmaz, yazmaz).
+  önizlemesinin veri kaynağı; `profile_actions_total`/`profile_targets`
+  alanları profil bacağını önceden sayar (koşmaz, yazmaz).
 
 ## Çok-Nesilli Koşu (`run-gens`, plan.md §8 gece koşusu)
 

@@ -62,6 +62,7 @@ import json
 import re
 import time
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -69,14 +70,20 @@ from typing import Any
 from airframe.definition import AircraftDefinition
 from airframe.evolve import ApplyResult, apply_actions
 from airframe.limit_box import DEFAULT_LIMIT_BOX
-from metrics.actions import EvolutionAction, explain, recommend
+from metrics.actions import ActionType, EvolutionAction, explain, recommend
 from metrics.engine import evaluate
 from orchestrator.gen0 import Gen0Plan, build_plan, to_json, validate_plan
 from orchestrator.state import EVENTS_FILENAME, append_event
 from px4_twin.evolve import GainApplyResult, apply_gain_actions
 from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF, run_flight
 from runner_jsbsim.runner import Tier1Runner
-from scenarios.mission import gen_mission_scenarios
+from scenarios.mission import (
+    MissionPhase,
+    ProfileActionResult,
+    apply_profile_actions,
+    gen_mission_scenarios,
+    mission_total_s,
+)
 from snapshots.ledger import (
     GenerationRow,
     PlateauVerdict,
@@ -92,6 +99,7 @@ __all__ = [
     "EVOLVE_EVENT",
     "EVOLVE_FAILED_EVENT",
     "GEN0_RUN_DIRNAME",
+    "PROFILE_TRACE_FILENAME",
     "WORKERS_CEILING",
     "evolution_preview",
     "evolve_generation",
@@ -122,6 +130,11 @@ EVOLVED_AIRCRAFT_ID_TEMPLATE = "jet_f16class_g{generation:03d}"
 
 EVOLVED_AUTOPILOT_NAME_TEMPLATE = "gen{generation:03d}-evolved"
 #: Evrilmiş otopilot adı deseni (taban: ``DEFAULT_AUTOPILOT_DEF``).
+
+PROFILE_TRACE_FILENAME = "profile.json"
+#: Evrilmiş görev profilinin run dizinine yazılan iz dosyası (A3 → A4/A6
+#: zincirinin sözleşme taşıyıcısı; ``gen_mission_scenarios(profile=...)``
+#: girdisinin kalıcı kanıtı; zincirde bir sonraki turun tabanı).
 
 _SOURCE_DIR_PATTERN = re.compile(r"^gen_(\d{3,})$")
 #: Kaynak nesil paketi dizin adı deseni (yazıcı ``gen_{generation:03d}``).
@@ -323,6 +336,7 @@ def run_generation(
     generation: int = MINI_GENERATION,
     aircraft_def: dict[str, Any] | None = None,
     autopilot_def: dict[str, Any] | None = None,
+    profile: Sequence[MissionPhase] | None = None,
     use_twin_commands: bool = False,
     plan_overrides: dict[str, Any] | None = None,
     complete_event: str | None = "gen0_run_complete",
@@ -341,6 +355,11 @@ def run_generation(
     * ``aircraft_def`` / ``autopilot_def``: evrilmiş tanım/otopilot
       sözlükleri; ``None`` Gen-0 varsayıllarına (paket-içi f16 /
       ``DEFAULT_AUTOPILOT_DEF``) düşer.
+    * ``profile``: görev profili demeti (A3 ``apply_profile_actions``
+      çıktısı gibi); ``None`` (varsayılan) ``FULL_MISSION``'a düşer ve
+      v1 davranışı birebir sürer. ``None`` dışında bir profil verilirse
+      havuz ``gen_mission_scenarios(profile=...)`` ile o profilden üretilir
+      ve faz detayı ``profile.json`` iz dosyasına yazılır (kanıt + zincir).
     * ``use_twin_commands``: ``True`` → PX4 ikiz komutları TÜKETİLİR
       (twin real mod); ``False`` (varsayılan) Gen-0 tabanı sürer.
     * ``complete_event``: başarı olayı adı; ``None`` olay yazmaz (evrim
@@ -354,6 +373,7 @@ def run_generation(
         generation: Nesil numarası (paket/dizin adlandırması + metrikler).
         aircraft_def: ``aircraft_def`` sözleşme sözlüğü; ``None`` = taban.
         autopilot_def: ``autopilot_def`` sözleşme sözlüğü; ``None`` = taban.
+        profile: Görev profili demeti; ``None`` = ``FULL_MISSION``.
         use_twin_commands: İkiz komutlarının tüketilmesi (twin real mod).
         plan_overrides: ``build_plan``'a ek geçersiz kılmalar (ör. ``notes``).
         complete_event: Başarı olayı adı; ``None`` olay yazmaz.
@@ -366,7 +386,8 @@ def run_generation(
         ``champion_scenario_id``, ``wall_s`` ve tüm çıktı dosya yolları.
 
     Raises:
-        ValueError: ``count`` 1'den küçükse veya plan doğrulaması ihlal edilirse.
+        ValueError: ``count`` 1'den küçükse, profil kanonik 6 fazı taşımıyorsa
+            veya plan doğrulaması ihlal edilirse.
         RuntimeError: Herhangi bir katman hata verirse; özgün hata ``from``
             ile korunur.
     """
@@ -389,11 +410,14 @@ def run_generation(
         issues = validate_plan(plan)
         if issues:
             raise ValueError(f"Gen {generation} planı geçersiz: {'; '.join(issues)}")
-        scenarios = gen_mission_scenarios(int(count), int(seed))
+        scenarios = gen_mission_scenarios(int(count), int(seed), profile=profile)
         run_dir.mkdir(parents=True, exist_ok=True)
         plan_path = run_dir / "plan.json"
         plan_path.write_text(to_json(plan), encoding="utf-8")
         _write_json(run_dir / "scenarios.json", scenarios)
+        profile_trace_path = run_dir / PROFILE_TRACE_FILENAME
+        if profile is not None:
+            _write_json(profile_trace_path, _profile_trace(profile))
 
         runner = Tier1Runner(workers=workers)
         if use_twin_commands:
@@ -452,6 +476,7 @@ def run_generation(
             "flight_summaries_path": str(run_dir / "flight_summaries.json"),
             "champion_csv_path": str(csv_path),
             "champion_result_path": str(result_path),
+            "profile_trace_path": str(profile_trace_path) if profile is not None else "",
             "snapshot_dir": str(run_dir / gen_dirname),
             "manifest_path": str(run_dir / gen_dirname / MANIFEST_FILENAME),
             "metrics_path": str(run_dir / gen_dirname / "metrics.json"),
@@ -590,23 +615,159 @@ def _source_generation(source_run_dir: Path, metrics: dict[str, Any]) -> int:
     )
 
 
+def _profile_trace(profile: Sequence[MissionPhase]) -> dict[str, Any]:
+    """Evrilmiş görev profilinin iz sözlüğünü üretir (``profile.json`` içeriği).
+
+    Faz detayları ``MissionPhase.to_dict`` ile birebir serileştirilir; donmuş
+    ``scenario.schema.json`` faz-detay alanı taşımadığından (``PROFILE_
+    CONTRACT_NOTE``) bu dosya evrilmiş profelin kanıt ve zincir taşıyıcısıdır:
+    A4/A6 tüketicileri ve bir sonraki evrim turunun tabanı buradan okur.
+
+    Args:
+        profile: Görev profili demeti (``apply_profile_actions`` çıktısı).
+
+    Returns:
+        ``source``/``total_s``/``phases`` anahtarlı sözlük.
+    """
+    return {
+        "source": (
+            "apply_profile_actions (A3) — evrilmiş görev profili; "
+            "run_generation profile.json izi"
+        ),
+        "total_s": mission_total_s(tuple(profile)),
+        "phases": [phase.to_dict() for phase in profile],
+    }
+
+
+def _load_source_profile(source_run_dir: Path) -> tuple[MissionPhase, ...] | None:
+    """Kaynak run dizinindeki ``profile.json`` izini okur (profil zinciri).
+
+    Zincir kuralı: kaynak paketin run dizininde iz varsa EVRİLMİŞ profil
+    taban alınır (nesiller arası birikim); iz YOKSA ``None`` döner ve A3
+    ``FULL_MISSION`` tabanıyla çalışır (Gen-0 taban çizgisi; varsayım yok).
+    Var olan izin bozuk olması sessizce tabana düşürülMEZ: ``ValueError``
+    fırlatılır — evrim birikimini kaybetmek sessizce olur olmaz.
+
+    Args:
+        source_run_dir: Kaynak nesil paketi (``.../genN_run/gen_NNN``).
+
+    Returns:
+        Kaynak profili demeti ya da iz yoksa ``None``.
+
+    Raises:
+        TypeError: İz JSON kökü nesne değilse.
+        ValueError: İçerik bozuksa (kanonik 6 faz taşımıyor) — A3 doğrulaması.
+    """
+    trace_path = source_run_dir.parent / PROFILE_TRACE_FILENAME
+    if not trace_path.is_file():
+        return None
+    payload = _load_json_object(trace_path)
+    phases = payload.get("phases")
+    if not isinstance(phases, list):
+        raise TypeError(f"profile izi 'phases' listesi taşımalı: {trace_path}")
+    return _profile_from_dicts(phases, trace_path)
+
+
+def _profile_from_dicts(
+    phase_dicts: list[Any], origin: Path
+) -> tuple[MissionPhase, ...]:
+    """İz sözlüklerini ``MissionPhase`` demetine çevirip A3 doğrulamasına verir.
+
+    Args:
+        phase_dicts: ``MissionPhase.to_dict`` biçiminde sözlük listesi.
+        origin: Hata mesajlarında gösterilecek iz dosyası.
+
+    Returns:
+        Doğrulanmış profil demeti (kanonik 6 faz; ``gen_mission_scenarios``
+        ve ``apply_profile_actions``'ın kabul ettiği biçim).
+
+    Raises:
+        (KeyError/TypeError/ValueError): Alan eksik/tip yanlış/kanonik sıra
+            bozuk — mesaj iz dosyasını gösterir.
+    """
+    try:
+        return tuple(
+            MissionPhase(
+                name=str(item["name"]),
+                duration_s=float(item["duration_s"]),
+                altitude_ft=float(item["altitude_ft"]),
+                speed_kt=float(item["speed_kt"]),
+                evaluation_gate=str(item["evaluation_gate"]),
+                wind_envelope_kt=float(item["wind_envelope_kt"]),
+                effective_wind_kt=float(item.get("effective_wind_kt", 0.0)),
+            )
+            for item in phase_dicts
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"profile izi okunamadı: {origin} ({exc})") from exc
+
+
+def _profile_changes(
+    base_profile: tuple[MissionPhase, ...] | None,
+    result: ProfileActionResult,
+) -> dict[str, Any]:
+    """Profil bacağının değişim özetini üretir ("hangi faz ne kadar").
+
+    Args:
+        base_profile: Uygulama tabanı (``None`` = ``FULL_MISSION``).
+        result: A3 ``apply_profile_actions`` sonucu.
+
+    Returns:
+        ``base`` (taban kaynağı), ``changed_phases`` (faz/hedef/önce/sonra/
+        adım/kırpım kayıtları), ``applied_actions`` ve ``skipped_actions``
+        anahtarlı sözlük.
+    """
+    return {
+        "base": "FULL_MISSION" if base_profile is None else "kaynak profilden devralındı",
+        "changed_phases": [
+            {
+                "phase": item.phase_name,
+                "target_param": item.target_param,
+                "before_kt": item.before_kt,
+                "after_kt": item.after_kt,
+                "step_kt": item.signed_step_kt,
+                "bound": item.bound,
+            }
+            for item in result.applied
+        ],
+        "applied_actions": len(result.applied),
+        "skipped_actions": len(result.skipped),
+    }
+
+
+def _profile_changes_line(changes: dict[str, Any]) -> str:
+    """Profil değişim özetini olay günlüğü için tek satıra indirger."""
+    entries = changes.get("changed_phases") or []
+    if not entries:
+        return "-"
+    return "; ".join(
+        f"{item['phase']} {item['before_kt']:.4g}→{item['after_kt']:.4g} kt"
+        for item in entries
+    )
+
+
 def _action_fates(
     actions: list[EvolutionAction],
     air: ApplyResult,
     ap: GainApplyResult,
+    profile: ProfileActionResult | None = None,
 ) -> list[dict[str, Any]]:
     """Aksiyon başına kader kaydı üretir: uygulandı/kırpıldı/atlandı + gerekçe.
 
-    İki uygulayıcının (A2 gövde, A5 otopilot) kayıtları ``target_param``
-    üzerinden birleştirilir: sahipliği tutan modülün kaydı kazanır, diğer
-    modülün "sahiplik dışı" skip'i yok sayılır; hiçbir yerde uygulanmayan
-    aksiyon ``fate="skipped"`` olur ve gerekçesi Türkçe taşınır (sessiz
-    kayıp yok). Sıralama A7 ``recommend`` sırasını izler.
+    Üç uygulayıcının (A2 gövde, A5 otopilot, A3 görev profili) kayıtları
+    ``target_param`` üzerinden birleştirilir; aksiyon listesi çağıran
+    (``evolve_generation``) tarafından sahipliklerine göre AYRIŞTIRILDIĞI
+    için kayıtlar çakışmaz: her hedef yalnız sahibinin kaydını taşır.
+    Hiçbir yerde uygulanmayan aksiyon ``fate="skipped"`` olur ve gerekçesi
+    Türkçe taşınır (sessiz kayıp yok). Sıralama A7 ``recommend`` sırasını
+    izler.
 
     Args:
         actions: A7 aksiyon listesi (sıra korunur).
-        air: A2 ``apply_actions`` sonucu.
-        ap: A5 ``apply_gain_actions`` sonucu.
+        air: A2 ``apply_actions`` sonucu (mission_profile dışı hedefler).
+        ap: A5 ``apply_gain_actions`` sonucu (mission_profile dışı hedefler).
+        profile: A3 ``apply_profile_actions`` sonucu (mission_profile
+            hedefler); ``None`` = profil bacağı yok (eski davranış).
 
     Returns:
         Sözlük listesi: ``target_param``, ``action_type``, ``direction``,
@@ -621,9 +782,29 @@ def _action_fates(
         if current in {"applied", "clamped"} and incoming == "skipped":
             return  # uygulanan aksiyonun üstüne sahiplik dışı skip yazılmaz
         if current == "skipped" and incoming == "skipped":
-            return  # ilk (A2) gerekçe kazanır
+            return  # ilk gerekçe kazanır
         record.update(update)
 
+    if profile is not None:
+        for item in profile.applied:
+            clamp_note = "" if item.bound is None else f" ({item.bound} banda kırpıldı)"
+            _put(
+                item.target_param,
+                {
+                    "fate": "applied",
+                    "owner": "a3-mission",
+                    "detail": (
+                        f"profile.{item.phase_name}: {item.before_kt:.4g} → "
+                        f"{item.after_kt:.4g} kt (adım {item.signed_step_kt:+.4g})"
+                        f"{clamp_note}"
+                    ),
+                },
+            )
+        for item in profile.skipped:
+            _put(
+                item.target_param,
+                {"fate": "skipped", "owner": "-", "detail": item.reason},
+            )
     for item in (*air.applied, *air.clamped):
         if getattr(item, "bound", None):  # ClampedAction: kutu sınırına kırpıldı
             detail = (
@@ -774,15 +955,18 @@ def evolution_preview(source_run_dir: str | Path) -> dict[str, Any]:
 
     ``run-gen0 --evolve --dry-run``'ın veri kaynağıdır: kaynak
     ``metrics.json`` okunur, A7 ``recommend`` koşulur ve aksiyonlar
-    ``explain`` ile Türkçeleştirilir. Hiçbir dosya yazmaz, olay kaydetmez.
+    ``explain`` ile Türkçeleştirilir; mission_profile hedefleri (A3
+    ``apply_profile_actions`` bacağı) ayrıca sayılır ve hedefleri listelenir.
+    Hiçbir dosya yazmaz, olay kaydetmez.
 
     Args:
         source_run_dir: Kaynak nesil paketi (``.../gen0_run/gen_000``).
 
     Returns:
         Önizleme sözlüğü: ``source_run_dir``, ``source_generation``,
-        ``target_generation``, ``root_causes``, ``actions_total`` ve
-        ``actions_text`` (Türkçe aksiyon özeti).
+        ``target_generation``, ``root_causes``, ``actions_total``,
+        ``profile_actions_total``, ``profile_targets`` ve ``actions_text``
+        (Türkçe aksiyon özeti).
 
     Raises:
         FileNotFoundError: Kaynak paket/metrics.json yoksa.
@@ -792,6 +976,10 @@ def evolution_preview(source_run_dir: str | Path) -> dict[str, Any]:
     evidence = _load_source_metrics(source)
     generation = _source_generation(source, evidence)
     rca = evidence.get("rca") or {}
+    actions = recommend(evidence)
+    profile_actions = [
+        action for action in actions if action.action_type == ActionType.MISSION_PROFILE
+    ]
     return {
         "source_run_dir": str(source),
         "source_generation": generation,
@@ -800,8 +988,10 @@ def evolution_preview(source_run_dir: str | Path) -> dict[str, Any]:
             "physical": [str(item) for item in rca.get("physical", [])],
             "control": [str(item) for item in rca.get("control", [])],
         },
-        "actions_total": len(recommend(evidence)),
-        "actions_text": explain(recommend(evidence)),
+        "actions_total": len(actions),
+        "profile_actions_total": len(profile_actions),
+        "profile_targets": sorted({item.target_param for item in profile_actions}),
+        "actions_text": explain(actions),
     }
 
 
@@ -817,10 +1007,12 @@ def evolve_generation(
     plan.md §5-§8 döngüsünün TAM bir turu, ilk kez otomatik::
 
         kaynak metrics.json (evidence) → A7 recommend → aksiyon listesi →
-        A2 apply_actions (sabit limit kutusu) + A5 apply_gain_actions →
-        evrilmiş tanım/otopilotla GERÇEK koşum (run_generation, twin real) →
-        gen_N+1 paketi (SnapshotWriter) → gen_N↔gen_N+1 defter + fark özeti
-        → ``gen_evolved`` olayı
+        A2 apply_actions (sabit limit kutusu) + A5 apply_gain_actions +
+        A3 apply_profile_actions (mission_profile bacağı; profil zinciri
+        tabanı kaynak ``profile.json`` izinden devralınır) →
+        evrilmiş tanım/otopilot/profille GERÇEK koşum (run_generation,
+        twin real) → gen_N+1 paketi (SnapshotWriter) → gen_N↔gen_N+1
+        defter + fark özeti → ``gen_evolved`` olayı
 
     Dürüstlük ilkesi: hiçbir aksiyon uygulanamasa bile tur tamamlanır ve
     durum (apply/skip sayıları, gerekçeler) raporlanır — ilk turun amacı
@@ -828,6 +1020,10 @@ def evolve_generation(
     Tier-1 koşumu paket-içi f16 kullanır; gövde (geometri) aksiyonları
     Tier-1 fizikte değil snapshot mesh + Tier-2 XML zincirinde görünür;
     kazanç aksiyonları ``use_twin=True`` modda gerçekten uçuşu değiştirir.
+    Profil aksiyonu evrilmiş profili ``profile.json`` izine yazar ve havuz
+    tabanına verir; donmuş ``scenario.schema.json`` faz detayı taşımadığı
+    için senaryo kayıtları profil sürümünden bağımsızdır — fizik etkisi
+    A4/A6 tüketicisinin sahipliğidir.
     Yeni nesil kendi senaryo havuzuyla (``count``/``seed``) koşar; kaynak
     havuzdan farklı tohum, oran kıyasını mutlak değil göstergesel kılar.
 
@@ -842,9 +1038,12 @@ def evolve_generation(
     Returns:
         Evrim turu özeti: aksiyon sayıları (``actions_applied`` /
         ``actions_clamped`` / ``actions_skipped`` ve aksiyon başına ``fate``
-        kayıtları), iki neslin ``success_rate`` / ``max_g_p99`` değerleri ve
-        deltaları, evrilmiş tanım/otopilot izleri, defter/fark dosya
-        yolları ve plateau kararı.
+        kayıtları; ``owner`` alanı ``a2-airframe``/``a5-autopilot``/
+        ``a3-mission``), profil bacağı (``profile_applied``/
+        ``profile_skipped``/``profile_changes``/``profile_trace_path``),
+        iki neslin ``success_rate`` / ``max_g_p99`` değerleri ve deltaları,
+        evrilmiş tanım/otopilot izleri, defter/fark dosya yolları ve
+        plateau kararı.
 
     Raises:
         FileNotFoundError: Kaynak paket/metrics.json yoksa.
@@ -861,22 +1060,41 @@ def evolve_generation(
         source_generation = _source_generation(source, evidence)
         target_generation = source_generation + 1
         actions = recommend(evidence)
+        # Sahiplik ayrıştırması: mission_profile hedefleri A3'e, kalanlar
+        # A2/A5'e gider — kayıtlar çakışmaz, sessiz kayıp oluşmaz.
+        profile_actions = [
+            action for action in actions if action.action_type == ActionType.MISSION_PROFILE
+        ]
+        other_actions = [
+            action for action in actions if action.action_type != ActionType.MISSION_PROFILE
+        ]
+        source_profile = _load_source_profile(source)  # profil zinciri tabanı
 
         air_result = apply_actions(
-            AircraftDefinition.example(), actions, limit_box=DEFAULT_LIMIT_BOX
+            AircraftDefinition.example(), other_actions, limit_box=DEFAULT_LIMIT_BOX
         )
         evolved_aircraft = replace(
             air_result.definition,
             generation=target_generation,
             aircraft_id=EVOLVED_AIRCRAFT_ID_TEMPLATE.format(generation=target_generation),
         )
-        ap_result = apply_gain_actions(dict(DEFAULT_AUTOPILOT_DEF), actions)
+        ap_result = apply_gain_actions(dict(DEFAULT_AUTOPILOT_DEF), other_actions)
+        profile_result = apply_profile_actions(profile_actions, profile=source_profile)
         evolved_autopilot = dict(ap_result.definition)
         evolved_autopilot["name"] = EVOLVED_AUTOPILOT_NAME_TEMPLATE.format(
             generation=target_generation
         )
         evolved_autopilot["generation"] = target_generation
-        fates = _action_fates(actions, air_result, ap_result)
+        fates = _action_fates(actions, air_result, ap_result, profile_result)
+        # Profil zinciri: devralınan ya da bu turda evrilen profil koşuma
+        # verilir ve ``profile.json`` izine yazılır; ne devralma ne uygulama
+        # varsa ``None`` — ``run_generation`` FULL_MISSION'a düşer (Gen-0
+        # davranışı birebir; gereksiz iz dosyası yazılmaz).
+        profile_for_run = (
+            profile_result.profile
+            if (source_profile is not None or profile_result.applied)
+            else None
+        )
     except Exception as exc:
         try:
             append_event(
@@ -901,6 +1119,7 @@ def evolve_generation(
         generation=target_generation,
         aircraft_def=evolved_aircraft.to_dict(),
         autopilot_def=evolved_autopilot,
+        profile=profile_for_run,
         use_twin_commands=use_twin,
         plan_overrides={
             "aircraft_id": evolved_aircraft.aircraft_id,
@@ -950,6 +1169,7 @@ def evolve_generation(
             for item in ap_result.applied_gains
         }
         blocks_added = [item.block for item in ap_result.applied_blocks]
+        profile_changes = _profile_changes(source_profile, profile_result)
         diff: dict[str, Any] = {
             "mode": "evolve",
             "source": _metrics_brief(
@@ -979,6 +1199,7 @@ def evolve_generation(
             "airframe_changed_fields": changed_fields,
             "gains_delta": gains_delta,
             "blocks_added": blocks_added,
+            "profile_changes": profile_changes,
             "scenario_pool": {
                 "count": int(count),
                 "seed": int(seed),
@@ -990,7 +1211,11 @@ def evolve_generation(
             "tier1_note": (
                 "Tier-1 paket-içi f16 fizik kullanır: gövde aksiyonları "
                 "Tier-1 fizikte değil mesh + Tier-2 XML zincirinde görünür; "
-                "kazanç aksiyonları twin real modda uçuşu değiştirir"
+                "kazanç aksiyonları twin real modda uçuşu değiştirir; profil "
+                "aksiyonu evrilmiş profili profile.json izine ve havuz "
+                "tabanına taşır — donmuş scenario.schema.json faz detayı "
+                "taşımadığından senaryo kayıtları profil sürümünden "
+                "bağımsızdır, fizik etkisi A4/A6 tüketicisinin sahipliğidir"
             ),
             "plateau": {
                 "status": verdict.status,
@@ -1026,6 +1251,11 @@ def evolve_generation(
                 "airframe_changed_fields": changed_fields,
                 "gains_delta": gains_delta,
                 "blocks_added": blocks_added,
+                "profile_applied": len(profile_result.applied),
+                "profile_skipped": len(profile_result.skipped),
+                "profile_changes": profile_changes,
+                "profile_line": _profile_changes_line(profile_changes),
+                "profile_trace_path": str(core.get("profile_trace_path", "")),
                 "source_success_rate": source_rate,
                 "target_success_rate": target_rate,
                 "success_rate_delta": diff["deltas"]["success_rate"],
@@ -1051,6 +1281,7 @@ def evolve_generation(
                     f"{skipped} atlandı)"
                 ),
                 "actions": _fates_line(fates),
+                "profile": _profile_changes_line(profile_changes),
                 "source_success_rate": f"{source_rate:.4f}",
                 "target_success_rate": f"{target_rate:.4f}",
                 "success_rate_delta": f"{target_rate - source_rate:+.4f}",

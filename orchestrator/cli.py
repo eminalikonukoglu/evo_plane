@@ -23,9 +23,10 @@ senaryo sayısını gösterir, koşmaz ve hiçbir dosya yazmaz.
 ``run-gen0 --evolve`` otomatik evrim turudur (plan.md §5-§8 döngüsünün
 TAM turu): ``artifacts/gen0_run/gen_000`` paketinin gerçek
 ``metrics.json`` sonuçları kanıt olur, A7 ``recommend`` aksiyonları A2
-(gövde) ve A5 (otopilot) uygulayıcılarına gider, evrilmiş tanım/otopilotla
-``gen_001`` GERÇEK koşulur (twin real mod) ve gen_000↔gen_001 defter/fark
-özeti yazılır. ``--dry-run`` bu turun önizlemesini basar.
+(gövde), A5 (otopilot) ve A3 (görev profili) uygulayıcılarına gider,
+evrilmiş tanım/otopilot/profille ``gen_001`` GERÇEK koşulur (twin real
+mod) ve gen_000↔gen_001 defter/fark özeti yazılır. ``--dry-run`` bu
+turun önizlemesini basar.
 
 ``run-gens`` (Faz 3) çok-nesilli otomatik koşu sürücüsüdür — gece koşusunun
 kalbi (plan.md §8): gen_000 taban koşumu → döngüde evrim turu → defter +
@@ -151,7 +152,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Otomatik evrim turu: gen_000 paketini kaynak alıp RCA "
-            "aksiyonlarını A2/A5 uygulayıcılarına uygulayarak gen_001 "
+            "aksiyonlarını A2/A5/A3 uygulayıcılarına uygulayarak gen_001 "
             "koşumunu üretir (twin real mod)."
         ),
     )
@@ -493,6 +494,10 @@ def _evolve_command(args: argparse.Namespace) -> int:
         )
         print(preview["actions_text"])
         print(
+            f"Profil bacağı   : {preview['profile_actions_total']} mission_profile "
+            f"aksiyonu ({', '.join(preview['profile_targets']) or '-'})"
+        )
+        print(
             f"Hedef koşum     : gen_{preview['target_generation']:03d} "
             f"(count={count}, seed={seed}, twin=real)"
         )
@@ -519,6 +524,7 @@ def _evolve_command(args: argparse.Namespace) -> int:
             f"  - {record['target_param']} [{record['fate']}] "
             f"ağırlık={record['weight']:.2f} {record['detail']}"
         )
+    print(f"Profil değişimi : {summary['profile_line']}")
     print(
         f"Tam başarı      : %{summary['source_success_rate'] * 100:.1f} → "
         f"%{summary['target_success_rate'] * 100:.1f}"
