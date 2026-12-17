@@ -1,7 +1,7 @@
 # Self-Evolving UAV — Kapalı Döngü Eş-Tasarım (Co-Design) Motoru
 
-> **Durum:** v0.7 — **Faz 2 açılışı: ilk otomatik evrim turu döndü.** run-gen0 --evolve: kanıt→aksiyon→uygulama→gerçek uçuş→paket→defter; gen_001 max G %43 azaldı; RCA zinciri tüm bacaklarıyla gerçek (18 Aralık 2026 gece 2)
-> **Bir sonraki adım:** Faz 3 — AeroSandbox gövde evrimi devrede + çok-nesilli gece koşusu + Tier-2 PX4 SITL (sabah onayı)
+> **Durum:** v0.8 — **Faz 3 açılışı: gerçek gradyan evrim + ilk plateau duruşu.** optimize_wing (VLM + casadi) J %58 iyileştirdi ve JSBSim'e yüklendi; run-gens 5 planladı → 3 koştu → plateau'da durdu (max G 3,32→1,53) (18 Aralık 2026 gece 3)
+> **Bir sonraki adım:** Faz 3 devamı — evrim hedefini başarı oranına bağlama (yatay tutuş), optimize_wing'i evrim zincirine koşmak, çok-amaçlı J (G + verimlilik)
 
 ## 1. Vizyon
 

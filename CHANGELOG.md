@@ -2,6 +2,15 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [0.7.0] - 2026-12-18 (gece vardiyası 3)
+
+### Added — Faz 3 açılışı (gradyan evrim + gece koşusu)
+- **A2:** Gerçek gradyan-tabanlı `optimize_wing` — hedef `J = CDi(seyir CL) + ε·CD0` (gerçek VLM polar fit), limit kutusu kısıtlı, casadi adım-alt-problemi + Armijo; **J₀ 0.0605 → J* 0.0252 (%58,2)**, 8 iterasyonda yakınsama, deterministik; `apply_optimized` → XML (`wingarea` 300→430,6 ft², `wingspan` 45,9 ft — `visible=True`) → **JSBSim `load_model: True`** (`f945d3e`).
+- **A1:** `run-gens` çok-nesilli sürücü — plateau erken-dur, süre bütçesi, hata-toleranslı zincir; gerçek 2-nesil koşum 116 sn (`85c6c1a`).
+
+### Milestone — İlk gerçek plateau duruşu
+- `run-gens --n 5` → **5 planlandı, 3 koşuldu, sistem durdu**: son 3 geçerli nesilde net iyileşme 0,00 pp < %0,05 eşiği (plan §2 karar 17 birebir) — 77,6 sn toplam. Zincir: gen_000 max G 3,323 → gen_001 1,552 → gen_002 1,531 (max G %53 düştü; başarı oranı 0'da kaldı — dürüst gözlem: kazanç/profil aksiyonları G'yi iyileştiriyor, başarıyı yatay tutuş sorunu sınırlıyor; Faz 3 devamının hedefi).
+
 ## [0.6.0] - 2026-12-18 (gece vardiyası 2)
 
 ### Added — Faz 2 açılışı (evrim döngüsü gerçek)
