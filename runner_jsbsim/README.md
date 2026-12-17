@@ -27,8 +27,8 @@ yüksek sadakatli Python ikiziyle (A5) birlikte JSBSim'de headless uçurulur;
 
 | Dosya | İçerik |
 |---|---|
-| `runner.py` | `Tier1Runner` (`workers=5`, `batch_size=512`, `timeout_s=120.0`), `chunked`, `plan_batches`, `summarize`, `worker_entry`, `main` (CLI: `--smoke-gen`) |
-| `flight.py` | `run_flight` — gerçek tek-uçuş JSBSim koşumu (120 Hz fizik + PX4 ikizi 100 Hz çağrı + Gen-0 taban yedeği), `DEFAULT_AUTOPILOT_DEF`, `DRIVABLE_FCS_CHANNELS` |
+| `runner.py` | `Tier1Runner` (`workers=5`, `batch_size=512`, `timeout_s=120.0`), `chunked`, `plan_batches`, `summarize`, `worker_entry`, `main` (CLI: `--smoke-gen --twin real|fallback`) |
+| `flight.py` | `run_flight` — gerçek tek-uçuş JSBSim koşumu (120 Hz fizik + ikiz mod-ayrıklı: `fallback` 100 Hz prob / `real` komut tüketimi + Gen-0 taban yedeği), `DEFAULT_AUTOPILOT_DEF`, `DRIVABLE_FCS_CHANNELS` |
 | `smoke.py` | `run_smoke` (f16 + reset00 yönetimsiz smoke koşumu), `Tier1CostEstimate`, CLI — Faz 1 hız ölçümü (plan.md §11) |
 | `_lazy.py` | `require_jsbsim()` — tembel import; jsbsim yoksa Türkçe `ImportError` |
 
@@ -53,9 +53,12 @@ yüksek sadakatli Python ikiziyle (A5) birlikte JSBSim'de headless uçurulur;
   `summarize` (enum/aralık doğrulamalı), `Tier1Runner` alan doğrulaması,
   lazy-import zinciri, `run_flight` gerçek uçuş koşumu,
   `Tier1Runner.run` / `worker_entry` gerçek toplu koşum.
-- **Stub:** `PX4Twin.step` (A5, Faz 4) — koşum bunu yakalar, ilk
-  `NotImplementedError`'da Gen-0 taban otopilotuna kilitlenir ve
-  `twin_stub=True` kaydeder; placeholder'a elektronik sonuç ÜRETİLMEZ.
+- **Stub:** yok — `PX4Twin.step` gerçek kontrol yasasıdır (A5 teslimi,
+  2026-12-17: 6 kanal `[−1,1]`/throttle `[0,1]`, `STATE_KEYS` durum
+  sözlüğü). Koşum yine de savunmacıdır: `NotImplementedError` (stub
+  ikiz) → `twin_stub=True`, `ValueError` (ikiz hesap hatası) →
+  `twin_fault=True` ile Gen-0 taban otopilotuna kalıcı kilitlenir;
+  placeholder'a elektronik sonuç ÜRETİLMEZ.
 
 ## Gerçek Koşum (Faz 1, plan.md §6 Tier-1)
 
@@ -64,9 +67,9 @@ yüksek sadakatli Python ikiziyle (A5) birlikte JSBSim'de headless uçurulur;
 yakıt tanklarıyla enjekte edilir (taban 3.000 lb; yakıt=0 → itki=0
 örnekleri bozmasın), motor ilk adımda çalıştırılır. Kontrol zinciri:
 
-- **PX4 ikizi** (`PX4Twin.from_definition` → `step`) **100 Hz** karar
-  hızında çağrılır; Faz-4 stub olduğu için ilk `NotImplementedError`'da
-  Gen-0 taban otopilotuna kilitlenir (`twin_stub=True`).
+- **PX4 ikizi** (`PX4Twin.from_definition` → `step`) mod-ayrıklı çağrılır
+  (bkz. "İkiz Modları"): `fallback` (varsayılan) 100 Hz prob, dönüş
+  yok sayılır; `real` her fizik adımında çağrılır ve dönüşü tüketilir.
 - **Gen-0 taban otopilotu** kasıtlı olarak vasıfsızdır (plan.md §5):
   faz-bazlı itki programı + alt/hdot tabanlı pitch yasası + merkez-hat PD
   yatış tutuşu + yerde burun-tekeri yön tutuşu. "Orta ama gerçekçi" Gen-0
@@ -92,6 +95,7 @@ yakıt tanklarıyla enjekte edilir (taban 3.000 lb; yakıt=0 → itki=0
 python -m runner_jsbsim.runner --smoke-gen            # 3 senaryo (seed=42)
 python -m runner_jsbsim.runner --smoke-gen --count 5 --seed 7
 python -m runner_jsbsim.runner --smoke-gen --workers 3
+python -m runner_jsbsim.runner --smoke-gen --twin real
 python -m runner_jsbsim.runner --smoke-gen --telemetry --out-dir artifacts/smoke_gen
 ```
 
@@ -114,6 +118,57 @@ Uçuş başına ~7-10 sn duvar süresi (120 Hz, 91.200 adım); 3 senaryo sıral�
 inişi tamamlanır (bir senaryo `full_success`), vasıflı taban otopilotun
 flare hattı iki senaryoda `hard_landing` (G > 3.0) verir — kaza yoktur,
 kapı ihlalleri (ör. ALCALMA 3000 fpm) izlemede raporlanır.
+
+## İkiz Modları (A5 gerçek `PX4Twin.step` bağlantısı)
+
+`PX4Twin.step(state, dt) → dict[kanal_adı → float]` dönüş sözleşmesi
+kilidlidir: yalnızca 6 sürülebilir `fcs/*-cmd-norm` kanalı, değerler
+`[−1, 1]` (throttle `[0, 1]`). `run_flight(..., use_twin_commands=...)`
+bu dönüşü tüketip tüketmemeyi seçer; **Gen-0 v1 taban çizgisi varsayılanda
+birebir korunur**:
+
+| Mod | Bayrak | İkiz çağrımı | Dönüş |
+|---|---|---|---|
+| `fallback` | `use_twin_commands=False` (varsayılan) | 100 Hz prob (`twin_acc` biriktirici) | **yok sayılır** — komutları Gen-0 taban üretir (v1 davranışı) |
+| `real` | `use_twin_commands=True` | her fizik adımında (120 Hz) | **tüketilir** — döndürülen her kanal `_write` ile fdm'e yazılır |
+
+`real` modunun kuralları:
+
+- Döndürülen her kanal `_write` ile yazılır: sürülemez kanal adı
+  **Türkçe mesajlı `KeyError`**, sonlu olmayan (`nan`/`inf`) değer
+  `ValueError` üretir — sessiz maskeleme yoktur. Sıkıştırma rolden
+  okunur (throttle `[0,1]`, diğerleri `[−1,1]`).
+- Boş/`None` dönüş o adımda taban otopilotla geçer (**hibrit**).
+- `NotImplementedError` → `twin_stub=True`, `ValueError` →
+  `twin_fault=True`: ikiz **kalıcı kilide** alınır, kalan uçuş taban
+  otopilotla sürer (gece koşusu asla çökmez).
+- Motor çalıştırma (`set-running`), iniş takımı (`gear-cmd-norm`) ve fren
+  (`fcs/brake-cmd`) harita dışı ev sahipliği işleridir; her iki modda
+  taban otopilot yazar, `real` modda ikiz 6 fcs kanalının ÜZERİNE yazar.
+
+**Kayıt (`twin_mode`):** `flight_summary` sözleşmesi donduğu için özetiNE
+ekstra alan YAZILMAZ. Mod şu kanallarla kanıtlanır: CLI çıktısındaki
+`ikiz modu: real|fallback` satırı, koşum kaydının `twin_mode`/`twin_stub`/
+`twin_fault` alanları (API dönüşü) ve `--telemetry` CSV'sinin son
+satırındaki meta kaydı: `# meta twin_mode=real twin_stub=False
+twin_fault=False data_rows=76000`.
+
+### Karşılaştırmalı koşum (seed=42, 3 senaryo, 2026-12-17)
+
+| Senaryo | `fallback` (v1, Gen-0) | `real` (PX4Twin komutları) |
+|---|---|---|
+| `m42-000000` | `failure` · G 2,47 · sapma 2,1 m | `failure` (hard_landing + runway_exit) · G 1,47 · sapma 301,9 m |
+| `m42-000001` | `full_success` · G 2,50 · sapma 4,2 m | `failure` (hard_landing + runway_exit) · G 1,47 · sapma 246,4 m |
+| `m42-000002` | `failure` (hard_landing) · G 2,77 · sapma 17,3 m | `failure` (hard_landing + runway_exit) · G 2,27 · sapma 3.292,2 m |
+
+- **fallback determinizmi:** yeni koşumun `flight_summary` JSON'ları v1
+  artefaktlarıyla bayt-bayt özdeş (`diff` → 3/3 IDENTICAL).
+- **real stabilite:** 3/3 uçuş uçtan uca tamamlanır (temas ✓, kaza ✗,
+  NaN ✗; `twin_stub=False`, `twin_fault=False` — gerçek yasa hiç kilit
+  tetiklemedi). Sonuç değişimi **normal ve değerlidir**: ikiz yumuşak
+  pitch/itki hattıyla G'yi 2,5 → 1,5 bandına çeker ama yatay tutuşu
+  zayıftır — merkezi hat 246-3.292 m açılır ve üçü de pistten çıkar.
+  Evrim hattının ilk gerçek iyileştirme hedefi netleşir: yatay kanal.
 
 ## Smoke Test & Tier-1 Maliyet Sabiti
 

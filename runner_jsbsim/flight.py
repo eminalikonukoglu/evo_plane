@@ -15,14 +15,23 @@ uyumsuzdur (600 sn'de ~100 km) — bu karar plan.md §6 Tier-1 açıklamasının
 birikir: 40 kt yan rüzgâr pistten çıkmaya sürükler (plan.md Gen-0 beklentisi).
 
 Kontrol zinciri (kanal haritası A5/``F16_CHANNEL_MAP``):
-* ``PX4Twin.step`` 100 Hz karar hızında çağrılır; Faz 4 stub olduğundan
-  ilk ``NotImplementedError``'da kilitleme (latch) ile Gen-0 taban
-  otopilotuna düşülür ve ``twin_stub`` bayrağı kayda geçer.
-* Komutlar yalnızca sürülebilir kanallara (``fcs/*-cmd-norm``, 6 kanal)
-  yazılır; TEF/LEF/Hook/Canopy gibi ``drivable=False`` kanallara dokunulmaz.
-* İniş takımı ``gear/gear-cmd-norm`` ve fren ``fcs/brake-cmd`` FCS kanal
-  haritası dışı yardımcı özelliklerdir; harita kuralı ``fcs/*-cmd-norm``
-  kanallarını kapsar.
+* ``PX4Twin.step`` iki modda çağrılır (``use_twin_commands`` kolonu):
+  * ``fallback`` (varsayılan, Gen-0 v1 taban çizgisi): ikiz yalnızca
+    100 Hz prob olarak çağrılır, dönüşü yok sayılır; komutları Gen-0 taban
+    otopilotu üretir. Faz-4 stub ikizde ilk ``NotImplementedError``'da
+    kilitleme ile prob tamamen durur ve ``twin_stub`` bayrağı kayda geçer.
+  * ``real``: ikiz her fizik adımında çağrılır ve dönüşü TÜKETİLİR —
+    döndürülen her kanal ``_write`` ile fdm'e yazılır (sürülemez kanal
+    ``KeyError``, sonlu olmayan değer ``ValueError``); boş/None dönüşte o
+    adım taban otopilotla geçer (hibrit). Stub/hesap-hatası durumunda ikiz
+    kalıcı kilide alınır (``twin_stub`` / ``twin_fault``) ve kalan uçuş
+    taban otopilotla sürer.
+* Komut yazımı yalnızca sürülebilir kanallara (``fcs/*-cmd-norm``, 6 kanal)
+  açıktır; TEF/LEF/Hook/Canopy gibi ``drivable=False`` kanallara
+  dokunulmaz. İniş takımı ``gear/gear-cmd-norm`` ve fren ``fcs/brake-cmd``
+  FCS kanal haritası dışı yardımcı özelliklerdir; harita kuralı
+  ``fcs/*-cmd-norm`` kanallarını kapsar ve bu ikisi her iki modda taban
+  otopilotun ev sahipliğindedir.
 
 Gen-0 taban otopilotu kasıtlı olarak VASIFSIZDIR (plan.md §5): PX4
 varsayılan kazanç seviyesine denk "orta ama gerçekçi" sonuç hedefi. Kapılar
@@ -39,7 +48,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from px4_twin.channel_map import F16_CHANNEL_MAP, validate_mapping
+from px4_twin.channel_map import F16_CHANNEL_MAP, FcsRole, validate_mapping
 from px4_twin.controller import PX4Twin
 from runner_jsbsim._lazy import require_jsbsim
 from scenarios.mission import FULL_MISSION, mission_total_s
@@ -92,6 +101,8 @@ DRIVABLE_FCS_CHANNELS: tuple[str, ...] = tuple(
 )
 #: Yalnızca sürülebilir fcs kanalları (A5 haritası); komut yazımı buna kilitli.
 
+_DRIVABLE_SET: frozenset[str] = frozenset(DRIVABLE_FCS_CHANNELS)
+
 _ONSET_PHASE_INDEX: dict[str, int] = {
     "takeoff": 0,
     "climb": 1,
@@ -138,6 +149,41 @@ def _wrap_pi(a: float) -> float:
     return a
 
 
+def _twin_state(t: float, s: dict[str, float]) -> dict[str, float]:
+    """İkiz ``step`` girdisini kurar: zorunlu 10 anahtar (STATE_KEYS sözleşmesi)."""
+    return {
+        "t": t,
+        "alt": s["alt"],
+        "agl": s["agl"],
+        "vt": s["vt"],
+        "vc": s["vc"],
+        "hdot": s["hdot"],
+        "phi": s["phi"],
+        "theta": s["theta"],
+        "psi": s["psi"],
+        "phase": s["phase"],
+    }
+
+
+def _apply_twin_commands(
+    fdm: Any, ap: _BaselineAutopilot, cmds: dict[str, float]
+) -> None:
+    """İkiz komutlarını sürülebilir kanallara yazar (komut yolunu ezer).
+
+    Her döndürülen kanal ``ap._write(fdm, kanal, değer)`` ile yazılır:
+    harita dışı kanal adı ``KeyError`` (Türkçe mesaj), sonlu olmayan değer
+    ``ValueError`` (Türkçe mesaj) üretir — sessiz maskeleme yoktur. Motor
+    çalıştırma, iniş takımı ve fren gibi ikiz kapsamı dışı ev sahipliği
+    işleri taban otopilotun ``step``'inde kalır (önce yazılır, ikiz bunların
+    ÜZERİNE yazar).
+    """
+    for channel, value in cmds.items():
+        value_f = float(value)
+        if not math.isfinite(value_f):
+            raise ValueError(f"ikiz komutu sonlu değil: {channel!r} → {value!r}")
+        ap._write(fdm, channel, value_f)
+
+
 class _BaselineAutopilot:
     """Gen-0 taban otopilotu: kaba dış-döngü otomati (ikiz stub yedeği).
 
@@ -159,13 +205,19 @@ class _BaselineAutopilot:
         self.last_cmds: dict[str, float] = {}
 
     def _write(self, fdm: Any, channel: str, value: float) -> None:
-        """Sürülebilir kanal komutu yazar; harita dışı kanal reddedilir."""
-        if channel not in DRIVABLE_FCS_CHANNELS:
-            raise ValueError(
+        """Sürülebilir kanal komutu yazar; harita dışı kanal ``KeyError`` verir.
+
+        Sıkıştırma aralığı rolden okunur (A5 dönüş sözleşmesi): THROTTLE
+        kanalı [0, 1], diğer sürülebilir kanallar [-1, 1].
+        """
+        if channel not in _DRIVABLE_SET:
+            raise KeyError(
                 f"kanal haritasına göre sürülemez: {channel!r} "
                 f"(sürülebilir: {list(DRIVABLE_FCS_CHANNELS)})"
             )
-        fdm.set_property_value(channel, _clamp(value, -1.0, 1.0))
+        role = F16_CHANNEL_MAP.get(channel).role
+        lo, hi = (0.0, 1.0) if role is FcsRole.THROTTLE else (-1.0, 1.0)
+        fdm.set_property_value(channel, _clamp(value, lo, hi))
 
     def _filt(self, key: str, value: float, tau: float) -> float:
         """Komutu 1. derece alçak geçirenden geçirir (tau saniye)."""
@@ -424,8 +476,18 @@ class _TelemetryWriter:
         self._fh.write(",".join(f"{value:.4f}" for value in row) + "\n")
         self.rows += 1
 
-    def close(self) -> None:
-        """CSV dosyasını kapatır."""
+    def finalize(
+        self, twin_mode: str, twin_stub: bool, twin_fault: bool
+    ) -> None:
+        """CSV meta satırını (ikiz modu + kilit bayrakları) yazıp kapatır.
+
+        Meta satırı veri satırlarının sonuna eklenir; ``#`` önekiyle
+        başladığından CSV okuyucuları tarafından yorum satırı sayılır.
+        """
+        self._fh.write(
+            f"# meta twin_mode={twin_mode} twin_stub={twin_stub} "
+            f"twin_fault={twin_fault} data_rows={self.rows}\n"
+        )
         self._fh.close()
 
 
@@ -434,17 +496,32 @@ def run_flight(
     autopilot_def: dict[str, Any] | None = None,
     *,
     telemetry_path: Path | None = None,
+    use_twin_commands: bool = False,
 ) -> dict[str, Any]:
     """Tek senaryoyu gerçek JSBSim koşumuyla uçurur; ham metrikleri döndürür.
 
     Akış: FDM kurulumu (f16 + reset00 + yakıt enjeksiyonu) → 120 Hz fizik
-    döngüsü ( PX4Twin 100 Hz çağrı + Gen-0 taban otopilotu + rüzgâr/arıza
+    döngüsü (PX4Twin komut kararı + Gen-0 taban otopilotu + rüzgâr/arıza
     enjeksiyonu + çarpma/dokunma algılama) → faz kapı izlemesi → sonuç
     eşleme. Dönüş sözlüğü ``runner.summarize`` girdileriyle uyumlu ham
     alanlar taşır: ``outcome``, ``reasons`` (``failure_reasons`` hammaddesi),
     ``max_g``, ``sink_rate_ms``, ``tailstrike``, ``runway_deviation_m``,
     ``recovery_time_s``; artı izleme alanları (``gates``, ``phase_times``,
-    ``td_*``, ``twin_stub``, ``wall_s`` ...).
+    ``td_*``, ``twin_mode``, ``twin_stub``, ``twin_fault``, ``wall_s`` ...).
+
+    İkiz modu (Gen-0 v1 taban çizgisi varsayılandır, davranış değişmez):
+
+    * ``use_twin_commands=False`` → ``twin_mode="fallback"``: ikiz yalnızca
+      100 Hz prob olarak çağrılır, dönüşü YOK SAYILIR; komutları Gen-0 taban
+      otopilotu üretir (v1 davranışı birebir).
+    * ``use_twin_commands=True`` → ``twin_mode="real"``: ikiz HER fizik
+      adımında çağrılır ve dönüşü tüketilir; döndürülen her kanal
+      ``_write`` ile fdm'e yazılır (kanal dışı adım ``KeyError``). Boş/None
+      dönüşte o adım taban otopilotla geçer (hibrit). ``NotImplementedError``
+      (stub ikiz) veya ``ValueError`` (ikiz hesap hatası) durumunda ikiz
+      kalıcı olarak kilide alınır ve kalan uçuş taban otopilotla sürer —
+      ``twin_stub`` / ``twin_fault`` bayrakları kayda geçer. Motor
+      çalıştırma, iniş takımı ve fren ev sahipliği her iki modda tabandadır.
 
     Args:
         scenario: scenario sözleşmesi kaydı (wind/mass_kg/failure alanlı).
@@ -452,12 +529,15 @@ def run_flight(
             ``DEFAULT_AUTOPILOT_DEF`` kullanılır.
         telemetry_path: verilirse 100 Hz düşük-örneklemeli CSV yazılır ve
             ``flight_result`` kaydı (şema uyumlu) sonuç sözlüğüne eklenir.
+        use_twin_commands: True → ikiz komutları tüketilir (``real`` mod);
+            False → taban otopilot sürer (``fallback`` mod, varsayılan).
 
     Returns:
         dict: Ham uçuş metrikleri; ``flight_result`` yalnızca telemetri
         istendiğinde bulunur.
     """
     definition = dict(autopilot_def) if autopilot_def is not None else dict(DEFAULT_AUTOPILOT_DEF)
+    twin_mode = "real" if use_twin_commands else "fallback"
     jsbsim = require_jsbsim()
     t0 = time.perf_counter()
     fdm, psi0, lat0, lon0, mass_real, mass_frac = _setup_fdm(jsbsim, scenario)
@@ -465,6 +545,7 @@ def run_flight(
     ap = _BaselineAutopilot(psi0, scenario["failure"])
     twin = PX4Twin.from_definition(definition)
     twin_stub = False
+    twin_fault = False
     twin_acc = 0.0
 
     failure_phase = _ONSET_PHASE_INDEX.get(str(scenario["failure"].get("onset_phase")), 99)
@@ -522,24 +603,31 @@ def run_flight(
             fdm.set_property_value("atmosphere/wind-north-fps", -sp * math.cos(w_dir))
             fdm.set_property_value("atmosphere/wind-east-fps", -sp * math.sin(w_dir))
 
-            if not twin_stub:  # ikiz 100 Hz karar hızı; stub'da kilitlenir
+            # ikiz komut kararı: durum adım-başı s'den okunur. Gerçek modda
+            # her fizik adımında çağrılır ve dönüş TÜKETİLİR; fallback
+            # modunda 100 Hz prob atılır, dönüş yok sayılır (v1 davranışı).
+            twin_cmds: dict[str, float] | None = None
+            if use_twin_commands:
+                if not twin_stub and not twin_fault:
+                    try:
+                        twin_cmds = twin.step(_twin_state(t, s), DT)
+                    except NotImplementedError:
+                        twin_stub = True  # stub ikiz: Gen-0 tabana kilitle
+                    except ValueError:
+                        twin_fault = True  # ikiz hesap hatası: tabana kilitle
+            elif not twin_stub:  # fallback modu: 100 Hz prob; dönüş yok sayılır
                 twin_acc += DT * DECISION_HZ
                 if twin_acc >= 1.0:
                     twin_acc -= 1.0
                     try:
-                        twin.step(
-                            {
-                                "t": t, "alt": s["alt"], "agl": s["agl"],
-                                "vt": s["vt"], "vc": s["vc"], "hdot": s["hdot"],
-                                "phi": s["phi"], "theta": s["theta"],
-                                "psi": s["psi"], "phase": s["phase"],
-                            },
-                            DT,
-                        )
+                        twin.step(_twin_state(t, s), DT)
                     except NotImplementedError:
                         twin_stub = True  # Faz-4 stub: Gen-0 tabana kilitle
 
             ap.step(t, s, fdm)
+
+            if twin_cmds:  # gerçek mod: boş/None değilse sürülebilir kanalları ez
+                _apply_twin_commands(fdm, ap, twin_cmds)
 
             if not fdm.run():  # False: çözücü durdu (çözemsizlik vb.)
                 m["crashed"] = True
@@ -601,7 +689,7 @@ def run_flight(
                     )
     finally:
         if writer is not None:
-            writer.close()
+            writer.finalize(twin_mode, twin_stub, twin_fault)
 
     wall = time.perf_counter() - t0
     m["phase_times"][m["phase_idx"]] = end_t - m["t_phase_start"]
@@ -639,7 +727,9 @@ def run_flight(
         "gates": m["gates"],
         "touched": bool(m["touched"]),
         "crashed": bool(m["crashed"]),
+        "twin_mode": twin_mode,
         "twin_stub": twin_stub,
+        "twin_fault": twin_fault,
         "mass_real_kg": round(mass_real, 0),
         "fuel_end_lbs": round(
             float(fdm.get_property_value("inertia/weight-lbs")) - DRY_LBS, 0

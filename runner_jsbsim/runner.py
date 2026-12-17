@@ -175,6 +175,7 @@ class Tier1Runner:
         autopilot_def: dict[str, Any],
         *,
         telemetry_dir: Path | None = None,
+        use_twin_commands: bool = False,
     ) -> list[dict[str, Any]]:
         """Tier-1 toplu koşumu yürütür (plan.md §11 Faz 1; §14.1 A4).
 
@@ -205,6 +206,9 @@ class Tier1Runner:
             autopilot_def: autopilot_def sözleşme sözlüğü (ikiz kurulumu).
             telemetry_dir: 100 Hz telemetri CSV + flight_result yazım
                 dizini; None ise telemetri üretilmez.
+            use_twin_commands: True → PX4 ikiz komutları tüketilir
+                (``twin_mode="real"``); False → Gen-0 taban sürer
+                (``fallback``, varsayılan). ``worker_entry``'e iletilir.
 
         Returns:
             ``flight_summary`` sözlükleri; havuz sırasıyla.
@@ -222,7 +226,11 @@ class Tier1Runner:
             # Tek işçi: süreç dotma maliyeti gereksiz; sıralı koşum.
             for _, chunk in tasks:
                 for summary in worker_entry(
-                    chunk, aircraft_xml_path, autopilot_def, telemetry_dir=telemetry_dir
+                    chunk,
+                    aircraft_xml_path,
+                    autopilot_def,
+                    telemetry_dir=telemetry_dir,
+                    use_twin_commands=use_twin_commands,
                 ):
                     summaries[summary["scenario_id"]] = summary
         else:
@@ -233,7 +241,13 @@ class Tier1Runner:
                         chunk,
                         pool.apply_async(
                             worker_entry,
-                            (chunk, aircraft_xml_path, autopilot_def, telemetry_dir),
+                            (
+                                chunk,
+                                aircraft_xml_path,
+                                autopilot_def,
+                                telemetry_dir,
+                                use_twin_commands,
+                            ),
                         ),
                     )
                     for _, chunk in tasks
@@ -274,15 +288,18 @@ def worker_entry(
     aircraft_xml_path: str,
     autopilot_def: dict[str, Any],
     telemetry_dir: Path | None = None,
+    use_twin_commands: bool = False,
 ) -> list[dict[str, Any]]:
     """Tek işçi sürecinin giriş noktası — ``Pool`` görev hedefi.
 
     Her senaryo için gerçek JSBSim headless koşusu koşulur
-    (``flight.run_flight``: 120 Hz fizik + PX4 ikizi 100 Hz çağrı + Gen-0
+    (``flight.run_flight``: 120 Hz fizik + PX4 ikizi komut kararı + Gen-0
     taban yedeği) ve sonuç ``summarize`` ile ``flight_summary`` sözlüğüne
     çevrilir. Placeholder'a elektronik sonuç ÜRETİLMEZ. ``telemetry_dir``
     verilirse her senaryonun 100 Hz telemetri CSV'si ve ``flight_result``
-    kaydı o dizin altına yazılır. ``aircraft_xml_path`` Tier-1'de bilgi
+    kaydı o dizin altına yazılır. ``use_twin_commands=True`` ikiz komutlarını
+    tüketir (``twin_mode="real"``); False Gen-0 tabanı sürdürür
+    (``fallback``, v1 davranışı). ``aircraft_xml_path`` Tier-1'de bilgi
     amaçlıdır (jsbsim paket-içi f16; bkz. ``Tier1Runner.run``).
     """
     try:
@@ -298,7 +315,12 @@ def worker_entry(
         telemetry_path: Path | None = None
         if telemetry_dir is not None:
             telemetry_path = telemetry_dir / f"{scenario['scenario_id']}.csv"
-        metrics = run_flight(scenario, autopilot_def, telemetry_path=telemetry_path)
+        metrics = run_flight(
+            scenario,
+            autopilot_def,
+            telemetry_path=telemetry_path,
+            use_twin_commands=use_twin_commands,
+        )
         if telemetry_dir is not None and "flight_result" in metrics:
             result_path = telemetry_dir / f"{scenario['scenario_id']}.flight_result.json"
             result_path.write_text(
@@ -328,7 +350,9 @@ def main(argv: list[str] | None = None) -> int:
     JSON'unu ``--out-dir`` altına yazar, ``flight_summary.schema.json``
     ile Draft 2020-12 doğrular ve Türkçe özet satırları + toplam duvar
     süresini yazdırır. ``--telemetry`` verilirse 100 Hz CSV + flight_result
-    kayıtları da üretilir.
+    kayıtları da üretilir. ``--twin real`` PX4 ikiz komutlarını tüketir
+    (``twin_mode="real"``); varsayılan ``fallback`` Gen-0 taban çizgisidir
+    (v1 davranışı birebir korunur).
     """
     parser = argparse.ArgumentParser(
         description="A4 Tier-1 gerçek JSBSim koşumcusu (plan.md §11 Faz 1)"
@@ -339,6 +363,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=1, help="işçi süreç sayısı")
     parser.add_argument("--telemetry", action="store_true", help="100 Hz telemetri üret")
     parser.add_argument(
+        "--twin",
+        choices=("fallback", "real"),
+        default="fallback",
+        help=(
+            "ikiz modu: fallback = Gen-0 taban otopilot (v1 davranışı, ikiz"
+            " yalnızca prob); real = PX4Twin komutları tüketilir"
+        ),
+    )
+    parser.add_argument(
         "--out-dir", type=Path, default=Path("artifacts/smoke_gen"), help="çıktı dizini"
     )
     args = parser.parse_args(argv)
@@ -347,9 +380,16 @@ def main(argv: list[str] | None = None) -> int:
 
     scenarios = gen_mission_scenarios(args.count, args.seed)
     telemetry_dir = args.out_dir / "telemetry" if args.telemetry else None
+    use_twin_commands = args.twin == "real"
     started = time.perf_counter()
     runner = Tier1Runner(workers=max(1, args.workers))
-    summaries = runner.run(scenarios, "", dict(DEFAULT_AUTOPILOT_DEF), telemetry_dir=telemetry_dir)
+    summaries = runner.run(
+        scenarios,
+        "",
+        dict(DEFAULT_AUTOPILOT_DEF),
+        telemetry_dir=telemetry_dir,
+        use_twin_commands=use_twin_commands,
+    )
     wall = time.perf_counter() - started
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -382,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
             f"batış={summary['sink_rate_ms']:.2f} m/s "
             f"sebepler={summary['failure_reasons'] or '-'}"
         )
+    print(f"ikiz modu: {args.twin}")
     print(f"toplam: {len(summaries)} uçuş / {wall:.2f} sn duvar süresi")
     print(f"çıktılar: {args.out_dir}")
     return 1 if failures else 0
