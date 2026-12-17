@@ -16,6 +16,7 @@ A1 salt okur.
 |---|---|---|
 | `controller.py` | `PX4Twin`: sözleşme kaydı + **gerçek `step`** (PID kaskadı) | **Tam işlevsel (Faz 1)** |
 | `channel_map.py` | `F16_CHANNEL_MAP` (10 gerçek f16 FCS kanalı) + `validate_mapping` + `bypass_report` | **Tam işlevsel** |
+| `evolve.py` | RCA→otopilot: `GAIN_TARGET_MAP` + `apply_gain_actions` + `roundtrip_def` | **Tam işlevsel (Faz 2)** |
 | `utils.py` | `saturation`, `slew_limiter`, `pid_step`, `wrap_angle_deg` | **Tam işlevsel** |
 | `verification.py` | Sentetik bitki doğrulaması (`python -m px4_twin.verification`) | **Tam işlevsel** |
 | `_lazy.py` | `require_casadi()` — CasADi tembel yükleme | Canlı |
@@ -97,6 +98,126 @@ enum'larıyla, `generation >= 0` ve `structure.blocks` (`minItems: 1`) şema
 kısıtlarıyla denetlenir. `to_definition()` çıktısında `structure` alanı
 yalnızca bloklar doluyken yazılır (boş liste şemanın `minItems: 1`
 kısıtını ihlal ederdi).
+
+## Kazanç Aksiyonu Uygulaması (RCA → autopilot_def — Faz 2)
+
+`px4_twin/evolve.py`, plan.md §4/§7 zincirinin **otopilot bacağını** kapatır.
+A7 `recommend` kök neden kanıtından `EvolutionAction` listesi üretir; A2
+gövde hedeflerini uygular (airframe/evolve.py); bu modül otopilot
+hedeflerini **gerçekten** `autopilot_def` sözleşmesine yazar ve sonucu
+ikizin kendisiyle kanıtlar:
+
+```
+RCA (metrics.engine) → aksiyon (metrics.actions)
+    → gövde (A2: airframe/evolve.py)  +  otopilot (A5: px4_twin/evolve.py)
+        → PX4Twin.from_definition → validate_mapping [] → step() dumanı (10 adım)
+```
+
+### Eşleme tablosu (`GAIN_TARGET_MAP`)
+
+Anahtar adları `DEFAULT_GAINS`'ten doğrulanmıştır; A7'nin çağrıştırdığı
+anahtar ikizde yoksa **en yakın gerçek anahtar** seçilir ve gerekçesi
+tablodadır (`roundtrip_def`'in `gains_delta` kanıtı seçimin fiilen etkili
+olduğunu gösterir):
+
+| A7 hedefi | autopilot_def karşılığı | Tür | Seçim gerekçesi |
+|---|---|---|---|
+| `roll_pid.kp` | `gains["fw_roll_rate_kp"]` | kazanç | A7 gerekçesi "iç döngü yan kanal kazancı" — ikizde bu p rate PID'sidir (cmd per rad/s) |
+| `heading_pid.kp` | `gains["fw_roll_head_kp"]` | kazanç | A7'nin çağrıştırdığı `fw_heading_kp` **yok**; rota takibinin gerçek dış döngü kazancı rota hatasını bank setpoint'ine çeviren `fw_roll_head_kp`'dir (`fw_yaw_head_kp` yalnız rudder koordinasyon SP'si üretir, takip döngüsü değildir) |
+| `yaw_pid.kp` | `gains["fw_yaw_rate_kp"]` | kazanç | r rate döngüsü (havada yaw damper; yerde steer kanalı ayrıdır ve A7 hedefi değildir) |
+| `throttle_pid.kp` | `gains["fw_throttle_kp"]` | kazanç | hız hattı PI'nin P kazancı — anahtar birebir (A4 Gen-0 tanımının taşıdığı hız kazancı) |
+| `flare_pid.kp` | `gains["fw_pitch_vs_kp"]` | kazanç | ikizde **ayrı flare PID'i yok** (flare = Faz-5 glideslope + VS yasası, `_THETA_CLAMP[5]`); A7 gerekçesi "oturma hızı kontrolü"nün fiilî taşıyıcısı VS geri besleme kazancıdır — arttıkça dalış hızı pitch setpoint'ini daha agresif yukarı iter |
+| `engine_out.recovery_block` | `structure.blocks += "engine_out_recovery_guidance"` | yapı | plan.md karar 12: blok listesi yapı evriminin sözleşme taşıyıcısıdır; şemada `structure.blocks` **mevcuttur**, sözleşmeye dokunulmaz |
+| `flare.trigger_altitude_m` | `structure.blocks += "flare_trigger_phase_gate"` | yapı | flare tetik irtifası faz kapısı bloğu olarak taşınır |
+| `engine_out.glide_profile` | — (skip) | görev | A7 tablosunda türü **MISSION_PROFILE**: süzülme profili görev tanımıdır; A3 üretir, A1 onaylar. Hedef dizgesi `engine_out.*` önekli olsa bile sahiplik A7 türünden okunur |
+| `approach.speed_margin_kt` | — (skip) | görev | A3/A1 sahipliği |
+
+Yapı blok adları bilinçli olarak `channel_map` yapısal belirteçlerini
+("guidance"/"phase") taşır: `validate_mapping` bu adlara FAZLA/UYARI
+bulgusu üretmez, kanal kapsamı kanıtı temiz kalır. Bloğun **davranışsal**
+gerçeklenmesi ikizde Faz 2+ işidir; bugün sözleşme taşıyıcısı (blok adı)
+yazılır. Gövde hedefleri (`wing.area`, `landing_gear.height`,
+`tail.volume_ratio`, `rudder.area`, `payload.margin_kg`) haritada bilinçli
+YOKTUR — A2'nin `ACTION_TARGET_MAP` kapsamıdır; `coverage_table()` tüm A7
+tablosunu her iki sahiplikle birlikte listeler.
+
+### Adım boyu ve kazanç pozitifliği
+
+- **Çarpımsal adım:** `signed_step = yön × ağırlık × %10`
+  (`GAIN_STEP_FRACTION = 0.10`). Birincil aksiyon (w=0.90) ±%9, yardımcı
+  (w=0.40) ±%4 etkir. Gerekçe: (1) kazanç duyarlılığı geometriden yüksek —
+  tek nesilde %10 üstü adım aşım/salınım/doyum eşiği gibi tepki
+  karakterini değiştirip Monte Carlo sinyalini boğar; (2) PX4 tuner
+  pratiği: evrim döngüsü ince-ayar rejimindedir (%5-10 bandı); (3) kötü
+  adım sonraki nesilde ters yönde küçük adımla düzeltilebilir. **Clamp
+  yok:** birincil aksiyonda bile etki %9'dur; sertifika kazanç tavanı
+  Faz 2+ kararıdır.
+- **Malzemeleme:** hedef kazanç anahtarı sözleşmede yoksa `DEFAULT_GAINS`
+  değerinden türetilir ve sözleşmeye **yazılır** (`from_default=True`);
+  yoksa değişiklik ikiz koşumunda görünmez olurdu (ikiz eksik anahtarı
+  varsayılanla uçurur).
+- **Pozitiflik:** pozitif kazanç × (1 ± 0.10) her zaman pozitiftir
+  (değişmez `RuntimeError` ile savunulur). `gains`'te 0/negatif gelen
+  hedef kazancı **dokunulmaz** ve `skipped`'e gerekçeyle düşer — çarpımsal
+  yasa sıfırı hareket ettiremez, negatif kazanç polarite bozar.
+- **İdempotency:** aynı blok ikinci kez istenirse skip (gerekçeyle);
+  aksiyonlar sırayla uygulanır, aynı hedefe ikinci aksiyon birincinin
+  çıktısı üzerinden hesaplanır (`recommend` birleşmesi zaten tek
+  aksiyonda toplar).
+- **Kimlik:** `name`/`generation`/`family`/`source` korunur; nesil artışı
+  çağırana (A1) aittir. Girdi sözleşmesi değiştirilmez.
+
+### Gerçek kanıt (2026-12-17 koşumu)
+
+Beş kök neden birleşik girdi (success_rate 0.97) → `recommend` 12
+aksiyon verir (5 gövde, 5 kazanç, 2 yapı); otopilot bacağı:
+
+```python
+from metrics.actions import recommend
+from px4_twin import apply_gain_actions, roundtrip_def
+
+base_def = {
+    "name": "px4_twin_champion_g000", "generation": 0,
+    "family": "px4_param", "source": "twin",
+    "gains": {"fw_throttle_kp": 0.001, "steer_kp": 3.2, "speedbrake_kp": 0.1},
+    "structure": {"blocks": ["position_ctrl", "attitude_ctrl", "rate_ctrl", "mixer"]},
+}
+actions = recommend({
+    "root_causes": ["tracking", "flare", "wind_shear", "engine_out", "crosswind"],
+    "success_rate": 0.97,
+})
+result = apply_gain_actions(base_def, actions)
+proof = roundtrip_def(base_def, result.definition)
+assert proof["ok"]
+```
+
+Uygulama kaydı (`result`):
+
+```
+gain  flare_pid.kp               -> fw_pitch_vs_kp   0.0022 -> 0.002398 (w=0.90, +%9, from_default)
+gain  roll_pid.kp                -> fw_roll_rate_kp  1.0    -> 1.09    (w=0.90, +%9, from_default)
+gain  yaw_pid.kp                 -> fw_yaw_rate_kp   0.5    -> 0.54    (w=0.80, +%8, from_default)
+gain  heading_pid.kp             -> fw_roll_head_kp  1.0    -> 1.06    (w=0.60, +%6, from_default)
+gain  throttle_pid.kp            -> fw_throttle_kp   0.001  -> 0.00106 (w=0.60, +%6, sözleşmede vardı)
+block engine_out.recovery_block  += engine_out_recovery_guidance
+block flare.trigger_altitude_m   += flare_trigger_phase_gate
+skip  tail.volume_ratio / rudder.area / wing.area  → gövde A2 sahipliği
+skip  approach.speed_margin_kt / engine_out.glide_profile → görev A3/A1
+```
+
+`roundtrip_def` kanıtı (`proof["ok"] == True`): gidiş-dönüş birebir
+(before/after), `gains_delta` 5 anahtar, `blocks_added` 2 blok,
+`validate_findings == []` (ham), `validate_effective_findings == []`
+(DEFAULT_GAINS birleştirmeli — ikiz koşumda eksik anahtarı varsayılanla
+tamamladığı için kanal kapsamı kanıtı etkin sette aranır), duman:
+**10 adım / NaN 0 / aralık ihlali 0** (yer → seyir → yaklaşma → iniş
+dilimleri, 6 kanalın tamamı).
+
+Sıfır/negatif kazanç ve DECREASE-yapı korumaları da kanıtlandı:
+`fw_yaw_rate_kp: 0.0` ve `-0.5` girişlerinde kazanç dokunulmadan
+`skipped`'e düşer (gerekçe: "çarpımsal adım pozitifliği bozar");
+`structure` DECREASE aksiyonu "blok çıkarma Faz 2+ kararı bekler" ile
+skip olur.
 
 ## Kontrol Yardımcıları (bugün test edilebilir)
 
@@ -270,6 +391,7 @@ python -c "from px4_twin.utils import slew_limiter; print(slew_limiter(0.0, 1.0,
 python -c "from px4_twin.channel_map import F16_CHANNEL_MAP; print(len(F16_CHANNEL_MAP.actuators))"
 python -c "from px4_twin.channel_map import F16_CHANNEL_MAP, validate_mapping; d = {'name': 'a', 'generation': 0, 'family': 'pid', 'source': 'candidate'}; print(validate_mapping(F16_CHANNEL_MAP, d)[0])"
 python -m px4_twin.verification      # sentetik bitki dogrulama raporu (22 vaka)
+python -c "from px4_twin.evolve import coverage_table; [print(r['status'], r['target_param'], '->', r['detail']) for r in coverage_table()]"
 python -m ruff check px4_twin
 ```
 

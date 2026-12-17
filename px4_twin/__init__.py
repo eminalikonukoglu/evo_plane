@@ -14,6 +14,9 @@ Alt modüller:
 * ``px4_twin.channel_map`` — ``F16_CHANNEL_MAP``: f16 FCS ↔ PX4 kanal
   haritası (10 gerçek XML kanalı); ``validate_mapping`` + ``bypass_report``
   (jet_model_scan.md §4 Risk 1 çözümü).
+* ``px4_twin.evolve``     — RCA→otopilot zinciri: ``apply_gain_actions``
+  (A7 kazanç/yapı aksiyonlarını autopilot_def'e uygular) + ``roundtrip_def``
+  (from→to birebirlik + validate_mapping + step dumanı kanıtı).
 * ``px4_twin.utils``      — saf kontrol yardımcıları (saturation,
   slew_limiter, pid_step, wrap_angle_deg); bugün tam işlevsel.
 * ``px4_twin._lazy``      — CasADi tembel yükleme köprüsü (plan.md §2 karar 20).
@@ -35,16 +38,28 @@ from px4_twin.channel_map import (
     validate_mapping,
 )
 from px4_twin.controller import PX4Twin
+from px4_twin.evolve import (
+    GAIN_TARGET_MAP,
+    GainApplyResult,
+    apply_gain_actions,
+    coverage_table,
+    roundtrip_def,
+)
 from px4_twin.utils import pid_step, saturation, slew_limiter, wrap_angle_deg
 
 __all__ = [
     "F16_CHANNEL_MAP",
+    "GAIN_TARGET_MAP",
     "ChannelMap",
     "FcsChannel",
     "FcsRole",
+    "GainApplyResult",
     "PX4Twin",
+    "apply_gain_actions",
     "bypass_report",
+    "coverage_table",
     "pid_step",
+    "roundtrip_def",
     "saturation",
     "slew_limiter",
     "validate_mapping",
