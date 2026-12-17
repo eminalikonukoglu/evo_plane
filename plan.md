@@ -57,6 +57,7 @@ Havacılık mühendisliğinde *Control Co-Design (CCD)* adı verilen bu yaklaş�
 | 26 | Donanım | **16 GB RAM** → Tier-2'de **2–3 eşzamanlı PX4 süreci** |
 | 27 | Depo | Klasör adı düzeltildi: `self_evolving_uav` |
 | 28 | İlk çıktı | **Faz 0+1:** iskelet + Gen 0 taban çizgisi |
+| 29 | Gövde hattı | **F-16 → F-16U dönüşümü:** Gen 0 = insanlı F-16 referans taban çizgisi; evrim hedefi **insansız varyant** (pilot+koltuk+kanopi kaldırılır ~136 kg, otonomi/datalink + sensör paketi eklenir, CG ileri→geri kayar, payload bölmesi 0–200 kg parametrik) — QF-16 sınıfı meşru dönüşüm hattı |
 
 ## 3. Mimari Kural: Hesap ve İzleme Ayrık
 
@@ -112,7 +113,7 @@ Gerçek PX4 SITL uçuş başına pahalıdır; milyonluk senaryoyu doğrudan onun
 ## 5. Nesil Projeksiyonu (Beklenen Evrim Hikâyesi)
 
 - **Gen 0 — Hazır jet + PX4 varsayılan kazançlar:** Seçilen JSBSim jet modeli geometrisi olduğu gibi; PX4 varsayılan parametreleriyle tam görev profili taraması. *Beklenen sonuç:* Sakin havada görev başarılı; 40 kt yan rüzgârda pistten çıkma, MTOW+%20'de tailstrike, turbofan arızasında yetersiz toparlanma.
-- **Gen 1 — Gövde evrimi:** Tier verisi fiziksel kök nedenleri gösterir. Kanat açıklığı/alanı, kuyruk hacmi, iniş takımı boyu, ok açısı ve kontrol yüzeyleri **sabit limit kutusu** içinde gradyan-tabanlı optimize edilir.
+- **Gen 1 — F-16U dönüşümü + gövde evrimi #1 (karar 29):** İnsanlıdan insansıza geçiş: pilot+koltuk+kanopi ~136 kg kaldırılır, otonomi/datalink/sensör paketi +45 kg eklenir, payload bölmesi 0–200 kg parametrik; CG ileri→geri kayar. Ardından Tier verisinin fiziksel kök nedenlerine göre kanat açıklığı/alanı, kuyruk hacmi, iniş takımı boyu, ok açısı ve kontrol yüzeyleri **sabit limit kutusu** içinde gradyan-tabanlı optimize edilir.
 - **Gen 2 — Otopilot evrimi (gövde sabit):** Yeni atalet momenti eski kazançları hantal bırakır. PID / LQR / MPC(CasADi) / uyarlamalı adayları Tier-2'de yarışır; kazanç **ve** yapı değişiklikleri evrilir.
 - **Gen N — Uç durum mükemmelleşmesi:** Görev başarısı %99'a ve G ≤ 3.0'a yaklaştıkça iyileşme yavaşlar; **3 ardışık nesilde < %0.05 iyileşme** görülünce evrim durur ve timelapse üretilir.
 
