@@ -228,8 +228,9 @@ Tüm nesiller tamamlandığında çalışır; altta **Generation Slider** (Gen 0
 ## 13. Kalan Küçük Kararlar (Faz 0'da Netleştirilecek)
 
 1. ~~**Jet modeli seçimi:**~~ ✅ **F-16 seçildi** — tarama raporu: `docs/jet_model_scan.md` (2026-12-17).
-2. **PX4 sürümü:** Hangi PX4 LTS/main sürümü baz alınacak.
-3. **Tier-2 kalibrasyonu:** Faz 1 ölçümleriyle 30–50k hedefinin kesinleştirilmesi.
+2. **PX4 sürümü:** Hangi PX4 LTS/main sürümü baz alınacak. *(A6 hazırlık raporu: kurulum sabah onayı sonrası — sürüm seçimi kurulumla birlikte netleşir.)*
+3. **Tier-2 kalibrasyonu:** Faz 1 ölçümleriyle 30–50k hedefinin kesinleştirilmesi. *(Makinede şu an yalnız docker-desktop WSL dağıtımı var — `px4_sitl/readiness.py` raporu: seviye WSL_ONLY; Ubuntu-24.04 + PX4 kaynak kurulumu kullanıcı onayı gerektiriyor.)*
+4. ~~**Tier-1 hız kalibrasyonu:**~~ ✅ **Ölçüldü** — 0,019–0,020 ms/adım; 1M/5 işçi ≈ 65 saat üst sınır; dengeleyici kollar §10'da (2026-12-18 gece).
 
 ---
 

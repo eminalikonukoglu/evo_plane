@@ -2,6 +2,28 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [0.5.0] - 2026-12-17/18 (gece vardiyası)
+
+### Added — Faz 1 (dalga 5, ajanlar paralel)
+- **A2:** F-16U dönüşüm katmanı (`ConversionSpec`/`convert`/`compare`: pilot −136 kg, aviyonik +45 kg, payload 0–200 kg, %MAC ilk-geçiş tahmini) + **parametrik f16 XML üreticisi** (`export_f16_variant`: gerçek JSBSim `f16.xml`'i patch'leyip self-contained varyant dizini yazar; JSBSim `load_model` + `load_ic` ile doğrulandı; `mass_balance_xml` çift-sayım hatası düzeltildi) (`8435263`, `bbf2e7e`).
+- **A4:** jsbsim 1.3.3 `.venv`'e kuruldu; **smoke test** (f16 + reset00, gerçek koşum) → Tier-1 maliyet sabiti: 0,019–0,020 ms/adım, tam görev ≈ 1,16 sn, 1M/5 işçi ≈ 65 saat üst sınır (dengeleyici kollar plan §10'a işlendi) (`086807a`).
+- **A5:** f16 FCS ↔ PX4 kanal haritası: ham XML'den doğrulanmış **10 gerçek kanal**, `drivable`/gömülü-yasa bayrakları, bypass raporu (Risk 1) (`65c0a32`).
+- **A6:** Tier-2 readiness taraması: bu makine **WSL_ONLY** (yalnız docker-desktop dağıtımı); `BridgeConfig` + `launch_command` (`make px4_sitl jsbsim_f16u_jet`) + sıralı `setup_plan` merdiveni; kurulum sabah onayına bırakıldı (`0ebc7f5`).
+- **A1:** Gen 0 plan üretici (`plan-gen0`, %5 huni kuralı, append-only olay günlüğü) (`22a4fa0`).
+- **A3:** Tam görev profili motoru: 6 fazlı F-16 ölçekli profil (760 sn), rüzgâr zarf ölçekleme, sözleşme-uyumlu senaryo üretimi (`22a4fa0`).
+- **A7:** Kök neden → evrim aksiyonu haritası (16 aksiyon, birleştirme + ağırlık sıralaması) (`96bfbdb`).
+- **A8:** Snapshot okuyucu: `verify_hashes` (yeniden sha256), `diff_generation` (nesil delta raporu), CLI (`verify`/`diff`) (`63ff14b`).
+- **A10:** İş-mantığı test paketi: **21 → 123 test** (6 yeni dosya, <4 sn) (`22c4d81`).
+
+### Changed
+- Remote URL'e kullanıcı adı gömüldü — GCM iki-hesap belirsizliği giderildi, etkileşimsiz push çalışıyor.
+- Dependabot PR'leri birleştirildi: actions/checkout v7, actions/setup-python v7 (`c93d900`).
+- README hero görseli tam genişlik; görseller `assets/`'e alındı, galeri bölümü (`78bf0c0`, `b2e164e`).
+
+### Decisions
+- **Faz 0 kapatıldı:** jet modeli taraması → **F-16** (tek `PRODUCTION` modeli; rapor `docs/jet_model_scan.md`) (`351f928`).
+- **Karar 29:** F-16 → F-16U insansızlaştırma hattı; Gen 0 = insanlı referans (`a3cebec`).
+
 ## [0.4.1] - 2026-12-17
 
 ### Added
