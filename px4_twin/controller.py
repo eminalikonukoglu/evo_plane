@@ -811,7 +811,11 @@ class PX4Twin:
             value = saturation(value, -1.0, 1.0)
             self._prev_cmds[channel] = value
             output[channel] = value
-        self._last_cmds = output
+        # Takma ad (aliasing) kuralı: döndürülen sözlük hiçbir dahili durumla
+        # aynı nesne OLAMAZ. ``_last_cmds`` bağımsız kopyadır; ``reset()``
+        # dahili sözlüğü temizlediğinde çağıranın elindeki son komutlar
+        # bozulmamalıdır (A10 hata kaydı: step↔_last_cmds aliasing).
+        self._last_cmds = dict(output)
         return output
 
     def calibrate(self, px4_summaries: list[dict]) -> dict:

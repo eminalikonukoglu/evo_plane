@@ -297,6 +297,30 @@ def _run_contract_cases() -> list[tuple[str, str, float, float, bool, str]]:
         _speed_plant(state_fast, fast_cmds, _DT)
     differs = abs(state_slow["vt"] - state_fast["vt"]) > 1.0
     rows.append(("K-kazanc", "def kazanci etkin", 0.0 if differs else 1.0, 0.0, differs, "bool"))
+
+    # L) Takma ad (aliasing) koruması: step'in döndürdüğü sözlük dahili durumla
+    # AYNI nesne olmamalı; reset() dahili sözlüğü temizlese bile çağıranın
+    # elindeki son komut sözlüğü bozulmamalı (A10 hata kaydı).
+    twin_alias = _new_twin()
+    returned = twin_alias.step(_base_state(), _DT)
+    size_before = len(returned)
+    twin_alias.reset()
+    ok_alias = (
+        len(returned) == size_before
+        and len(returned) == sum(1 for channel in F16_CHANNEL_MAP if channel.drivable)
+        and not twin_alias.last_commands
+        and returned is not twin_alias.last_commands
+    )
+    rows.append(
+        (
+            "L-alias",
+            "reset sonrasi donen sozluk korunur",
+            0.0 if ok_alias else 1.0,
+            0.0,
+            ok_alias,
+            "bool",
+        )
+    )
     return rows
 
 
