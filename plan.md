@@ -188,13 +188,11 @@ Tüm nesiller tamamlandığında çalışır; altta **Generation Slider** (Gen 0
 | 1 nesil (toplam) | Hedef 8–14 saat (Tier-2 hacmine göre); kesintisiz gece koşusu |
 | 1 hafta | ~5–7 nesil |
 
-> **Ölçülen gerçek (17–18 Aralık 2026 gece, A4 smoke kalibrasyonu — `runner_jsbsim/smoke.py`):**
-> f16 + reset00, dt=1/120 s → **per-step ≈ 0,019–0,020 ms** (±%5 kararlı), tam görev (~480 sn sim) ≈ **1,16 sn duvar**.
-> Buna göre 1M senaryo / 5 işçi = **~65 saat fizik taban üst sınır** — planın 8–14 saat hedefinin üzerinde.
-> Dengeleyici kollar (Faz 2'de kalibre edilecek): (1) seyir fazında dt kabalaştırma/faz kısaltma — görev ~2-3 dk sim'e iner,
-> (2) Tier-1 havuzu 1M → 300–500k + akıllı örneklem, (3) işçi sayısı 5 → 10 (çekirdek sayısına göre),
-> (4) kontrol ikizini vektörize toplu koşum (`runner.plan_batches` zaten var). Bu kollar birleşince hedef banta dönüş beklenir; Tier-2 (30–50k) etkilenmez.
-> **Not:** Bu kalibrasyon kontrol ikizi + telemetri yazım maliyetini İÇERMEZ — gerçek koşumda yukarı doğru sapabilir.
+> **Ölçülen gerçek #2 (18 Aralık 2026 gece, A4 ölçekleme profili — `runner_jsbsim/profile.py`):**
+> Gerçek uçuş maliyeti **8,96 sn/uçuş** (smoke'un 1,16 sn fizik-alt-sınır tahmininin ~7,8 katı: ikiz + otopilot + model yükleme + havuz verimi %78).
+> Ölçülen throughput: 0,44 uçuş/sn (5 işçi, en iyi ölçüm) → **1M senaryo / 5 işçi ≈ 635 saat** — plan hedefinin çok üzerinde.
+> Kritik bulgu: küçük havuzda `plan_batches` sabiti 5 dilim → 10 işçi devreye giremez; 1M'de kapak açılır (10 işçi doğrusal üst sınır ≈ 249 saat, ölçülmedi).
+> **Revize karar (koordinatör, 18 Aralık gece):** Tier-1 etkin hedef **~15–30k koşu/nesil** (gece başına ~16k), kalan bütçe (a) seyir fazı sim-süre kısaltma (760→~300 sn), (b) 10+ işçi (büyük havuzda), (c) Tier-1 filtre oranına göre Tier-2 büyütme ile harcanır. "~1M/nesil" hedefi Faz 3 hız iyileştirmelerine (C-adım işleme, ikiz vektörizasyonu) bağlandı; README sayı tablosu güncellendi.
 | Snapshot arşivi (20 nesil) | ~50–100 MB |
 | İzleme yükü | Sıfır CPU; yalnız oynatma sırasında ~200 MB RAM |
 
