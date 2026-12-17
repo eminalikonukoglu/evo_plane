@@ -1,7 +1,7 @@
 # Self-Evolving UAV — Kapalı Döngü Eş-Tasarım (Co-Design) Motoru
 
-> **Durum:** v0.4 — 30 karar + 10-Agent paralel yürütme mimarisi (17 Aralık 2026)
-> **Bir sonraki adım:** Dalga 0 — depo kurulumu + iskelet + sözleşmeler (Bölüm 11 ve 14)
+> **Durum:** v0.5 — Dalga 0–2 tamamlandı; 10 agent modülünün 10'u repoda, testler yeşil (17 Aralık 2026)
+> **Bir sonraki adım:** Dalga 3 kapısından sonra Faz 1 — Gen 0 taban çizgisi + jet modeli taraması (Bölüm 13)
 
 ## 1. Vizyon
 

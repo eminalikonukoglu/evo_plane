@@ -86,7 +86,7 @@ evo_plane/
 
 | Faz | İçerik | Durum |
 |-----|--------|-------|
-| 0 | İskelet + sözleşmeler + jet modeli seçimi | 🚧 Devam |
+| 0 | İskelet + sözleşmeler + jet modeli seçimi | 🟡 İskelet ✅ · jet taraması açık |
 | 1 | Gen 0 taban çizgisi + hız kalibrasyonu | ⏳ |
 | 2 | Kök neden analiz + snapshot | ⏳ |
 | 3 | Gövde evrim döngüsü | ⏳ |
