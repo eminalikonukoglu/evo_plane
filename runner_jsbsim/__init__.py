@@ -7,8 +7,10 @@ porsiyon batching'i ve watchdog. Gerçek uçuş koşumu ``flight`` modülündedi
 Gen-0 taban yedeği); ``runner`` modülü havuzu işçilere dağıtır ve sonuçları
 ``flight_summary`` sözleşmesine eşler. ``smoke`` modülü Faz 1 smoke-test
 koşumunu (``run_smoke``) ve Tier-1 maliyet sabiti ölçümünü
-(``Tier1CostEstimate``) taşır. ``jsbsim`` içe aktarımı tembeldir:
-``_lazy.require_jsbsim`` üzerinden yapılır.
+(``Tier1CostEstimate``) taşır. ``profile`` modülü paralel ölçekleme
+eğrisini (``run_scaling_profile``) ve 1M ekstrapolasyonunu (``extrapolate``)
+taşır. ``jsbsim`` içe aktarımı tembeldir: ``_lazy.require_jsbsim``
+üzerinden yapılır.
 
 Sahiplik: A4 (plan.md §14.2) — yazma hakkı yalnızca ``runner_jsbsim/``
 klasöründedir.
@@ -29,10 +31,12 @@ __all__ = [
     "Tier1CostEstimate",
     "Tier1Runner",
     "chunked",
+    "extrapolate",
     "main",
     "plan_batches",
     "require_jsbsim",
     "run_flight",
+    "run_scaling_profile",
     "run_smoke",
     "summarize",
     "worker_entry",
@@ -49,10 +53,12 @@ _EXPORT_MODULES: dict[str, str] = {
     "Tier1CostEstimate": ".smoke",
     "Tier1Runner": ".runner",
     "chunked": ".runner",
+    "extrapolate": ".profile",
     "main": ".runner",
     "plan_batches": ".runner",
     "require_jsbsim": "._lazy",
     "run_flight": ".flight",
+    "run_scaling_profile": ".profile",
     "run_smoke": ".smoke",
     "summarize": ".runner",
     "worker_entry": ".runner",

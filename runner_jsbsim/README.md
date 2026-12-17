@@ -30,6 +30,7 @@ yüksek sadakatli Python ikiziyle (A5) birlikte JSBSim'de headless uçurulur;
 | `runner.py` | `Tier1Runner` (`workers=5`, `batch_size=512`, `timeout_s=120.0`), `chunked`, `plan_batches`, `summarize`, `worker_entry`, `main` (CLI: `--smoke-gen --twin real|fallback`) |
 | `flight.py` | `run_flight` — gerçek tek-uçuş JSBSim koşumu (120 Hz fizik + ikiz mod-ayrıklı: `fallback` 100 Hz prob / `real` komut tüketimi + Gen-0 taban yedeği), `DEFAULT_AUTOPILOT_DEF`, `DRIVABLE_FCS_CHANNELS` |
 | `smoke.py` | `run_smoke` (f16 + reset00 yönetimsiz smoke koşumu), `Tier1CostEstimate`, CLI — Faz 1 hız ölçümü (plan.md §11) |
+| `profile.py` | `run_scaling_profile` (bütçe-farkındalıklı gerçek paralel ölçekleme eğrisi), `extrapolate` (1M saat + iyileşme % + doygunluk), CLI — plan.md §10 kalibrasyonu |
 | `_lazy.py` | `require_jsbsim()` — tembel import; jsbsim yoksa Türkçe `ImportError` |
 
 ## Batching ve paralelleştirme (gerçek, plan.md §11)
@@ -211,6 +212,83 @@ generation_hours     = per_flight_mission_s × scenarios_per_gen / workers / 360
   turda tam 0'dan başlar). Rapor alanı: `measure_runs`.
 - Rapor JSON'u `--report-dir` verilirse `artifacts/smoke/smoke_f16_<ts>.json`
   altına yazılır (`artifacts/` koşum çıktısı köküdür, plan.md §14.2).
+
+## Ölçekleme Profili (plan.md §10 kalibrasyonu)
+
+`smoke.py`'ın ölçtüğü `per_step_ms` TEK koşumlu bir fizik alt sınırıdır;
+havuz ölçeğinde paralelleştirmenin gerçek getirisi ancak gerçek
+`Tier1Runner` koşumlarıyla görülür. `profile.py` her (senaryo × işçi)
+kombinasyonunu GERÇEK koşar (duvar süresi, uçuş/sn, işçi başına verim),
+bütçeye sığmayan kombinasyonları granüler projeksiyonla kırpar
+(`executed=false` satırlar nedeniyle raporlanır — sessiz kırpma yoktur)
+ve `extrapolate` ile 1M senaryoluk nesil süresini hesaplar. Koşum
+`fallback` (Gen-0 v1 tabanı) modunda ve telemetrisizdir; `seed=42`
+deterministiktir (sonuç dağılımı sabittir, duvar süresi OS'e bağlıdır).
+
+```bash
+python -m runner_jsbsim.profile                       # varsayılan: counts=10,30 × workers=1,3,5,10
+python -m runner_jsbsim.profile --budget-s 120        # sıkı bütçe: pahalı kombinasyonlar kırpılır
+python -m runner_jsbsim.profile --counts 10 --workers 1,5 --scenarios-per-gen 1000000
+```
+
+### Ölçülen eğri (Windows 11, 28 çekirdek, Python 3.14.6, jsbsim 1.3.3 — 2026-12-17)
+
+| Senaryo | İşçi | Efkt. işçi | Duvar (sn) | Uçuş/sn | İşçi başına (uçuş/sn) | Sonuç (tam/yarı/başarısız) |
+|---|---|---|---|---|---|---|
+| 10 | 1 | 1 | 89,64 | 0,1116 | 0,1116 | 1/1/8 |
+| 10 | 3 | 3 | 44,17 | 0,2264 | 0,0755 | 1/1/8 |
+| 10 | 5 | 5 | 26,23 | 0,3812 | 0,0762 | 1/1/8 |
+| 10 | 10 | 5 (kapak) | 27,92 | 0,3582 | 0,0358 | 1/1/8 |
+| 30 | 5 | 5 | 68,54 | **0,4377** | 0,0875 | 2/3/25 |
+| 30 | 1 / 3 / 10 | – | koşulmadı | – | – | bütçe kırpma (projeksiyon 268,9 / 110,6 / 56,8 sn) |
+
+Toplam profil ~4,3 dk'da tamamlandı (bütçe 240 sn + %25 tolerans; watchdog
+düşmesi 0). "Efkt. işçi" = `min(workers, görev_sayısı)`: havuzun gerçek
+paralellik derecesi.
+
+**Bulgular:**
+
+1. **Gerçek uçuş maliyeti 8,96 sn** (seri taban) — smoke sabitinden
+   (0,019-0,020 ms/adım × 480 sn görev ≈ 1,15 sn) **~7,8 katı**. Üç
+   bileşke: (a) görev 480 değil **760 sn sim** (×1,58), (b) PX4 ikizi
+   prob çağrısı + Gen-0 otopilot + uçuş başına model yükleme tepesi
+   (fizik üstü ×4,9), (c) havuz/porsiyon verimi ~%78 (spawn + son-dilim
+   dengesizliği).
+2. **1→3→5 işçi ~doğrusal ölçeklenir**: hızlanma 2,03× / 3,42×
+   (getiri +%102,9 / +%93,3) — CPU-bağlı koşum 28 çekirdekte çekirdek
+   başına beklenen getiriyi veriyor (aşırı yükleme yok).
+3. **5→10 işçi: sıfır getiri** (aynı count'ta −%6,0 = gürültü; en-iyi-
+   kademe karşılaştırmasında −%18,2): **yapısal kapak** — `plan_batches`
+   havuzu sabit **5 dilime** böler (plan.md §2 karar 24), küçük havuzda
+   görev sayısı 5'i aşamaz, havuz `min(workers, görev)` ile 5 süreçte
+   kalır. 10 işçi istemek 5 işçiyle aynı duvar süresini verir.
+4. **Sonuç dağılımı deterministiktir**: count=10 → 1 tam / 1 yarı /
+   8 başarısız (tüm işçi değerlerinde birebir aynı); count=30 → 2/3/25.
+
+### 1M ekstrapolasyonu (`extrapolate`, 1.000.000 senaryo/nesil)
+
+| İşçi | Uçuş/sn | 1M nesil süresi | Not |
+|---|---|---|---|
+| 1 | 0,1116 | 2.490,1 saat | seri taban |
+| 3 | 0,2264 | 1.226,9 saat | +%102,9 getiri (1.263 saat kazanım) |
+| 5 | 0,4377 | **634,6 saat** | en iyi ölçüm (30 senaryoluk havuz) |
+| 10 | 0,3582 | 775,4 saat | ölçüm küçük-havuz kapağı altında; **doğrusal üst sınır 249,0 saat** |
+
+- **Anlamlı işçi sayısı (ölçülen): ~5** — 5→10 getiri, %10 eşiğinin
+  altına iner (Amdahl + yapısal dilim kapak).
+- **1M ölçeğinde kapak açılır**: `batch_size=512` ile 1M senaryo ~1.955
+  görev üretir; 10+ işçi gerçekten devreye girer. 10 işçi idealde
+  ~249 saate indirir — ama bu DOĞRUSAL VARSAYIMDIR (ölçülmemiş);
+  bellek bant genişliği doymadan garanti edilmez.
+- **plan.md §10 karşılaştırması**: hedef 8-14 saat/nesil; ölçülen gerçek
+  634,6 saat (5 işçi) — hedefin **~45-79 katı**. Smoke kalibrasyonunun
+  "~65 saat fizik taban üst sınır" tahmini gerçek havuz koşumunda
+  **~9,7× saptı** (ikiz + otopilot tepesi havuz ölçeğinde de taşınır).
+  §10'un dengeleyici kolları (huni hacmi, Tier-1 filtre oranı,
+  senaryo-nesil ölçeği) bu ölçümle yeniden kalibre edilmelidir.
+
+JSON raporu `artifacts/profile/profile_<ts>.json` altına yazılır
+(`artifacts/` gitignored; plan.md §14.2 koşum-çıktı kökü).
 
 ## jsbsim kurulum notu
 
