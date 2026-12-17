@@ -7,12 +7,14 @@ XML'e aktarılır**; A4 (JSBSim Koşumcu) bu XML'i Tier-1 koşumlarında kullan�
 **Faz 1 parametrik üretici (docs/jet_model_scan.md §5 madde 2):**
 ``export_f16_variant`` kurulu jsbsim paketinin **gerçek** ``f16.xml``
 şablonunu (``locate_f16_xml``) ElementTree ile okur, ``AircraftDefinition``
-değerlerini ``<metrics>`` ve ``<mass_balance>`` bloklarına patch'ler,
-motor/system bağımlılık dosyalarını kopyalayarak *self-contained* bir model
-dizini üretir ve yanına ``reset00`` türevi payload-taşıyıcı reset dosyası
-yazar. Patch dışındaki her şey (41 aero fonksiyonu, FCS, iniş takımı,
-tanklar, ataletler) aynen korunur — aero tablolarının parametrik bağlanması
-Faz 2'dir. ``verify_variant`` üretim sonrası self-check yapar (well-formed +
+değerlerini ``<metrics>``, ``<mass_balance>`` ve ``<ground_reactions>``
+bloklarına patch'ler, motor/system bağımlılık dosyalarını kopyalayarak
+*self-contained* bir model dizini üretir ve yanına ``reset00`` türevi
+payload-taşıyıcı reset dosyası yazar. Patch dışındaki her şey (41 aero
+fonksiyonu, FCS, tanklar, ataletler, ``STRUCTURE`` kontaklar) aynen
+korunur — aero tablolarının parametrik bağlanması Faz 2'dir. İniş takımı
+patch'i oran-ölçeklemedir: ``gear_height_m`` mutlak yazılmaz, yalnız
+``type="BOGEY"`` kontak z'leri Gen 0 ankrajlı çarpanla ölçeklenir. ``verify_variant`` üretim sonrası self-check yapar (well-formed +
 sha256 + patch kanıtı). Şablon katmanının ilk parçaları ``mass_balance_xml``
 ve ``reset_payload_xml`` burada durur; ``jsbsim_model_name`` deterministik
 model adı üretir. ``export_jsbsim_xml`` (sıfırdan ``fdm_config`` üretimi)
@@ -86,6 +88,21 @@ _PAYLOAD_PROPERTY: str = "airframe/payload-used-kg"
 #: çevrilir (geri-pozitif yönde). Gen 0 tanımının dışa aktarımı böylece
 #: kimlik işlemidir (Δ = 0 → kaynak CG aynen korunur).
 _GEN0_CG_FRACTION: float = float(F16_GEN0_SOURCE["geometry"]["cg_fraction"])
+
+#: Gen 0 sözleşme iniş takımı boyu (m); ``gear_height_m`` ölçeklesinin
+#: ankrajı. Anlamı (``_GEN0_CG_FRACTION`` ile aynı ankraj kalıbı): kaynak
+#: f16.xml'in takım kontak z derinlikleri, Gen 0 sözleşmesinin
+#: ``gear_height_m``'ine (2.05 m) karşılık gelir; tanımın
+#: ``gear_height_m / gen0`` oranı kontak z'lerine aynen uygulanır. Gen 0
+#: tanımının dışa aktarımı böylece iniş takımında da kimlik işlemidir
+#: (oran 1 → kaynak z aynen korunur).
+_GEN0_GEAR_HEIGHT_M: float = float(F16_GEN0_SOURCE["geometry"]["gear_height_m"])
+
+#: JSBSim kontak tipi ayrımı: ``BOGEY`` tekerlekli iniş takımı kontakıdır
+#: (f16: NOSE_LG/LEFT_MLG/RIGHT_MLG; static_friction 0.8), ``STRUCTURE``
+#: ise gövde/kanat ucu temas noktasıdır (friction 0.2) — kanıt: paket-içi
+#: f16.xml ``<ground_reactions>`` bloğu. Ölçekleme yalnız BOGEY'e uygulanır.
+_GEAR_CONTACT_TYPE: str = "BOGEY"
 
 _MODEL_NAME_RE: re.Pattern[str] = re.compile(r"^[a-z][a-z0-9_-]*$")
 # JSBSim model/dosya adı kabulü: küçük harf ile başlar; harf/rakam/_/- sürer.
@@ -570,6 +587,88 @@ def _build_reset_text(source_text: str, model: str, payload_kg: float) -> str:
     return text
 
 
+def _patch_gear_height(
+    ground: ET.Element, gear_height_m: float, patches: list[dict[str, str]]
+) -> dict[str, Any]:
+    """``<ground_reactions>`` takım kontak z'lerini oranla ölçekler.
+
+    Yöntem (``gear_height_m`` patch'i; paket-içi f16.xml'den doğrulanan yapı):
+
+    * Takım kontakları **tip ile** seçilir: ``<contact type="BOGEY">`` tekerlek
+      kontaklarıdır (f16: NOSE_LG/LEFT_MLG/RIGHT_MLG; static_friction 0.8);
+      ``type="STRUCTURE"`` kontakları (kanat ucu, radom, dikey stabilizatör
+      vb.; friction 0.2) takım değildir ve z'lerine dokunulmaz — toplam
+      kontak sayısı değişmez (nokta eklenmez/silinmez, yalnız z metni güncellenir).
+    * ``gear_height_m`` **mutlak inch yazılmaz**: kontak z'leri kaynak
+      değerlerinden oran korunarak ölçeklenir. Ölçek çarpanı, tanımın Gen 0
+      sözleşme ankrajına oranıdır: ``s = gear_height_m / _GEN0_GEAR_HEIGHT_M``
+      (Gen 0 → s = 1, kimlik: ``_patch`` değişim kaydetmez). Her BOGEY
+      kontakın kendi z'si ayrı ayrı ``z·s`` olur; kaynakteki burun/ana teker
+      z oranı (f16: 72/71.6 in) böylece aynen korunur — burun ve ana takım
+      ayrı satırlar hâlinde ölçeklenir, tek değere eşlenmez.
+    * Yapısal z ekseni yukarı-pozitiftir; takım z'leri negatiftir (kontak
+      noktası yapısal orijinin altında). ``s > 1`` derinliği büyütür: takım
+      uzar, yerde duruş yüksekliği artar (tailstrike aksiyonunun etkisi).
+
+    Args:
+        ground: Kaynak XML'in ``<ground_reactions>`` öğesi.
+        gear_height_m: Tanımın iniş takımı boyu (m; > 0).
+        patches: ``_patch`` kayıt listesi (yeni kayıtlar buraya eklenir).
+
+    Returns:
+        Manifest kaydı: ölçek çarpanı, ankraj, kaynak duruş derinliği (en
+        derin takım kontakının |z|'si, inch), burun/ana grup etiketli eski/
+        yeni z tablosu ve korunulan kontak sayıları.
+
+    Raises:
+        ValueError: BOGEY kontak yoksa ya da konum/z düğümü/birimi
+            beklenmedikse (Türkçe mesaj).
+    """
+    gears: list[tuple[str, ET.Element, str, float]] = []
+    for contact in ground.findall("contact"):
+        if (contact.get("type") or "") != _GEAR_CONTACT_TYPE:
+            continue
+        name = contact.get("name") or "?"
+        where = f"ground_reactions/contact[@name='{name}']"
+        location = _require_node(contact, "location", where)
+        _expect_unit(location, "IN", f"{where}/location")
+        z_node = _require_node(location, "z", f"{where}/location")
+        brake = contact.find("brake_group")
+        group = (
+            "nose"
+            if brake is not None and (brake.text or "").strip().upper() == "NOSE"
+            else "main"
+        )
+        gears.append((name, z_node, group, _number(z_node, f"{where}/location/z")))
+    if not gears:
+        raise ValueError(
+            f"ground_reactions: type='{_GEAR_CONTACT_TYPE}' iniş takımı kontak noktası yok"
+        )
+    scale = gear_height_m / _GEN0_GEAR_HEIGHT_M
+    contacts: list[dict[str, Any]] = []
+    for name, z_node, group, old_in in gears:
+        field = f"ground_reactions/contact[@name='{name}']/location/z"
+        _patch(patches, field, z_node, old_in * scale)
+        contacts.append(
+            {
+                "name": name,
+                "group": group,
+                "z_old_in": old_in,
+                "z_new_in": float(f"{old_in * scale:.4f}"),
+                "field": field,
+            }
+        )
+    return {
+        "gear_height_m": gear_height_m,
+        "gen0_reference_m": _GEN0_GEAR_HEIGHT_M,
+        "scale": scale,
+        "stance_source_in": max(abs(entry[3]) for entry in gears),
+        "contacts": contacts,
+        "contact_count_total": len(ground.findall("contact")),
+        "contact_count_gear": len(gears),
+    }
+
+
 def export_f16_variant(
     definition: AircraftDefinition | dict[str, Any],
     out_dir: str | Path,
@@ -610,9 +709,18 @@ def export_f16_variant(
       fazladan 230 lb artardı.
     * ``avionics_kg``/``payload_kg`` > 0 ise pointmass satırları eklenir
       (merkez hattı, y=z=0; istasyonlar CG'den ileri-pozitif metre).
+    * ``ground_reactions/contact location/z`` (IN, yalnız ``type="BOGEY"``)
+      — ``geometry.gear_height_m`` **oran-ölçeklemesi**: mutlak inch yazılmaz;
+      ölçek çarpanı ``s = gear_height_m / Gen0_gear_height_m`` (Gen 0 →
+      s = 1, kimlik) her takım kontakının kaynak z'sine ayrı ayrı çarpılır
+      (burun tekeri + ana tekerler ayrı satırlar); kaynaktaki burun/ana z
+      oranı (f16: 72/71.6 in) aynen korunur. ``type="STRUCTURE"`` kontaklar
+      (kanat ucu, radom vb.) dokunulmadan kalır; toplam kontak sayısı
+      değişmez (bkz. ``_patch_gear_height``).
 
-    Korunanlar (aynen): 41 aero fonksiyonu/tablo (Faz 2), FCS, iniş takımı,
-    yakıt tankları, atalet değerleri (SLUG*FT2; kütle-oranı ölçeklemesi
+    Korunanlar (aynen): 41 aero fonksiyonu/tablo (Faz 2), FCS, ``STRUCTURE``
+    kontak konumları, takım yay/damper/sürtünme değerleri, yakıt tankları,
+    atalet değerleri (SLUG*FT2; kütle-oranı ölçeklemesi
     Faz 2), ``system``/``engine`` referansları. Motor itkisi uçak XML'inde
     değil ``engine/F100-PW-229.xml`` dosyasında olduğundan itki alanı bu
     fazda patch'lenemez — motor dosyası kaynak hâliyle kopyalanır ve
@@ -667,6 +775,11 @@ def export_f16_variant(
           ``None`` (payload 0 ise).
         * ``cg``: ``{"source_x_in", "variant_x_in", "mac_m", "cg_fraction"}``
           — kaynak ve yazılan CG düğüm konumları (inç).
+        * ``gear``: ``{"gear_height_m", "gen0_reference_m", "scale",
+          "stance_source_in", "contacts", "contact_count_total",
+          "contact_count_gear"}`` — iniş takımı z ölçekleme kanıtı (burun/
+          ana gruplu eski/yeni z tablosu, inch; ``contacts`` kayıtlarındaki
+          ``field`` doğrulamada ElementTree find yolu olarak da kullanılır).
         * ``expected_empty_lb`` / ``expected_empty_kg``: bileşen toplamının
           eşit olması beklenen boş kütle (additif muhasebe kanıtı).
         * ``engine`` / ``tanks`` / ``notes``: koruma kararı notları.
@@ -782,6 +895,10 @@ def export_f16_variant(
             element.tail = "\n  "
             mass_balance.append(element)
 
+    # --- <ground_reactions>: iniş takımı z ölçeklemesi (gear_height_m) ----
+    ground = _require_node(root, "ground_reactions", "kaynak f16.xml")
+    gear_info = _patch_gear_height(ground, geometry.gear_height_m, patches)
+
     # --- Kendi kendine yeten (self-contained) üretim dizini ---------------
     out_dir_path = Path(out_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
@@ -864,6 +981,7 @@ def export_f16_variant(
             "mac_m": mac_m,
             "cg_fraction": geometry.cg_fraction,
         },
+        "gear": gear_info,
         "expected_empty_kg": total_kg,
         "expected_empty_lb": total_kg * _KG_PER_LB,
         "engine": {
@@ -883,8 +1001,8 @@ def export_f16_variant(
                 "kütle-oranı ölçeklemesi Faz 2"
             ),
             (
-                "aero tabloları, FCS ve iniş takımı aynen korunur; parametrik "
-                "bağlama Faz 2 (scan §5 madde 2)"
+                "aero tabloları ve FCS aynen korunur; parametrik bağlama "
+                "Faz 2 (scan §5 madde 2)"
             ),
             (
                 "mtow_kg'nin JSBSim XML karşılığı yoktur; kütle bütçesi A3 "

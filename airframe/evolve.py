@@ -55,9 +55,10 @@ from metrics.actions import (
     EvolutionAction,
 )
 
+from .conversion import F16_GEN0_SOURCE
 from .definition import AircraftDefinition, Engine, Geometry, Mass
 from .limit_box import DEFAULT_LIMIT_BOX, LimitBox
-from .xml_export import export_f16_variant, jsbsim_model_name, verify_variant
+from .xml_export import export_f16_variant, jsbsim_model_name, locate_f16_xml, verify_variant
 
 __all__ = [
     "ACTION_TARGET_MAP",
@@ -81,6 +82,16 @@ _KG_PER_LB: float = 1.0 / 0.45359237  # kg başına pound
 _DELTA_ABS_TOL: float = 1e-12
 _XML_REL_TOL: float = 1e-4  # XML değerleri 4 ondalık basamağa yazılır
 _XML_ABS_TOL: float = 1e-3
+
+#: ``geometry.gear_height_m`` delta alanı. XML kanıtı çoklu kontak kanıtıdır
+#: (``ground_reactions`` BOGEY z oran-ölçeklemesi) ve ``_XML_PROOF_SPECS``
+#: kalıbına (tek düğüm + sabit çarpan) uymaz — ``_gear_xml_proof`` özel işler.
+_GEAR_FIELD_PATH: str = "geometry.gear_height_m"
+
+#: Gen 0 sözleşme iniş takımı boyu (m); XML z ölçek çarpanının ankrajı.
+#: xml_export'un özel adı import edilmez (modül başındaki kural); aynı
+#: kaynaktan (``F16_GEN0_SOURCE``) yerel sabit olarak okunur.
+_GEN0_GEAR_M: float = float(F16_GEN0_SOURCE["geometry"]["gear_height_m"])
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,8 +140,8 @@ ACTION_TARGET_MAP: dict[str, TargetSpec] = {
         field_path="geometry.gear_height_m",
         step_fraction=0.05,
         note=(
-            "İniş takımı boyu ±%5/nesil (limit kutusu 1.2-2.6 m); XML gear "
-            "tabloları Faz 2'de parametrik bağlanır."
+            "İniş takımı boyu ±%5/nesil (limit kutusu 1.2-2.6 m); XML'de "
+            "ground_reactions BOGEY kontak z'lerine oran-ölçekle yansır."
         ),
     ),
     "tail.volume_ratio": TargetSpec(
@@ -638,6 +649,9 @@ def _xml_proofs(deltas: dict[str, dict[str, Any]], aircraft_xml: Path) -> list[d
     root = ET.parse(aircraft_xml).getroot()
     proofs: list[dict[str, Any]] = []
     for path, change in sorted(deltas.items()):
+        if path == _GEAR_FIELD_PATH:
+            proofs.append(_gear_xml_proof(change, aircraft_xml))
+            continue
         spec = next((s for s in _XML_PROOF_SPECS if s.field_path == path), None)
         if spec is None:
             proofs.append(
@@ -649,7 +663,8 @@ def _xml_proofs(deltas: dict[str, dict[str, Any]], aircraft_xml: Path) -> list[d
                     "visible": False,
                     "note": (
                         "Faz 1 XML patch kapsamı dışı; parametrik bağlama "
-                        "Faz 2'de (aero/gear/FCS tabloları)"
+                        "Faz 2'de (aero/FCS tabloları; gear z oran-ölçekli "
+                        "kapsamdadır)"
                     ),
                 }
             )
@@ -700,6 +715,97 @@ def _xml_proofs(deltas: dict[str, dict[str, Any]], aircraft_xml: Path) -> list[d
             }
         )
     return proofs
+
+
+def _gear_xml_proof(change: dict[str, Any], aircraft_xml: Path) -> dict[str, Any]:
+    """``geometry.gear_height_m`` deltasının XML kanıtını üretir (çoklu kontak).
+
+    ``export_f16_variant`` takım kontak z'lerini ``s = gear_height_m / gen0``
+    oranıyla ölçekler (``xml_export._patch_gear_height``); kanıt, üretilen
+    XML'in **her** ``type="BOGEY"`` kontak z'sinin kaynak şablon z'sine bu
+    oranı yuvarlama toleransı içinde taşıdığını denetler (burun/ana gruplar
+    ayrı satırlar hâlinde tabloda taşınır; STRUCTURE kontaklar kanıt dışıdır —
+    dokunulmazlar). Skaler kanıt kalıbıyla uyum için ``expected_xml``/
+    ``actual_xml`` alanları ölçek çarpanı düzeyinde raporlanır; kontak
+    bazlı eski/yeni tablo ``contacts`` anahtarındadır.
+
+    Şablon/JSBSim yoksa ya da kontak düğümleri beklenmedikse ``visible=False``
+    kayıt döner — generic kanıt davranışıyla tutarlı (exception yükseltmez).
+    """
+    before_scale = change["before"] / _GEN0_GEAR_M
+    expected_scale = change["after"] / _GEN0_GEAR_M
+    base: dict[str, Any] = {
+        "field_path": _GEAR_FIELD_PATH,
+        "xml_field": "ground_reactions/contact[@name=*]/location/z (BOGEY)",
+        "before": change["before"],
+        "after": change["after"],
+        "expected_xml": expected_scale,
+        "note": (
+            "gear_height_m → ground_reactions BOGEY kontak z oran-ölçeklemesi "
+            "(s = gear_height_m/gen0; Gen 0 ankrajlı); expected_xml/actual_xml "
+            "z ölçek çarpanıdır, kontak tablosu contacts anahtarındadır"
+        ),
+    }
+
+    def fail(reason: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Eşleşememe kaydı: aynı şema, ``visible=False`` + gerekçe."""
+        return {
+            **base,
+            "actual_xml": None,
+            "contacts": rows,
+            "visible": False,
+            "note": f"{base['note']}; {reason}",
+        }
+
+    try:
+        source_root = ET.parse(locate_f16_xml()).getroot()
+        variant_root = ET.parse(aircraft_xml).getroot()
+    except (OSError, ValueError, ET.ParseError) as exc:
+        return fail(f"kaynak şablon okunamadı: {exc}", [])
+
+    rows: list[dict[str, Any]] = []
+    observed: list[float] = []
+    for contact in source_root.findall("ground_reactions/contact"):
+        if (contact.get("type") or "") != "BOGEY":
+            continue
+        name = contact.get("name") or "?"
+        source_z = contact.find("location/z")
+        variant_z = variant_root.find(
+            f"ground_reactions/contact[@name='{name}']/location/z"
+        )
+        if source_z is None or variant_z is None:
+            return fail(f"kontak z düğümü eksik: {name}", rows)
+        try:
+            z_source = float((source_z.text or "").strip())
+            z_variant = float((variant_z.text or "").strip())
+        except ValueError:
+            return fail(f"kontak z metni sayısal değil: {name}", rows)
+        scale_seen = z_variant / z_source
+        observed.append(scale_seen)
+        rows.append(
+            {
+                "name": name,
+                "z_source_in": z_source,
+                "z_variant_in": z_variant,
+                "scale_observed": scale_seen,
+            }
+        )
+    if not observed:
+        return fail("kaynak şablonda BOGEY kontak yok", rows)
+
+    mean_scale = sum(observed) / len(observed)
+    uniform = all(
+        isclose(value, mean_scale, rel_tol=_XML_REL_TOL, abs_tol=1e-9) for value in observed
+    )
+    matched = isclose(mean_scale, expected_scale, rel_tol=_XML_REL_TOL, abs_tol=1e-9)
+    differs = not isclose(mean_scale, before_scale, rel_tol=_XML_REL_TOL, abs_tol=1e-9)
+    return {
+        **base,
+        "actual_xml": mean_scale,
+        "contacts": rows,
+        "visible": bool(uniform and matched and differs),
+        "note": base["note"] if uniform else f"{base['note']}; kontak ölçekleri tutarsız",
+    }
 
 
 def _load_model_in_jsbsim(out_dir: Path, model: str) -> tuple[bool, bool, str]:
@@ -754,11 +860,12 @@ def roundtrip_verify(
     aranır → jsbsim kuruluysa model ``load_model`` ile **gerçekten** yüklenir.
     Dışa aktarım payload/avionics 0 ile yapılır (kütle kanadı bozulmaz).
 
-    Faz 1 dikkat notu: XML patch kapsamı yalnız ``metrics`` (wingarea/
-    wingspan/chord) ve ``mass_balance``'tır; gear/aero tabloları Faz 2'de
-    parametrik bağlanır. Bu yüzden örn. ``gear_height_m`` deltası
-    ``visible=False`` raporlanır — gövdede uygulanmıştır, XML karşılığı
-    beklemektedir; ``jsbsim_loaded`` kanıtı bu bileşik durumu yine de taşır.
+    Faz 1 kapsam notu: XML patch kapsamı ``metrics`` (wingarea/wingspan/
+    chord), ``mass_balance`` ve ``ground_reactions`` BOGEY kontak z'lerinin
+    ``gear_height_m`` oran-ölçeklemesidir (Gen 0 ankrajlı); aero tabloları
+    Faz 2'de parametrik bağlanır. ``gear_height_m`` deltası XML'de
+    kanıtlıdır — kanıt kaydının ``contacts`` alanında kontak bazlı eski/yeni
+    z tablosu (inç) ve gözlenen ölçek çarpanı durur.
 
     Args:
         definition_before: Aksiyon öncesi tanım (sözlük kabul edilir).
@@ -778,7 +885,8 @@ def roundtrip_verify(
           "patched_count"}`` — üretim özeti.
         * ``verify_variant_ok`` / ``verify_error``: self-check sonucu.
         * ``xml_proofs``: alan bazlı kanıt kayıtları (``visible`` bayrağı:
-          beklenti XML'de gerçekten görünüyor mu?).
+          beklenti XML'de gerçekten görünüyor mu?); ``gear_height_m`` kaydı
+          kontak bazlı ``contacts`` tablosu taşır (eski/yeni z, inç).
         * ``xml_visible``: en az bir değişen alan XML'de kanıtlandı mı.
         * ``jsbsim_attempted`` / ``jsbsim_loaded`` / ``jsbsim_detail``:
           gerçek yükleme kanıtı (jsbsim kurulu değilse ``jsbsim_loaded=False``,

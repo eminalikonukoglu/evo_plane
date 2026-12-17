@@ -11,8 +11,8 @@ gradyan-tabanlı optimizasyon ve XML + mesh üretimi.
 | `conversion.py` | ✅ gerçek | F-16 → F-16U insansızlaştırma hattı (plan.md §2 karar 29, §5 Gen 1): `ConversionSpec`, `validate_spec`, `convert` (kütle + CG station moment dengesi, MAC kesri), `compare`, gömülü Gen 0 F-16 referansı (`F16_GEN0_SOURCE`). |
 | `limit_box.py` | ✅ gerçek | Sabit geometri limit kutusu (plan.md §2 karar 15) + `clamp()` (düz/iç içe sözlük, girdiyi değiştirmez). |
 | `designer.py` | ✅/ stub | `apply_limit_box()` gerçek ve bugün kullanılabilir; `AirframeDesigner.optimize()` Faz 3 stub'ı (NotImplementedError; docstring'de algoritma anahattı). |
-| `xml_export.py` | ✅ gerçek | **Faz 1 parametrik üretici (scan §5 madde 2):** `locate_f16_xml()` (kurulu jsbsim paketinden gerçek f16.xml) + `export_f16_variant()` (gerçek üretim: metrics/mass_balance patch, self-contained dizin, reset00 türevi reset, sha256 manifest, deterministik baytlar) + `verify_variant()` (well-formed + imza + patch kanıtı). `jsbsim_model_name()`, `mass_balance_xml()` ve `reset_payload_xml()` şablonları gerçek; `export_jsbsim_xml()` (sıfırdan üretim) hâlâ Faz 1 stub'ı. |
-| `evolve.py` | ✅ gerçek | **Faz 2 aksiyon katmanı (RCA→aksiyon→gövde→XML zincirinin gövde tarafı):** `ACTION_TARGET_MAP` (A7 16 hedefin tam kapsam kaydı) + `apply_actions()` (ağırlıkla ölçekli küçük göreli adım, sabit limit kutusu kırpması `clamped`'e raporlu, sahiplik dışı aksiyon `skipped`'e gerekçeyle) + `ApplyResult` (applied/clamped/skipped + yeni tanım; girdi değişmez) + `coverage_table()` + `roundtrip_verify()` (export_f16_variant → verify_variant → XML alan kanıtı → gerçek `load_model`, `jsbsim_loaded` bayrağı). |
+| `xml_export.py` | ✅ gerçek | **Faz 1 parametrik üretici (scan §5 madde 2):** `locate_f16_xml()` (kurulu jsbsim paketinden gerçek f16.xml) + `export_f16_variant()` (gerçek üretim: metrics/mass_balance/ground_reactions-gear patch, self-contained dizin, reset00 türevi reset, sha256 manifest, deterministik baytlar) + `verify_variant()` (well-formed + imza + patch kanıtı). `jsbsim_model_name()`, `mass_balance_xml()` ve `reset_payload_xml()` şablonları gerçek; `export_jsbsim_xml()` (sıfırdan üretim) hâlâ Faz 1 stub'ı. |
+| `evolve.py` | ✅ gerçek | **Faz 2 aksiyon katmanı (RCA→aksiyon→gövde→XML zincirinin gövde tarafı):** `ACTION_TARGET_MAP` (A7 16 hedefin tam kapsam kaydı) + `apply_actions()` (ağırlıkla ölçekli küçük göreli adım, sabit limit kutusu kırpması `clamped`'e raporlu, sahiplik dışı aksiyon `skipped`'e gerekçeyle) + `ApplyResult` (applied/clamped/skipped + yeni tanım; girdi değişmez) + `coverage_table()` + `roundtrip_verify()` (export_f16_variant → verify_variant → XML alan kanıtı, gear z kontak tablosu dahil → gerçek `load_model`, `jsbsim_loaded` bayrağı). |
 | `_lazy.py` | ✅ gerçek | `require_aerosandbox()` tembel import; aerosandbox yoksa `"pip install -e '.[sim]'"` yönlendirmeli Türkçe ImportError. |
 
 ## F-16U Dönüşüm Hattı
@@ -101,8 +101,10 @@ ElementTree patch ── <metrics>:   wingarea (FT2), wingspan (FT), chord (FT,
         │                ortalama kord = alan/açıklık)
         │             <mass_balance>: emptywt (LBS) = boş gövde payı,
         │                CG konumu (IN, ankraj modeli), pointmass kırılımı
+        │             <ground_reactions>: BOGEY kontak z (IN) —
+        │                gear_height_m oran-ölçeklemesi (Gen 0 ankrajlı)
         │             Pilot pointmass'ı kaldırılır (kütle empty_kg'ye gömülü)
-        │             motor/tank/gear/FCS/aero/atalet: AYNEN KORUNUR
+        │             motor/tank/FCS/aero/atalet: AYNEN KORUNUR
         ▼
 out_dir/ ── gen_variant.xml + reset_gen_variant.xml (reset00 türevi, payload
         │     property'si) + engine/ ve Systems/ kopyaları (self-contained)
@@ -126,7 +128,8 @@ report = export_f16_variant(
     avionics_kg=45.0, avionics_station_m=0.0,
 )
 print(report["patched_count"])          # 6 (wingarea, wingspan, chord,
-                                        #  emptywt, CG-x, CG-z telafisi)
+                                        #  emptywt, CG-x, CG-z telafisi;
+                                        #  gear Gen 0'da oran 1 → patch yok)
 print(report["source"]["sha256"][:16])  # Gen 0 taban çizgisi imzası
 assert verify_variant(report) is True   # well-formed + sha + patch kanıtı
 
@@ -162,11 +165,37 @@ dizin gerçekten self-contained):
   (ElementTree attribute sırası korur, sayı biçimi sabittir, satır sonları
   LF'e zorlanır). İki ayrı üretimin sha manifest'leri birebir eşittir
   (doğrulandı).
-- **Patch kapsamı (Faz 1):** yalnız `metrics` (wingarea/wingspan/chord) ve
-  `mass_balance` (emptywt/CG/pointmass). Aero tabloları, FCS, iniş takımı,
+- **Patch kapsamı (Faz 1):** `metrics` (wingarea/wingspan/chord),
+  `mass_balance` (emptywt/CG/pointmass) ve `ground_reactions` BOGEY kontak
+  z'leri (gear_height_m oran-ölçeklemesi; aşağıda). Aero tabloları, FCS,
   tanklar ve atalet değerleri aynen korunur — parametrik bağlanmaları
   Faz 2'de (scan §5 madde 2'nin devamı). Motor itkisi uçak XML'inde değil
   `engine/F100-PW-229.xml`'de olduğu için korunur ve raporlanır.
+
+### İniş takımı z ölçeklemesi (gear_height_m)
+
+`f16.xml`'in `<ground_reactions>` bloğunda iniş takımı, `type="BOGEY"`
+tekerlek kontaklarıdır (`NOSE_LG`, `LEFT_MLG`, `RIGHT_MLG`;
+`<location unit="IN">`, z = yapısal orijinin altında negatif; kanıt: paket-içi
+şablon, static_friction 0.8). Kanat ucu/radom/dikey stabilizatör gibi
+`type="STRUCTURE"` kontaklar (friction 0.2) takım değildir ve dokunulmaz.
+
+`export_f16_variant` bu kontakların z'lerini **oran-ölçekleme** ile bağlar
+(mutlak inch yazılmaz):
+
+- Ölçek çarpanı Gen 0 ankrajlıdır (CG ankrajı ile aynı kalıp):
+  `s = gear_height_m / Gen0_gear_height_m` (2.05 m) — **Gen 0 tanımında
+  s = 1 → kimlik**, kaynak z aynen korunur.
+- Her BOGEY kontakın kendi z'si ayrı ayrı `z·s` olur (burun tekeri + ana
+  tekerler ayrı satırlar); kaynak burun/ana z oranı (72/71.6 in =
+  1.005587) böylece aynen korunur — tek değere eşlenmez.
+- `s > 1` kontak derinliğini büyütür: takım uzar, yerde duruş yüksekliği
+  artar (tailstrike aksiyonunun istenen fiziksel etkisi).
+- Kontak eklenmez/silinmez: toplam kontak sayısı değişmez; yay/damper/
+  sürtünme değerleri de aynen kalır. Rapor `gear` anahtarıyla ölçek çarpanı,
+  burun/ana gruplu eski/yeni z tablosunu (inç) ve kontak sayılarını taşır;
+  `verify_variant` patch kayıtlarını `ground_reactions/contact[@name=...]/
+  location/z` yolları üzerinden doğrular.
 
 ### Doğrulanmış JSBSim 1.3.3 davranışları (bu venv, pip tekerleği)
 
@@ -289,8 +318,9 @@ zincirinin uçuş kanıtı:
 | `applied` | `geometry.gear_height_m` 2.05 → **2.14225** (+%4.5, w=0.90) · `geometry.wing_area_m2` 27.87 → **28.20444** (+%1.2, w=0.60) |
 | `clamped` | 0 (örnek kutu içinde); sınır örneği: gear 2.55 → istenen 2.6647 → **2.6**'ya kırpılır (`bound=high`) |
 | `skipped` | `payload.margin_kg` — sözleşmede payload marjı alanı yok (Faz 2+ kararı bekler) |
-| `export` | model `jet_f16class_g000`, *self-contained* dizin, `patched_count=4`, `verify_variant_ok=True` |
-| XML kanıtı | `metrics/wingarea` **300 → 303.5901 ft²** (beklenti = 28.20444 m² × 10.76391, birebir); `gear_height_m` XML'de görünmez (Faz 1 patch kapsamı dışı — aero/gear tabloları Faz 2'de bağlanır, gövdede uygulanmıştır) |
+| `export` | model `jet_f16class_g000`, *self-contained* dizin, `patched_count=7`, `verify_variant_ok=True` |
+| XML kanıtı (metrics) | `metrics/wingarea` **300 → 303.5901 ft²** (beklenti = 28.20444 m² × 10.76391, birebir) |
+| XML kanıtı (gear z) | `gear_height_m` delta **görünüyor** (oran-ölçekleme): `NOSE_LG` **−72 → −75.24 in**, `LEFT_MLG`/`RIGHT_MLG` **−71.6 → −74.822 in** — kontak başına gözlenen oran 2.14225/2.05 = **1.045**, burun/ana z oranı 1.005587 korunur; `STRUCTURE` kontaklar dokunulmaz, toplam kontak sayısı **10 → 10** korunur |
 | JSBSim | `FGFDMExec` + `set_aircraft_path` + `load_model("jet_f16class_g000", False)` → **`jsbsim_loaded=True`**, `ok=True` |
 
 Bu koşumun ürettiği model dizini (`evolve_roundtrip_*`) diskte kanıt olarak
@@ -315,9 +345,10 @@ ile otomatik silinebilir.
   `apply_actions` bunları gövdeye uygulamaz, `skipped` listesine gerekçesiyle
   düşer (sayıları nesil günlüğüne taşınır). `payload.margin_kg` için
   donmuş sözleşmede alan yoktur; alan eklemek yerine Faz 2+ karar beklenir.
-  XML'de alan kanıtı yalnız Faz 1 patch kapsamındakiler için verilebilir
-  (`metrics` + `mass_balance`); gear/aero tablolarının parametrik bağlanması
-  Faz 2'dedir — bakınız "Aksiyon → Gövde Uygulaması" kanıt tablosu.
+  XML'de alan kanıtı Faz 1 patch kapsamındakiler için verilir (`metrics` +
+  `mass_balance` + `ground_reactions` BOGEY gear z); aero tablolarının
+  parametrik bağlanması Faz 2'dedir — bakınız "Aksiyon → Gövde Uygulaması"
+  kanıt tablosu.
 - AeroSandbox ara temsilleri (mesh, aero model) sözleşme yapılarına
   sızdırılmaz; yalnızca snapshot'taki `aircraft_mesh.json` üzerinden dışa
   açılır (plan.md §8).
