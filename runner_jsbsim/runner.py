@@ -176,6 +176,7 @@ class Tier1Runner:
         *,
         telemetry_dir: Path | None = None,
         use_twin_commands: bool = False,
+        cruise_speedup: float = 1.0,
     ) -> list[dict[str, Any]]:
         """Tier-1 toplu koşumu yürütür (plan.md §11 Faz 1; §14.1 A4).
 
@@ -209,6 +210,8 @@ class Tier1Runner:
             use_twin_commands: True → PX4 ikiz komutları tüketilir
                 (``twin_mode="real"``); False → Gen-0 taban sürer
                 (``fallback``, varsayılan). ``worker_entry``'e iletilir.
+            cruise_speedup: SEYIR fazı sim-süre sıkıştırma çarpanı
+                (1.0 = kapalı, varsayılan). ``worker_entry``'e iletilir.
 
         Returns:
             ``flight_summary`` sözlükleri; havuz sırasıyla.
@@ -231,6 +234,7 @@ class Tier1Runner:
                     autopilot_def,
                     telemetry_dir=telemetry_dir,
                     use_twin_commands=use_twin_commands,
+                    cruise_speedup=cruise_speedup,
                 ):
                     summaries[summary["scenario_id"]] = summary
         else:
@@ -247,6 +251,7 @@ class Tier1Runner:
                                 autopilot_def,
                                 telemetry_dir,
                                 use_twin_commands,
+                                cruise_speedup,
                             ),
                         ),
                     )
@@ -289,6 +294,7 @@ def worker_entry(
     autopilot_def: dict[str, Any],
     telemetry_dir: Path | None = None,
     use_twin_commands: bool = False,
+    cruise_speedup: float = 1.0,
 ) -> list[dict[str, Any]]:
     """Tek işçi sürecinin giriş noktası — ``Pool`` görev hedefi.
 
@@ -299,7 +305,8 @@ def worker_entry(
     verilirse her senaryonun 100 Hz telemetri CSV'si ve ``flight_result``
     kaydı o dizin altına yazılır. ``use_twin_commands=True`` ikiz komutlarını
     tüketir (``twin_mode="real"``); False Gen-0 tabanı sürdürür
-    (``fallback``, v1 davranışı). ``aircraft_xml_path`` Tier-1'de bilgi
+    (``fallback``, v1 davranışı). ``cruise_speedup`` SEYIR fazı sim-süre
+    sıkıştırmasıdır (1.0 = kapalı). ``aircraft_xml_path`` Tier-1'de bilgi
     amaçlıdır (jsbsim paket-içi f16; bkz. ``Tier1Runner.run``).
     """
     try:
@@ -320,6 +327,7 @@ def worker_entry(
             autopilot_def,
             telemetry_path=telemetry_path,
             use_twin_commands=use_twin_commands,
+            cruise_speedup=cruise_speedup,
         )
         if telemetry_dir is not None and "flight_result" in metrics:
             result_path = telemetry_dir / f"{scenario['scenario_id']}.flight_result.json"
@@ -352,7 +360,8 @@ def main(argv: list[str] | None = None) -> int:
     süresini yazdırır. ``--telemetry`` verilirse 100 Hz CSV + flight_result
     kayıtları da üretilir. ``--twin real`` PX4 ikiz komutlarını tüketir
     (``twin_mode="real"``); varsayılan ``fallback`` Gen-0 taban çizgisidir
-    (v1 davranışı birebir korunur).
+    (v1 davranışı birebir korunur). ``--cruise-speedup`` SEYIR fazında
+    sim-süre sıkıştırması açar (1.0 = kapalı; plan §10 revize notu).
     """
     parser = argparse.ArgumentParser(
         description="A4 Tier-1 gerçek JSBSim koşumcusu (plan.md §11 Faz 1)"
@@ -369,6 +378,15 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "ikiz modu: fallback = Gen-0 taban otopilot (v1 davranışı, ikiz"
             " yalnızca prob); real = PX4Twin komutları tüketilir"
+        ),
+    )
+    parser.add_argument(
+        "--cruise-speedup",
+        type=float,
+        default=1.0,
+        help=(
+            "SEYIR fazı sim-süre sıkıştırma çarpanı (1.0 = kapalı;"
+            " örn. 4 → seyir adımı 4×, süre kazancı plan §10 revize notu)"
         ),
     )
     parser.add_argument(
@@ -389,6 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         dict(DEFAULT_AUTOPILOT_DEF),
         telemetry_dir=telemetry_dir,
         use_twin_commands=use_twin_commands,
+        cruise_speedup=args.cruise_speedup,
     )
     wall = time.perf_counter() - started
 
@@ -423,6 +442,8 @@ def main(argv: list[str] | None = None) -> int:
             f"sebepler={summary['failure_reasons'] or '-'}"
         )
     print(f"ikiz modu: {args.twin}")
+    if args.cruise_speedup != 1.0:
+        print(f"seyir sıkıştırma: {args.cruise_speedup:g}×")
     print(f"toplam: {len(summaries)} uçuş / {wall:.2f} sn duvar süresi")
     print(f"çıktılar: {args.out_dir}")
     return 1 if failures else 0

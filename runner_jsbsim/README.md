@@ -28,7 +28,7 @@ yüksek sadakatli Python ikiziyle (A5) birlikte JSBSim'de headless uçurulur;
 | Dosya | İçerik |
 |---|---|
 | `runner.py` | `Tier1Runner` (`workers=5`, `batch_size=512`, `timeout_s=120.0`), `chunked`, `plan_batches`, `summarize`, `worker_entry`, `main` (CLI: `--smoke-gen --twin real|fallback`) |
-| `flight.py` | `run_flight` — gerçek tek-uçuş JSBSim koşumu (120 Hz fizik + ikiz mod-ayrıklı: `fallback` 100 Hz prob / `real` komut tüketimi + Gen-0 taban yedeği), `DEFAULT_AUTOPILOT_DEF`, `DRIVABLE_FCS_CHANNELS` |
+| `flight.py` | `run_flight` — gerçek tek-uçuş JSBSim koşumu (120 Hz fizik + ikiz mod-ayrıklı: `fallback` 100 Hz prob / `real` komut tüketimi + Gen-0 taban yedeği + `cruise_speedup` seyir sıkıştırması), `DEFAULT_AUTOPILOT_DEF`, `DRIVABLE_FCS_CHANNELS` |
 | `smoke.py` | `run_smoke` (f16 + reset00 yönetimsiz smoke koşumu), `Tier1CostEstimate`, CLI — Faz 1 hız ölçümü (plan.md §11) |
 | `profile.py` | `run_scaling_profile` (bütçe-farkındalıklı gerçek paralel ölçekleme eğrisi), `extrapolate` (1M saat + iyileşme % + doygunluk), CLI — plan.md §10 kalibrasyonu |
 | `_lazy.py` | `require_jsbsim()` — tembel import; jsbsim yoksa Türkçe `ImportError` |
@@ -102,6 +102,7 @@ python -m runner_jsbsim.runner --smoke-gen            # 3 senaryo (seed=42)
 python -m runner_jsbsim.runner --smoke-gen --count 5 --seed 7
 python -m runner_jsbsim.runner --smoke-gen --workers 3
 python -m runner_jsbsim.runner --smoke-gen --twin real
+python -m runner_jsbsim.runner --smoke-gen --cruise-speedup 4
 python -m runner_jsbsim.runner --smoke-gen --telemetry --out-dir artifacts/smoke_gen
 ```
 
@@ -183,6 +184,57 @@ twin_fault=False data_rows=76000`.
   pitch/itki hattıyla G'yi 2,5 → 1,5 bandına çeker ama yatay tutuşu
   zayıftır — merkezi hat 246-3.292 m açılır ve üçü de pistten çıkar.
   Evrim hattının ilk gerçek iyileştirme hedefi netleşir: yatay kanal.
+
+## Seyir Sıkıştırma (plan.md §10 revize notu — sim-süre kısaltma kolu)
+
+`run_flight(..., cruise_speedup=1.0)` / CLI `--cruise-speedup`: SEYIR
+fazında (ve yalnızca orada) fizik adımı `DT × speedup`'a büyütülür
+(`fdm.set_dt`), fazdan çıkışta taban dt'ye dönülür; faz sınırına kalan
+süre kadar kısmi adımla **tam** inilir (yumuşak geçiş — ortalama adımdan
+daha doğru). Kalkış/tırmanış/alçalma/yaklaşma/iniş adımları ASLA
+değişmez. Otopilotun süre-bağımlı bileşenleri (alçak geçiren `tau`,
+enine-iz türevi, pitch slew oranı) `dt/DT` oranıyla ölçeklenir — kontrol
+döngüsünün fiziksel oranları sıkıştırılmış faz içinde de korunur.
+`speedup=1.0` iken `fdm.set_dt` hiç çağrılmaz: taban çizgisi
+bayt-bayt korunur (regresyon: 3/3 `flight_summary` JSON'u ÖZDEŞ).
+
+**Politika: Tier-1 hız, Tier-2 doğruluk.** Seyir, görevin %39,5'idir
+(300/760 sn) ama kritik olay yoğunluğu düşüktür; sıkıştırmanın uyarlama
+(metrik kayması) etkisi Tier-2 gerçek PX4 SITL doğrulamasında silinir
+(plan.md §10 revize notu, 18 Aralık gece kararı — bütçe kolu (a)).
+
+### Ölçüm tablosu (seed=42, 3 senaryo, fallback, 2026-12-17)
+
+| speedup | outcome (3 senaryo) | max G | sapma | batış | SEYIR kapısı (alt_dev) | duvar/uçuş | kazanç |
+|---|---|---|---|---|---|---|---|
+| 1 (taban) | failure / full_success / failure | 2,47 / 2,50 / 2,77 | 2,1 / 4,2 / 17,3 m | 3,23 / 0,85 / 4,38 m/s | 162 / 162 / 180 ft | 10,2 sn | — |
+| 2 | **aynı** | 2,47 / 2,50 / 2,67 | 2,1 / 4,2 / 17,4 m | 3,20 / 0,86 / 3,57 m/s | 164 / 164 / 179 ft | 8,6 sn | %15 |
+| 4 | **aynı** | 2,47 / 2,50 / 2,69 | 2,1 / 4,1 / 17,5 m | 3,24 / 0,90 / 3,07 m/s | 182 / 182 / 196 ft | 7,2 sn | **%29** |
+| 8 | **BOZULUR** (sc2 → full_success flip) | **4,8 / 5,5 / 5,1** | 1,8 / 4,0 / 20,4 m | 3,12 / 1,02 / 0,97 m/s | 79 / 84 / 102 ft | 7,6 sn | %25 (plato) |
+
+Okuma:
+
+- **speedup=2 ve 4 kararlı:** outcome'lar birebir korunur; sakin hava
+  senaryolarında (sc0, sc1) max G/sapma değişMEZ. sc2'deki kayma
+  (max_g 2,77→2,69, batış 4,38→3,07) dt fiziğinden değil,
+  **sensor_noise RNG akışının yeniden hizalanmasından** gelir (sıkışma
+  seyir adım sayısını düşürünce gürültü çizimi sırası kayar) — gürültüsüz
+  senaryoların değişmezliği bunu kanıtlar.
+- **SEYIR kapısı (alt_dev < 200 ft) izlemede:** 4×'te 182-196 ft'e
+  tırmanır ama sınırı hâlâ aşmaz; 8×'te metrik yön değiştirir ve G
+  3.0'ı aşar (15 Hz etkin karar hızı pitch döngüsünü osile ettirir) —
+  **8× reddedildi** (fizik bütünlüğü ihlali).
+- **Kazanç tavanı:** teorik adım azalması 4×'te %29,6 (seyir 36.000
+  adım → 9.000); ölçüm bunu doğrular. 8× ek kazanım vermez — kalan
+  maliyet sıkıştırılamayan 61.200 adım + model yükleme sabitidir.
+- **Önerilen Tier-1 varsayılanı: `cruise_speedup=4.0`** (gece koşuları
+  için `--cruise-speedup 4`). Kod varsayılanı **1.0** kalır: yayımlanmış
+  taban çizgileri bayt-determinizmli kalsın; 4× orkestratör/gece
+  yapılandırmasında açıkça seçilir.
+
+```bash
+python -m runner_jsbsim.runner --smoke-gen --cruise-speedup 4   # önerilen gece ayarı
+```
 
 ## Smoke Test & Tier-1 Maliyet Sabiti
 

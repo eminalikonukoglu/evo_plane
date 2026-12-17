@@ -14,6 +14,14 @@ uyumsuzdur (600 sn'de ~100 km) — bu karar plan.md §6 Tier-1 açıklamasının
 "düz dışa uçuş + dönüş inişi" yorumudur. Rüzgâr kayması tüm ufukta
 birikir: 40 kt yan rüzgâr pistten çıkmaya sürükler (plan.md Gen-0 beklentisi).
 
+Seyir sıkıştırma (plan.md §10 revize notu — seyir sim-süre kısaltması
+bütçe kolu): ``cruise_speedup`` > 1 iken SEYIR fazında fizik adımı
+``DT × cruise_speedup``'a büyütülür ve fazdan çıkışta taban dt'ye dönülür;
+faz sınırına kısmi adımla tam inilir. Diğer fazların adımları ASLA
+değişmez; otopilotun süre-bağımlı bileşenleri adım süresiyle ölçeklenir.
+Politika: Tier-1 hız, Tier-2 doğruluk — sıkıştırmanın uyarlama etkisi
+Tier-2 (gerçek PX4 SITL) doğrulamasında silinir.
+
 Kontrol zinciri (kanal haritası A5/``F16_CHANNEL_MAP``):
 * ``PX4Twin.step`` iki modda çağrılır (``use_twin_commands`` kolonu):
   * ``fallback`` (varsayılan, Gen-0 v1 taban çizgisi): ikiz yalnızca
@@ -227,15 +235,22 @@ class _BaselineAutopilot:
         lo, hi = (0.0, 1.0) if role is FcsRole.THROTTLE else (-1.0, 1.0)
         fdm.set_property_value(channel, _clamp(value, lo, hi))
 
-    def _filt(self, key: str, value: float, tau: float) -> float:
-        """Komutu 1. derece alçak geçirenden geçirir (tau saniye)."""
+    def _filt(self, key: str, value: float, tau: float, dt: float) -> float:
+        """Komutu 1. derece alçak geçirenden geçirir (tau saniye, dt adım süresi)."""
         prev = self.last_cmds.get(key, value)
-        out = prev + (1.0 - math.exp(-DT / tau)) * (value - prev)
+        out = prev + (1.0 - math.exp(-dt / tau)) * (value - prev)
         self.last_cmds[key] = out
         return out
 
-    def step(self, t: float, s: dict[str, float], fdm: Any) -> None:
-        """Tek kontrol adımı; durum sözlüğünden komutları fdm'e yazar."""
+    def step(self, t: float, s: dict[str, float], fdm: Any, dt: float = DT) -> None:
+        """Tek kontrol adımı; durum sözlüğünden komutları fdm'e yazar.
+
+        ``dt`` geçerli fizik adımıdır (varsayılan taban DT). Seyir
+        sıkıştırmasında adım büyüdüğünde süre-bağımlı bileşenler (alçak
+        geçiren ``tau``, enine-iz türevi, pitch slew sınırı) fiziksel
+        oranlarını korur: adım-başı sabitler ``dt / DT`` oranıyla ölçeklenir
+        (``dt == DT`` iken davranış birebir.taban çizgisidir).
+        """
         ftype = str(self.failure.get("type", "none"))
         sev = float(self.failure.get("severity", 0.0))
         phase = int(s["phase"])
@@ -317,7 +332,7 @@ class _BaselineAutopilot:
                 theta_t = max(theta_t, -0.02)
 
             # yatış: merkez-hat PD geri beslemesi (ruzgar kaymasını düzeltir)
-            cross_rate = (s["cross"] - self.cross_prev) / DT
+            cross_rate = (s["cross"] - self.cross_prev) / dt
             self.cross_prev = s["cross"]
             bank_t = _clamp(-0.0008 * s["cross"] - 0.08 * cross_rate, -0.20, 0.20)
             a_cmd = _clamp(2.2 * (bank_t - phi) - 1.2 * p, -a_lim, a_lim)
@@ -338,6 +353,7 @@ class _BaselineAutopilot:
         if phase == 5 and on_ground:
             theta_t = 0.0
         slew = 0.0012 if (phase == 5 and agl < 60.0) else 0.0005
+        slew *= dt / DT  # süre-bazlı oran: sıkıştırmada fiziksel hız korunur
         self.theta_s += _clamp(theta_t - self.theta_s, -slew, slew)
         e_cmd = -kp * (self.theta_s - theta) - kd * q
 
@@ -347,10 +363,10 @@ class _BaselineAutopilot:
         if on_ground:  # yuvarlanmada burun tekeri yön tutuşu (her fazda)
             steer = _clamp(3.2 * psi_err - 1.0 * r - 0.020 * s["cross"], -0.7, 0.7)
 
-        self._write(fdm, "fcs/throttle-cmd-norm", self._filt("thr", thr, 0.25))
-        self._write(fdm, "fcs/elevator-cmd-norm", self._filt("e", e_cmd, 0.08))
-        self._write(fdm, "fcs/aileron-cmd-norm", self._filt("a", a_cmd, 0.08))
-        self._write(fdm, "fcs/rudder-cmd-norm", self._filt("r", r_cmd, 0.08))
+        self._write(fdm, "fcs/throttle-cmd-norm", self._filt("thr", thr, 0.25, dt))
+        self._write(fdm, "fcs/elevator-cmd-norm", self._filt("e", e_cmd, 0.08, dt))
+        self._write(fdm, "fcs/aileron-cmd-norm", self._filt("a", a_cmd, 0.08, dt))
+        self._write(fdm, "fcs/rudder-cmd-norm", self._filt("r", r_cmd, 0.08, dt))
         self._write(fdm, "fcs/steer-cmd-norm", steer)
         if on_ground and s.get("was_airborne"):
             self._write(fdm, "fcs/speedbrake-cmd-norm", 1.0)
@@ -508,6 +524,7 @@ def run_flight(
     *,
     telemetry_path: Path | None = None,
     use_twin_commands: bool = False,
+    cruise_speedup: float = 1.0,
 ) -> dict[str, Any]:
     """Tek senaryoyu gerçek JSBSim koşumuyla uçurur; ham metrikleri döndürür.
 
@@ -531,6 +548,18 @@ def run_flight(
     altında karışması, aynı davranışta "batış"ın 10-100× farklı
     raporlanmasının kök nedeniydi.
 
+    Seyir sıkıştırma (``cruise_speedup``; plan.md §10 revize notu — "seyir
+    fazı sim-süre kısaltması" bütçe kolu): 1.0'dan büyük değerlerde SEYIR
+    fazının fizik adımı ``DT × cruise_speedup``'a büyütülür (``fdm.set_dt``)
+    ve fazdan çıkışta taban dt'ye dönülür; faz sınırına kalan süre kadar
+    kısmi adımla tam inilir (yumuşak geçiş). Diğer fazların adımları ASLA
+    değişmez; otopilotun süre-bağımlı bileşenleri (alçak geçiren ``tau``,
+    enine-iz türevi, pitch slew oranı) adım süresiyle ölçeklenir — kontrol
+    döngüsünün fiziksel oranları faz içinde korunur. ``cruise_speedup=1.0``
+    taban çizgisidir: fdm'in dt'sine hiç dokunulmaz, davranış birebir.
+    Politika: **Tier-1 hız, Tier-2 doğruluk** — sıkıştırmanın uyarlama
+    etkisi Tier-2 (gerçek PX4 SITL) doğrulamasında silinir.
+
     İkiz modu (Gen-0 v1 taban çizgisi varsayılandır, davranış değişmez):
 
     * ``use_twin_commands=False`` → ``twin_mode="fallback"``: ikiz yalnızca
@@ -553,11 +582,19 @@ def run_flight(
             ``flight_result`` kaydı (şema uyumlu) sonuç sözlüğüne eklenir.
         use_twin_commands: True → ikiz komutları tüketilir (``real`` mod);
             False → taban otopilot sürer (``fallback`` mod, varsayılan).
+        cruise_speedup: SEYIR fazı fizik adımı çarpanı (≥ 1.0 sonlu sayı;
+            1.0 = sıkıştırma yok, taban çizgisi). 2/4/8 ölçümlü kademeler;
+            diğer fazlara dokunmaz.
 
     Returns:
         dict: Ham uçuş metrikleri; ``flight_result`` yalnızca telemetri
         istendiğinde bulunur.
     """
+    if not math.isfinite(cruise_speedup) or cruise_speedup < 1.0:
+        raise ValueError(
+            "cruise_speedup 1.0 veya üzeri sonlu bir sayı olmalı; "
+            f"gelen: {cruise_speedup!r}"
+        )
     definition = dict(autopilot_def) if autopilot_def is not None else dict(DEFAULT_AUTOPILOT_DEF)
     twin_mode = "real" if use_twin_commands else "fallback"
     jsbsim = require_jsbsim()
@@ -593,11 +630,16 @@ def run_flight(
     if telemetry_path is not None:
         writer = _TelemetryWriter(telemetry_path)
 
-    n_steps = int(MISSION_END_S / DT)
+    n_steps = int(MISSION_END_S / DT)  # üst sınır; sıkıştırmada erken tamamlanır
     end_t = MISSION_END_S
     try:
+        t = 0.0
+        cruise_extra = 0.0  # sıkıştırılmış adımların taban-üstü sim süresi
+        cur_dt = DT  # fdm dt'si _setup_fdm içinde DT'ye sabitlenmiştir
         for step_i in range(n_steps):
-            t = step_i * DT
+            t = step_i * DT + cruise_extra
+            if t >= MISSION_END_S - 1e-9:
+                break  # sıkıştırma: görev sim süresi doldu — normal bitiş
             s = _read_state(fdm, scenario["failure"], rng)
             dn = (s["lat"] - lat0) * M_PER_DEG_LAT
             de = (s["lon"] - lon0) * M_PER_DEG_LAT * math.cos(math.radians(lat0))
@@ -614,6 +656,22 @@ def run_flight(
             s["mass_frac"] = mass_frac
             s["was_airborne"] = float(was_airborne)
             s["td_time"] = m["td_t"]
+
+            # adım süresi: SEYIR'de sıkıştırma (plan.md §10 revize notu —
+            # seyir sim-süre kısaltması bütçe kolu). Sıkıştırma yalnızca bu
+            # fazda geçerlidir; kalkış/tırmanış/alçalma/yaklaşma/iniş adımları
+            # ASLA değişmez. Faz sınırına kalan süre kadar kısmi adımla tam
+            # inilir (yumuşak geçiş); speedup=1 iken dt_eff == DT olur ve
+            # fdm'in dt'sine hiç dokunulmaz (taban çizgisi birebir korunur).
+            if cruise_speedup > 1.0 and m["phase_idx"] == 2:
+                remaining = PHASE_START[3] - t  # seyir çıkış sınırı
+                dt_eff = min(DT * cruise_speedup, max(remaining, DT * 0.001))
+            else:
+                dt_eff = DT
+            if dt_eff != cur_dt:
+                fdm.set_dt(dt_eff)
+                cur_dt = dt_eff
+            cruise_extra += dt_eff - DT
 
             alt_m = max(0.0, s["agl"]) * FPS2MS
             sh = (
@@ -632,21 +690,21 @@ def run_flight(
             if use_twin_commands:
                 if not twin_stub and not twin_fault:
                     try:
-                        twin_cmds = twin.step(_twin_state(t, s), DT)
+                        twin_cmds = twin.step(_twin_state(t, s), dt_eff)
                     except NotImplementedError:
                         twin_stub = True  # stub ikiz: Gen-0 tabana kilitle
                     except ValueError:
                         twin_fault = True  # ikiz hesap hatası: tabana kilitle
             elif not twin_stub:  # fallback modu: 100 Hz prob; dönüş yok sayılır
-                twin_acc += DT * DECISION_HZ
+                twin_acc += dt_eff * DECISION_HZ
                 if twin_acc >= 1.0:
                     twin_acc -= 1.0
                     try:
-                        twin.step(_twin_state(t, s), DT)
+                        twin.step(_twin_state(t, s), dt_eff)
                     except NotImplementedError:
                         twin_stub = True  # Faz-4 stub: Gen-0 tabana kilitle
 
-            ap.step(t, s, fdm)
+            ap.step(t, s, fdm, dt_eff)
 
             if twin_cmds:  # gerçek mod: boş/None değilse sürülebilir kanalları ez
                 _apply_twin_commands(fdm, ap, twin_cmds)
@@ -705,8 +763,8 @@ def run_flight(
                     break
             td_win.append(-s2["hdot"] * FPS2MS)  # aşağı-pozitif dikey hız (m/s)
 
-            if writer is not None:  # 100 Hz düşük-örnekleme
-                tele_acc += DT * TELEMETRY_HZ
+            if writer is not None:  # 100 Hz düşük-örnekleme (sim zamanı)
+                tele_acc += dt_eff * TELEMETRY_HZ
                 if tele_acc >= 1.0:
                     tele_acc -= 1.0
                     writer.write(
@@ -757,6 +815,7 @@ def run_flight(
         "twin_mode": twin_mode,
         "twin_stub": twin_stub,
         "twin_fault": twin_fault,
+        "cruise_speedup": cruise_speedup,
         "mass_real_kg": round(mass_real, 0),
         "fuel_end_lbs": round(
             float(fdm.get_property_value("inertia/weight-lbs")) - DRY_LBS, 0
