@@ -1,0 +1,24 @@
+{
+  "generation": 0,
+  "full_success_rate": 0.62,
+  "partial_success_rate": 0.18,
+  "crash_rate": 0.2,
+  "max_g_p99": 2.9,
+  "plateau": {
+    "detected": false,
+    "window_generations": 3,
+    "improvement_pct": 4.7
+  },
+  "wind_limit_kt": 28.0,
+  "tailstrike_rate": 0.06,
+  "rca": {
+    "physical": [
+      "tailstrike_at_mtow_plus20",
+      "insufficient_vertical_tail_authority"
+    ],
+    "control": [
+      "post_engine_failure_oscillation",
+      "late_flare"
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "generation": 0,
+  "files": {
+    "aircraft_mesh": "evolution_snapshots/gen_000/aircraft_mesh.json",
+    "autopilot_graph": "evolution_snapshots/gen_000/autopilot_graph.mmd",
+    "champion_flight": "evolution_snapshots/gen_000/champion_flight.parquet",
+    "metrics": "evolution_snapshots/gen_000/metrics.json"
+  },
+  "sha256": "3f7a1c9e5d2b8f04a6c1e9d7b3f5a1c8e9d2b4f6a8c0e2d4b6f8a0c2e4d6b8f0",
+  "created_utc": "2026-12-17T03:00:00Z"
+}

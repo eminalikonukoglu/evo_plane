@@ -1,0 +1,21 @@
+{
+  "name": "px4_twin_champion_g000",
+  "generation": 0,
+  "family": "px4_param",
+  "source": "twin",
+  "gains": {
+    "mc_roll_p": 0.4,
+    "mc_pitch_p": 0.5,
+    "mc_yaw_p": 0.2,
+    "mc_pos_xy_p": 0.95,
+    "mc_pos_z_p": 1.0
+  },
+  "structure": {
+    "blocks": [
+      "position_ctrl",
+      "attitude_ctrl",
+      "rate_ctrl",
+      "mixer"
+    ]
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "flight_result.schema.json",
+  "x-version": "1.0.0",
+  "title": "flight_result",
+  "description": "Uçuş telemetri parquet kaydı sözleşmesi (uçuş düzeyi index kaydı; ham örnekler 100 Hz telemetry_ref altındadır). Üretici: A4 (JSBSim Koşumcu, Tier-1) ve A6 (PX4 SITL Katmanı, Tier-2). Tüketici: A7 (Metrik & Kök Neden); A1 (Orkestratör) salt okur.",
+  "type": "object",
+  "required": [
+    "scenario_id",
+    "tier",
+    "aircraft_id",
+    "autopilot",
+    "telemetry_ref",
+    "sample_rate_hz"
+  ],
+  "properties": {
+    "scenario_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Koşulan senaryonun kimliği (scenario sözleşmesi ile birebir)."
+    },
+    "tier": {
+      "type": "string",
+      "enum": [
+        "tier1",
+        "tier2"
+      ],
+      "description": "Koşum kademesi: tier1 = JSBSim + PX4 ikizi hızlı eleme; tier2 = gerçek PX4 SITL doğrulama."
+    },
+    "aircraft_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Uçulan gövdenin kimliği (aircraft_def sözleşmesi ile birebir)."
+    },
+    "autopilot": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Kullanılan otopilot adayı kimliği (autopilot_def sözleşmesi ile birebir)."
+    },
+    "telemetry_ref": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Telemetri parquet dosyasının repo-göreli yolu (yalnızca artifacts/ altından yayınlanır)."
+    },
+    "sample_rate_hz": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Telemetri örnekleme hızı (Hz); Tier-1/Tier-2 örnek görev kayıtları 100 Hz sabitini temsil eder."
+    }
+  }
+}

@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "flight_summary.schema.json",
+  "x-version": "1.0.0",
+  "title": "flight_summary",
+  "description": "Görev sonucu sözleşmesi: başarı etiketi, iniş G yükü, sink rate, tailstrike, pist sapması, toparlanma süresi. ÖNEMLİ: go-around = partial_success; go-around yapan uçuş tam başarı sayılmaz (plan §2 karar #9), nihai hâlâ iniş zorunludur. Üretici: A4 (JSBSim Koşumcu) ve A6 (PX4 SITL Katmanı). Tüketici: A7 (Metrik & Kök Neden).",
+  "type": "object",
+  "required": [
+    "scenario_id",
+    "tier",
+    "outcome",
+    "max_g"
+  ],
+  "properties": {
+    "scenario_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Koşulan senaryonun kimliği (scenario sözleşmesi ile birebir)."
+    },
+    "tier": {
+      "type": "string",
+      "enum": [
+        "tier1",
+        "tier2"
+      ],
+      "description": "Koşum kademesi: tier1 = hızlı eleme; tier2 = gerçek PX4 SITL doğrulama."
+    },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "full_success",
+        "partial_success",
+        "failure"
+      ],
+      "description": "Görev sonucu. full_success = tam görev başarısı; partial_success = go-around veya kısmi hedef yerine getirme; failure = başarısızlık (kaza, G > 3.0, pistten çıkma, hedef kaçırma). Go-around her zaman partial_success'tir."
+    },
+    "max_g": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Uçuş boyunca ölçülen maksimum G yükü; başarısızlık eşiği 3.0'dır."
+    },
+    "failure_reasons": {
+      "type": "array",
+      "description": "Opsiyonel: outcome = failure ise doldurulur; herhangi biri tek başına başarısızlık yeter.",
+      "items": {
+        "type": "string",
+        "enum": [
+          "crash",
+          "hard_landing",
+          "runway_exit",
+          "mission_target_missed"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "sink_rate_ms": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Opsiyonel: yaklaşma/iniş anındaki maksimum alçalma hızı (m/s)."
+    },
+    "tailstrike": {
+      "type": "boolean",
+      "description": "Opsiyonel: kuyruk kontağı yaşandı mı?"
+    },
+    "runway_deviation_m": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Opsiyonel: pist ekseninden kabul edilemez sapma ölçümü (metre)."
+    },
+    "recovery_time_s": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Opsiyonel: arıza sonrası güvenli duruma dönme/toparlanma süresi (saniye)."
+    }
+  }
+}

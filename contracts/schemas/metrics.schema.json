@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "metrics.schema.json",
+  "x-version": "1.0.0",
+  "title": "metrics",
+  "description": "Nesil metrikleri sözleşmesi: tam/yarı başarı ve kaza oranları, max G p99, RCA (fiziksel/kontrol) etiketleri ve plateau durumu. Üretici: A7 (Metrik & Kök Neden). Tüketici: A1 (Orkestratör), A2 (Gövde), A5 (PX4 İkizi), A8 (Snapshot & Veri).",
+  "type": "object",
+  "required": [
+    "generation",
+    "full_success_rate",
+    "partial_success_rate",
+    "crash_rate",
+    "max_g_p99",
+    "plateau"
+  ],
+  "properties": {
+    "generation": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Metriklerin ait olduğu evrim nesli."
+    },
+    "full_success_rate": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Tam görev başarı oranı; hedef >= 0.99 (plan §2 karar #16)."
+    },
+    "partial_success_rate": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Yarı başarı oranı (go-around dahil); tam/yarı sayaçlar ayrı tutulur."
+    },
+    "crash_rate": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Kaza oranı; hedef ~0."
+    },
+    "max_g_p99": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Nesil genelinde max G'nin 99. yüzdelilik değeri; hedef <= 3.0."
+    },
+    "plateau": {
+      "type": "object",
+      "description": "Plateau dedektörü sonucu: 3 ardışık nesilde < %0.05 iyileşme → evrim durur (plan §2 karar #17).",
+      "required": [
+        "detected",
+        "window_generations",
+        "improvement_pct"
+      ],
+      "properties": {
+        "detected": {
+          "type": "boolean",
+          "description": "Plateau kriteri sağlandı mı?"
+        },
+        "window_generations": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "İyileşmenin ölçüldüğü ardışık nesil pencere uzunluğu (varsayılan 3)."
+        },
+        "improvement_pct": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Pencere içindeki iyileşme yüzdesi (< 0.05 eşik kriteri için ölçüm)."
+        }
+      }
+    },
+    "wind_limit_kt": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Opsiyonel: nesil kanıtıyla desteklenen maksimum rüzgâr limiti (knot)."
+    },
+    "tailstrike_rate": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Opsiyonel: tailstrike oranı."
+    },
+    "rca": {
+      "type": "object",
+      "description": "Opsiyonel: kök neden analizi etiketleri; fiziksel sorunlar AeroSandbox'a, kontrol sorunları PX4 tarafına yönlendirilir.",
+      "required": [
+        "physical",
+        "control"
+      ],
+      "properties": {
+        "physical": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Fiziksel kök neden etiketleri (ör. rudder doyumu, tailstrike, kaldırma yetersizliği)."
+        },
+        "control": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Kontrol kaynaklı kök neden etiketleri (ör. salınım, geç flare, arıza sonrası toparlanma)."
+        }
+      }
+    }
+  }
+}

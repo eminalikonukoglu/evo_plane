@@ -1,0 +1,22 @@
+{
+  "aircraft_id": "jet_f16class_g000",
+  "generation": 0,
+  "geometry": {
+    "wingspan_m": 9.96,
+    "wing_area_m2": 27.87,
+    "sweep_deg": 40.0,
+    "tail_volume_ratio": 0.72,
+    "gear_height_m": 2.05,
+    "cg_fraction": 0.42,
+    "control_surface_scale": 1.0
+  },
+  "mass": {
+    "empty_kg": 6400.0,
+    "mtow_kg": 12000.0
+  },
+  "engine": {
+    "type": "turbofan",
+    "count": 2,
+    "max_thrust_n": 76000.0
+  }
+}

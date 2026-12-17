@@ -1,0 +1,8 @@
+{
+  "scenario_id": "sc_000001_w30kt_xwind_mtow_engfail",
+  "tier": "tier1",
+  "aircraft_id": "jet_f16class_g000",
+  "autopilot": "px4_twin_champion_g000",
+  "telemetry_ref": "artifacts/gen_000/flight_results/tier1/sc_000001_w30kt_xwind_mtow_engfail.parquet",
+  "sample_rate_hz": 100
+}

@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "snapshot_manifest.schema.json",
+  "x-version": "1.0.0",
+  "title": "snapshot_manifest",
+  "description": "Snapshot paket indeksi sözleşmesi: nesil sonunda yazılan 4 dosyalık paketin manifesti. Üretici: A8 (Snapshot & Veri). Tüketici: A9 (Timelapse Oynatıcı); A1 (Orkestratör) salt okur.",
+  "type": "object",
+  "required": [
+    "generation",
+    "files",
+    "sha256",
+    "created_utc"
+  ],
+  "properties": {
+    "generation": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Snapshot'ın ait olduğu evrim nesli (gen_NNN dizin numarası)."
+    },
+    "files": {
+      "type": "object",
+      "description": "Paketteki 4 dosyanın repo-göreli yolları (evolution_snapshots/gen_NNN/ altında).",
+      "required": [
+        "aircraft_mesh",
+        "autopilot_graph",
+        "champion_flight",
+        "metrics"
+      ],
+      "properties": {
+        "aircraft_mesh": {
+          "type": "string",
+          "minLength": 1,
+          "description": "3D kanat/gövde koordinat dosyası (aircraft_mesh.json)."
+        },
+        "autopilot_graph": {
+          "type": "string",
+          "minLength": 1,
+          "description": "PX4 kontrol yapısı blok şeması (autopilot_graph.mmd, Mermaid)."
+        },
+        "champion_flight": {
+          "type": "string",
+          "minLength": 1,
+          "description": "En zorlu senaryodaki örnek görev kaydı (champion_flight.parquet, 100 Hz)."
+        },
+        "metrics": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Nesil metrikleri dosyası (metrics.json)."
+        }
+      }
+    },
+    "sha256": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Paket içeriklerinin birleşik SHA-256 özeti (64 onaltılık karakter)."
+    },
+    "created_utc": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Paketin oluşturulma zamanı (RFC 3339 UTC, ör. 2026-12-17T03:00:00Z)."
+    }
+  }
+}

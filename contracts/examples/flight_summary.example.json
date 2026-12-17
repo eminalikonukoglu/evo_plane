@@ -1,0 +1,10 @@
+{
+  "scenario_id": "sc_000001_w30kt_xwind_mtow_engfail",
+  "tier": "tier2",
+  "outcome": "partial_success",
+  "max_g": 2.65,
+  "sink_rate_ms": 2.4,
+  "tailstrike": false,
+  "runway_deviation_m": 3.2,
+  "recovery_time_s": 12.5
+}

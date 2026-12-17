@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "scenario.schema.json",
+  "x-version": "1.0.0",
+  "title": "scenario",
+  "description": "Senaryo kaydı sözleşmesi: rüzgâr + gust + shear, kütle, CG kayması, arıza enjeksiyonu ve görev faz profili. Üretici: A3 (Senaryo Üretici, grid + Monte Carlo hibrit). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur.",
+  "type": "object",
+  "required": [
+    "scenario_id",
+    "seed",
+    "profile",
+    "wind",
+    "mass_kg",
+    "cg_offset_m",
+    "failure"
+  ],
+  "properties": {
+    "scenario_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Havuz içinde benzersiz senaryo kimliği (yinelenebilirliğin anahtarı)."
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Tohum değeri; grid + Monte Carlo tekrarlanabilirliği için zorunludur."
+    },
+    "profile": {
+      "type": "string",
+      "enum": [
+        "takeoff",
+        "climb",
+        "cruise",
+        "approach",
+        "landing",
+        "full_mission"
+      ],
+      "description": "Görev fazı profili; tam görev kalkış → tırmanış → seyir → yaklaşma → iniş."
+    },
+    "wind": {
+      "type": "object",
+      "description": "0-40 kt aralığındaki rüzgâr modeli + gust + irtifa-bağımlı shear katmanı.",
+      "required": [
+        "speed_kt",
+        "direction_deg",
+        "gust_kt",
+        "shear"
+      ],
+      "properties": {
+        "speed_kt": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Ortalama rüzgâr hızı (knot)."
+        },
+        "direction_deg": {
+          "type": "number",
+          "description": "Rüzgâr yönü (derece); baş/yan/karma bileşenlerin üretici hesabına girdi."
+        },
+        "gust_kt": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Gust (ani rüzgâr) büyüklüğü (knot)."
+        },
+        "shear": {
+          "type": "object",
+          "description": "İrtifa-bağımlı shear katmanı (Dryden türbülansı yerine basit shear katmanı).",
+          "required": [
+            "enabled",
+            "top_alt_m"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Shear katmanı etkin mi?"
+            },
+            "top_alt_m": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Shear katmanının üst irtifası (metre); altında rüzgâr profili değişir."
+            }
+          }
+        }
+      }
+    },
+    "mass_kg": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "Senaryo kalkış kütlesi (kg); MTOW + %20 aşırı yük uçları dahil."
+    },
+    "cg_offset_m": {
+      "type": "number",
+      "description": "Baz CG'ye göre ileri/geri kayma (metre); işaret üretici kuralına göredir (limit dahili ve sınır aşımı denemeleri)."
+    },
+    "failure": {
+      "type": "object",
+      "description": "Arıza enjeksiyonu; 4 arıza türü motor, flap/iniş takımı, CG kayması/aşırı yük, sensör gürültüsü/gecikme.",
+      "required": [
+        "type",
+        "onset_phase",
+        "severity"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "none",
+            "engine",
+            "flap_gear",
+            "cg_shift",
+            "sensor_noise"
+          ],
+          "description": "Arıza türü; 'none' temiz senaryolardır."
+        },
+        "onset_phase": {
+          "type": "string",
+          "enum": [
+            "takeoff",
+            "climb",
+            "cruise",
+            "approach",
+            "landing"
+          ],
+          "description": "Arızanın başladığı görev fazı."
+        },
+        "severity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Arıza şiddeti (0 = yok etkisi, 1 = tam şiddet)."
+        }
+      }
+    }
+  }
+}

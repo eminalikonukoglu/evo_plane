@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "autopilot_def.schema.json",
+  "x-version": "1.0.0",
+  "title": "autopilot_def",
+  "description": "Otopilot adayı sözleşmesi: kazanç seti + yapı ağacı. Üretici: A5 (PX4 İkizi — ikiz kazançları ve PX4 parametre adayları). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur.",
+  "type": "object",
+  "required": [
+    "name",
+    "generation",
+    "family",
+    "source"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Otopilot adayı kimliği (yarış havuzu içinde benzersiz)."
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Adayın üretildiği evrim nesli."
+    },
+    "family": {
+      "type": "string",
+      "enum": [
+        "pid",
+        "lqr",
+        "mpc",
+        "adaptive",
+        "px4_param"
+      ],
+      "description": "Kontrolcü ailesi; PX4 ikizi/parametre adayları 'px4_param' olur."
+    },
+    "source": {
+      "type": "string",
+      "enum": [
+        "twin",
+        "px4",
+        "candidate"
+      ],
+      "description": "Kaynak: 'twin' = PX4 ikizi türevi, 'px4' = gerçek PX4 SITL kalibrasyonu, 'candidate' = bağımsız aday."
+    },
+    "gains": {
+      "type": "object",
+      "description": "Opsiyonel: kazanç seti; alan adları aileye göre serbesttir (ör. mc_roll_p, rate_ff, kv)."
+    },
+    "structure": {
+      "type": "object",
+      "description": "Opsiyonel: kontrol yapısı ağacı; PX4 kontrol bloklarının ekleme/çıkarma evrimi burada taşınır.",
+      "required": [
+        "blocks"
+      ],
+      "properties": {
+        "blocks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "description": "Sıralı kontrol blok adları (ör. position_ctrl, attitude_ctrl, rate_ctrl, mixer)."
+        }
+      }
+    }
+  }
+}

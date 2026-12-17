@@ -1,0 +1,21 @@
+{
+  "scenario_id": "sc_000001_w30kt_xwind_mtow_engfail",
+  "seed": 42,
+  "profile": "full_mission",
+  "wind": {
+    "speed_kt": 30.0,
+    "direction_deg": 270.0,
+    "gust_kt": 8.0,
+    "shear": {
+      "enabled": true,
+      "top_alt_m": 600.0
+    }
+  },
+  "mass_kg": 12000.0,
+  "cg_offset_m": 0.05,
+  "failure": {
+    "type": "engine",
+    "onset_phase": "climb",
+    "severity": 0.8
+  }
+}

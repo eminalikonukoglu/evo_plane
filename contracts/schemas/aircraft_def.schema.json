@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "aircraft_def.schema.json",
+  "x-version": "1.0.0",
+  "title": "aircraft_def",
+  "description": "Parametrik gövde tanımı sözleşmesi. Üretici: A2 (Gövde / AeroSandbox). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur.",
+  "type": "object",
+  "required": [
+    "aircraft_id",
+    "generation",
+    "geometry",
+    "mass",
+    "engine"
+  ],
+  "properties": {
+    "aircraft_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Nesil içinde benzersiz gövde kimliği."
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Uçağın üretildiği evrim nesli (Gen 0 = taban çizgisi)."
+    },
+    "geometry": {
+      "type": "object",
+      "description": "JSBSim XML'e aktarılacak aerodinamik geometri parametreleri.",
+      "required": [
+        "wingspan_m",
+        "wing_area_m2",
+        "sweep_deg",
+        "tail_volume_ratio",
+        "gear_height_m"
+      ],
+      "properties": {
+        "wingspan_m": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Kanat açıklığı (metre)."
+        },
+        "wing_area_m2": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Kanat alanı (metrekare)."
+        },
+        "sweep_deg": {
+          "type": "number",
+          "description": "Ok açısı (derece); işaret/limit serbesttir."
+        },
+        "tail_volume_ratio": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Kuyruk hacim oranı (dimensionless)."
+        },
+        "gear_height_m": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "İniş takımı boyu (metre)."
+        },
+        "cg_fraction": {
+          "type": "number",
+          "description": "Opsiyonel: MAC üzerindeki CG konumu (0..1 aralığı üretici kuralıdır)."
+        },
+        "control_surface_scale": {
+          "type": "number",
+          "description": "Opsiyonel: kontrol yüzeyi boyut ölçek katsayısı (1.0 = baz model)."
+        }
+      }
+    },
+    "mass": {
+      "type": "object",
+      "description": "Kütle modeli; MTOW + %20 aşırı yük senaryoları tüketici tarafta mass_kg ile binding edilir.",
+      "required": [
+        "empty_kg",
+        "mtow_kg"
+      ],
+      "properties": {
+        "empty_kg": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Boş ağırlık (kg)."
+        },
+        "mtow_kg": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Maksimum kalkış ağırlığı (kg)."
+        }
+      }
+    },
+    "engine": {
+      "type": "object",
+      "description": "Motor tanımı; A3 arıza üreticisi motor arızası türünü bu yapıyla eşleştirir.",
+      "required": [
+        "type",
+        "count",
+        "max_thrust_n"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "turbofan",
+            "turbojet",
+            "piston"
+          ],
+          "description": "Motor türü."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Motor sayısı."
+        },
+        "max_thrust_n": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Motor başına maksimum itki (newton)."
+        }
+      }
+    }
+  }
+}

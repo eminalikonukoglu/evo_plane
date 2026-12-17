@@ -1,0 +1,17 @@
+# OWNERSHIP.toml — Tek yazar sahiplik tablosu (A10 QA & Entegrasyon).
+#
+# Kural: Bir dosyaya yazma hakkı yalnızca sahibi agent'tadır; diğerleri yalnızca okur.
+# Aynı glob deseni iki agent'ta geçemez (lint: tests/test_ownership.py).
+# Değişiklik yalnızca sürüm artışı + A1 onayı ile yapılır (contracts/README.md).
+
+[agents]
+a1 = ["orchestrator/*", "README.md", "pyproject.toml", "CHANGELOG.md"]
+a2 = ["airframe/*"]
+a3 = ["scenarios/*"]
+a4 = ["runner_jsbsim/*"]
+a5 = ["px4_twin/*"]
+a6 = ["px4_sitl/*"]
+a7 = ["metrics/*"]
+a8 = ["snapshots/*"]
+a9 = ["timelapse/*"]
+a10 = ["contracts/*", "tests/*", "scripts/*", "docs/*", ".github/*"]
