@@ -9,7 +9,8 @@ edilir (plan.md §10 risk 3, §14.5 steady-state).
 Alt modüller:
 
 * ``px4_twin.controller`` — ``PX4Twin``: ``autopilot_def`` sözleşme kaydı,
-  Faz 4 ``step`` ve Faz 1 ``calibrate`` iskeletleri.
+  gerçek Faz 1 ``step`` (PID kaskadı, sentetik doğrulamalı) ve Faz 1
+  ``calibrate`` iskeleti.
 * ``px4_twin.channel_map`` — ``F16_CHANNEL_MAP``: f16 FCS ↔ PX4 kanal
   haritası (10 gerçek XML kanalı); ``validate_mapping`` + ``bypass_report``
   (jet_model_scan.md §4 Risk 1 çözümü).
