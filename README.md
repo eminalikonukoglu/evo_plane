@@ -176,7 +176,7 @@ Bileşenler birbirine kod ile değil, **sürümlü JSON sözleşmeleriyle** bağ
 |-----|--------|-------|
 | 0 | İskelet + sözleşmeler + jet modeli seçimi | ✅ tamam — **F-16** baz alındı ([tarama raporu](docs/jet_model_scan.md)) |
 | 1 | Gen 0 taban çizgisi + Tier hız kalibrasyonu | ✅ tamam — **kapalı döngü gerçek**: run-gen0 uçtan uca (%33,3 taban) · Tier-1 sabiti 0,02 ms/adım · ikiz gerçek PID'de |
-| 2 | Kök neden analiz + snapshot döngüsü | ✅ motorlar hazır |
+| 2 | Kök neden analiz + snapshot döngüsü | ✅ **kapalı döngü gerçek** — ilk otomatik evrim turu döndü (gen_000→gen_001); RCA aksiyon zinciri tüm bacaklarıyla gerçek |
 | 3 | Gövde evrim döngüsü (AeroSandbox devrede) | ⏳ |
 | 4 | Otopilot evrimi (PID/LQR/MPC yarışı) | ⏳ |
 | 5 | 3 nesillik uçtan uca prototip + timelapse | ⏳ |

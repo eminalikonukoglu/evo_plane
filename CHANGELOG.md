@@ -2,6 +2,22 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [0.6.0] - 2026-12-18 (gece vardiyası 2)
+
+### Added — Faz 2 açılışı (evrim döngüsü gerçek)
+- **A1:** `run-gen0 --evolve` — **ilk otomatik evrim turu**: gen_000 RCA'sı → 5 aksiyon → 4 uygulandı (flare kazancı +%9, throttle +%6, flare faz kapısı, kanat +%0.8) → gen_001 gerçek koşum (twin real, 63.9 sn) → paket + defter + fark; max G 2.771 → 1.574 (`8644329`).
+- **A2:** `airframe/evolve.py` — aksiyon→gövde uygulaması (16 hedefin tam kapsam kaydı: 5 apply/10 foreign/1 pending; dinamik clamp kanıtlı) + **iniş takımı XML bağlama** (BOGEY z oran-ölçekleme; Gen 0 kimliği bayt-bayt korunur) (`1ec7f29`, `568e514`).
+- **A5:** `px4_twin/evolve.py` — kazanç bacağı (5 kazanç eşlemesi + 2 yapısal blok; roundtrip + NaN duman kanıtlı) (`c010605`); aliasing fix (A10 bulgusu) (`28df44f`).
+- **A3:** Görev profili bacağı — `apply_profile_actions` (speed_margin, sınırlı; `gen_mission_scenarios(profile=...)`) (`02b5f22`).
+- **A4:** Tier-1 ölçekleme profili — gerçek uçuş/sn eğrisi; düzeltme: gerçek uçuş 8,96 sn → 1M/5 işçi ≈ 635 saat (plan §10 revizyonu, karar 30: Tier-1 15–30k/nesil) (`6ca51c9`); **batış metriği kök-neden düzeltmesi** (td_sink vs sink_max etiket birleşmesi; şema tanımına uygun temas penceresi ortalaması) (`5f40341`).
+- **A8:** Nesil defteri — `build_ledger`/`plateau_check` (3 nesil <%0.05 kuralı) + `ledger_table` CLI (`42ff63a`).
+- **A9:** Oynatıcı gerçek veriye bağlandı — `--from-run` (gerçek yörünge + metrik paneller; yer tutucularda dürüst rozet) (`103015c`).
+- **A10:** +75 test → **198 test** (evrim zinciri, defter, batış, ikiz polarite) (`9a4a4be`, `893e5ee`).
+
+### Fixed
+- A10'un bulduğu aliasing: `PX4Twin.step` döndüğü sözlüğü dahili durumla paylaşıyordu (`28df44f`).
+- A4'ün profil koşumunda görünen batış tutarsızlığı: iki ölçüm tek etikette birleşmişti — sözleşme alanı artık temas penceresi ortalaması (`5f40341`).
+
 ## [0.5.0] - 2026-12-17/18 (gece vardiyası)
 
 ### Added — Faz 1 kapanışı (kapalı döngü GERÇEK)

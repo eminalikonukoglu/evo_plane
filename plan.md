@@ -1,7 +1,7 @@
 # Self-Evolving UAV — Kapalı Döngü Eş-Tasarım (Co-Design) Motoru
 
-> **Durum:** v0.6 — **Faz 1 tamamlandı: kapalı döngü gerçek.** run-gen0 uçtan uca koşuyor (gerçek JSBSim + gerçek PX4Twin + metrik + snapshot); Gen 0 taban: %33,3; ilk evrim hedefi: yatay tutuş (18 Aralık 2026 gece)
-> **Bir sonraki adım:** Faz 2 — RCA→aksiyon döngüsüyle gerçek gövde/kazanç evrimi + Tier-2 PX4 SITL kurulumu (sabah onayı)
+> **Durum:** v0.7 — **Faz 2 açılışı: ilk otomatik evrim turu döndü.** run-gen0 --evolve: kanıt→aksiyon→uygulama→gerçek uçuş→paket→defter; gen_001 max G %43 azaldı; RCA zinciri tüm bacaklarıyla gerçek (18 Aralık 2026 gece 2)
+> **Bir sonraki adım:** Faz 3 — AeroSandbox gövde evrimi devrede + çok-nesilli gece koşusu + Tier-2 PX4 SITL (sabah onayı)
 
 ## 1. Vizyon
 
