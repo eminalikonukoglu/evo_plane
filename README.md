@@ -1,47 +1,135 @@
-# evo_plane — Self-Evolving UAV Eş-Tasarım Motoru
+<div align="center">
 
-![CI](https://github.com/eminalikonukoglu/evo_plane/actions/workflows/ci.yml/badge.svg)
+# ✈️ evo_plane — Kendini Evrimleştiren Uçuş Motoru
+
+**Kapalı Döngü Eş-Tasarım (Closed-Loop Co-Design) Motoru**
+*Hem uçağı hem otopilotu, milyonlarca ekstrem senaryoyla birlikte evrimleştirir.*
+
+![Evrim Konsepti](assets/evolution_generations.jpeg)
+
+*Üç nesil, tek tünel: trainer'dan F-16 sınıfına, oradan geleceğin flying-wing'ine — evo_plane'in vaadi tam olarak bu yolculuk (kavramsal görsel, Gemini).*
+
+[![CI](https://github.com/eminalikonukoglu/evo_plane/actions/workflows/ci.yml/badge.svg)](https://github.com/eminalikonukoglu/evo_plane/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
+![Agents](https://img.shields.io/badge/agents-10-8A2BE2)
+![Status](https://img.shields.io/badge/status-Faz%201-brightgreen)
 
-**Kapalı Döngü Eş-Tasarım (Closed-Loop Co-Design) Motoru:** Her nesilde hem uçağın aerodinamik gövdesini (AeroSandbox) hem de otopilot kontrol yasalarını (gerçek PX4 SITL) birlikte evrimleştiren, milyonlarca ekstrem senaryodan kanıt üreten sistem.
+[Plan (30 Karar)](plan.md) · [Mimari](docs/architecture.md) · [Sözleşmeler](contracts/) · [Katkı](CONTRIBUTING.md)
 
-> Nihai hedef: evrim geçirmiş, **kanıtlanmış bir jet + otopilot çifti** — görev başarısı ≥ %99, max G ≤ 3.0.
+</div>
 
-## Tanıtım Videosu
+---
+
+> ### 🇬🇧 TL;DR
+> **evo_plane** is a closed-loop co-design engine: every *generation*, it evolves **both** the aircraft's airframe (AeroSandbox, gradient-based, fixed limit-box) **and** the autopilot control laws (**real PX4 SITL**) against ~1M stress scenarios (full mission profile, 0–40 kt wind + gust + shear, MTOW+20%, 4 failure types). A two-tier funnel keeps it fast: **Tier-1** screens ~1M runs with a high-fidelity Python twin of the champion PX4 laws; **Tier-2** validates 30–50k borderline runs on **real PX4 SITL**. Target: **≥99% mission success, max G ≤ 3.0**. Ten specialized agents build it in parallel under frozen JSON contracts and a single-writer ownership rule.
+
+---
+
+## 🎯 Neden?
+
+Geleneksel döngüde uçak tasarlanır, sonra otopilot "uydurulur". Sınırda biri diğerini bozar: kuyruğu büyütürsün, atalet değişir, eski kontrolcü hantal kalır. **evo_plane bunu bir döngüye çevirir** — havacılık literatüründeki *Control Co-Design (CCD)* fikrinin, açık kaynak araçlarla ve 5 çekirdekte gece koşularıyla çalışan, kanıt üreten bir uygulaması.
+
+**Nihai hedef:** milyonlarca ekstrem senaryodan sağ çıkmış, *kanıtlı* bir **jet + otopilot çifti** — kaza oranı ~0, 40 kt yan rüzgârda ve MTOW+%20 yükte jilet gibi iniş.
+
+## ⚙️ Nasıl Çalışır?
+
+```
+   [ NESİL N: GÖVDE (AeroSandbox) ]        ← gradyan tabanlı, sabit limit kutusu
+   kanat · kuyruk · iniş takımı · sweep · CG · kontrol yüzeyleri
+                         │   JSBSim XML
+                         ▼
+   [ SENARYO HAVUZU — grid köşeleri + Monte Carlo ]
+   tam görev profili · 0–40 kt + gust + shear · MTOW+%20 · 4 arıza türü
+                         │
+                         ▼
+   [ TIER-1 · ~1M koşu · JSBSim + PX4 İKİZİ ]   ← şampiyon yasaların hızlı Python replikası
+                         │   sınırda kalanlar + örneklem
+                         ▼
+   [ TIER-2 · 30–50k koşu · GERÇEK PX4 SITL ]   ← 2–3 eşzamanlı süreç (16 GB)
+                         │   en kötü %X
+                         ▼
+   [ KÖK NEDEN ANALİZİ ]
+   ├─ fiziksel → AeroSandbox gövdeyi yeniden optimize eder ──┐
+   └─ kontrol  → PX4 kazanç + yapı evrilir ──────────────────┤
+                         ▼                                    │
+   [ SNAPSHOT ] ───────────────────  NESİL N+1 ◄──────────────┘
+```
+
+| Sayı | Değer | Neden önemli |
+|------|-------|--------------|
+| 🔬 Tier-1 | ~1.000.000 koşu/nesil | Grid köşeleri + MC ile uç-durum kapsaması |
+| ✅ Tier-2 | 30–50.000 koşu/nesil | Gerçek PX4 ile kanıt |
+| 🎯 Hedef | %99 görev başarısı, max G ≤ 3.0 | Plan §2 karar 16 |
+| ⏱️ Nesil | ~8–14 saat (5 çekirdek, gece koşusu) | Sabah timelapse ile izleme |
+| 💾 Depolama | ~50–100 MB / 20 nesil | Snapshot-only politika |
+| 🧠 Otopilot havuzu | PID · LQR · MPC(CasADi) · uyarlamalı | Plan §2 karar 10 |
+
+## 🖼️ Galeri
+
+<details open>
+<summary><b>Kavram görselleri ve video</b> (Gemini ile üretilmiştir)</summary>
+
+<br>
+
+**1 · Nesil Evrimi** — Rüzgâr tünelinde üç nesil yan yana: kirli CFD haritalı trainer, temiz F-16 sınıfı avcı ve akış çizgileriyle yıkanan flying-wing. Ekrandaki hologramlar sistemin nesil başına ürettiği tasarım yüzeyi, kazanç eğrileri ve yakınsama grafiklerini temsil eder.
+
+![Nesil Evrimi](assets/evolution_generations.jpeg)
+
+**2 · Gövde Taraması (AeroSandbox)** — Lazer tarama düzlemi gövdeyi geçerken: akış çizgileri, yüzey basınç ısı haritası ve sağdaki holografik CFD panoları. AeroSandbox'ın her nesilde yaptığı işin kavramsal karşılığı — geometriyi yeniden-parametreleştirip gradyanlarla optimize etmek.
+
+![CFD Taraması](assets/cfd_scanning.jpeg)
+
+**3 · Kavram Videosu**
 
 <video src="assets/evolution_concept.mp4" controls muted width="720"></video>
 
-*Video görüntülenmezse: [assets/evolution_concept.mp4](assets/evolution_concept.mp4)* — yapay zeka ile üretilmiş kavramsal görsel (Gemini).
+*Video oynatılmazsa: [assets/evolution_concept.mp4](assets/evolution_concept.mp4)*
 
-## Nasıl Çalışır?
+</details>
+
+<details>
+<summary><b>Oynatıcıdan gerçek çıktı neye benzeyecek?</b> (Faz 5'te)</summary>
+
+Timelapse oynatıcısı (`timelapse/`) her nesil için diske yazılan 4 dosyalık paketi (`aircraft_mesh.json`, `autopilot_graph.mmd`, `champion_flight.parquet`, `metrics.json`) tek sayfalık HTML'de 4 senkron panelde birleştirir:
+
+1. **3D tel kafes morfoloji** — nesiller boyu kanat/kuyruk/sweep evrimi (ghost overlay)
+2. **Otopilot mimari evrimi** — Mermaid blok şeması: yeni dallar, değişen kazançlar
+3. **Şampiyon iniş karşılaştırması** — aynı 35 kt senaryosunda Gen 0 pistten çıkar → Gen N merkez çizgisi
+4. **Performans eğrileri** — başarı % tırmanışı, max G düşüşü, slider + Oynat
+
+Demo önizleme: `python -m timelapse.build --demo` → `artifacts/preview_a9/index.html`
+
+</details>
+
+## 🤖 10-Agent Mimarisi
+
+Repo, **10 özelleşmiş agent** tarafından paralel geliştirilir: her klasörün tek yazarı vardır, bileşenler yalnızca **donmuş JSON sözleşmeleri** üzerinden konuşur, main'e merge ancak QA kapısından geçer.
+
+| ID | Agent | Klasör | Sorumluluk |
+|----|-------|--------|------------|
+| A1 | 🧠 Orkestratör | `orchestrator/` | Nesil döngüsü durum makinesi, config, CLI |
+| A2 | 🛩️ Gövde | `airframe/` | AeroSandbox yeniden-parametreleştirme + gradyan optimizasyonu |
+| A3 | 🎲 Senaryo | `scenarios/` | Grid + MC havuz, rüzgâr/gust/shear, 4 arıza türü |
+| A4 | ⏱️ Koşumcu | `runner_jsbsim/` | Tier-1 toplu koşum, 5 süreç, tam görev düzeneği |
+| A5 | 🧬 PX4 İkizi | `px4_twin/` | Şampiyon yasaların yüksek sadakatli Python replikası |
+| A6 | 🛰️ PX4 SITL | `px4_sitl/` | WSL2 köprü, 2–3 eşzamanlı Tier-2 doğrulama |
+| A7 | 📊 Metrik & RCA | `metrics/` | Başarı tanımı, kök neden sınıflandırıcı, plateau dedektörü |
+| A8 | 💾 Snapshot | `snapshots/` | 4 dosyalık nesil paketi + sha256 manifest |
+| A9 | 🎬 Timelapse | `timelapse/` | Tek sayfalık HTML evrim oynatıcısı |
+| A10 | 🛡️ QA | `contracts/` + `tests/` | Şemalar, sahiplik linti, faz kapıları |
 
 ```
-[AeroSandbox gövde optimizasyonu] → [Senaryo havuzu: grid + Monte Carlo]
-        → [Tier-1: JSBSim + PX4 ikizi, ~1M koşu]
-        → [Tier-2: gerçek PX4 SITL, 30–50k koşu]
-        → [Kök neden analizi: fiziksel mi / kontrol mü]
-        → [Snapshot kaydı] → (Nesil N+1)
+DALGA 0:  A1 ║ A10 ║ A3          ✔ tamam
+DALGA 1:  A2 ║ A4 ║ A5 ║ A6     ✔ tamam
+DALGA 2:  A7 ║ A8 ║ A9          ✔ tamam
+DALGA 3:  entegrasyon kapısı    ✔ tamam
+STEADY:   A2 → A3 → (A4∥A5) → A6 → A7 → A8 → [A9]   ← her nesil
 ```
 
-Tüm detay: **[plan.md](plan.md)** (30 karar + 10-agent mimarisi, v0.4).
+Detay: [docs/architecture.md](docs/architecture.md) · Sahiplik: [contracts/OWNERSHIP.toml](contracts/OWNERSHIP.toml)
 
-## 10 Agent
-
-| ID | Agent | Sorumluluk | Klasör |
-|----|-------|------------|--------|
-| A1 | Orkestratör | Nesil döngüsü, config, durum makinesi | `orchestrator/` |
-| A2 | Gövde | AeroSandbox yeniden-parametreleştirme + gradyan optimizasyonu | `airframe/` |
-| A3 | Senaryo | Grid + Monte Carlo, rüzgâr/gust/shear, 4 arıza türü | `scenarios/` |
-| A4 | JSBSim Koşumcu | Tier-1 toplu koşum, 5 süreç, tam görev düzeneği | `runner_jsbsim/` |
-| A5 | PX4 İkizi | Şampiyon PX4 yasalarının yüksek sadakatli Python replikası | `px4_twin/` |
-| A6 | PX4 SITL | WSL2 köprü, 2–3 eşzamanlı süreç, Tier-2 doğrulama | `px4_sitl/` |
-| A7 | Metrik & RCA | Başarı tanımı, kök neden sınıflandırıcı, plateau dedektörü | `metrics/` |
-| A8 | Snapshot & Veri | 4 dosyalık nesil paketi + manifest | `snapshots/` |
-| A9 | Timelapse | Tek sayfalık HTML evrim oynatıcısı | `timelapse/` |
-| A10 | QA & Entegrasyon | Sözleşme şemaları, sahiplik linti, faz kapıları | `contracts/` + `tests/` |
-
-## Hızlı Başlangıç
+## 🚀 Hızlı Başlangıç
 
 ```bash
 git clone https://github.com/eminalikonukoglu/evo_plane.git
@@ -49,66 +137,106 @@ cd evo_plane
 
 # Windows (PowerShell)
 .\scripts\setup_dev.ps1
-# veya Linux/macOS
+# Linux / macOS / WSL2
 bash scripts/setup_dev.sh
-
-pytest -q          # sözleşme + sahiplik testleri koşar
 ```
-
-Simülasyon bağımlılıkları (AeroSandbox, JSBSim, CasADi) ağır olduğu için varsayılan kurulumda **değildir**; gerektiğinde:
 
 ```bash
-pip install -e ".[sim]"
+pytest -q                                  # sözleşme + sahiplik testleri
+python -m orchestrator.cli status          # "Henüz koşum yok (Gen 0 bekleniyor)"
+python -m scenarios.generator 200          # 200 senaryoluk havuz üret
+python -m snapshots.writer --demo          # örnek nesil paketi
+python -m timelapse.build --demo           # oynatıcı önizlemesi (HTML)
+python -m metrics.engine                   # metrik + RCA + plateau demosu
 ```
 
-## Repo Yapısı
+Simülasyon bağımlılıkları (aerosandbox, jsbsim, casadi) ağır olduğundan varsayılan kurulumda **değildir**:
 
-```
-evo_plane/
-├── plan.md              # Ana plan: 30 karar, evrim döngüsü, yol haritası
-├── contracts/           # Donmuş sözleşme şemaları (JSON Schema) + örnekler + OWNERSHIP.toml
-├── orchestrator/        # A1 … timelapse/   # A9 — agent modülleri
-├── tests/               # A10: sözleşme + sahiplik testleri
-├── docs/                # Mimari dokümantasyon
-├── artifacts/           # Koşum çıktıları (gitignored, yeniden üretilir)
-├── evolution_snapshots/ # Nesil snapshot paketleri (gitignored)
-└── scripts/             # Geliştirme kurulum betikleri
+```bash
+pip install -e ".[sim]"    # px4_twin, runner_jsbsim, airframe tam gücünü kullanır
 ```
 
-## Kurallar (Kısa)
+## 📜 Donmuş Sözleşmeler
 
-1. **Tek yazar:** Her klasörün tek sahibi agent var; diğerleri sadece okur. Tablo: [`contracts/OWNERSHIP.toml`](contracts/OWNERSHIP.toml)
-2. **Sözleşmeler donuktur:** `contracts/` değişikliği = sürüm artışı + orkestratör onayı.
-3. **PR + QA kapısı:** Her agent kendi dalında çalışır (`agent/a1-orkestrator` … `agent/a10-qa`); main'e merge ancak A10 testlerini geçen PR ile.
-4. **Conventional Commits** kullanılır (`feat:`, `fix:`, `chore:` …). Detay: [CONTRIBUTING.md](CONTRIBUTING.md)
+Bileşenler birbirine kod ile değil, **sürümlü JSON sözleşmeleriyle** bağlanır — dalga 0'da donduruldu, değişiklik ancak sürüm artışı + orkestratör onayıyla olur:
 
-## Yol Haritası
+| Sözleşme | Üretici → Tüketici | Ne taşır |
+|----------|--------------------|----------|
+| `aircraft_def` | A2 → A4, A6 | Parametrik gövde + limit kutusu uyumu |
+| `scenario` | A3 → A4, A6 | Rüzgâr/kütle/CG/arıza + faz profili |
+| `autopilot_def` | A5 → A4, A6 | Kazanç seti + kontrol yapı ağacı |
+| `flight_result` | A4/A6 → A7 | 100 Hz telemetri referansı |
+| `flight_summary` | A4/A6 → A7 | Başarı etiketi, G, tailstrike, pist sapması |
+| `metrics` | A7 → A1, A2, A5, A8 | Nesil metrikleri + RCA + plateau |
+| `snapshot_manifest` | A8 → A9 | Timelapse'in okuyacağı paket indeksi |
+
+## 🧭 Yol Haritası
 
 | Faz | İçerik | Durum |
 |-----|--------|-------|
-| 0 | İskelet + sözleşmeler + jet modeli seçimi | 🟡 İskelet ✅ · jet taraması açık |
-| 1 | Gen 0 taban çizgisi + hız kalibrasyonu | ⏳ |
-| 2 | Kök neden analiz + snapshot | ⏳ |
-| 3 | Gövde evrim döngüsü | ⏳ |
-| 4 | Otopilot evrimi (PX4 yarışı) | ⏳ |
-| 5 | 3 nesillik prototip + timelapse | ⏳ |
-| 6 | Tam ölçek (~1M + 30–50k), gece koşuları | ⏳ |
+| 0 | İskelet + sözleşmeler + jet modeli seçimi | 🟡 İskelet ✅ · jet taraması yürütülüyor |
+| 1 | Gen 0 taban çizgisi + Tier hız kalibrasyonu | ⏳ sıradaki |
+| 2 | Kök neden analiz + snapshot döngüsü | ✅ motorlar hazır |
+| 3 | Gövde evrim döngüsü (AeroSandbox devrede) | ⏳ |
+| 4 | Otopilot evrimi (PID/LQR/MPC yarışı) | ⏳ |
+| 5 | 3 nesillik uçtan uca prototip + timelapse | ⏳ |
+| 6 | Tam ölçek: ~1M Tier-1 + 30–50k Tier-2 gece koşuları | ⏳ |
 
-## Teşekkürler — Faydalanılan Açık Kaynak Projeler
+## ❓ SSS
+
+<details>
+<summary><b>Gerçek uçak mı, simülasyon mu?</b></summary>
+
+%100 simülasyon: JSBSim (fizik) + PX4 SITL (otopilot). Gerçek donanım hedeflenmiyor; ama evrim çıktısı PX4 parametre yapısında olduğu için gerçek platforma taşınma yolu açık.
+</details>
+
+<details>
+<summary><b>Neden gerçek PX4 SITL, doğrudan Python kontrolcü değil?</b></summary>
+Şampiyon tasarımın kanıtı gerçek otopilot platformunda üretilmeli. Maliyetini dengelemek için iki kademeli huni kullanıyoruz: milyonluk eleme PX4 ikiziyle, on binlerce doğrulama gerçek PX4'le.
+</details>
+
+<details>
+<summary><b>Başlangıç uçağı hangi jet olacak?</b></summary>
+JSBSim havuzundaki jet modelleri taranıyor (adaylar: F-16, T-38 sınıfı trainer, 737 sınıfı). Rapor: [docs/jet_model_scan.md](docs/jet_model_scan.md).
+</details>
+
+<details>
+<summary><b>Evrimsel optimizasyon mu, gradyan mı?</b></summary>
+Gövdede gradyan tabanlı (AeroSandbox'ın doğal gücü), otopilotta kazanç+yapı evrimi (yarış mekanizması). İkisi nesil döngüsünde el sıkışır.
+</details>
+
+<details>
+<summary><b>Kaç nesil sürecek?</b></summary>
+Plateau kuralı: 3 ardışık nesilde <%0.05 iyileşme → dur. Tipik koşuda 10–20 nesil bekleniyor.
+</details>
+
+## 🙏 Teşekkürler
 
 | Proje | Lisans | Rolü |
 |-------|--------|------|
-| [JSBSim](https://github.com/JSBSim-Team/jsbsim) | LGPL-2.1 | Fizik motoru (Tier-1/Tier-2 uçuş simülasyonu) |
-| [AeroSandbox](https://github.com/peterdsharpe/AeroSandbox) | MIT | Gövde tasarımı ve gradyan optimizasyonu |
-| [PX4 Autopilot](https://github.com/PX4/PX4-Autopilot) | BSD-3-Clause | Gerçek otopilot platformu, SITL |
-| [px4-jsbsim-bridge](https://github.com/Jaeyoung-Lim/px4-jsbsim-bridge) | BSD-3-Clause | PX4 ↔ JSBSim SITL köprüsü |
-| [CasADi](https://github.com/casadi/casadi) | LGPL-2.1 | MPC/uyarlamalı otopilot altyapısı |
-| [Apache Arrow](https://github.com/apache/arrow) | Apache-2.0 | Telemetri/snapshot parquet |
-| [Plotly](https://github.com/plotly/plotly.py) | MIT | Timelapse 3D görselleştirme |
-| [Mermaid](https://github.com/mermaid-js/mermaid) | MIT | Otopilot mimari şemaları |
+| [JSBSim](https://github.com/JSBSim-Team/jsbsim) | LGPL-2.1 | Fizik motoru |
+| [AeroSandbox](https://github.com/peterdsharpe/AeroSandbox) | MIT | Gövde tasarımı + gradyan optimizasyonu |
+| [PX4 Autopilot](https://github.com/PX4/PX4-Autopilot) | BSD-3-Clause | Gerçek otopilot, SITL |
+| [px4-jsbsim-bridge](https://github.com/Jaeyoung-Lim/px4-jsbsim-bridge) | BSD-3-Clause | PX4 ↔ JSBSim köprüsü |
+| [CasADi](https://github.com/casadi/casadi) | LGPL-2.1 | MPC altyapısı |
+| [Apache Arrow](https://github.com/apache/arrow) | Apache-2.0 | Parquet telemetri |
+| [Plotly](https://github.com/plotly/plotly.py) | MIT | Görselleştirme |
+| [Mermaid](https://github.com/mermaid-js/mermaid) | MIT | Mimari şemalar |
 
-Detaylı bildirim: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+Detay: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
-## Lisans
+## 🤝 Katkı
 
-[MIT](LICENSE)
+10-agent iş akışı, sahiplik kuralları ve dal adları için [CONTRIBUTING.md](CONTRIBUTING.md). Kısa versiyon: **tek yazar**, **donmuş sözleşme**, **PR + QA kapısı**.
+
+## 📄 Lisans
+
+[MIT](LICENSE) — üçüncü taraf bileşenler kendi lisanslarına tabidir ([bildirimler](THIRD_PARTY_NOTICES.md)).
+
+---
+
+<div align="center">
+
+*evo_plane — uçak tasarımı değil, evrim.* 🛩️
+
+</div>
