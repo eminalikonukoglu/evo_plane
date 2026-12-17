@@ -18,6 +18,8 @@ A7'ye (Metrik & Kök Neden) yayınlanır. Go-around `partial_success` sayılır
 |---|---|---|
 | `detect.py` | `detect_wsl()` — WSL2 varlık algılama; `wsl_distro_list()` — kurulu dağıtımlar | **Gerçek** |
 | `sitl.py` | `Tier2Runner` — yapılandırma (`from_config`), kurulum denetimi (`check_px4_install` — gerçek dosya kontrolleri), toplu koşum (`run`) | `run` **stub** (Faz 1) |
+| `readiness.py` | `full_report()` — derin hazırlık taraması (dağıtım tablosu, PX4 kaynak/ikili, araç zinciri, RAM/çekirdek, port ön taraması); `ReadinessLevel` merdiveni; `setup_plan()` — SIRALI kurulum planı | **Gerçek** (salt-okunur tarama) |
+| `bridge_config.py` | `BridgeConfig` — frozen köprü yapılandırması (14560 HIL / 14550 GCS, 120 Hz + lockstep gerekçesi); `launch_command()` — gerçek PX4 başlatma komut dizesi üretimi (çalıştırmaz) | **Gerçek** |
 
 ## WSL2 stratejisi (plan.md §10 risk 1)
 
@@ -31,6 +33,67 @@ PX4 SITL'ın Windows'ta doğrudan çalışmama riskine karşı strateji:
 3. `Tier2Runner.use_wsl=True` seçilirse Tier-2 süreçleri WSL2 içinde koşar;
    **orkestratör (A1) Windows Python'da kalmaya devam eder** — yalnızca Tier-2
    süreçleri WSL'e devredilir. Bu doğrulama Faz 0'da erken yapılır.
+
+## Faz 1 Hazırlık — derin readiness taraması (docs/jet_model_scan.md §5 madde 3)
+
+`readiness.py`, `detect.py`'yi derinleştirir ve **salt-okunur**dür: hiçbir şey
+kurmaz/değiştirmez, tüm sorgular timeout'lu subprocess + exception-safe
+koddan geçer (wsl.exe UTF-16 çıktısı `detect._decode_wsl_lines` ile
+temizlenir). `full_report()` şu denetimleri yapar:
+
+| Denetim | Yöntem |
+|---|---|
+| WSL dağıtım adı/durum/sürüm | `wsl.exe -l -v` tablosu (UTF-16 toleranslı, `*` = varsayılan) |
+| PX4-Autopilot kaynak ağacı | `wsl.exe bash -lc "ls -d ~/PX4-Autopilot …"` + `Makefile` testi |
+| Derlenmiş SITL ikilisi | `build/px4_sitl_default/bin/px4` ve aday yollar üzerinde `[ -x ]` |
+| Araç zinciri / köprü ajanı | `command -v` döngüsü: make, cmake, gcc, python3, git, MicroXRCEAgent, micro-xrce-dds-agent |
+| RAM / çekirdek | stdlib `os.cpu_count` + WSL `free -g` / `nproc` (psutil yok) |
+| Port ön taraması | 14540/14550/14560 UDP bind testi — **yalnız plansal bilgi** |
+
+### Hazırlık merdiveni (`ReadinessLevel`)
+
+| Seviye | Anlamı |
+|---|---|
+| `NONE` | WSL yok — Tier-2 WSL yolu kapalı |
+| `WSL_ONLY` | WSL2 var; PX4 kaynak ağacı yok |
+| `PX4_SRC` | kaynak var; derlenmiş ikili yok |
+| `PX4_BUILT` | ikili var; köprü ajanı (micro-XRCE-DDS) yok |
+| `BRIDGE_READY` | ikili + ajan var; kalan iş smoke-test koşumu (sakin hava trim + 1 arıza) |
+
+### `setup_plan()` örneği (seviyeye göre SIRALI adımlar; komut + açıklama)
+
+```python
+from px4_sitl.readiness import ReadinessLevel, setup_plan
+for cmd, desc in setup_plan(ReadinessLevel.WSL_ONLY):
+    print(cmd, "#", desc)
+```
+
+Örnek çıktı (kısaltılmış):
+
+```
+sudo apt update && sudo apt install -y git make cmake gcc g++ python3 python3-pip ninja-build
+   # WSL içi derleme bağımlılıkları (dağıtım içi sudo; kullanıcı şifresi ister ...)
+git clone https://github.com/PX4/PX4-Autopilot.git ~/PX4-Autopilot --recursive
+   # PX4-Autopilot kaynak ağacını user-space'e klonla (~2–5 GB disk ...)
+cd ~/PX4-Autopilot && make px4_sitl_default
+   # İlk SITL derlemesi (20–40 dk — gece/sabah koşusuna uygun ...)
+```
+
+### Kurulum disiplini
+
+> **Kurulum SABAH, kullanıcı onayıyla.** Bu modülün planladığı adımların
+> hiçbiri otomatik koşulmaz; yönetici/sudo gerektirebilecek adımlar (ör.
+> ilk WSL dağıtım kurulumu) yükseltilmiş izinle yalnızca kullanıcı
+> oturumunda yapılır. Ajanın yapabildiği tek şey: taramak (`full_report`),
+> plan üretmek (`setup_plan`) ve komut dizesi hazırlamak (`launch_command`).
+
+Köprü parametre kararları (`bridge_config.py`): HIL state **14560** (JSBSim
+köprüsü), GCS **14550** (QGroundControl); 14540 offboard/API için bilinçli
+dışı. JSBSim **120 Hz** + `lockstep=True`: 8,33 ms adım jet sınıfı gövde için
+yeterli, 16 GB'da 2–3 eşzamanlılık bütçesine (karar 26) uygun; lockstep PX4
+saatini sim zamanına kilitler (ana ağaçta `nolockstep.px4board` ayrı bir
+değişken olduğu için SITL default'u lockstep'tir) — tekrarlanabilir telemetri
+A7 kök-neden analizinin ön koşuludur.
 
 ## PX4 kurulum ön koşulları
 
@@ -62,7 +125,8 @@ zamanaşan koşumu `failure` olarak kaydeder.
 ## Kullanım
 
 ```python
-from px4_sitl import Tier2Runner, detect_wsl, wsl_distro_list
+from px4_sitl import (BridgeConfig, ReadinessLevel, Tier2Runner, detect_wsl,
+                      full_report, launch_command, setup_plan, wsl_distro_list)
 
 runner = Tier2Runner.from_config({"tier2_max_concurrent": 2, "use_wsl": True,
                                   "px4_dir": "C:/src/PX4-Autopilot"})
@@ -70,6 +134,14 @@ print(runner.concurrency)     # 2
 print(detect_wsl())           # Windows/Linux algılama
 print(wsl_distro_list())      # ör. ["Ubuntu-22.04"]
 print(runner.check_px4_install())  # eksiklik listesi (boş = hazır)
+
+report = full_report()        # derin tarama: seviye + kaynak + port planı
+print(report["level"], report["resources"])
+for cmd, desc in setup_plan(report["level"]):
+    print(cmd)                # SIRALI kurulum adımları (koşulmaz — SABAH, onaylı)
+
+cfg = BridgeConfig()          # 14560 HIL / 14550 GCS, 120 Hz, lockstep=True
+print(launch_command(cfg))    # gerçek komut dizesi (çalıştırmaz)
 
 runner.run(...)  # NotImplementedError: Faz 1 kalibrasyonunda etkinleşir
 ```
