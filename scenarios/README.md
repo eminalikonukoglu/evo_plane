@@ -55,10 +55,66 @@ Kütle kesri dönüşümü: `0.0 → boş ağırlık`, `1.0 → MTOW`, `>1.0 →
   (A10, plan.md §14.3-2) ile birebir eşleşir; şema hazır olduğunda A10 testleri
   bunu doğrular.
 
+## Tam Görev Profili (`scenarios.mission`)
+
+plan.md §2 karar 3'ün "tam görev profili" motoru: kalkış → tırmanış →
+seyir → alçalma → yaklaşma → iniş, F-16 ölçeğinde 6 faz, toplam
+**760 sn ≈ 12,7 dk**.
+
+| Faz | Süre (sn) | Hedef irtifa (ft) | Hedef hız (kt) | Değerlendirme kapısı | Rüzgâr zarfı (0-40 kt ölçekli) |
+|---|---|---|---|---|---|
+| KALKIS | 40 | 500 | 180 | `lateral_dev < 15 ft` | 40 kt (%100) |
+| TIRMANIS | 120 | 22.000 | 350 | `vspeed > 500 fpm` | 32 kt (%80) |
+| SEYIR | 300 | 22.000 | 450 | `alt_dev < 200 ft` | 24 kt (%60) |
+| ALCALMA | 150 | 8.000 | 300 | `sink_rate < 3000 fpm` | 28 kt (%70) |
+| YAKLASMA | 90 | 1.500 | 180 | `glim_slip < 5 deg` | 36 kt (%90) |
+| INIS | 60 | 0 | 140 | `sink_rate < 600 fpm` | 40 kt (%100) |
+
+Rüzgâr zarfı gerekçesi: kalkış/iniş %100 maruz (düşük hız, yer etkisi,
+pist kenar boşluğu); tırmanış/alçalma %80/%70 (yüksek hız marjı pay
+bırakır); yaklaşma %90 (glideslope hassasiyeti); seyir %60 (yüksek
+irtifada gust genliği hız marjına karşı küçük kalır).
+
+### Kullanım
+
+```python
+from scenarios.mission import (
+    FULL_MISSION,
+    MissionPhase,
+    apply_wind_scale,
+    gen_mission_scenarios,
+    inject_phase,
+)
+
+pool = gen_mission_scenarios(200, seed=42)  # şema sözlükleri (profile=full_mission)
+phase = apply_wind_scale(FULL_MISSION[0], 30.0)  # KALKIS: etkin rüzgâr 30.0 kt
+record = inject_phase("full_mission", scenario_dict)  # şema 'profile' alanını yazar
+```
+
+- `apply_wind_scale(phase, wind_kt)`: faz zarfını mutlak rüzgârla ölçekler;
+  `wind_kt` [0, 40] dışında `ValueError` yükseltir.
+- `inject_phase(profile, scenario)`: donmuş sözleşmedeki `profile` alanını
+  yazar; girdi sözlüğü değiştirmez, yeni sözlük döndürür.
+- Kimlikler `m{seed}-{index:06d}`; MC alt havuzu `seed + 1` kullanır
+  (generator kuralı); aynı seed aynı havuzu verir.
+
+### Sözleşme Uyumu ve Bilinen Kısıtlar
+
+- `scenario.schema.json` 1.0.0 profil bilgisini **yalnızca** `profile`
+  enum string'i olarak taşır; faz-bazlı detay dizisi (phases/segments)
+  **yoktur**. Bu nedenle 6 fazlı detay kodda (`FULL_MISSION`) yaşar ve
+  tüketici (A4/A6) profili `scenarios.mission` üzerinden genişletir. Faz
+  detayı alanı eklemek donmuş sözleşmeyi kırar (sürüm artışı + A1 onayı
+  gerekir) — karar koordinatöredir.
+- Şema `failure.onset_phase` enum'unda ayrı bir "descent" değeri yoktur;
+  `PHASE_NAME_TO_ONSET_PHASE` ALCALMA'yı `cruise`a eşler.
+
 ## Doğrulama (repo kökünden)
 
 ```bash
 python -m scenarios.generator 200
+python -m scenarios.mission --demo
+python -m scenarios.mission 50 --seed 7
 python -c "from scenarios.generator import ScenarioGenerator; \
 p = ScenarioGenerator().build_pool(1600); print(len(p)); print(p[0].to_dict())"
 ```

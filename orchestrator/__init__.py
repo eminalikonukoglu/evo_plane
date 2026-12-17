@@ -11,14 +11,33 @@ CLI, gen dizin yönetimi ve agent dağıtımı.
 Alt modüller:
 
 * ``orchestrator.config``  — ``OrchestratorConfig``: eşikler + doğrulama.
-* ``orchestrator.state``   — ``GenState``: nesil durum makinesi.
-* ``orchestrator.cli``     — ``status`` / ``run`` komut satırı arayüzü.
+* ``orchestrator.state``   — ``GenState``: nesil durum makinesi + olay günlüğü.
+* ``orchestrator.gen0``    — ``Gen0Plan``: Gen 0 taban çizgisi plan üretici.
+* ``orchestrator.cli``     — ``status`` / ``run`` / ``plan-gen0`` komutları.
 """
 
 from __future__ import annotations
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.state import PHASES, GenState
+from orchestrator.gen0 import Gen0Plan, build_plan, to_json, validate_plan
+from orchestrator.state import (
+    EVENTS_FILENAME,
+    PHASES,
+    GenState,
+    append_event,
+    read_events,
+)
 
-__all__ = ["PHASES", "GenState", "OrchestratorConfig"]
+__all__ = [
+    "EVENTS_FILENAME",
+    "PHASES",
+    "Gen0Plan",
+    "GenState",
+    "OrchestratorConfig",
+    "append_event",
+    "build_plan",
+    "read_events",
+    "to_json",
+    "validate_plan",
+]
 __version__ = "0.1.0"

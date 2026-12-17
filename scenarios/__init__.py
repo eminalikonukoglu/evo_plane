@@ -1,8 +1,10 @@
 """A3 — Senaryo Üretici paketi (plan.md §14.1 A3 satırı, §6 senaryo tanımı).
 
 Grid + Monte Carlo hibrit senaryo havuzları; rüzgâr/gust/shear modeli,
-kütle/CG aralıkları ve 4 arıza türü. Havuz bellek içi ``list[Scenario]``
-döner; parquet serileştirme tüketici agent'ın (A4) işidir.
+kütle/CG aralıkları ve 4 arıza türü. ``mission`` modülü tam görev profilini
+(kalkış → tırmanış → seyir → alçalma → yaklaşma → iniş) tanımlar. Havuz
+bellek içi ``list[Scenario]`` döner; parquet serileştirme tüketici agent'ın
+(A4) işidir.
 
 Dışa açılan isimler tembel yüklenir (PEP 562); böylece
 ``python -m scenarios.generator`` çalışırken modül çift-import uyarısı
@@ -17,20 +19,38 @@ from typing import Any
 
 __all__ = [
     "FAILURE_TYPES",
+    "FULL_MISSION",
     "ONSET_PHASES",
+    "PHASE_NAME_TO_ONSET_PHASE",
+    "PROFILE_CONTRACT_NOTE",
+    "PROFILE_VALUES",
+    "WIND_MAX_KT",
     "Failure",
+    "MissionPhase",
     "Scenario",
     "ScenarioGenerator",
     "Wind",
+    "apply_wind_scale",
+    "gen_mission_scenarios",
+    "inject_phase",
 ]
 
 _EXPORT_MODULES: dict[str, str] = {
     "FAILURE_TYPES": ".models",
+    "FULL_MISSION": ".mission",
     "ONSET_PHASES": ".models",
+    "PHASE_NAME_TO_ONSET_PHASE": ".mission",
+    "PROFILE_CONTRACT_NOTE": ".mission",
+    "PROFILE_VALUES": ".mission",
+    "WIND_MAX_KT": ".mission",
     "Failure": ".models",
+    "MissionPhase": ".mission",
     "Scenario": ".models",
     "Wind": ".models",
     "ScenarioGenerator": ".generator",
+    "apply_wind_scale": ".mission",
+    "gen_mission_scenarios": ".mission",
+    "inject_phase": ".mission",
 }
 
 

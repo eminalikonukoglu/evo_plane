@@ -14,8 +14,9 @@ yalnızca akışı ilerletir ve her faz geçişinde `gen_state.json` dosyasını
 | Dosya | İçerik |
 |---|---|
 | `config.py` | `OrchestratorConfig` — eşikler + `load`/`save`/`validate` |
-| `state.py` | `GenState` — faz makinesi (`idle → … → done`) + JSON kalıcılık |
-| `cli.py` | `status` ve `run` alt komutları |
+| `state.py` | `GenState` — faz makinesi (`idle → … → done`) + JSON kalıcılık; ayrıca `gen_events.jsonl` olay günlüğü (`append_event`/`read_events`) |
+| `gen0.py` | `Gen0Plan` — Gen 0 taban çizgisi plan üretici (`build_plan`/`validate_plan`/`to_json`) |
+| `cli.py` | `status`, `run` ve `plan-gen0` alt komutları |
 
 ## Komutlar (depo kökünden)
 
@@ -25,10 +26,58 @@ python -m orchestrator.cli status
 
 # Nesil döngüsünü başlat (Faz 0'da stub; Faz 1'de etkinleşir)
 python -m orchestrator.cli run --config config.json --gens 20
+
+# Gen 0 planını üret: artifacts/gen0/plan.json + gen0_planned olayı
+python -m orchestrator.cli plan-gen0
+
+# Planı yalnızca yazdır (dosya yazmaz, olay kaydetmez)
+python -m orchestrator.cli plan-gen0 --dry-run
+
+# Bütçe geçersiz kılmalarıyla üret
+python -m orchestrator.cli plan-gen0 --pool 2000 --tier1 1000000 --tier2 30000
 ```
 
-`run` çıktı kodları: `0` başarı, `2` bilinen hata (eksik/bozuk config,
-doğrulama ihlali, uygulanmamış koşum).
+`run` ve `plan-gen0` çıktı kodları: `0` başarı, `2` bilinen hata
+(doğrulama ihlali, eksik/bozuk config, uygulanmamış koşum).
+
+## Gen 0 Planlama (plan.md §11 Faz 1)
+
+`plan-gen0`, Gen 0 taban çizgisi koşusunun planını üretir. Plan kendisi hesap
+koşmaz (plan.md §3); A3/A4/A6'nın üreteceği sözleşmeleri referanslar ve koşum
+bütçelerini sabitler. JSON çıktısı `artifacts/gen0/plan.json` altına yazılır
+(`artifacts/` gitignored; plan dosyası yeniden üretilebilir).
+
+### Varsayılanlar (plan.md karar kaydından)
+
+| Alan | Varsayılan | Kaynak |
+|---|---|---|
+| `aircraft_id` | `f16_base` | karar 29: Gen 0 = insanlı F-16 referansı |
+| `autopilot` | `px4_default` | §5 Gen 0: hazır jet + PX4 varsayılan kazançlar |
+| `scenario_pool_size` | `1500` | A3 grid havuzu (karar 7; tam ölçek Faz 6) |
+| `tier1_budget` | `1000000` | karar 18 / §4: Tier-1 ~1M koşu ölçeği |
+| `tier2_budget` | `30000` | karar 19: Tier-2 30–50k bandının alt ucu |
+| `workers` | `5` | karar 24: 5 çekirdek → 5 süreç |
+| `mission_profile` | `full_mission_v1` | §6: kalkış→tırmanış→seyir→yaklaşma→iniş |
+| `contracts` | 7 şema listesi | §14.3: donmuş sözleşmeler (salt okuma) |
+
+`build_plan`, `OrchestratorConfig` ile ortak anahtarları takma ad olarak kabul
+eder (`tier1_scenarios` → `tier1_budget`, `tier2_validations` → `tier2_budget`,
+`max_processes` → `workers`); bilinmeyen anahtarlar yoksayılır.
+
+### Doğrulama (`validate_plan`)
+
+- `tier2_budget ≤ tier1_budget × %5` — plan.md §4 iki kademeli huni oranı.
+- `scenario_pool_size ≤ tier1_budget` — havuz, Tier-1 bütçesini aşamaz.
+- Bütçeler/havuz/işçi sayısı ≥ 1; kimlik alanları boş olamaz.
+
+İhlal varsa **hiçbir dosya yazılmaz**, ihlaller yazdırılır ve çıkış `2` olur.
+
+### Olay günlüğü
+
+`plan-gen0` (dry-run olmayan) yazımdan sonra kök dizindeki
+`gen_events.jsonl`'ye append-only bir `gen0_planned` satırı ekler
+(`orchestrator.state.append_event`); `gen_state.json` faz şeması
+değişmez. `--dry-run` modunda olay kaydedilmez.
 
 ## Faz Makinesi (plan.md §4)
 

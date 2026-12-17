@@ -7,6 +7,10 @@ Faz sırası plan.md §4'teki nesil akışını izler::
 
 Üretilen dosya: ``gen_state.json`` (yazma sahipliği A1, plan.md §14.1).
 Durum makinesi yalnızca ileri gider; geriye dönüş ``ValueError`` ile reddedilir.
+
+Faz makinesine ek olarak bu modül, faz geçişi olmayan orkestratör olaylarını
+(``gen0_planned`` gibi) ``gen_events.jsonl`` dosyasına append-only JSONL
+satırları olarak kaydeder; ``gen_state.json``'ın şeması değişmez.
 """
 
 from __future__ import annotations
@@ -27,6 +31,10 @@ PHASES: tuple[str, ...] = (
     "snapshot",
     "done",
 )
+
+#: Faz makinesine girmeyen orkestratör olaylarının append-only JSONL
+#: günlüğü (``gen_state.json`` ile aynı kök dizinde durur).
+EVENTS_FILENAME = "gen_events.jsonl"
 
 
 def _utc_now_iso() -> str:
@@ -134,3 +142,57 @@ class GenState:
         if state.phase not in PHASES:
             raise ValueError(f"Durum dosyasında tanımsız faz: {state.phase!r}")
         return state
+
+
+def append_event(
+    path: Path,
+    event: str,
+    payload: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Orkestratör olayını append-only JSONL günlüğüne tek satır olarak ekler.
+
+    Faz makinesine girmeyen olaylar (örn. ``gen0_planned``) burada kaydedilir;
+    ``gen_state.json``'ın faz şeması bilinçli olarak değiştirilmez. Her satır
+    en az ``time_utc`` ve ``event`` anahtarlarını taşır; ``payload`` değerleri
+    metne çevrilir (JSON güvenliği).
+
+    Args:
+        path: Olay günlüğü dosyasının yolu (genelde ``gen_events.jsonl``).
+        event: Olay adı (örn. ``"gen0_planned"``).
+        payload: Olaya ek anahtar-değer çiftleri; ``None`` ise boş geçilir.
+
+    Returns:
+        Günlüğe yazılan kayıt (``time_utc`` + ``event`` + payload).
+    """
+    record: dict[str, str] = {"time_utc": _utc_now_iso(), "event": event}
+    if payload:
+        record.update({str(key): str(value) for key, value in payload.items()})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return record
+
+
+def read_events(path: Path) -> list[dict[str, str]]:
+    """Olay günlüğünü satır satır okur; bozuk satırları atlar.
+
+    Args:
+        path: Okunacak ``gen_events.jsonl`` yolunun tamamı.
+
+    Returns:
+        Günlükteki kayıtlar (dosya yoksa boş liste; eksik satırlar yoksayılır).
+    """
+    if not path.is_file():
+        return []
+    events: list[dict[str, str]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            events.append({str(key): str(value) for key, value in data.items()})
+    return events
