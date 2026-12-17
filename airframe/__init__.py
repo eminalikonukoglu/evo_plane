@@ -10,7 +10,10 @@ Modüller:
 
 - ``definition``: sözleşme veri modelleri (``AircraftDefinition`` ve altı).
 - ``limit_box``: sabit geometri limit kutusu (``LimitBox``).
-- ``designer``: optimizasyon kabuğu (Faz 3 stub) + ``apply_limit_box``.
+- ``designer``: AeroSandbox köprüsü — ``analyze_wing`` (gerçek VLM analizi,
+  iki AoA noktası: CL_α/CL0/CD0/indüklenmiş direnç) + ``sensitivity_check``
+  (kanat alanı ±%2 evrim adımının VLM duyarlılık kanıtı) + ``apply_limit_box``;
+  ``AirframeDesigner.optimize()`` Faz 3 stub'ı (NotImplementedError).
 - ``conversion``: F-16 → F-16U insansızlaştırma dönüşüm hattı (plan.md §2
   karar 29, §5 Gen 1): ``ConversionSpec``, ``convert``, ``compare``.
 - ``xml_export``: Faz 1 parametrik JSBSim XML üreticisi (gerçek üretim:
@@ -31,7 +34,7 @@ from __future__ import annotations
 
 from .conversion import ConversionSpec, compare, convert
 from .definition import AircraftDefinition, Engine, Geometry, Mass
-from .designer import AirframeDesigner, apply_limit_box
+from .designer import AirframeDesigner, analyze_wing, apply_limit_box, sensitivity_check
 from .evolve import (
     ACTION_TARGET_MAP,
     AppliedAction,
@@ -69,6 +72,7 @@ __all__ = [
     "Mass",
     "SkippedAction",
     "TargetSpec",
+    "analyze_wing",
     "apply_actions",
     "apply_limit_box",
     "compare",
@@ -81,5 +85,6 @@ __all__ = [
     "mass_balance_xml",
     "reset_payload_xml",
     "roundtrip_verify",
+    "sensitivity_check",
     "verify_variant",
 ]

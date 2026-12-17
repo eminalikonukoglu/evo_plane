@@ -10,7 +10,7 @@ gradyan-tabanlı optimizasyon ve XML + mesh üretimi.
 | `definition.py` | ✅ gerçek | `aircraft_def.schema.json` v1.0.0 ile birebir `AircraftDefinition` (+ `Geometry` / `Mass` / `Engine`); `example()`, `to_dict()` (None alanları dışlar), `from_dict()` (eksik alan → Türkçe KeyError), şema-sözlük erişimi `d["mass"]["empty_kg"]`, `validate_limits()`. |
 | `conversion.py` | ✅ gerçek | F-16 → F-16U insansızlaştırma hattı (plan.md §2 karar 29, §5 Gen 1): `ConversionSpec`, `validate_spec`, `convert` (kütle + CG station moment dengesi, MAC kesri), `compare`, gömülü Gen 0 F-16 referansı (`F16_GEN0_SOURCE`). |
 | `limit_box.py` | ✅ gerçek | Sabit geometri limit kutusu (plan.md §2 karar 15) + `clamp()` (düz/iç içe sözlük, girdiyi değiştirmez). |
-| `designer.py` | ✅/ stub | `apply_limit_box()` gerçek ve bugün kullanılabilir; `AirframeDesigner.optimize()` Faz 3 stub'ı (NotImplementedError; docstring'de algoritma anahattı). |
+| `designer.py` | ✅/ stub | **AeroSandbox köprüsü gerçek (Faz 3 temeli):** `analyze_wing()` — sözleşme geometrisi → yalın kanat → **gerçek VLM** (`AeroBuildup`), 2°/6° iki AoA noktasından CL_α/CL0/CD0/indüklenmiş direnç (JSON-dönüştürülebilir); `sensitivity_check()` — kanat alanı ±%2 **evrim adım boyu** iki ucunun VLM karşılaştırması + deltalar; süre ölçümü (import/VLM) solver bloğunda. `apply_limit_box()` gerçek; `AirframeDesigner.optimize()` Faz 3 stub'ı (NotImplementedError; docstring'de algoritma anahattı). |
 | `xml_export.py` | ✅ gerçek | **Faz 1 parametrik üretici (scan §5 madde 2):** `locate_f16_xml()` (kurulu jsbsim paketinden gerçek f16.xml) + `export_f16_variant()` (gerçek üretim: metrics/mass_balance/ground_reactions-gear patch, self-contained dizin, reset00 türevi reset, sha256 manifest, deterministik baytlar) + `verify_variant()` (well-formed + imza + patch kanıtı). `jsbsim_model_name()`, `mass_balance_xml()` ve `reset_payload_xml()` şablonları gerçek; `export_jsbsim_xml()` (sıfırdan üretim) hâlâ Faz 1 stub'ı. |
 | `evolve.py` | ✅ gerçek | **Faz 2 aksiyon katmanı (RCA→aksiyon→gövde→XML zincirinin gövde tarafı):** `ACTION_TARGET_MAP` (A7 16 hedefin tam kapsam kaydı) + `apply_actions()` (ağırlıkla ölçekli küçük göreli adım, sabit limit kutusu kırpması `clamped`'e raporlu, sahiplik dışı aksiyon `skipped`'e gerekçeyle) + `ApplyResult` (applied/clamped/skipped + yeni tanım; girdi değişmez) + `coverage_table()` + `roundtrip_verify()` (export_f16_variant → verify_variant → XML alan kanıtı, gear z kontak tablosu dahil → gerçek `load_model`, `jsbsim_loaded` bayrağı). |
 | `_lazy.py` | ✅ gerçek | `require_aerosandbox()` tembel import; aerosandbox yoksa `"pip install -e '.[sim]'"` yönlendirmeli Türkçe ImportError. |
@@ -327,6 +327,92 @@ Bu koşumun ürettiği model dizini (`evolve_roundtrip_*`) diskte kanıt olarak
 bırakılır (`cleanup=False` varsayılanı); gece koşularında `cleanup=True`
 ile otomatik silinebilir.
 
+## AeroSandbox Köprüsü (Faz 3 Temeli)
+
+plan.md §2 karar 4: gövde evrimi AeroSandbox ile **gradyan-tabanlıdır**.
+`designer.py`, bunun ilk gerçek turunu bugün sağlar: sözleşme geometrisi
+(``wingspan_m``/``wing_area_m2``/``sweep_deg``) yalın dikdörtgen kanada
+çevrilir (kord = S/b, süpürme öncü kenar ötelemesi, NACA0012), **gerçek VLM**
+(``aerosandbox.AeroBuildup``) 2° ve 6° AoA'da koşturulur ve türevler çıkarılır.
+
+### Kurulum durumu (17 Aralık 2026, bu venv)
+
+| Kalem | Durum |
+|---|---|
+| Komut | ``.venv/Scripts/pip install aerosandbox`` (ek argüman gerekmedi) |
+| Python | 3.14.6 — **py3.14 wheel'leri mevcuttu**, kaynak derleme olmadı |
+| Kurulan | aerosandbox 4.2.10 · casadi 3.8.2 (cp311-abi3) · neuralfoil 0.3.3 · matplotlib 3.11.2 (cp314) · pandas 3.1.2 (cp314) · scipy 1.18.1 (cp314) + yardımcılar |
+| Çakışma | Yok — numpy 2.5.5 zaten kuruluydu (yükseltilmedi); ``pip check`` temiz |
+| Import | ``import aerosandbox`` sorunsuz; ``AeroBuildup`` VLM koşusu doğrulandı |
+
+API notu (4.2.10): ``AeroBuildup(...).run()`` bir **sözlük** döndürür
+(``CL``, ``CD``, ``Cm``, ``D_induced``, ``D_profile``, ... — tek op noktada
+1-elemanlı ndarray'ler). Profil/indüklenmiş direnç ayrımı kutudan çıkar;
+deneyde ``D_profile/(q·S) + D_induced/(q·S) = CD`` **birebir** doğrulandı.
+
+### Gerçek VLM sayıları — F-16 sınıfı Gen 0 (b=9.96 m, S=27.87 m², sweep 40°)
+
+| Büyüklük | Değer | Not |
+|---|---|---|
+| CL(2°) / CL(6°) | 0.115449 / 0.346479 | ham VLM |
+| CD(2°) / CD(6°) | 0.006730 / 0.019142 | ham VLM |
+| CL_α | **0.057757 /deg = 3.309 /rad** | iki noktalı doğrusal fit; AR=3.56 için tutarlı |
+| CL0 | −0.000066 ≈ 0 | simetrik NACA0012 bekleneni ✔ (sanity) |
+| CD0 | **0.005180** | polar fit CD = CD0 + k·CL² kesiti |
+| k (indüklenmiş) | 0.116300 | ≈ 1/(π·e·AR), e≈0.77 — tutarlı |
+| CDi(2°) | 0.001517 | AeroBuildup'un kendi D_induced ayrımından |
+| Cm(2°) | −0.105849 | ham VLM |
+
+### Duyarlılık kanıtı — wing.area ±%2 (evrim adım boyu, evolve.ACTION_TARGET_MAP'ten)
+
+Alan ±%2 (açıklık sabit → kord ölçeklenir): AR 3.6321 ↔ 3.4896.
+
+| Delta (yüksek − düşük alan) | Değer |
+|---|---|
+| Δ k_induced | **+0.00422990** (AR düşer → indüklenmiş direnç eğimi artar) |
+| Δ CL_α | −0.00091743 /deg (düşük AR → eğim hafif düşer) |
+| Δ CDi(2°) | +0.00000972 |
+| Δ CD(2°) | +0.00000309 |
+| Δ CD0 | −0.00000498 |
+| Δ CL0 | +0.00003570 (≈0; kamber yok — beklenen) |
+| Δ Cm(2°) | +0.00528958 |
+| Δ AR | −0.14243458 |
+
+### Maliyet verisi (Faz 3 gradyan döngüsü planlaması için)
+
+| Ölçüm | Değer |
+|---|---|
+| ``import aerosandbox`` (proses başına ilk) | 18.5–21.7 s |
+| İlk VLM koşusu (casadi ısınma) | 0.22–0.36 s |
+| Sonraki VLM koşuları | ~0.02 s |
+| ``sensitivity_check`` (2 tam analiz, sıcak) | **0.086 s** |
+
+Yorum: ısıtma sonrası VLM noktası başına maliyet ~0.02–0.03 s — bir nesilde
+onlarca aero-değerlendirme bile önemsiz; asıl sabit maliyet proses başına
+ilk import (gece koşusunda tek proses paylaşılmalı).
+
+### Kullanım
+
+```python
+from airframe import AircraftDefinition, analyze_wing, sensitivity_check
+
+analysis = analyze_wing(AircraftDefinition.example())
+print(analysis["cl_alpha_per_rad"])   # 3.309... (gerçek VLM)
+print(analysis["cd0"], analysis["k_induced"])
+print(analysis["solver"]["vlm_time_s"])
+
+sens = sensitivity_check({"aircraft_id": "x", ...})  # şema sözlüğü de kabul
+print(sens["deltas"]["delta_k_induced"])             # alan +2%'nin indüklenmiş etkisi
+```
+
+Komut satırı kanıtı (bu venv, 17 Aralık 2026):
+
+```bash
+.venv/Scripts/python -c "from airframe.designer import analyze_wing; \
+  import json; print(json.dumps(analyze_wing(__import__('airframe.definition',\
+  fromlist=['AircraftDefinition']).AircraftDefinition.example()), indent=2))"
+```
+
 ## Sınırlar
 
 - **Sabit limit kutusu:** Geometri alanları (`wingspan_m`, `wing_area_m2`,
@@ -338,6 +424,12 @@ ile otomatik silinebilir.
   dokunur; geometri korunur ve limit kutusu denetimi ayrı adımdadır.
   Dönüşüm sayıları (136/45/200 kg ve istasyonlar) first-pass'tir; Faz 1 XML
   moment analiziyle rafine edilir (docs/jet_model_scan.md §4 Risk 2).
+- **AeroSandbox köprüsü kapsamı (`analyze_wing`/`sensitivity_check`):** ilk
+  tur yalın kanattır — gövde/dikey kuyruk/motor yok, profil NACA0012;
+  mutlak `cd0` "temel kanat profil direnci" olarak okunmalıdır. Tüm uçağa
+  genişleme ve gradyan optimizasyonu Faz 3'tedir (`optimize` stub). Katsayılar
+  sözleşme `wing_area_m2` referanslıdır (`s_ref`); ara temsiller (mesh, op
+  noktası) çıktı sözlüğüne sızmaz — JSON-dönüştürülebilir düz sayılar.
 - **Kapsam dışı:** "Kontrol" kök neden etiketleri A5'e aittir; bu modül
   yalnızca fiziksel etiketlere tepki verir (plan.md §4).
 - **Aksiyon kapsamı (`evolve`):** `AUTOPILOT_GAIN`/`AUTOPILOT_STRUCTURE`
@@ -363,6 +455,13 @@ ile otomatik silinebilir.
 ```bash
 pip install -e ".[sim]"
 ```
+
+**Durum (17 Aralık 2026):** aerosandbox bu venv'e kuruldu — Python 3.14.6'da
+`pip install aerosandbox` tek komutla ve yalnız wheel'lerle (py3.14 uyumlu:
+matplotlib 3.11.2 / pandas 3.1.2 / scipy 1.18.1 cp314; casadi 3.8.2
+cp311-abi3) kuruldu, ``pip check`` temiz; ayrıntı ve gerçek VLM sayıları
+yukarıda "AeroSandbox Köprüsü (Faz 3 Temeli)" bölümündedir. `[sim]` extra'sı
+bundan bağımsız olarak isteğe bağlı kalır.
 
 Parametrik XML üretimi (`locate_f16_xml` / `export_f16_variant`) için
 jsbsim zorunludur; modüller onsuz da **import edilebilir**, ilgili
