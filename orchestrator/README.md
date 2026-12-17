@@ -16,7 +16,8 @@ yalnızca akışı ilerletir ve her faz geçişinde `gen_state.json` dosyasını
 | `config.py` | `OrchestratorConfig` — eşikler + `load`/`save`/`validate` |
 | `state.py` | `GenState` — faz makinesi (`idle → … → done`) + JSON kalıcılık; ayrıca `gen_events.jsonl` olay günlüğü (`append_event`/`read_events`) |
 | `gen0.py` | `Gen0Plan` — Gen 0 taban çizgisi plan üretici (`build_plan`/`validate_plan`/`to_json`) |
-| `cli.py` | `status`, `run` ve `plan-gen0` alt komutları |
+| `run0.py` | `run_mini_generation` — uçtan uca mini-nesil koşumu (plan → senaryo → koşum → metrik → snapshot → olay) |
+| `cli.py` | `status`, `run`, `plan-gen0` ve `run-gen0` alt komutları |
 
 ## Komutlar (depo kökünden)
 
@@ -35,10 +36,85 @@ python -m orchestrator.cli plan-gen0 --dry-run
 
 # Bütçe geçersiz kılmalarıyla üret
 python -m orchestrator.cli plan-gen0 --pool 2000 --tier1 1000000 --tier2 30000
+
+# Mini-nesil koşumu: 3 uçuşluk GERÇEK JSBSim turu (≈7 sn/uçuş)
+python -m orchestrator.cli run-gen0 --count 3 --seed 42
+
+# Önce ne koşacağına bak (koşmaz, dosya yazmaz)
+python -m orchestrator.cli run-gen0 --count 3 --seed 42 --dry-run
 ```
 
 `run` ve `plan-gen0` çıktı kodları: `0` başarı, `2` bilinen hata
-(doğrulama ihlali, eksik/bozuk config, uygulanmamış koşum).
+(doğrulama ihlali, eksik/bozuk config, uygulanmamış koşum). `run-gen0`
+için `2`, koşum katmanlarından birinin hatası demektir.
+
+## Mini-Nesil Koşumu (`run-gen0`, plan.md §5-§8)
+
+`run-gen0`, nesil döngüsünün **ilk gerçek turunu** tek komutta koşar.
+Orkestrasyon `orchestrator/run0.py` içindedir; A3/A4/A7/A8 modülleri
+değiştirilmez, yalnızca import edilir (plan.md §14.2 tek yazar kuralı):
+
+1. **Plan** — `gen0.build_plan`, `scenario_pool_size = count` ve
+   `workers = min(count, 5)` ile daraltılır; `validate_plan` ihlali
+   durumunda hiçbir şey koşulmaz.
+2. **Senaryo** — `scenarios.mission.gen_mission_scenarios(count, seed)`
+   gerçek tam görev profili (6 faz, 760 sn) havuzu üretir.
+3. **Gerçek koşum** — `runner_jsbsim.Tier1Runner` senaryoları JSBSim f16
+   üzerinde 120 Hz fizikle uçurur (uçuş başına ≈7 sn; porsiyon aşımı
+   watchdog ile `failure` kapanır, plan.md §2 karar 25).
+4. **Metrik** — `metrics.engine.evaluate(summaries, generation=0,
+   scenarios=...)` → `metrics.schema.json` kaydı (başarı oranları,
+   `max_g_p99`, RCA).
+5. **Snapshot** — `snapshots.writer.SnapshotWriter` paketi
+   `artifacts/gen0_run/gen_000/` altına yazar: `aircraft_mesh.json`,
+   `autopilot_graph.mmd`, `metrics.json`, `champion_flight` (JSONL/parquet)
+   ve `snapshot_manifest.json` (sha256'lı). Mesh/graf bugün A2/A5
+   üreticileri devrede olmadığı için koşum tanımından türetilen açık yer
+   tutuculardır; **şampiyon görev kaydı gerçektir**: en zorlu uçuş
+   (failure < partial_success < full_success; eşitlikte en yüksek `max_g`)
+   seçilir ve `run_flight` deterministik olduğundan (RNG = scenario_id +
+   seed) o senaryo 100 Hz telemetriyle tek sefer daha koşularak kaydedilir.
+6. **Olay günlüğü** — `<root>/gen_events.jsonl`'ye append-only
+   `gen0_run_complete` (başarı) ya da `gen0_run_failed` (herhangi bir
+   katmanda hata + Türkçe mesaj) satırı eklenir.
+
+Ek iz dosyaları paket köküne yazılır: `plan.json`, `scenarios.json`,
+`flight_summaries.json`, `champion_flight_<id>.csv` (100 Hz) ve
+`champion_flight_result.json`.
+
+### Örnek çıktı
+
+```text
+$ python -m orchestrator.cli run-gen0 --count 3 --seed 42
+Mini-nesil koşumu tamamlandı (plan.md §5-§8 ilk gerçek tur)
+Nesil           : 0
+Senaryo / işçi  : 3 / 3 (seed=42)
+Tam başarı      : %33.3
+Yarı başarı     : %0.0
+Kaza oranı      : %66.7
+max G (p99/tepe): 1.164 / 1.164
+Süre            : 11.87 sn
+Şampiyon uçuş   : m42-000001
+Snapshot paketi : artifacts/gen0_run/gen_000
+Manifest        : artifacts/gen0_run/gen_000/snapshot_manifest.json
+Olay günlüğü    : gen_events.jsonl
+```
+
+Oranlar koşuma göre değişir (Gen-0 taban otopilotu bilinçli olarak vasıfsızdır,
+plan.md §5); önemli olan sayıların **gerçek uçuşlardan** gelmesidir.
+
+### `--dry-run`
+
+Planı ve senaryo havuzunu gösterir; koşmaz, dosya yazmaz, olay kaydetmez:
+
+```text
+$ python -m orchestrator.cli run-gen0 --count 3 --seed 42 --dry-run
+{ ... Gen0Plan JSON ... }
+Senaryo sayısı : 3 (seed=42)
+  m42-000000: ruzgar=0.0kt kutle=11200kg ariza=none@takeoff
+  ...
+Koşmak için    : python -m orchestrator.cli run-gen0 --count 3 --seed 42
+```
 
 ## Gen 0 Planlama (plan.md §11 Faz 1)
 

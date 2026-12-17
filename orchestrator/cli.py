@@ -14,12 +14,18 @@ Kullanım (depo kökünden)::
 verilirse plan yalnızca stdout'a yazdırılır; verilmezse
 ``artifacts/gen0/plan.json`` dosyasına yazılır ve ``gen_events.jsonl``
 günlüğüne ``gen0_planned`` olayı kaydedilir.
+
+``run-gen0`` (Faz 1) uçtan uca mini-nesil koşumudur: plan → senaryo →
+gerçek JSBSim koşumu → metrik → snapshot → olay günlüğü tek komutta
+(``orchestrator.run0.run_mini_generation``). ``--dry-run`` planı ve
+senaryo sayısını gösterir, koşmaz ve hiçbir dosya yazmaz.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from orchestrator.config import OrchestratorConfig
@@ -105,6 +111,39 @@ def _build_parser() -> argparse.ArgumentParser:
         "--root",
         default=".",
         help="Çıktı kökü; artifacts/gen0/ ve olay günlüğü bunun altına yazılır.",
+    )
+
+    run0_cmd = subparsers.add_parser(
+        "run-gen0",
+        help=(
+            "Uçtan uca mini-nesil koşumu: plan → senaryo → JSBSim koşumu → "
+            "metrik → snapshot → olay günlüğü (plan.md §5-§8)."
+        ),
+    )
+    run0_cmd.add_argument(
+        "--count",
+        type=int,
+        default=3,
+        help="Koşulacak senaryo (uçuş) sayısı (varsayılan: 3).",
+    )
+    run0_cmd.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Senaryo üretim tohumu (varsayılan: 42).",
+    )
+    run0_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Planı ve senaryo sayısını gösterir; koşmaz, dosya yazmaz ve "
+            "olay kaydetmez."
+        ),
+    )
+    run0_cmd.add_argument(
+        "--root",
+        default=".",
+        help="Çıktı kökü; artifacts/gen0_run/ ve olay günlüğü bunun altına yazılır.",
     )
     return parser
 
@@ -262,6 +301,80 @@ def _plan_gen0_command(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _run_gen0_command(args: argparse.Namespace) -> int:
+    """``run-gen0`` alt komutunu yürütür: dry-run'da gösterir, gerçek modda koşar.
+
+    ``--dry-run``: plan daraltılır (``scenario_pool_size = count``), yazdırılır;
+    senaryo havuzu ``gen_mission_scenarios`` ile üretilip sayılır ve kısa bir
+    önizleme basılır. Koşum YAPILMAZ; dosya ve olay YAZILMAZ. Gerçek modda
+    ``orchestrator.run0.run_mini_generation`` çağrılır ve Türkçe özet basılır;
+    hata durumunda (koşum katmanı zaten olay günlüğüne ``gen0_run_failed``
+    yazar) süreç çıkış kodu 2 ile biter.
+
+    Args:
+        args: Çözümlenmiş CLI argümanları (``--count``, ``--seed``,
+            ``--dry-run``, ``--root``).
+
+    Returns:
+        Süreç çıkış kodu (başarı 0, bilinen hata 2).
+    """
+    # Ağır import zinciri (runner_jsbsim/snapshots) yalnızca bu komutta
+    # yüklenir; ``status``/``plan-gen0`` hızlı kalmaya devam eder.
+    from orchestrator.run0 import run_mini_generation
+    from scenarios.mission import gen_mission_scenarios
+
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    count = int(args.count)
+    seed = int(args.seed)
+    plan = build_plan({"scenario_pool_size": count, "workers": min(count, 5)})
+    issues = validate_plan(plan)
+    if issues:
+        print("Mini-nesil koşumu planı geçersiz; şu ihlaller bulundu:")
+        for issue in issues:
+            print(f"  - {issue}")
+        return EXIT_ERROR
+
+    if args.dry_run:
+        scenarios = gen_mission_scenarios(count, seed)
+        print(to_json(plan), end="")
+        print(f"Senaryo sayısı : {len(scenarios)} (seed={seed})")
+        for record in scenarios:
+            wind = record["wind"]
+            failure = record["failure"]
+            print(
+                f"  {record['scenario_id']}: ruzgar={wind['speed_kt']:.1f}kt "
+                f"kutle={record['mass_kg']:.0f}kg "
+                f"ariza={failure['type']}@{failure['onset_phase']}"
+            )
+        print(
+            f"Koşmak için    : python -m orchestrator.cli run-gen0 "
+            f"--count {count} --seed {seed}"
+        )
+        return EXIT_OK
+
+    try:
+        summary = run_mini_generation(count, seed, out_root=Path(args.root))
+    except Exception as exc:  # noqa: BLE001 — Türkçe hata + çıkış 2 (olay yazıldı)
+        print(f"Hata: {exc}")
+        return EXIT_ERROR
+
+    print("Mini-nesil koşumu tamamlandı (plan.md §5-§8 ilk gerçek tur)")
+    print(f"Nesil           : {summary['generation']}")
+    print(f"Senaryo / işçi  : {summary['count']} / {summary['workers']} (seed={summary['seed']})")
+    print(f"Tam başarı      : %{summary['success_rate'] * 100:.1f}")
+    print(f"Yarı başarı     : %{summary['partial_success_rate'] * 100:.1f}")
+    print(f"Kaza oranı      : %{summary['crash_rate'] * 100:.1f}")
+    print(f"max G (p99/tepe): {summary['max_g_p99']:.3f} / {summary['max_g_peak']:.3f}")
+    print(f"Süre            : {summary['wall_s']:.2f} sn")
+    print(f"Şampiyon uçuş   : {summary['champion_scenario_id']}")
+    print(f"Snapshot paketi : {summary['snapshot_dir']}")
+    print(f"Manifest        : {summary['manifest_path']}")
+    print(f"Olay günlüğü    : {summary['events_path']}")
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI giriş noktası; süreç çıkış kodunu döndürür.
 
@@ -271,8 +384,8 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         0: Başarı. 2: Bilinen hata (eksik/bozuk config, doğrulama ihlali,
-        uygulanmamış koşum). Tanınmayan argümanlarda argparse kendisi
-        2 ile çıkar.
+        uygulanmamış koşum, mini-nesil koşum hatası). Tanınmayan
+        argümanlarda argparse kendisi 2 ile çıkar.
     """
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -280,6 +393,8 @@ def main(argv: list[str] | None = None) -> int:
         return _print_status(Path(args.root))
     if args.command == "plan-gen0":
         return _plan_gen0_command(args)
+    if args.command == "run-gen0":
+        return _run_gen0_command(args)
     return _run_command(args)
 
 
