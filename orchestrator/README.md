@@ -17,7 +17,8 @@ yalnızca akışı ilerletir ve her faz geçişinde `gen_state.json` dosyasını
 | `state.py` | `GenState` — faz makinesi (`idle → … → done`) + JSON kalıcılık; ayrıca `gen_events.jsonl` olay günlüğü (`append_event`/`read_events`) |
 | `gen0.py` | `Gen0Plan` — Gen 0 taban çizgisi plan üretici (`build_plan`/`validate_plan`/`to_json`) |
 | `run0.py` | `run_mini_generation` — uçtan uca mini-nesil koşumu; `run_generation` (parametreli çekirdek) + `evolve_generation` — otomatik evrim turu (plan → senaryo → koşum → metrik → snapshot → olay) |
-| `cli.py` | `status`, `run`, `plan-gen0` ve `run-gen0` (`--evolve` dahil) alt komutları |
+| `multigen.py` | `run_generations` — çok-nesilli otomatik koşu sürücüsü: gen_000 → evrim turları → defter + plateau erken duruşu (plan.md §8 gece koşusu) |
+| `cli.py` | `status`, `run`, `plan-gen0`, `run-gen0` (`--evolve` dahil) ve `run-gens` alt komutları |
 
 ## Komutlar (depo kökünden)
 
@@ -48,11 +49,22 @@ python -m orchestrator.cli run-gen0 --evolve --count 3 --seed 43 --dry-run
 
 # Otomatik evrim turu: gen_000'ın gerçek sonuçlarından gen_001'i üretir
 python -m orchestrator.cli run-gen0 --evolve --count 3 --seed 43
+
+# Çok-nesilli koşum planı: tohum zinciri + plateau kuralı (koşmaz)
+python -m orchestrator.cli run-gens --n 2 --count 3 --seed 43 --dry-run
+
+# Çok-nesilli otomatik koşu: gen_000 → evrim turları → plateau erken duruşu
+python -m orchestrator.cli run-gens --n 2 --count 3 --seed 43
+
+# Gece ölçeği: 10 nesil, 30 dk yumuşak süre bütçesi
+python -m orchestrator.cli run-gens --n 10 --count 3 --seed 43 --max-minutes 30
 ```
 
 `run` ve `plan-gen0` çıktı kodları: `0` başarı, `2` bilinen hata
 (doğrulama ihlali, eksik/bozuk config, uygulanmamış koşum). `run-gen0`
-için `2`, koşum katmanlarından birinin hatası demektir.
+için `2`, koşum katmanlarından birinin hatası demektir. `run-gens` için
+`2`, yalnızca taban nesil (gen_000) hatası ya da argüman hatasıdır —
+sonraki nesillerin hataları raporda listelenir, çıkış kodu yine `0`'dır.
 
 ## Mini-Nesil Koşumu (`run-gen0`, plan.md §5-§8)
 
@@ -226,6 +238,99 @@ Plateau : insufficient (karar için en az 3 geçerli nesil gerekli)
   `gains_delta`, `blocks_added`, `plateau` ve tüm dosya yolları bulunur.
 - `orchestrator.run0.evolution_preview(source_run_dir)` — `--dry-run`
   önizlemesinin veri kaynağı (koşmaz, yazmaz).
+
+## Çok-Nesilli Koşu (`run-gens`, plan.md §8 gece koşusu)
+
+`run-gens`, nesil zincirini **tek komutta** koşan otomatik sürücüdür —
+gece koşusunun kalbi: gen_000 taban koşumu → her turda evrim turu → defter +
+plateau denetimi. Orkestrasyon `orchestrator/multigen.py` içindedir;
+A2/A4/A5/A7/A8 kodları değiştirilmez, yalnızca import edilir (plan.md §14.2):
+
+1. **Taban** — `run_generation(generation=0, seed=base_seed)`: gen_000
+   GERÇEK koşumu (`artifacts/gen0_run/gen_000`).
+2. **Evrim turu** — `evolve_generation(son sağlam paket, seed=base_seed+g)`:
+   RCA → aksiyon → evrilmiş tanım/otopilotla gen_N GERÇEK koşumu (twin real)
+   → `artifacts/genN_run/` paketi.
+3. **Defter + plateau** — bu koşumun ürettiği köklerden
+   `snapshots.ledger.build_ledger` ile birleşik defter kurulur ve
+   `plateau_check` karar verir: karar **plateau** ise döngü ERKEN DURAR
+   (plan.md §2 karar 17: 3 geçerli nesilde <%0.05 pp net iyileşme → dur).
+   Pencere dolmadıysa karar `insufficient`'tir ve koşum SÜRER — yetersiz
+   veri plateau sayılmaz, varsayım YOKTUR.
+4. **Süre bütçesi** — `--max-minutes` aşıldığında YENİ nesil başlatılmaz
+   (yumuşak sınır: denetim nesil sınırlarında yapılır, koşan nesil
+   kesilmez).
+5. **Hata toleransı** — bir nesil patlarsa kalan nesiller DURMAZ: hata
+   rapora + olay günlüğüne yazılır ve zincir **son sağlam paketten** sürer.
+   Yalnız taban (gen_000) patlarsa zincir kurulamaz → çıkış kodu 2.
+6. **Olay günlüğü** — sürücü katmanı `gen_started` / `gen_completed` /
+   `gen_failed` / `multigen_complete` satırları ekler; koşum katmanının
+   kendi olayları (`gen0_run_complete`, `gen_evolved`, `gen_evolve_failed`)
+   aynen sürer.
+
+Tohum politikası: nesil g, `seed = base_seed + g` havuzuyla koşar; ardışık
+nesiller farklı havuzlarla koştığı için nesiller arası oran kıyası
+göstergeseldir (evrim turu dürüstlük notuyla aynı ilke).
+
+### Örnek çıktı (GERÇEK koşum, 2026-12-17)
+
+```text
+$ python -m orchestrator.cli run-gens --n 2 --count 3 --seed 43
+Çok-nesilli koşum tamamlandı (plan.md §8 gece koşusu sürücüsü)
+Plan / sonuç     : 2 nesil → 2 tamam, 0 hata
+Nesil zinciri:
+  gen_000 tohum=43  tam=%0.00  max_g_p99=3.323  süre=41.6sn  OK
+  gen_001 tohum=44  tam=%0.00  max_g_p99=1.552  süre=46.3sn  OK  (aksiyon: 4 uygulandı / 1 atlandı)
+Hata listesi     : yok
+Plateau kararı   : insufficient — plateau kararı için en az 3 geçerli nesil gerekli; defterde 2 ölçülebilir geçerli satır var (gen_000, gen_001)
+Durma nedeni     : completed (planlanan nesiller tamamlandı)
+Toplam süre      : 116.09 sn (bütçe: 30 dk)
+Olay günlüğü     : gen_events.jsonl
+```
+
+Zincir tablosu (her paket `OK`, bütünlük SHA-256 doğrulu):
+
+| Nesil | Tohum | Mod | Tam başarı | max_g (p99) | Süre | Aksiyonlar |
+|---|---|---|---|---|---|---|
+| gen_000 | 43 | taban | %0.00 | 3.323 | 41.6 sn | — |
+| gen_001 | 44 | evolve | %0.00 | 1.552 | 46.3 sn | 5 üretildi → 4 uygulandı / 1 atlandı |
+
+Olay günlüğündeki sürücü zinciri (koşum katmanı olayları araya serpilir):
+
+```text
+gen_completed      generation=000 success_rate=0.0000 max_g_p99=3.323 plateau=insufficient
+gen_started        generation=001 seed=44 source=artifacts\gen0_run\gen_000
+gen_evolved        ... actions_total="5 (4 uygulandı, 0 kırpıldı, 1 atlandı)" max_g_p99="3.323 → 1.552" twin_mode=real
+gen_completed      generation=001 success_rate=0.0000 max_g_p99=1.552 plateau=insufficient actions="4 uygulandı / 1 atlandı"
+multigen_complete  n_planned=2 completed=2 failed=0 stopped_reason=completed plateau_status=insufficient total_wall_s=116.09
+```
+
+### Dürüstlük notu (bu çıktı nasıl okunur)
+
+- **Mekanizma kanıtı gelmiştir**: taban → evrim turu (twin real: 5 aksiyon,
+  4 uygulama) → iki `gen_NNN` paketi → birleşik defter → plateau kararı →
+  `multigen_complete`. Toplam 116.09 sn duvar süresi (2 nesil).
+- **Oranlar %0.00 ↔ %0.00**: küçük havuzda (3 uçuş) oranlar gürültülüdür;
+  N=2 doğrulamasının amacı plateau mantığının `insufficient` yolunu
+  kanıtlamaktır — plateau erken duruşu N≥3 koşumlarda devreye girer.
+- **`max_g_p99` 3.323 → 1.552**: evrim aksiyonları (`flare_pid.kp`,
+  `throttle_pid.kp`, `flare.trigger_altitude_m` bloğu, `wing.area`)
+  gen_001'de G yükünü düşürmüş görünür; farklı havuzlar (43 vs 44)
+  nedeniyle göstergeseldir, nedensel kanıt değildir.
+- **Plateau kararı yalnız bu koşumun zincirinden gelir**: sürücü defteri
+  yalnız ürettiği kökleri tarar; eski turlardan kalan paketler karara
+  karışmaz.
+
+### API
+
+- `orchestrator.multigen.run_generations(n_generations=2, count=3,
+  base_seed=43, max_minutes=30.0, out_root=None)` — sürücü çekirdeği.
+  Dönen rapor: `generations` (nesil başına `success_rate` / `max_g_p99` /
+  `max_g_peak` / `wall_s` + `plateau_status`; evrim turlarında aksiyon
+  sayıları), `errors` (hata listesi), `completed` / `failed`, son
+  `plateau` kararı (status/detected/improvement_pct/evaluated/note),
+  `stopped_reason` (`completed` | `plateau` | `time_budget` |
+  `base_generation_failed`), toplam `wall_s` ve `events_path`.
 
 ## Gen 0 Planlama (plan.md §11 Faz 1)
 

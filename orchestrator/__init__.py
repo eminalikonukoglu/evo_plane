@@ -14,7 +14,8 @@ Alt modüller:
 * ``orchestrator.state``   — ``GenState``: nesil durum makinesi + olay günlüğü.
 * ``orchestrator.gen0``    — ``Gen0Plan``: Gen 0 taban çizgisi plan üretici.
 * ``orchestrator.run0``    — ``run_mini_generation``: uçtan uca mini-nesil koşumu.
-* ``orchestrator.cli``     — ``status`` / ``run`` / ``plan-gen0`` / ``run-gen0`` komutları.
+* ``orchestrator.multigen`` — ``run_generations``: çok-nesilli otomatik koşu sürücüsü.
+* ``orchestrator.cli``     — ``status`` / ``run`` / ``plan-gen0`` / ``run-gen0`` / ``run-gens`` komutları.
 """
 
 from __future__ import annotations

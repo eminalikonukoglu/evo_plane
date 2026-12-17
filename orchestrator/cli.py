@@ -26,6 +26,12 @@ TAM turu): ``artifacts/gen0_run/gen_000`` paketinin gerçek
 (gövde) ve A5 (otopilot) uygulayıcılarına gider, evrilmiş tanım/otopilotla
 ``gen_001`` GERÇEK koşulur (twin real mod) ve gen_000↔gen_001 defter/fark
 özeti yazılır. ``--dry-run`` bu turun önizlemesini basar.
+
+``run-gens`` (Faz 3) çok-nesilli otomatik koşu sürücüsüdür — gece koşusunun
+kalbi (plan.md §8): gen_000 taban koşumu → döngüde evrim turu → defter +
+plateau denetimi; plateau (3 geçerli nesilde <%0.05 pp net iyileşme) veya
+süre bütçesinde erken durur, tekil nesil hatalarında zinciri son sağlam
+paketten sürdürür. ``--dry-run`` koşulacak zincirin planını basar.
 """
 
 from __future__ import annotations
@@ -34,6 +40,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.gen0 import build_plan, to_json, validate_plan
@@ -160,6 +167,57 @@ def _build_parser() -> argparse.ArgumentParser:
         "--root",
         default=".",
         help="Çıktı kökü; artifacts/gen0_run/ ve olay günlüğü bunun altına yazılır.",
+    )
+
+    gens_cmd = subparsers.add_parser(
+        "run-gens",
+        help=(
+            "Çok-nesilli otomatik koşu sürücüsü: gen_000 → evrim turları → "
+            "plateau denetimi (plan.md §8 gece koşusu)."
+        ),
+    )
+    gens_cmd.add_argument(
+        "--n",
+        type=int,
+        default=2,
+        help="Nesil sayısı (gen_000 dahil; varsayılan: 2).",
+    )
+    gens_cmd.add_argument(
+        "--count",
+        type=int,
+        default=3,
+        help="Nesil başına senaryo (uçuş) sayısı (varsayılan: 3).",
+    )
+    gens_cmd.add_argument(
+        "--seed",
+        type=int,
+        default=43,
+        help=(
+            "Taban senaryo tohumu; nesil g kendi havuzunu seed+g tohumuyla "
+            "üretir (varsayılan: 43)."
+        ),
+    )
+    gens_cmd.add_argument(
+        "--max-minutes",
+        type=float,
+        default=30.0,
+        help=(
+            "Toplam duvar süresi bütçesi, dakika (varsayılan: 30; yumuşak "
+            "sınır — nesil ortasında kesilmez)."
+        ),
+    )
+    gens_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Koşulacak zincirin planını gösterir; koşmaz, dosya yazmaz ve "
+            "olay kaydetmez."
+        ),
+    )
+    gens_cmd.add_argument(
+        "--root",
+        default=".",
+        help="Çıktı kökü; artifacts/genN_run/ ve olay günlüğü bunun altına yazılır.",
     )
     return parser
 
@@ -480,6 +538,125 @@ def _evolve_command(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _chain_row(record: dict[str, Any]) -> str:
+    """Rapor zincir kaydını tek satırlık Türkçe metne indirger.
+
+    Args:
+        record: ``run_generations`` raporundaki tek zincir kaydı
+            (``status="ok"`` ya da ``status="error"``).
+
+    Returns:
+        ``gen_NNN tohum=... tam=%.. max_g_p99=.. süre=..sn OK`` biçiminde
+        satır; hata kayıtlarında hata mesajı taşınır.
+    """
+    head = f"gen_{int(record['generation']):03d} tohum={record['seed']}"
+    if record.get("status") != "ok":
+        return f"{head}  HATA ({record['error_type']}): {record['error']}"
+    line = (
+        f"{head}  tam=%{float(record['success_rate']) * 100:.2f}  "
+        f"max_g_p99={float(record['max_g_p99']):.3f}  "
+        f"süre={float(record['wall_s']):.1f}sn  OK"
+    )
+    if record.get("mode") == "evolve":
+        line += (
+            f"  (aksiyon: {record['actions_applied']} uygulandı /"
+            f" {record['actions_skipped']} atlandı)"
+        )
+    return line
+
+
+_STOP_REASON_LABELS: dict[str, str] = {
+    "completed": "planlanan nesiller tamamlandı",
+    "plateau": "plateau → erken duruş (insan onayı: sonuç incelemesi)",
+    "time_budget": "süre bütçesi doldu → kibar duruş",
+    "base_generation_failed": "taban nesil başarısız → zincir kurulamadı",
+}
+#: ``stopped_reason`` değerlerinin Türkçe açıklamaları (CLI çıktısı).
+
+
+def _run_gens_command(args: argparse.Namespace) -> int:
+    """``run-gens`` alt komutunu yürütür: çok-nesilli otomatik koşu sürücüsü.
+
+    ``--dry-run``: koşulacak zincirin planını (nesil tohumları, plateau
+    kuralı, süre bütçesi) basar; koşmaz, dosya yazmaz, olay kaydetmez.
+    Gerçek modda ``orchestrator.multigen.run_generations`` çağrılır: gen_000
+    taban koşumu, ardından her nesilde evrim turu + defter + plateau
+    kararı; plateau veya süre bütçesinde erken duruş, tekil nesil
+    hatalarında zincirin son sağlam paketten sürdürülmesi. Çıkış kodu:
+    taban nesil patlarsa 2 (zincir kurulamaz), aksi halde 0 — nesil
+    hataları raporda listelenir; sürücü görevini yine de tamamlamıştır.
+
+    Args:
+        args: Çözümlenmiş CLI argümanları (``--n``, ``--count``, ``--seed``,
+            ``--max-minutes``, ``--dry-run``, ``--root``).
+
+    Returns:
+        Süreç çıkış kodu (başarı 0, taban nesil hatası/argüman hatası 2).
+    """
+    from orchestrator.multigen import STOP_BASE_FAILED, run_generations
+
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    n = int(args.n)
+    count = int(args.count)
+    base_seed = int(args.seed)
+    max_minutes = float(args.max_minutes)
+
+    if args.dry_run:
+        from metrics.engine import PLATEAU_THRESHOLD_PCT, PLATEAU_WINDOW
+
+        seeds = ", ".join(f"gen_{gen:03d}:{base_seed + gen}" for gen in range(n))
+        print("Çok-nesilli koşum planı (koşmaz, dosya yazmaz, olay kaydetmez)")
+        print(f"Nesil sayısı     : {n}")
+        print(f"Nesil başına uçuş: {count}")
+        print(f"Tohumlar         : {seeds} (taban {base_seed}; nesil g → seed+g)")
+        print(f"Süre bütçesi     : {max_minutes:g} dk (yumuşak; nesil ortasında kesilmez)")
+        print(
+            f"Plateau kuralı   : son {PLATEAU_WINDOW} geçerli nesilde net iyileşme "
+            f"< %{PLATEAU_THRESHOLD_PCT:g} → dur (plan.md §2 karar 17)"
+        )
+        print(
+            f"Koşmak için      : python -m orchestrator.cli run-gens "
+            f"--n {n} --count {count} --seed {base_seed}"
+        )
+        return EXIT_OK
+
+    try:
+        report = run_generations(
+            n_generations=n,
+            count=count,
+            base_seed=base_seed,
+            max_minutes=max_minutes,
+            out_root=Path(args.root),
+        )
+    except Exception as exc:  # noqa: BLE001 — Türkçe hata + çıkış 2 (olay yazıldı)
+        print(f"Hata: {exc}")
+        return EXIT_ERROR
+
+    verdict = report["plateau"]
+    print("Çok-nesilli koşum tamamlandı (plan.md §8 gece koşusu sürücüsü)")
+    print(
+        f"Plan / sonuç     : {report['n_planned']} nesil → "
+        f"{report['completed']} tamam, {report['failed']} hata"
+    )
+    print("Nesil zinciri:")
+    for record in report["generations"]:
+        print(f"  {_chain_row(record)}")
+    if report["errors"]:
+        print(f"Hata listesi     : {report['failed']} hata")
+        for item in report["errors"]:
+            print(f"  - gen_{int(item['generation']):03d}: {item['error']}")
+    else:
+        print("Hata listesi     : yok")
+    print(f"Plateau kararı   : {verdict['status']} — {verdict['note']}")
+    reason = str(report["stopped_reason"])
+    print(f"Durma nedeni     : {reason} ({_STOP_REASON_LABELS.get(reason, '-')})")
+    print(f"Toplam süre      : {report['wall_s']:.2f} sn (bütçe: {max_minutes:g} dk)")
+    print(f"Olay günlüğü     : {report['events_path']}")
+    return EXIT_ERROR if reason == STOP_BASE_FAILED else EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI giriş noktası; süreç çıkış kodunu döndürür.
 
@@ -489,8 +666,9 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         0: Başarı. 2: Bilinen hata (eksik/bozuk config, doğrulama ihlali,
-        uygulanmamış koşum, mini-nesil koşum hatası). Tanınmayan
-        argümanlarda argparse kendisi 2 ile çıkar.
+        uygulanmamış koşum, mini-nesil koşum hatası, çok-nesilli koşumda
+        taban nesil hatası). Tanınmayan argümanlarda argparse kendisi
+        2 ile çıkar.
     """
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -500,6 +678,8 @@ def main(argv: list[str] | None = None) -> int:
         return _plan_gen0_command(args)
     if args.command == "run-gen0":
         return _run_gen0_command(args)
+    if args.command == "run-gens":
+        return _run_gens_command(args)
     return _run_command(args)
 
 
