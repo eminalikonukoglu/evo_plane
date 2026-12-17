@@ -28,6 +28,7 @@ yüksek sadakatli Python ikiziyle (A5) birlikte JSBSim'de headless uçurulur;
 | Dosya | İçerik |
 |---|---|
 | `runner.py` | `Tier1Runner` (`workers=5`, `batch_size=512`, `timeout_s=120.0`), `chunked`, `plan_batches`, `summarize`, `worker_entry` |
+| `smoke.py` | `run_smoke` (f16 + reset00 yönetimsiz smoke koşumu), `Tier1CostEstimate`, CLI — Faz 1 hız ölçümü (plan.md §11) |
 | `_lazy.py` | `require_jsbsim()` — tembel import; jsbsim yoksa Türkçe `ImportError` |
 
 ## Batching ve paralelleştirme planı (Faz 1'de etkinleşir, plan.md §11)
@@ -55,6 +56,48 @@ yüksek sadakatli Python ikiziyle (A5) birlikte JSBSim'de headless uçurulur;
   jsbsim ön koşulunu doğrular, placeholder'a elektronik sonuç üretmez
   (yanlış etiket eleme hunisini zehirler).
 
+## Smoke Test & Tier-1 Maliyet Sabiti
+
+Faz 1'in ilk ölçüm görevi (plan.md §11; docs/jet_model_scan.md §5 madde 1):
+`f16` + `reset00` (pistten-kalkış IC'leri) ile tek yönetimsiz koşu — otopilot
+yoktur, amaç JSBSim entegrasyonunu doğrulamak ve fizik adımının duvar-saati
+maliyetini ölçmektir (plan.md §10: tahminler gerçek ölçümle kalibre edilir).
+
+```bash
+python -m runner_jsbsim.smoke --seconds 10 --estimate --report-dir artifacts/smoke
+```
+
+**Çıktı alanları (`run_smoke` dönüşü / JSON raporu):**
+
+| Alan | Anlamı |
+|---|---|
+| `model`, `ic`, `dt_s` | Yüklenen model/IC ve adım aralığı |
+| `sim_time`, `steps` | Ulaşılan sim saniyesi ve atılan fizik adımı |
+| `wall_time_s`, `per_step_ms` | Koşum duvar süresi ve adım başına milisaniye (Tier-1 maliyet sabiti) |
+| `model_load_s` | `f16` model yükleme süresi |
+| `altitude_ft` / `speed_fps` | Son durum: irtifa (ASL) / toplam hız (Vt) |
+| `engine_on`, `solver_ok` | Motor çalışma durumu (IC'den) / çözücünün koşuyu bitirmeden durup durmadığı |
+
+**Maliyet denklemi (`Tier1CostEstimate`):**
+
+```
+per_flight_mission_s = (duvar_sn / sim_sn) × 480 sn   # 480 = 60 × mission_multiplier
+generation_hours     = per_flight_mission_s × scenarios_per_gen / workers / 3600
+```
+
+- `mission_multiplier=8.0`: standart 60 sn smoke ↔ ~8 dk tam görev (480/60;
+  profil plan.md §6: kalkış → tırmanış → seyir → yaklaşma → iniş). Görev
+  uzunluğu smoke uzunluğundan bağımsızdır: `mission_sim_seconds = 480 sn`.
+- Varsayılan: 1.000.000 senaryo / 5 işçi süreç (plan.md §2 karar 24).
+- Sonuç **fizik alt sınırıdır**: PX4 ikizi kontrol maliyeti ve telemetri
+  yazımı dahil değildir; plan.md §10 hedefi (8–14 saat/nesil) ile karşılaştırın.
+- Zamanlamadan önce ayrı bir geçici örnek üzerinde 120 adımlık ısınma
+  koşusu atılır; ardından 3 taze örnek koşulur ve en düşük duvar süreli
+  tur raporlanır (OS jitter'i `per_step_ms`'i şişirmez, sim saati her
+  turda tam 0'dan başlar). Rapor alanı: `measure_runs`.
+- Rapor JSON'u `--report-dir` verilirse `artifacts/smoke/smoke_f16_<ts>.json`
+  altına yazılır (`artifacts/` koşum çıktısı köküdür, plan.md §14.2).
+
 ## jsbsim kurulum notu
 
 `jsbsim` isteğe bağlı bağımlılıktır (`pyproject.toml` `[sim]` extra).
@@ -63,6 +106,10 @@ Koşum öncesi:
 ```bash
 pip install -e '.[sim]'
 ```
+
+Doğrulanmış sürüm: **jsbsim 1.3.3** — `cp314-cp314-win_amd64` tekerleği
+Python 3.14 `.venv`'sine sorunsuz kuruldu (2026-12-17); bağlamlar
+snake_case'tir (`load_model`, `load_ic(ad, True)`, `run_ic`, `run`).
 
 Kurulu değilken `require_jsbsim()` Türkçe `ImportError`, `worker_entry`
 Türkçe `RuntimeError` fırlatır; buna karşılık paket importu

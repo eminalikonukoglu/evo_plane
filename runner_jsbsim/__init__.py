@@ -4,8 +4,10 @@ Tier-1 hızlı eleme koşumu: JSBSim headless toplu koşum + PX4 ikizi
 kontrolcüsü, ``multiprocessing`` ile 5 süreç (plan.md §2 karar 24),
 porsiyon batching'i ve watchdog. Bu iskelette koşum mantığı Faz 1'de
 etkinleşir (plan.md §11); ``chunked``, ``plan_batches`` ve ``summarize``
-yardımcıları şimdiden gerçek ve test edilebilirdir. ``jsbsim`` içe
-aktarımı tembeldir: ``_lazy.require_jsbsim`` üzerinden yapılır.
+yardımcıları şimdiden gerçek ve test edilebilirdir. ``smoke`` modülü Faz 1
+smoke-test koşumunu (``run_smoke``) ve Tier-1 maliyet sabiti ölçümünü
+(``Tier1CostEstimate``) taşır. ``jsbsim`` içe aktarımı tembeldir:
+``_lazy.require_jsbsim`` üzerinden yapılır.
 
 Sahiplik: A4 (plan.md §14.2) — yazma hakkı yalnızca ``runner_jsbsim/``
 klasöründedir.
@@ -21,10 +23,12 @@ __all__ = [
     "DEFAULT_WORKERS",
     "FAILURE_REASONS",
     "OUTCOMES",
+    "Tier1CostEstimate",
     "Tier1Runner",
     "chunked",
     "plan_batches",
     "require_jsbsim",
+    "run_smoke",
     "summarize",
     "worker_entry",
 ]
@@ -35,10 +39,12 @@ _EXPORT_MODULES: dict[str, str] = {
     "DEFAULT_WORKERS": ".runner",
     "FAILURE_REASONS": ".runner",
     "OUTCOMES": ".runner",
+    "Tier1CostEstimate": ".smoke",
     "Tier1Runner": ".runner",
     "chunked": ".runner",
     "plan_batches": ".runner",
     "require_jsbsim": "._lazy",
+    "run_smoke": ".smoke",
     "summarize": ".runner",
     "worker_entry": ".runner",
 }
