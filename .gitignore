@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+
+# Runtime çıktılar — yeniden üretilir; repoda tutulmaz (plan.md §3)
+artifacts/*
+!artifacts/.gitkeep
+evolution_snapshots/*
+!evolution_snapshots/.gitkeep
+
+# Ortam / IDE
+.env
+.idea/
+.vscode/
+
+# OS
+Thumbs.db
+.DS_Store
