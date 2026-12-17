@@ -10,6 +10,9 @@ Alt modüller:
 
 * ``px4_twin.controller`` — ``PX4Twin``: ``autopilot_def`` sözleşme kaydı,
   Faz 4 ``step`` ve Faz 1 ``calibrate`` iskeletleri.
+* ``px4_twin.channel_map`` — ``F16_CHANNEL_MAP``: f16 FCS ↔ PX4 kanal
+  haritası (10 gerçek XML kanalı); ``validate_mapping`` + ``bypass_report``
+  (jet_model_scan.md §4 Risk 1 çözümü).
 * ``px4_twin.utils``      — saf kontrol yardımcıları (saturation,
   slew_limiter, pid_step, wrap_angle_deg); bugün tam işlevsel.
 * ``px4_twin._lazy``      — CasADi tembel yükleme köprüsü (plan.md §2 karar 20).
@@ -22,8 +25,28 @@ Sahiplik: A5 (plan.md §14.2) — yazma hakkı yalnızca ``px4_twin/`` klasörü
 
 from __future__ import annotations
 
+from px4_twin.channel_map import (
+    F16_CHANNEL_MAP,
+    ChannelMap,
+    FcsChannel,
+    FcsRole,
+    bypass_report,
+    validate_mapping,
+)
 from px4_twin.controller import PX4Twin
 from px4_twin.utils import pid_step, saturation, slew_limiter, wrap_angle_deg
 
-__all__ = ["PX4Twin", "pid_step", "saturation", "slew_limiter", "wrap_angle_deg"]
+__all__ = [
+    "F16_CHANNEL_MAP",
+    "ChannelMap",
+    "FcsChannel",
+    "FcsRole",
+    "PX4Twin",
+    "bypass_report",
+    "pid_step",
+    "saturation",
+    "slew_limiter",
+    "validate_mapping",
+    "wrap_angle_deg",
+]
 __version__ = "0.1.0"
