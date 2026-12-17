@@ -16,8 +16,8 @@ yalnızca akışı ilerletir ve her faz geçişinde `gen_state.json` dosyasını
 | `config.py` | `OrchestratorConfig` — eşikler + `load`/`save`/`validate` |
 | `state.py` | `GenState` — faz makinesi (`idle → … → done`) + JSON kalıcılık; ayrıca `gen_events.jsonl` olay günlüğü (`append_event`/`read_events`) |
 | `gen0.py` | `Gen0Plan` — Gen 0 taban çizgisi plan üretici (`build_plan`/`validate_plan`/`to_json`) |
-| `run0.py` | `run_mini_generation` — uçtan uca mini-nesil koşumu (plan → senaryo → koşum → metrik → snapshot → olay) |
-| `cli.py` | `status`, `run`, `plan-gen0` ve `run-gen0` alt komutları |
+| `run0.py` | `run_mini_generation` — uçtan uca mini-nesil koşumu; `run_generation` (parametreli çekirdek) + `evolve_generation` — otomatik evrim turu (plan → senaryo → koşum → metrik → snapshot → olay) |
+| `cli.py` | `status`, `run`, `plan-gen0` ve `run-gen0` (`--evolve` dahil) alt komutları |
 
 ## Komutlar (depo kökünden)
 
@@ -42,6 +42,12 @@ python -m orchestrator.cli run-gen0 --count 3 --seed 42
 
 # Önce ne koşacağına bak (koşmaz, dosya yazmaz)
 python -m orchestrator.cli run-gen0 --count 3 --seed 42 --dry-run
+
+# Otomatik evrim turu önizlemesi: kaynak paketi okur, A7 aksiyonlarını basar
+python -m orchestrator.cli run-gen0 --evolve --count 3 --seed 43 --dry-run
+
+# Otomatik evrim turu: gen_000'ın gerçek sonuçlarından gen_001'i üretir
+python -m orchestrator.cli run-gen0 --evolve --count 3 --seed 43
 ```
 
 `run` ve `plan-gen0` çıktı kodları: `0` başarı, `2` bilinen hata
@@ -115,6 +121,111 @@ Senaryo sayısı : 3 (seed=42)
   ...
 Koşmak için    : python -m orchestrator.cli run-gen0 --count 3 --seed 42
 ```
+
+## Otomatik Evrim Turu (`run-gen0 --evolve`, plan.md §5-§8 TAM tur)
+
+`run-gen0 --evolve`, nesil döngüsünün **tam bir turunu ilk kez otomatik**
+koşar: gen_000'ın gerçek sonuçlarını okur, RCA → aksiyon → uygulama → yeni
+nesil koşumu → defter/fark zincirini tek komutta döndürür. A2/A5/A7/A8
+kodları değiştirilmez, yalnızca import edilir (plan.md §14.2):
+
+1. **Kanıt** — kaynak paket (varsayılan `artifacts/gen0_run/gen_000`)
+   `metrics.json`'ının `rca` alanı kanıttır (`orchestrator.run0.
+   _load_source_metrics`); kök neden alanı yoksa tur Türkçe hatayla durur
+   (varsayım YOKTUR).
+2. **Aksiyon üretimi** — `metrics.actions.recommend(evidence)` kanıtı
+   ağırlıklı `EvolutionAction` listesine çevirir (`--evolve --dry-run`
+   bu listeyi `explain` ile önizler; koşmaz, dosya yazmaz).
+3. **Uygulama** — `airframe.evolve.apply_actions` gövde hedeflerini
+   sabit limit kutusuyla (`airframe.limit_box.DEFAULT_LIMIT_BOX`) uygular;
+   `px4_twin.evolve.apply_gain_actions` kazanç/yapı hedeflerini
+   `autopilot_def`'e uygular. Sahiplik dışı hedefler `skipped`'e gerekçesiyle
+   düşer (sessiz kayıp yok); kader tablosu `evolution_diff.json`'dadır.
+   Kimlik alanı artışı (gen/aircraft_id/otopilot adı) çağıran A1'e aittir.
+4. **Yeni nesil koşumu** — `run_generation(generation=1, aircraft_def=...,
+   autopilot_def=..., use_twin_commands=True)` evrilmiş tanım/otopilotla
+   GERÇEK koşar: `artifacts/gen1_run/` altında plan/scenarios/summaries/
+   şampiyon telemetrisi + `gen_001` snapshot paketi. `use_twin=True`
+   (varsayılan) PX4 ikiz komutlarını TÜKETİR (twin real mod) — kazanç
+   aksiyonları uçuşu gerçekten değiştirir.
+5. **Defter + fark** — `snapshots.ledger.build_ledger` iki run kökünü
+   birleştirir; `evolution_ledger.txt` (A8 tablo + plateau kararı) ve
+   `evolution_diff.json` (metrik deltaları + aksiyon kaderleri + kazanç
+   deltaları) `artifacts/gen1_run/` altına yazılır.
+6. **Olay günlüğü** — `gen_events.jsonl`'ye aksiyonları da taşıyan tek
+   `gen_evolved` satırı eklenir; hata durumunda `gen_evolve_failed`.
+
+### Örnek çıktı (GERÇEK koşum, 2026-12-17)
+
+```text
+$ python -m orchestrator.cli run-gen0 --evolve --count 3 --seed 43
+Evrim turu tamamlandı (plan.md §5-§8 tam tur: RCA → aksiyon → nesil)
+Kaynak paket    : artifacts\gen0_run\gen_000
+Aksiyonlar      : 5 üretildi → 4 uygulandı / 1 atlandı
+Tam başarı      : %33.3 → %0.0
+max G (p99)     : 2.771 → 1.574
+İkiz modu       : real
+Senaryo / işçi  : 3 / 3 (seed=43)
+Şampiyon uçuş   : m43-000001
+Defter özeti    : artifacts\gen1_run\evolution_ledger.txt
+Fark özeti      : artifacts\gen1_run\evolution_diff.json
+Snapshot paketi : artifacts\gen1_run\gen_001
+Manifest        : artifacts\gen1_run\gen_001\snapshot_manifest.json
+Olay günlüğü    : gen_events.jsonl
+```
+
+Kaynak kanıt: `rca = {physical: [wind_shear_energy_mgmt],
+control: [late_flare]}` → A7 5 aksiyon üretti; 4'ü uygulandı, 1'i
+sahiplik gereği atlandı:
+
+| Hedef | Tür | Kader | Kanıt |
+|---|---|---|---|
+| `flare_pid.kp` | otopilot kazancı | uygulandı | `gains.fw_pitch_vs_kp`: 0.0022 → 0.002398 (+%9, varsayılandan malzendi) |
+| `throttle_pid.kp` | otopilot kazancı | uygulandı | `gains.fw_throttle_kp`: 0.4 → 0.424 (+%6) |
+| `flare.trigger_altitude_m` | otopilot yapı | uygulandı | `structure.blocks += flare_trigger_phase_gate` |
+| `wing.area` | gövde geometri | uygulandı | `geometry.wing_area_m2`: 27.87 → 28.093 (+%0.8, limit kutusu içinde) |
+| `approach.speed_margin_kt` | görev profili | atlandı | görev tanımı A3 üretir, A1 onaylar |
+
+gen_000↔gen_001 defteri (her iki paket `OK`, bütünlük SHA-256 doğrulu):
+
+```text
+Nesil  Paket SHA (12)  Tam başarı   Kaza  MaxG p99  Kök neden (en sık)  Durum
+  000  5a7faa930643        %33.33  %0.00     2.771  wind_shear_…        OK
+  001  8ab5695bb468         %0.00  %0.00     1.574  wind_shear_…        OK
+Plateau : insufficient (karar için en az 3 geçerli nesil gerekli)
+```
+
+### Dürüstlük notu (bu çıktı nasıl okunur)
+
+- **Mekanizma kanıtı gelmiştir**: kanıt → 5 aksiyon → 4 uygulama → evrilmiş
+  tanım/otopilot → GERÇEK 3+1 uçuş (twin real, `twin_stub=False
+  twin_fault=False`) → `gen_001` paketi → defter/fark → `gen_evolved` olayı.
+  Tam tur ~64 sn duvar süresiyle döndü.
+- **Ölçüm değişimi bonus'tur, nedensel kanıt değildir**: gen_001 kendi
+  senaryo havuzuyla koştu (seed 43; gen_000 seed 42) ve gen_000'ın geri
+  dönüşü %33.3 iken gen_001 tam başarı üretmedi (%0.0; 1 yarı başarı, 2
+  başarısızlık, 0 kaza; `max_g_p99` 2.771 → 1.574). Küçük havuzda oranlar
+  gürültülüdür; tekil turun amacı mekanizmanın döndüğünü kanıtlamaktır.
+- **Tier-1 kapsamı**: koşum paket-içi f16 fizik kullanır; gövde aksiyonu
+  (`wing.area`) Tier-1 fizikte değil snapshot `aircraft_mesh.json` +
+  Tier-2 XML zincirinde görünür. Kazanç aksiyonları twin real modda
+  gerçekten komut üretimini değiştirir. Bu kapsam notu
+  `evolution_diff.json → tier1_note` alanında da taşınır.
+
+### API
+
+- `orchestrator.run0.run_generation(count, seed, out_root, *, generation,
+  aircraft_def, autopilot_def, use_twin_commands, plan_overrides,
+  complete_event, failed_event, error_label)` — parametreli nesil koşumu
+  çekirdeği; `run_mini_generation` bu çekirdeğin Gen 0 ince sarmalayıcısıdır
+  (v1 imza/davranış birebir korunur).
+- `orchestrator.run0.evolve_generation(source_run_dir, count=3, seed=43,
+  use_twin=True, out_root=None)` — evrim turu; dönen sözlükte
+  `actions_total/actions_applied/actions_skipped`, aksiyon başına `fate`
+  kayıtları, `source_/target_success_rate`, `max_g_p99_delta`,
+  `gains_delta`, `blocks_added`, `plateau` ve tüm dosya yolları bulunur.
+- `orchestrator.run0.evolution_preview(source_run_dir)` — `--dry-run`
+  önizlemesinin veri kaynağı (koşmaz, yazmaz).
 
 ## Gen 0 Planlama (plan.md §11 Faz 1)
 

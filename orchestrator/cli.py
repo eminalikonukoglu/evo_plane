@@ -19,6 +19,13 @@ günlüğüne ``gen0_planned`` olayı kaydedilir.
 gerçek JSBSim koşumu → metrik → snapshot → olay günlüğü tek komutta
 (``orchestrator.run0.run_mini_generation``). ``--dry-run`` planı ve
 senaryo sayısını gösterir, koşmaz ve hiçbir dosya yazmaz.
+
+``run-gen0 --evolve`` otomatik evrim turudur (plan.md §5-§8 döngüsünün
+TAM turu): ``artifacts/gen0_run/gen_000`` paketinin gerçek
+``metrics.json`` sonuçları kanıt olur, A7 ``recommend`` aksiyonları A2
+(gövde) ve A5 (otopilot) uygulayıcılarına gider, evrilmiş tanım/otopilotla
+``gen_001`` GERÇEK koşulur (twin real mod) ve gen_000↔gen_001 defter/fark
+özeti yazılır. ``--dry-run`` bu turun önizlemesini basar.
 """
 
 from __future__ import annotations
@@ -131,6 +138,15 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=42,
         help="Senaryo üretim tohumu (varsayılan: 42).",
+    )
+    run0_cmd.add_argument(
+        "--evolve",
+        action="store_true",
+        help=(
+            "Otomatik evrim turu: gen_000 paketini kaynak alıp RCA "
+            "aksiyonlarını A2/A5 uygulayıcılarına uygulayarak gen_001 "
+            "koşumunu üretir (twin real mod)."
+        ),
     )
     run0_cmd.add_argument(
         "--dry-run",
@@ -304,16 +320,16 @@ def _plan_gen0_command(args: argparse.Namespace) -> int:
 def _run_gen0_command(args: argparse.Namespace) -> int:
     """``run-gen0`` alt komutunu yürütür: dry-run'da gösterir, gerçek modda koşar.
 
-    ``--dry-run``: plan daraltılır (``scenario_pool_size = count``), yazdırılır;
-    senaryo havuzu ``gen_mission_scenarios`` ile üretilip sayılır ve kısa bir
-    önizleme basılır. Koşum YAPILMAZ; dosya ve olay YAZILMAZ. Gerçek modda
-    ``orchestrator.run0.run_mini_generation`` çağrılır ve Türkçe özet basılır;
-    hata durumunda (koşum katmanı zaten olay günlüğüne ``gen0_run_failed``
-    yazar) süreç çıkış kodu 2 ile biter.
+    ``--evolve`` verilirse akış ``_evolve_command``'a devredilir (otomatik
+    evrim turu; gen_000 kaynaktan alınır). Verilmezse v1 davranışı aynen
+    sürer: ``--dry-run`` plan daraltıp senaryo önizlemesi basar, koşum
+    YAPILMAZ; gerçek modda ``orchestrator.run0.run_mini_generation``
+    çağrılır ve Türkçe özet basılır; hata durumunda (koşum katmanı zaten
+    olay günlüğüne ``gen0_run_failed`` yazar) süreç çıkış kodu 2 ile biter.
 
     Args:
         args: Çözümlenmiş CLI argümanları (``--count``, ``--seed``,
-            ``--dry-run``, ``--root``).
+            ``--evolve``, ``--dry-run``, ``--root``).
 
     Returns:
         Süreç çıkış kodu (başarı 0, bilinen hata 2).
@@ -325,6 +341,9 @@ def _run_gen0_command(args: argparse.Namespace) -> int:
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    if args.evolve:
+        return _evolve_command(args)
 
     count = int(args.count)
     seed = int(args.seed)
@@ -369,6 +388,92 @@ def _run_gen0_command(args: argparse.Namespace) -> int:
     print(f"max G (p99/tepe): {summary['max_g_p99']:.3f} / {summary['max_g_peak']:.3f}")
     print(f"Süre            : {summary['wall_s']:.2f} sn")
     print(f"Şampiyon uçuş   : {summary['champion_scenario_id']}")
+    print(f"Snapshot paketi : {summary['snapshot_dir']}")
+    print(f"Manifest        : {summary['manifest_path']}")
+    print(f"Olay günlüğü    : {summary['events_path']}")
+    return EXIT_OK
+
+
+def _evolve_command(args: argparse.Namespace) -> int:
+    """``run-gen0 --evolve``: otomatik evrim turu (gen_000 → gen_001).
+
+    ``--dry-run``: kaynak paketi okur, A7 ``recommend`` aksiyonlarını
+    üretir ve Türkçe özetini basar; koşmaz, dosya yazmaz, olay kaydetmez.
+    Gerçek modda ``orchestrator.run0.evolve_generation`` çağrılır: aksiyonlar
+    A2/A5 uygulayıcılarına gider, evrilmiş tanım/otopilotla gen_001 GERÇEK
+    koşulur (twin real), gen_000↔gen_001 defter/fark özeti yazılır ve
+    ``gen_evolved`` olayı kaydedilir. Hata durumunda çıkış kodu 2 (olay
+    günlüğüne ``gen_evolve_failed`` yazılmıştır).
+
+    Args:
+        args: Çözümlenmiş CLI argümanları (``--count``, ``--seed``,
+            ``--dry-run``, ``--root``).
+
+    Returns:
+        Süreç çıkış kodu (başarı 0, bilinen hata 2).
+    """
+    from orchestrator.run0 import GEN0_RUN_DIRNAME, evolve_generation
+
+    source = Path(args.root) / "artifacts" / GEN0_RUN_DIRNAME / "gen_000"
+    count = int(args.count)
+    seed = int(args.seed)
+
+    if args.dry_run:
+        from orchestrator.run0 import evolution_preview
+
+        try:
+            preview = evolution_preview(source)
+        except (OSError, TypeError, ValueError, RuntimeError) as exc:
+            print(f"Hata: {exc}")
+            return EXIT_ERROR
+        print("Evrim turu önizleme (koşmaz, dosya yazmaz, olay kaydetmez)")
+        print(f"Kaynak paket    : {preview['source_run_dir']}")
+        causes = preview["root_causes"]
+        print(
+            f"Kök nedenler    : fiziksel={causes['physical'] or '-'} "
+            f"kontrol={causes['control'] or '-'}"
+        )
+        print(preview["actions_text"])
+        print(
+            f"Hedef koşum     : gen_{preview['target_generation']:03d} "
+            f"(count={count}, seed={seed}, twin=real)"
+        )
+        print(
+            f"Koşmak için     : python -m orchestrator.cli run-gen0 --evolve "
+            f"--count {count} --seed {seed}"
+        )
+        return EXIT_OK
+
+    try:
+        summary = evolve_generation(source, count=count, seed=seed, out_root=Path(args.root))
+    except Exception as exc:  # noqa: BLE001 — Türkçe hata + çıkış 2 (olay yazıldı)
+        print(f"Hata: {exc}")
+        return EXIT_ERROR
+
+    print("Evrim turu tamamlandı (plan.md §5-§8 tam tur: RCA → aksiyon → nesil)")
+    print(f"Kaynak paket    : {summary['source_run_dir']}")
+    print(
+        f"Aksiyonlar      : {summary['actions_total']} üretildi → "
+        f"{summary['actions_applied']} uygulandı / {summary['actions_skipped']} atlandı"
+    )
+    for record in summary["actions"]:
+        print(
+            f"  - {record['target_param']} [{record['fate']}] "
+            f"ağırlık={record['weight']:.2f} {record['detail']}"
+        )
+    print(
+        f"Tam başarı      : %{summary['source_success_rate'] * 100:.1f} → "
+        f"%{summary['target_success_rate'] * 100:.1f}"
+    )
+    print(
+        f"max G (p99)     : {summary['source_max_g_p99']:.3f} → "
+        f"{summary['target_max_g_p99']:.3f}"
+    )
+    print(f"İkiz modu       : {'real' if summary['use_twin_commands'] else 'fallback'}")
+    print(f"Senaryo / işçi  : {summary['count']} / {summary['workers']} (seed={summary['seed']})")
+    print(f"Şampiyon uçuş   : {summary['champion_scenario_id']}")
+    print(f"Defter özeti    : {summary['ledger_path']}")
+    print(f"Fark özeti      : {summary['diff_path']}")
     print(f"Snapshot paketi : {summary['snapshot_dir']}")
     print(f"Manifest        : {summary['manifest_path']}")
     print(f"Olay günlüğü    : {summary['events_path']}")
