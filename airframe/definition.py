@@ -187,6 +187,16 @@ class AircraftDefinition:
             },
         }
 
+    def __getitem__(self, key: str) -> Any:
+        """Şema sözlüğü tarzı salt-okunur erişim (``d["mass"]["empty_kg"]``).
+
+        ``to_dict()`` çıktısına delege eder; dönüşüm hattının (``conversion``)
+        hızlı keşif ve demo kullanımı içindir. Kalıcı tüketim için ``to_dict``
+        ya da nitelik erişimi tercih edin. ``base_model`` ``to_dict``
+        çıktısında yer almadığından bu yolla da erişilemez.
+        """
+        return self.to_dict()[key]
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AircraftDefinition:
         """Şema sözlüğünden tanım üretir; eksik alanları anlaşılır çevirir.

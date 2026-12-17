@@ -11,7 +11,11 @@ Modüller:
 - ``definition``: sözleşme veri modelleri (``AircraftDefinition`` ve altı).
 - ``limit_box``: sabit geometri limit kutusu (``LimitBox``).
 - ``designer``: optimizasyon kabuğu (Faz 3 stub) + ``apply_limit_box``.
-- ``xml_export``: JSBSim XML üretimi (Faz 1 stub) + ``jsbsim_model_name``.
+- ``conversion``: F-16 → F-16U insansızlaştırma dönüşüm hattı (plan.md §2
+  karar 29, §5 Gen 1): ``ConversionSpec``, ``convert``, ``compare``.
+- ``xml_export``: JSBSim XML üretimi (Faz 1 stub) + ``jsbsim_model_name`` +
+  kütle-denge/reset payload XML şablonları (parametrik XML üreticinin ilk
+  parçaları).
 - ``_lazy``: AeroSandbox tembel import yardımcısı (kurulu olsa da olmasa da
   çekirdek modüller import edilebilir kalır).
 
@@ -20,20 +24,31 @@ Sahiplik: A2 (plan.md §14.2) — yazma hakkı yalnızca ``airframe/`` klasörü
 
 from __future__ import annotations
 
+from .conversion import ConversionSpec, compare, convert
 from .definition import AircraftDefinition, Engine, Geometry, Mass
 from .designer import AirframeDesigner, apply_limit_box
 from .limit_box import DEFAULT_LIMIT_BOX, LimitBox
-from .xml_export import export_jsbsim_xml, jsbsim_model_name
+from .xml_export import (
+    export_jsbsim_xml,
+    jsbsim_model_name,
+    mass_balance_xml,
+    reset_payload_xml,
+)
 
 __all__ = [
     "DEFAULT_LIMIT_BOX",
     "AircraftDefinition",
     "AirframeDesigner",
+    "ConversionSpec",
     "Engine",
     "Geometry",
     "LimitBox",
     "Mass",
     "apply_limit_box",
+    "compare",
+    "convert",
     "export_jsbsim_xml",
     "jsbsim_model_name",
+    "mass_balance_xml",
+    "reset_payload_xml",
 ]
