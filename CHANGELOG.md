@@ -11,6 +11,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
 ### Milestone — İlk gerçek plateau duruşu
 - `run-gens --n 5` → **5 planlandı, 3 koşuldu, sistem durdu**: son 3 geçerli nesilde net iyileşme 0,00 pp < %0,05 eşiği (plan §2 karar 17 birebir) — 77,6 sn toplam. Zincir: gen_000 max G 3,323 → gen_001 1,552 → gen_002 1,531 (max G %53 düştü; başarı oranı 0'da kaldı — dürüst gözlem: kazanç/profil aksiyonları G'yi iyileştiriyor, başarıyı yatay tutuş sorunu sınırlıyor; Faz 3 devamının hedefi).
 
+### Added — Faz 3 açılışı (gradyan evrim + gece koşusu)
+- **A1:** Strateji zincirde — plateau artık ANINDA durdurmuyor: A7 boost merdiveni şansını kullanıyor (×1→×4), zincir hafızası ağırlıkları biriktiriyor; **gerçek 5/5 nesil koştu (146 sn)**, ×4 tavanında da durgunluk sürünce dürüstçe durdu — derin kısıt teşhis edildi (yalın kanat J'si kutu köşesi + görev-katmanı arızaları) (`ca5e3b7`).
+- **A1:** Gradyanlı evrim turu — RCA'nın `wing.area` hedefi `optimize_wing`'le yön buluyor (kör ±%2 yerine gerçek gradyan); soğuk ilk tur +26,7 sn, **sıcak nesil başına 0,59 sn**; optimizer çökerse eski yola düş (bayt-uyumluluk kanıtlı) (`ba3e3f4` zinciri: `3eff7ca`→`ca5e3b7` arası).
+
 ## [0.6.0] - 2026-12-18 (gece vardiyası 2)
 
 ### Added — Faz 2 açılışı (evrim döngüsü gerçek)

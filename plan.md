@@ -1,7 +1,7 @@
 # Self-Evolving UAV — Kapalı Döngü Eş-Tasarım (Co-Design) Motoru
 
-> **Durum:** v0.8 — **Faz 3 açılışı: gerçek gradyan evrim + ilk plateau duruşu.** optimize_wing (VLM + casadi) J %58 iyileştirdi ve JSBSim'e yüklendi; run-gens 5 planladı → 3 koştu → plateau'da durdu (max G 3,32→1,53) (18 Aralık 2026 gece 3)
-> **Bir sonraki adım:** Faz 3 devamı — evrim hedefini başarı oranına bağlama (yatay tutuş), optimize_wing'i evrim zincirine koşmak, çok-amaçlı J (G + verimlilik)
+> **Durum:** v0.9 — **Faz 3: kendini-iyileştiren gece döngüsü ÇALIŞIYOR.** run-gens 5/5 nesil koştu (gradyan + adaptif boost ×1→×4 + zincir hafızası); plateau ×4'te bile kırılmadı → derin kısıt teşhis edildi (başarıyı yatay tutuş + kanat-kütle bağı kilitliyor) (18 Aralık 2026 gece 3, kapanış)
+> **SABAH ONAY KUYRUĞU:** (1) WSL Ubuntu-24.04 + PX4 derleme (Tier-2 gerçek SITL), (2) GitHub social preview yükleme, (3) Faz 3 devamı kararları: J'ye yapısal/max-G cezası, yatay tutuş için kanat-yönlendirme aksiyonu, very Tier-1/2 doğrulama
 
 ## 1. Vizyon
 
