@@ -2,6 +2,19 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [0.9.1] - 2026-12-18 (bağlantı kapanış dalgası — 3 ajan + koordinatör)
+
+### Added — Faz 3 bağlantı zinciri kapatıldı
+- **A2 (W3-A) + koordinatör:** **Gerçek VLM mesh zinciri** — `airframe/mesh_export.py` (`export_aircraft_mesh`: kanat istasyon düğümleri AeroSandbox `WingXSec` ile birebir, ≤1e-6 m) + `run0._generation_mesh` devri; **yer tutucu dönemi kapandı**: `aircraft_mesh.json` artık 28 nokta/38 kesim gerçek wireframe, açıklık gen0 ±4,98 → gen1 ±7,0 m (%40,6) mesh'te görünür (`b319cbf`).
+- **A4 (W3-C):** **Varyant-adaptif flare + ikiz yetki devri** — zincir 3'ün kök nedeni iki katmandı: (1) gerçek modda ikiz tabanın flare komutlarını EZİYORDU (flare penceresinde elevator+rölanti gazı tabana devredilir; yatay/süruptör ikizde kalır), (2) dar kapı (>2,2 m/s) yumuşak varyantları kapsamıyordu → AGl-birincil iki katman (eşiksiz girişte latch + balloon'da rearm). Şema v1.1.0 tüketimi: `descent` gerçek faz, `payload.margin_kg` doğrulama (çift-sayım ölçülerek reddedildi) (`99db424`).
+- **A3 (W3-D):** Senaryo üretimi şema v1.1.0 dolgusu — 6 fazlı `phases` dizisi (descent açıkça duruyor) + MTOW-üstü `payload.margin_kg` türetimi; 1600 köşeli havuz jsonschema VALID; tier2 determinizmi birebir korundu (`8eb9539`).
+- **A9 (W3-B):** Timelapse gerçek panel + **5-nesil tasarım-evrimi animasyonu** — SVG morf (0,6 sn/nesil, CSS transform, hayalet katman), dürüst rozet matrisi (mesh: source/12-düğüm eşiği; graph: ≥5 bağ), tek-nesil davranış aynen (`0bf9833`).
+
+### Milestone — Başarı oranı uçtu: %0 → %33 → %33 → %100 → %67
+- **Zincir 4** (seed 43, 5 nesil, 105 sn, 0 hata): gen_000 %33,3 → gen_003 **%100,0 tam başarı** → gen_004 %66,7; skor zinciri 0,3015 → **0,6202** (+%106), şampiyon 3 kez meşru değişti, plateau YOK (evrim sürüyor — karar 17 eşiği aşılıyor). Zincir 3'te varyantlar hep %0'dı; adaptif flare bağlantısı kaldıraç oldu.
+- Timelapse final: `artifacts/preview_final/index.html` — 5 nesilde **4 panel de GERÇEK**, tasarım evrimi animasyonlu.
+- **Kalıntı (dürüst):** iki partial sonuçta ikiz 204–216 kt hız yasasıyla 5,6 ft eşiğinde takımı sıkıştırıp temassız bırakıyor (failure/nz yok) — kalıcı çözüm ikizin hız yasası (A5 sahası, sonraki dalga).
+
 ## [0.9.0] - 2026-12-18 (gündüz dalgası — 5 ajan + koordinatör)
 
 ### Added — Faz 3 dalga 2 (W2: 6 teslim + Tier-2 çift-sim)

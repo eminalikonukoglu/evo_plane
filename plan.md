@@ -239,6 +239,8 @@ Tüm nesiller tamamlandığında çalışır; altta **Generation Slider** (Gen 0
 
 ---
 
+5. **İkiz hız yasası kalıntısı (W3-C kanıtı):** flare penceresinde ikiz 204–216 kt ile gelen iki varyantı temassız bırakıyor (partial_success; failure/nz yok) — yaklaşma-fazı enerji/hız devrinin A5 sahasında kalıcı çözümü sonraki dalın hedefi.
+
 ## 14. 10-Agent Paralel Yürütme Mimarisi
 
 Hız iki kaynaktan gelir: (1) bağımsız modüllerin paralel geliştirilmesi, (2) uzun hesap koşularının (JSBSim/PX4) geliştirme ajanlarından ayrı akması. Çakışmayı önleyen tek kural ailesi: **tek yazar + donmuş sözleşmeler + QA kapısı**.
