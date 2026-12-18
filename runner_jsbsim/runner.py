@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from runner_jsbsim._lazy import require_jsbsim
-from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF, run_flight
+from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF, NEW_FAILURE_REASONS, run_flight
 
 __all__ = [
     "DEFAULT_BATCH_SIZE",
@@ -61,9 +61,12 @@ FAILURE_REASONS: tuple[str, ...] = (
     "hard_landing",
     "runway_exit",
     "mission_target_missed",
-)
-# flight_summary.schema.json "failure_reasons" enum'u; başarısızlık tanımı
-# plan.md §2 karar 8: kaza, sert iniş (G > 3.0), pistten çıkma, hedef kaçırma.
+) + NEW_FAILURE_REASONS
+# flight_summary.schema.json 1.2.0 "failure_reasons" enum'u; başarısızlık
+# tanımı plan.md §2 karar 8: kaza, sert iniş (G > 3.0), pistten çıkma, hedef
+# kaçırma. W4 kalıntı üçlüsü (``no_touchdown_float`` / ``goaround_abort`` /
+# ``shear_energy_unmanaged``) ``flight.NEW_FAILURE_REASONS`` CANONICAL
+# sabitinden import edilir — burada kopya tanım YASAKTIR (W4 plan §3).
 
 DEFAULT_WORKERS: int = 5
 # plan.md §2 karar 24: 5 çekirdek → 5 süreç (Windows Python + multiprocessing).
@@ -113,15 +116,19 @@ def summarize(
     tailstrike: bool = False,
     runway_deviation_m: float = 0.0,
     recovery_time_s: float = 0.0,
+    touchdown: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Bir senaryonun ``flight_summary`` kaydını üretir (A4 → A7 sözleşmesi).
 
-    ``contracts/schemas/flight_summary.schema.json`` alan adlarıyla birebir
-    sözlük döndürür; ``tier`` her zaman ``"tier1"``dir (bu modül Tier-1
-    koşumcusudur, plan.md §14.1 A4). ``outcome`` şema enum'unda değilse
+    ``contracts/schemas/flight_summary.schema.json`` (v1.2.0) alan adlarıyla
+    birebir sözlük döndürür; ``tier`` her zaman ``"tier1"``dir (bu modül
+    Tier-1 koşumcusudur, plan.md §14.1 A4). ``outcome`` şema enum'unda değilse
     ``ValueError`` fırlatır; ``failure_reasons`` üyeleri de enum'a karşı
-    doğrulanır. Başarı etiketleri plan.md §2 karar 8/9'dan gelir: go-around
-    her zaman ``partial_success`` sayılır, tam başarı ayrı sayaçta izlenir.
+    doğrulanır (W4 kalıntı üçlüsü dâhil). Başarı etiketleri plan.md §2 karar
+    8/9'dan gelir: go-around her zaman ``partial_success`` sayılır, tam başarı
+    ayrı sayaçta izlenir. ``touchdown`` (şema 1.2.0 opsiyonel blok) verilirse
+    sözlüğe aynen eklenir; None kalırsa alan YAZILMAZ (temas ölçümü yok =
+    varsayım yok).
     """
     if outcome not in OUTCOMES:
         allowed = ", ".join(OUTCOMES)
@@ -132,7 +139,7 @@ def summarize(
         raise ValueError(f"bilinmeyen failure_reasons üyeleri: {unknown!r}")
     if max_g < 0.0:
         raise ValueError(f"max_g negatif olamaz: {max_g}")
-    return {
+    summary: dict[str, Any] = {
         "scenario_id": scenario["scenario_id"],
         "tier": "tier1",
         "outcome": outcome,
@@ -143,6 +150,9 @@ def summarize(
         "runway_deviation_m": runway_deviation_m,
         "recovery_time_s": recovery_time_s,
     }
+    if touchdown is not None:
+        summary["touchdown"] = dict(touchdown)
+    return summary
 
 
 @dataclass(slots=True)
@@ -344,6 +354,7 @@ def worker_entry(
                 tailstrike=metrics["tailstrike"],
                 runway_deviation_m=metrics["runway_deviation_m"],
                 recovery_time_s=metrics["recovery_time_s"],
+                touchdown=metrics.get("touchdown"),
             )
         )
     return summaries
