@@ -546,7 +546,7 @@ def run_generations(
         raise ValueError(f"max_minutes pozitif olmalı (mevcut: {max_minutes})")
 
     root = Path.cwd() if out_root is None else Path(out_root)
-    events_path = root / EVENTS_FILENAME
+    events_path = root / "artifacts" / EVENTS_FILENAME
     t0 = time.perf_counter()
 
     generations: list[dict[str, Any]] = []

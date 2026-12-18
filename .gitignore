@@ -24,3 +24,5 @@ evolution_snapshots/*
 # OS
 Thumbs.db
 .DS_Store
+
+gen_events.jsonl

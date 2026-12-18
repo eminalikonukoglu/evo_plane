@@ -1,7 +1,7 @@
 # Self-Evolving UAV — Kapalı Döngü Eş-Tasarım (Co-Design) Motoru
 
-> **Durum:** v0.9 — **Faz 3: kendini-iyileştiren gece döngüsü ÇALIŞIYOR.** run-gens 5/5 nesil koştu (gradyan + adaptif boost ×1→×4 + zincir hafızası); plateau ×4'te bile kırılmadı → derin kısıt teşhis edildi (başarıyı yatay tutuş + kanat-kütle bağı kilitliyor) (18 Aralık 2026 gece 3, kapanış)
-> **SABAH ONAY KUYRUĞU:** (1) WSL Ubuntu-24.04 + PX4 derleme (Tier-2 gerçek SITL), (2) GitHub social preview yükleme, (3) Faz 3 devamı kararları: J'ye yapısal/max-G cezası, yatay tutuş için kanat-yönlendirme aksiyonu, very Tier-1/2 doğrulama
+> **Durum:** v0.9.1 — **Faz 3: bağlantı dalgası kapandı, başarı oranı uçtu.** Zincir 4: %33→%33→%33→%100→%67, şampiyon 0,3015→0,6202 (+%106); Tier-2 konteynerde derlendi + ilk çift-sim boot (TCP 4560); tüm timelapse panelleri gerçek (18 Aralık 2026, kapanış)
+> **KALAN (analiz-dalgası 3 ajan + koordinatör):** (1) ikiz hız yasası — temassız 2 partial (A5), (2) RCA→aksiyon beslemesi — crash/temassız reason'ları yok, 0 aksiyon üretiyor (A7+A10 şema 1.2.0), (3) Tier2Runner gerçek koşum hattı (stub, A6), (4) span cezası (ertelendi), (5) social preview — ✅ kullanıcı yaptı (`18c28f3`)
 
 ## 1. Vizyon
 
