@@ -14,7 +14,7 @@ authors = [{ name = "eminalikonukoglu" }]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "jsonschema>=4.21", "ruff>=0.4"]
-sim = ["aerosandbox>=4", "jsbsim>=1.2", "casadi>=3.6"]
+sim = ["aerosandbox>=4", "jsbsim>=1.2", "casadi>=3.6", "pymavlink>=2.4"]
 
 [tool.setuptools.packages.find]
 include = [
