@@ -250,6 +250,141 @@ kademiyi aşmamalı, ağırlık (0-1) ise RCA önceliğini payın büyüklüğü
   ulaşır. Kayıtlara faz-detay alanı eklemek donmuş sözleşmeyi kırar
   (sürüm artışı + A1 onayı gerekir).
 
+## Tier-2 Önceliklendirme (`scenarios.tier2_priority`)
+
+plan.md §10 bilinen riskler madde 2'nin senaryo tarafı önlemi: 30–50k
+gerçek PX4 SITL koşusu (plan.md §2 karar 19) 16 GB RAM'de nesil süresini
+uzatabilir; Tier-1 (hızlı PX4 ikizi) havuzu eledikten sonra Tier-2'nin
+dar bütçesi **sınırda/bilgilendirici** senaryolara harcanır (plan.md §4
+huni: "sınırda kalanlar" gerçek SITL'e gider). Bütün fonksiyonlar
+deterministiktir; rastgelelik yalnızca eşitlik bozmada ve tohumludur.
+
+### Aşırılık skoru (`score_scenario`)
+
+Skor 0..1'dir ve bileşen girdileri arttıkça monoton artar (0 = köşe
+değil, 1 = tam sınırda). Bileşenler `PriorityWeights` (donmuş) ile
+ağırlıklandırılır:
+
+| Bileşen | Formül | Ağırlık | Gerekçe (kaynak hizalı) |
+|---|---|---|---|
+| rüzgâr | `speed_kt / 40` | 0.20 | 0–40 kt bandın üst bölgesi lateral dar kapıyı ve shear enerjisini vurur (plan karar 5). Gust ve shear hızı monoton izlediğinden ayrı terim yoktur; yön döngüsel olduğundan aşırılık ekseni değildir |
+| aşırı yük | `(mass − 6400) / 8000` | 0.15 | Boş ağırlık→MTOW+%20 bandında lineer; MTOW üstü alt bandı ölçeğin üst %30'una denk gelir (plan karar 6; çapalar `ScenarioGenerator` varsayılanları) |
+| arıza şiddeti | `severity × tür kritikliği` | 0.35 | En güçlü tek sinyal: A4 enjeksiyon bantlarının alt ucundan itibaren etki kompanize edilemez (engine 1.00, cg_shift 0.95, flap_gear 0.90, sensor_noise 0.80; `flight.py` semantiği SALT-okundu) |
+| görev fazı kritikliği | `PHASE_CRITICALITY[faz]` | 0.30 | `mission.FULL_MISSION` rüzgâr zarf payları (SALT): takeoff/landing 1.00, approach 0.90, climb 0.80, cruise/descent 0.70. `none` senaryoda bileşen 0.0'dır (temiz köşe dibe düşer) |
+
+```python
+from scenarios.failure_profile import gen_failure_stratified
+from scenarios.tier2_priority import (
+    coverage_report,
+    format_coverage,
+    score_scenario,
+    select_for_tier2,
+)
+
+pool = gen_failure_stratified(40, seed=42)          # 4×5 = 20 hücre, hücre başına 2
+report = select_for_tier2(pool, budget=12, seed=42)  # SelectionReport (frozen)
+print(report.summary())
+print(format_coverage(coverage_report(list(report.selected), pool)))
+score = score_scenario(pool[0])                      # tek senaryo skoru (0..1)
+```
+
+### Seçim stratejisi (`select_for_tier2`)
+
+1. **Hücre garantisi:** havuzda bulunan her tür-faz hücresi (4 arıza
+   türü × 5 faz = 20 hücre; `gen_failure_stratified` matrisiyle uyumlu)
+   en iyi üyesiyle temsil edilir; hücreler en iyi üye skoruna göre
+   önceliklenir. Bütçe 20 hücrenin altındaysa kapsanamayanlar raporda
+   DÜRÜSTÇE listelenir (sessiz kayıp yok).
+2. **Skor doldurması:** kalan bütçe, seçilmemişlerin skor sırasıyla
+   doldurulur; eşit skor gruplarının iç sırası tohumlu RNG ile karılır.
+3. **Eşitlik bozma RNG:** aynı havuz + bütçe + seed → birebir aynı
+   seçim (final sıra skor sırası, eşitlikte kimlik).
+
+`none/cruise` (ve şema 1.1.0'ın opsiyonel `descent` fazı) hücresi
+garanti evreni dışındadır: temiz köşe Tier-2 bütçesini harcatmamalı,
+bu üyeler yalnız skor sırasıyla girebilir. Seçim raporu
+(`SelectionReport`, frozen): `selected` (skor sırasında) +
+`selected_scores` + `guaranteed_ids` (hücre garantisi) + `rejected`
+(`RejectionEntry`: kimlik, skor, Türkçe gerekçe) + bütçe/seed/havuz
+özeti. `coverage_report(selected, pool)` JSON-uyumlu sözlük döndürür:
+hücre kapsama oranı, kapsanmayan hücreler, seçim matrisi ve skor
+dağılım özeti (min/p25/medyan/p75/maks/ortalama).
+
+**Gerçek örnek çıktı** (`gen_failure_stratified(40, seed=42)` →
+
+`select_for_tier2(budget=12, seed=42)`; bütçe < 20 hücre olduğundan
+kapsama bütçeyle sınırlıdır):
+
+```text
+Tier-2 secim raporu: havuz=40 butce=12 seed=42
+secilen=12 (hucre garantisinden=12, skor doldurmadan=0) red=28
+hucre kapsamasi: 12/20; kapsanmayan=8
+skor (secilen): min=0.7013 orta=0.7509 maks=0.8775 ort=0.7555
+ust 3: f42-000036=0.8775, f42-000024=0.8151, f42-000038=0.7873
+
+hucre kapsama: 12/20 (%60.0); havuzda bulunan hucre=20
+kapsanmayan: flap_gear/climb, flap_gear/cruise, cg_shift/cruise, cg_shift/approach, sensor_noise/climb, sensor_noise/cruise, sensor_noise/approach, sensor_noise/landing
+secim matrisi (sayilar secilen adedi):
+tur\faz        takeoff     climb    cruise  approach   landing
+engine              1         1         1         1         1
+flap_gear           1         0         0         1         1
+cg_shift            1         1         0         0         1
+sensor_noise        1         0         0         0         0
+skor (secilen): min=0.7013 p25=0.7157 orta=0.7493 p75=0.7787 maks=0.8775 ort=0.7555
+```
+
+Bütçe hücre sayısına ulaşınca tam kapsama garanti edilir
+(`budget=25` → 20 hücre garantisi + 5 skor doldurma):
+
+```text
+Tier-2 secim raporu: havuz=40 butce=25 seed=42
+secilen=25 (hucre garantisinden=20, skor doldurmadan=5) red=15
+hucre kapsamasi: 20/20
+skor (secilen): min=0.4719 orta=0.7080 maks=0.8775 ort=0.6941
+ust 3: f42-000036=0.8775, f42-000024=0.8151, f42-000038=0.7873
+```
+
+### CLI köprüsü
+
+`generator` CLI'sı havuzu `build_pool`'dan besler
+(`--tier2-select` verilince havuz özeti yerine seçim + kapsama raporu
+yazılır):
+
+```bash
+python -m scenarios.generator 40 --tier2-select 12 --seed 42
+```
+
+```text
+Tier-2 secim raporu: havuz=40 butce=12 seed=42
+secilen=12 (hucre garantisinden=12, skor doldurmadan=0) red=28
+hucre kapsamasi: 12/20; kapsanmayan=2
+skor (secilen): min=0.5581 orta=0.7550 maks=0.8566 ort=0.7356
+ust 3: s43-000004=0.8566, s42-000751=0.8550, s42-000767=0.8350
+
+hucre kapsama: 12/20 (%60.0); havuzda bulunan hucre=14
+kapsanmayan: engine/climb, engine/cruise, flap_gear/climb, flap_gear/cruise, cg_shift/takeoff, sensor_noise/takeoff, sensor_noise/climb, sensor_noise/landing
+secim matrisi (sayilar secilen adedi):
+tur\faz        takeoff     climb    cruise  approach   landing
+engine              1         0         0         1         1
+flap_gear           1         0         0         1         1
+cg_shift            0         1         1         1         1
+sensor_noise        0         0         1         1         0
+skor (secilen): min=0.5581 p25=0.6193 orta=0.7512 p75=0.8240 maks=0.8566 ort=0.7356
+```
+
+Not: `build_pool(40, small_ok=True)` havuzu 20 grid alt kümesi + 20 MC
+karışımıdır ve yalnız 14 hücre içerir; kapsama evreni yine 20 hücredir
+ve rapor havuzda hiç bulunmayan hücreleri de dürüstçe gösterir
+(`pool_cells_present=14`). Tier-2 bütçe planı Tier-1 filtresi çıktısı
+üzerinden beslendiğinde (sınırda kalanlar) aynı çağrı doğrudan
+kullanılır.
+
+### Determinizm
+
+Aynı havuz + bütçe + seed seçimini birebir üretir (doğrulandı: iki
+koşumun `selected`, `selected_scores` ve `rejected` alanları aynı);
+`score_scenario`/`score_components` rastgelelik içermez.
+
 ## Doğrulama (repo kökünden)
 
 ```bash
@@ -258,6 +393,11 @@ python -m scenarios.mission --demo
 python -m scenarios.mission 50 --seed 7
 python -c "from scenarios.failure_profile import gen_failure_stratified, format_failure_matrix; \
 r = gen_failure_stratified(12); print(format_failure_matrix(r))"
+python -c "from scenarios.failure_profile import gen_failure_stratified; \
+from scenarios.tier2_priority import coverage_report, format_coverage, select_for_tier2; \
+p = gen_failure_stratified(40, seed=42); r = select_for_tier2(p, budget=12, seed=42); \
+print(r.summary()); print(format_coverage(coverage_report(list(r.selected), p)))"
+python -m scenarios.generator 40 --tier2-select 12 --seed 42
 python -c "from scenarios.generator import ScenarioGenerator; \
 p = ScenarioGenerator().build_pool(1600); print(len(p)); print(p[0].to_dict())"
 python -c "from metrics.actions import recommend; \

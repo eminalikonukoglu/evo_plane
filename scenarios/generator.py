@@ -321,8 +321,34 @@ def _summarize(pool: list[Scenario], grid_part: int) -> str:
     )
 
 
+def _print_tier2_selection(pool: list[Scenario], budget: int, seed: int) -> None:
+    """Tier-2 önceliklendirme köprüsü: seçim raporu + kapsama raporu yazar.
+
+    ``build_pool`` havuzu sözlükleşir ve ``tier2_priority.select_for_tier2``
+    ile bütçe kadar sınırda senaryo seçilir (plan.md §10 risk 2 önlemi).
+    Tembel import: ``tier2_priority`` → ``mission`` → ``generator`` döngüsü
+    modül düzeyinde kurulmasın.
+    """
+    from .tier2_priority import (  # tembel import: döngüyü kırar
+        coverage_report,
+        format_coverage,
+        select_for_tier2,
+    )
+
+    records = [scenario.to_dict() for scenario in pool]
+    report = select_for_tier2(records, budget=budget, seed=seed)
+    print(report.summary())
+    print()
+    print(format_coverage(coverage_report(list(report.selected), records)))
+
+
 def main(argv: list[str] | None = None) -> int:
-    """CLI giriş noktası: ``python -m scenarios.generator N`` → havuz özeti."""
+    """CLI giriş noktası: ``python -m scenarios.generator N`` → havuz özeti.
+
+    ``--tier2-select N --seed S`` verilirse havuzdan N senaryo Tier-2
+    önceliklendirmesiyle seçilir ve seçim + kapsama raporu yazılır
+    (havuz özeti basılmaz; bkz. ``scenarios.tier2_priority``).
+    """
     parser = argparse.ArgumentParser(
         prog="python -m scenarios.generator",
         description="N senaryoluk grid+MC havuzu uretir ve ozetini yazar (A3).",
@@ -334,12 +360,30 @@ def main(argv: list[str] | None = None) -> int:
         default=200,
         help="havuz buyuklugu (varsayilan: 200)",
     )
+    parser.add_argument(
+        "--tier2-select",
+        type=int,
+        default=None,
+        metavar="N",
+        help="havuzdan N senaryoyu Tier-2 icin onceliklendir (plan risk 2 onlemi)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="tier2 secim esitlik-bozma tohumu (varsayilan: 42)",
+    )
     args = parser.parse_args(argv)
     if args.count < 1:
         parser.error("count en az 1 olmalidir")
+    if args.tier2_select is not None and args.tier2_select < 1:
+        parser.error("tier2-select en az 1 olmalidir")
     generator = ScenarioGenerator()
     grid_size = generator.grid_size
     pool = generator.build_pool(args.count, small_ok=True)
+    if args.tier2_select is not None:
+        _print_tier2_selection(pool, args.tier2_select, args.seed)
+        return 0
     grid_part = grid_size if args.count >= grid_size else max(1, args.count // 2)
     if args.count < grid_size:
         print(
