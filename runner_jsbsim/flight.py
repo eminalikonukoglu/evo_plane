@@ -156,6 +156,109 @@ GA_MIN_THRUST_CAP: float = 0.20
 #: DENENMEZ, normal failure yolu sürer (ör. yüksek şiddetli motor
 #: çıkışı; motor severity ≥ ~0.6 → kapasite yetersiz).
 
+FLARE_ENGAGE_AGL_FT: float = 45.0
+#: INIS flare penceresi (ft AGL): bu yüksekliğin altında (ilk temastan
+#: önce) pitch hedefi, MSL alt-hatası yasasının yerine batış-servolu
+#: flare yasasına geçer. Gerekçe: 1500 ft'lik INIS dalışı ``th_lo``
+#: kıskacında doyar; kıskacın bıraktığı ~250 ft'ten itibaren doğal
+#: toparlanma başlasa da sürek/akort gecikmesi uçak burun-aşağı ve
+#: ~3+ m/s batışla temasa girer (temas nz zirvesi 5-6.5 g → sert iniş).
+#: Pencere yüksekliği zaman bütçesiyle dengelenmiştir: 60-100 ft'te
+#: flare, batış hedefine fazlaca yukarıda oturup kalan mesafeyi görev
+#: bitişine sığdıramaz (temas yok → partial_success; m7-000006/9);
+#: 45 ft'te dalış son hızını taşır, flare teması ~755 sn'de tamamlar
+#: (bütçe: görev sonu 760 sn) ve zaten yumuşak gelen yaklaşımayı fazla
+#: yüzdürmez. Girdiler agl (temiz) + hdot'tur; sensor_noise kirletmez.
+
+FLARE_HDOT_GAIN: float = 0.0035
+#: Flare burun kazancı (rad / (ft/s)): hdot −20 ft/s → +0.070 rad (~4°).
+#: İlk yakalama payı: pencere girişindeki güçlü dalışı çabuk söndürür.
+
+FLARE_SINK_TARGET_FPS: float = 3.0
+#: Flare batış hedefi (ft/s ≈ 0.91 m/s): flare yasası batışı bu hedefe
+#: götürür. SIFIRDAN BÜYÜKTÜR — uçak her zaman aşağı iner; temas
+#: algılama eşiği (agl 5.6 ft, takım statik yüksekliği 5.64-5.65 ft'in
+#: altında) ancak gerçek batışta geçilir: sıfır batışlı temasta takım
+#: 0.04 ft'ten az sıkışır, agl 5.64'te KALIR ve temas algılanmaz
+#: (FLARE_KP 4.5 + hedef 4.0 koşusunda uçak 9 sn takımda oturup
+#: touched=False kaldı). Hedef ayrıca 3 g eşiğinin altında tutar:
+#: temas nz tepesi ~ batış × süratle ölçeklenir (kalibrasyon: 0.62 m/s →
+#: 1.57 g; 1.28 → 1.68; 2.41-3.24 → 3.8-6.5; 220 kt civarı).
+
+FLARE_INTEGRAL_GAIN: float = 0.0025
+#: Flare integral kazancı (rad / (ft/s·s)): batış hedefine göre yavaş
+#: bütünleşme — P-only pitch döngüsünün trim droop'unu (hedefin ~1.8°
+#: altına oturması) ezer, batışı hedefe KİLİTLER. Anti-windup: oransal
+#: pay üst sınırdayken (ilk pull-up) bütünleyici DONUR, hata ±3 ft/s
+#: bandına kırpılır (ilk yakalama sırasında doyma yok); flare dışı her
+#: adımda sıfıra çekilir. Gürültü walk'u ihmal edilebilir.
+
+FLARE_ERR_CLAMP_FPS: float = 3.0
+#: Flare integral hata kırpımı (ft/s): bütünleyici yalnızca hedefe yakın
+#: küçük hataları görür; ilk pull-up'taki dev batış hatası bütünleyiciyi
+#: doldurup uçağı 50 ft'te "yüzdürmez" (anti-windup). Alt yönde kırpım
+#: daha dar olmalı: hedef altına düşen batışta (yer etkisi yüzerliği)
+#: burun-aşağı yetki sınırlı kalsın — ani dalış darbesi temas anındaki
+#: nz sivrilmesini büyütür (m7-000011 sekme teması).
+
+FLARE_ERR_CLAMP_MIN_FPS: float = -1.5
+#: Flare integral hata alt kırpımı (ft/s): negatif hata (batış hedefin
+#: altında) yavaş bütünlenir; yukarıdaki asimetri gerekçesi.
+
+FLARE_THETA_MIN_RAD: float = -0.02
+#: Flare burun alt sınırı (rad ≈ −1.1°): yer etkisi + TEF, takım
+#: yüksekliğinde sıfır batışlı yüzerlik üretebilir; hedef batışın altına
+#: düşen flare, burunu hafif aşağı vererek temasa devam edebilmelidir
+#: (0.0 alt sınırıyla flap 5.64 ft'te asılı kaldı — temas hiç geçilmedi).
+
+FLARE_THETA_MAX_RAD: float = 0.10
+#: Flare burun üst sınırı (rad ≈ 5.7°): pull-up yetkisi; tailstrike
+#: bandından (12°) ve stall korumasından uzak.
+
+FLARE_ENGAGE_MIN_SINK_MS: float = 2.2
+#: Flare açılış batış eşiği (m/s): 45 ft'in altında ve batış bu eşiğin
+#: ÜSTÜNDEYSE flare devreye girer. Gerekçe: eski yasanın doğal toparlanma
+#: eğrisi bazı yaklaşımaları zaten yumuşak getirir (m7-000009: 45 ft'te
+#: 3.4 m/s → temas 1.03 m/s, 2.35 g; m7-000010: 1.6 → 1.22 m/s, 1.68 g);
+#: bu uçaklara müdahale etmek yüzdürme + rüzgâr sürüklenmesi üretir
+#: (m7-000010 engage=45'te sapma 4.8 → 171.6 m, temas yok). Eşik üstü
+#: dik gelen yaklaşma (m42 üçlüsü 3.2-4.0 m/s; m7-000011 4.35) flare ile
+#: 0.6-1.0 m/s temasa oturur. Kapı adım-başı değerlendirilir: 45 ft
+#: altında yeniden dikleşen profil flare'i o anda açar (geç ama işe yarar).
+
+TD_SB_DELAY_S: float = 0.4
+#: Temas sonrası süruptör gecikmesi (sn): ilk temas anında süruptör anında
+#: açılırsa (eski davranış) kaldırma kuvveti düşer ve yumuşak temasa ~0.3-
+#: 0.5 g eklenir — 1.3-1.5 m/s'lik teması 3.0 g eşiğinin üstüne itebilir
+#: (m7-000011: 1.37 m/s temas → HL). Gerçekte spoiler'lar takım yükü
+#: algılandıktan kısa süre sonra açılır; burada temas + 0.4 sn.
+
+TD_DEROT_DELAY_S: float = 0.8
+#: Temas sonrası derotasyon gecikmesi (sn): bu süreye kadar pitch hedefi
+#: temas anındaki ``theta_sp`` değerine KİLİTLENİR — flare/temas geçişinde
+#: hdot geri beslemesi komuta karışamaz (sekme döngüsünün yakıtı budur).
+#: Süre dolunca hedef 0'a süreklenir (nose-wheel inişi).
+
+FLARE_SLEW: float = 0.0025
+#: Flare pull-up slew sınırı (rad/adım ≈ 0.30 rad/s): dalıştan burun
+#: yukarıya 0.22 rad'lik geçiş ~0.75 sn'de tamamlanır — temas anından
+#: önce flare oturur (taban 0.0005 rad/adım bu geçiş için yavaştır).
+
+FLARE_KP: float = 4.5
+#: Flare penceresi pitch kazancı: baz yasa kp=2.2, flare'te hedef-gerçek
+#: droop'u ~1.9°'de kalıcılaşır (dönüş 0.2°/s); motor arızalı süratli
+#: yaklaşma (212 kt) hedefi yakalayamayıp 1.6+ m/s batışla temasa girer.
+#: Temas nz tepesi batış ve yaklaşma durumuyla güçlü ölçeklenir (kalibrasyon:
+#: 0.62-0.67 m/s → 1.57-1.61 g; 1.02-1.28 → 1.68-2.35; 1.63 (seviye
+#: temas) → 5.09; 2.4-3.2 (dalış) → 3.8-6.5; vc ~206-227 kt bandı).
+#: Sıkı takip batışı erken keser ve temas anında burun-yukarı dönüş
+#: momentumu bırakır. Yalnızca flare_active (ilk temastan önce) adımlarında
+#: geçerlidir; temasta/derotasyonda ve diğer fazlarda baz kazanç.
+
+TD_SLEW: float = 0.0006
+#: Temas sonrası derotasyon slew sınırı (rad/adım ≈ 0.072 rad/s): nose
+#: wheel'e yumuşak iniş; temas anındaki sivri pitch komutu darbesi yok.
+
 ENGINE_SPOOL_TAU_S: float = 1.8
 #: Motor spool-down zaman sabiti (sn, birinci derece sönüm): kalıntıya
 #: ulaşmanın ~%86'sı 3 sn'de, ~%96'sı 6 sn'de tamamlanır → "3-6 sn'de
@@ -297,8 +400,13 @@ class _BaselineAutopilot:
     Faz-bazlı itki programı + alt-hata (alt_err, hdot) tabanlı pitch yasası
     (faz-bazlı sıkıştırma clamp'leri) + merkez-hat PD yatış tutuşu + yerde
     burun-tekeri yön tutuşu. Komutlar yumuşatıcı (1. derece alçak geçiren)
-    ve pitch talebi sürek (slew, ±0.06 rad/s; INIS son metresinde ±0.144)
-    üzerinden geçer — G sıçramalarını ve PIO'yu bastırır.
+    ve pitch talebi sürek (slew) üzerinden geçer — G sıçramalarını ve
+    PIO'yu bastırır. INIS'te faz-özel pitch zinciri vardır: üst kısımda
+    dalış yasası (th_lo kıskacı), son ~100 ft'te (FLARE_ENGAGE_AGL_FT)
+    batışı götüren AGL flare yasası, ilk temastan sonra pitch-hedef kilidi
+    + yumuşak derotasyon (TD_DEROT_DELAY_S / TD_SLEW); pitch-rate sönümü
+    bu fazda doğru işaretle (+kd*q) uygulanır (bkz. README "flare/temas
+    nz" bölümü).
     """
 
     def __init__(self, psi0: float, failure: dict[str, Any]) -> None:
@@ -307,6 +415,16 @@ class _BaselineAutopilot:
         self.engine_started = False
         self.gear_state = 1.0
         self.theta_s = 0.0
+        self.flare_on = False
+        #: INIS flare kapısı: pencere + batış eşiği (FLARE_ENGAGE_MIN_SINK_MS)
+        #: bir kez açılınca temasa dek KİLİTLİ kalır — adım-başı kapı, servonun
+        #: batışı eşiğin altına indirdiği son adımlarda yasayı KAPATIP eski
+        #: burun-aşağı yasasını geri getirebilir (kapı titremesi; üçlü
+        #: koşumda teması 0.6'dan 1.7 m/s'e bozmuştu). Latch flare dışı her
+        #: adımda (temas / go-around / faz değişimi) sıfıra çekilir.
+        self.flare_int = 0.0
+        #: INIS flare bütünleyicisi (rad): batışı FLARE_SINK_TARGET_FPS'e
+        #: kilitleyen yavaş integral; flare dışı her adımda sıfıra çekilir.
         self.cross_prev = 0.0
         self._phase_last = -1
         self.last_cmds: dict[str, float] = {}
@@ -387,6 +505,17 @@ class _BaselineAutopilot:
         vc, vt, hdot = s["vc"], s["vt"], s["hdot"]
         theta, phi, p, q, r = s["theta"], s["phi"], s["p"], s["q"], s["r"]
         on_ground = agl < 5.6 and t > 1.0
+        td_time = s.get("td_time", -1.0)
+        # s["td_time"] MUTLAK temas zamanidir (run_flight m["td_t"] = t atar;
+        # temas oncesi -1.0). Gecikme karsilastirmalari GECEN sure ile yapilmali:
+        # td_time mutlak zamanla dogrudan kiyaslanirsa DEROT kilidi hic tutmaz
+        # (temas aninda theta_t 0'a coker, burun-yukari donusumomentumi kaybedilir
+        # ve takim impulsu burun-asagi nz sivriligi uretir) ve supraptor gecikmesi
+        # ilk adimda acilir.
+        td_el = t - td_time if td_time >= 0.0 else -1.0
+        #: İlk temas sim-süresi (yoksa −1): flare/derotasyon kilidi bununla
+        #: işler. Temas gerçeği radyo-altimetreden (agl) temiz gelir; bu
+        #: yüzeyde sensor_noise gibi arıza gürültüsü yoktur.
 
         alt_t = ALT_TARGETS[phase]
         vt_t = SPD_TARGETS[phase] * KT2FPS
@@ -459,12 +588,65 @@ class _BaselineAutopilot:
                 kp, kd, a_lim = 2.2, 1.5, 0.40
             else:
                 # INIS: zaman-farkındalıklı plan (itki sabit 0.10/0.20);
-                # pitch clamp'i geniş (-0.12..0.14): glideslope yasası
-                # (-alt*K - hdot*K2) son metrelerde kendiliğinden flare yapar
+                # pitch clamp'i geniş (-0.12..0.14): üst kısımda dalış yasası,
+                # flare penceresinde (aşağıda) batış-servolu flare yasası
                 th_lo, th_hi = -0.12, 0.14
                 kp, kd, a_lim = 2.2, 1.5, 0.40
                 thr = 0.10 if vc > 150.0 * KT2FPS else 0.20
             theta_t = _clamp(theta_raw, th_lo, th_hi)
+            flare_active = False
+            if phase == 5 and not self.go_around and td_time < 0.0:
+                if (
+                    agl < FLARE_ENGAGE_AGL_FT
+                    and max(0.0, -hdot) * FPS2MS > FLARE_ENGAGE_MIN_SINK_MS
+                ):
+                    self.flare_on = True  # kapı açıldı: temas dek KİLİTLİ
+                flare_active = self.flare_on and agl < FLARE_ENGAGE_AGL_FT
+            if flare_active:
+                # FLARE (ilk temastan önce): batış servosu. MSL alt-hatası
+                # yasası 1500 ft'lik dalışta th_lo kıskacında doyar; kıskacın
+                # bıraktığı yükseklikten itibaren doğal toparlanma geç kalır
+                # ve uçak burun-aşağı, ~3+ m/s batışla temasa girer (temas
+                # nz zirvesi 5-6.5 g → sert iniş). Flare yasası oransal
+                # burun-yukarı (hdot payı: ilk yakalama) + yavaş integral
+                # (batışı hedefe kilitleyen; P-only döngünün trim droop'unu
+                # ezer) kullanır; hedef SIFIRDAN BÜYÜKTÜR — uçak takım
+                # yüksekliğinde hover yapmaz, temasa kadar iner. Girdiler
+                # agl (temiz) + hdot'tur; sensor_noise kirletmez.
+                sink_fps = max(0.0, -hdot)
+                prop = sink_fps * FLARE_HDOT_GAIN
+                if prop < FLARE_THETA_MAX_RAD:
+                    # anti-windup: oransal pay üst sınırdayken (ilk pull-up)
+                    # bütünleyici donar; hata bandı dışı hata kırpılır.
+                    err = _clamp(
+                        sink_fps - FLARE_SINK_TARGET_FPS,
+                        FLARE_ERR_CLAMP_MIN_FPS,
+                        FLARE_ERR_CLAMP_FPS,
+                    )
+                    self.flare_int = _clamp(
+                        self.flare_int + FLARE_INTEGRAL_GAIN * err * dt,
+                        FLARE_THETA_MIN_RAD,
+                        FLARE_THETA_MAX_RAD,
+                    )
+                theta_t = _clamp(
+                    prop + self.flare_int,
+                    FLARE_THETA_MIN_RAD,
+                    FLARE_THETA_MAX_RAD,
+                )
+            else:
+                if phase == 5 and td_time >= 0.0:
+                    # TEMAS/DEROTASYON: ilk temastan sonra hdot geri beslemesi
+                    # KAPANIR — sekme (porpoise) döngüsünün yakıtı budur. Hedef
+                    # önce temas anındaki değere kilitlenir, DEROT_DELAY sonra
+                    # 0'a süreklenir (nose-wheel inişi yumuşak; keskin pitch
+                    # darbesi yok).
+                    theta_t = (
+                        max(self.theta_s, 0.0)
+                        if td_el < TD_DEROT_DELAY_S
+                        else 0.0
+                    )
+                self.flare_on = False  # flare dışı adım: kapı kapalı
+                self.flare_int = 0.0  # bütünleyici sıfırda
             if phase == 2 and vc < 240.0 * KT2FPS:  # mush koruması
                 theta_t = min(theta_t, 0.05)
             if phase >= 4 and vc < 160.0 * KT2FPS:  # stall dalışı koruması
@@ -503,12 +685,48 @@ class _BaselineAutopilot:
             self._write(fdm, "fcs/speedbrake-cmd-norm", 0.0)
 
         # --- ortak kuyruk: INIS yerde tutuş, pitch sürek, yüzey komutları ---
-        if phase == 5 and on_ground:
+        if phase == 5 and on_ground and td_el >= TD_DEROT_DELAY_S:
+            # yerde derotasyon: temas-kilit penceresi doldu, burun 0'a iner
             theta_t = 0.0
-        slew = 0.0012 if (phase == 5 and agl < 60.0) else 0.0005
+        if phase == 5 and td_time >= 0.0:
+            slew = TD_SLEW  # temas sonrası: yumuşak derotasyon (sivri darbe yok)
+        elif phase == 5 and not self.go_around and agl < FLARE_ENGAGE_AGL_FT:
+            slew = FLARE_SLEW  # flare pull-up: dalıştan çıkış hızlı ama sınırlı
+        else:
+            slew = 0.0012 if (phase == 5 and agl < 60.0) else 0.0005
         slew *= dt / DT  # süre-bazlı oran: sıkıştırmada fiziksel hız korunur
         self.theta_s += _clamp(theta_t - self.theta_s, -slew, slew)
-        e_cmd = -kp * (self.theta_s - theta) - kd * q
+        if phase == 5 and not self.go_around and (
+            td_time >= 0.0 or agl < FLARE_ENGAGE_AGL_FT
+        ):
+            # INIS flare/derotasyon penceresinde sönümleme işareti düzeltmesi:
+            # bu F16 FCS'inde POZİTİF elevator komutu burun AŞAĞI döndürür
+            # (Cm tablosu: pos-rad +0.436 → Cm −0.18; açık-çevrim probu:
+            # e=−0.3 → theta yükselir). −kd*q bu işarette karşı-sönümdür:
+            # burun düşerken burun-aşağı iter; flare/temas geçişinde PIO'yu
+            # ve temas sonrası sekmeyi büyütür (telemetri: son 13 ft'te
+            # burun, burun-yukarı hedefe karşın −1°→−3.4° düştü; e_cmd'in
+            # −kd*q payı toplamı ters yöne çevirdi). Doğru işaret +kd*q.
+            #
+            # DİKKAT (kapsam): işaret düzeltmesi yalnızca flare/temas
+            # penceresinde uygulanır. Go-around tırmanışı ve 60 ft üstü
+            # dalış ESKI işaretle birebir kalır — go-around acil çekilişi
+            # (ör. cg_shift + keskin dalışta 41 ft/s batış yakalanırken)
+            # eski davranışa göre akort edilmiştir; işaret değişikliği
+            # tırmanış tepkisini yavaşlatıp temasa gönderebilir (m7-000003
+            # gerilemesi). Karar: yerel düzeltme, genel davranış dokunulmaz.
+            if flare_active:
+                # Flare penceresinde sıkı pitch takibi: kp 2.2 ile hedef-gerçek
+                # arası ~1.9° droop kalıcıdır (dönüş 0.2°/s); motor arızalı
+                # süratli yaklaşmada (212 kt) batış servo hedefini yakalayamaz
+                # ve temas 1.6+ m/s ile girer. Temas tepesi nz, takım
+                # spin-up yüküyle ~ (batış × yer sürati) ölçeklenir: droop'u
+                # kapatmak hem batışı erken keser hem temas anında burun-
+                # yukarı dönüş momentumu bırakır (takım impulsuna karşı).
+                kp = FLARE_KP
+            e_cmd = -kp * (self.theta_s - theta) + kd * q
+        else:
+            e_cmd = -kp * (self.theta_s - theta) - kd * q
 
         if ftype == "cg_shift" and phase >= int(s.get("failure_phase", 99)):
             # Ani sıçrama değil: kütle/yük kayması üstel rampayla yayılır
@@ -527,9 +745,14 @@ class _BaselineAutopilot:
         self._write(fdm, "fcs/rudder-cmd-norm", self._filt("r", r_cmd, 0.08, dt))
         self._write(fdm, "fcs/steer-cmd-norm", steer)
         if on_ground and s.get("was_airborne"):
-            self._write(fdm, "fcs/speedbrake-cmd-norm", 1.0)
+            if td_el >= TD_SB_DELAY_S:
+                self._write(fdm, "fcs/speedbrake-cmd-norm", 1.0)
+            else:
+                # temas anında süruptör AÇILMAZ: kaldırma kaybı yumuşak ilk
+                # temasa ek g yükleyip 3.0 g eşiğini zorlayabilir (TD_SB_DELAY_S).
+                self._write(fdm, "fcs/speedbrake-cmd-norm", 0.0)
             fdm.set_property_value(
-                "fcs/brake-cmd", 0.9 if t - s["td_time"] > 1.5 else 0.0
+                "fcs/brake-cmd", 0.9 if td_el > 1.5 else 0.0
             )
         elif not s.get("was_airborne"):
             self._write(fdm, "fcs/speedbrake-cmd-norm", 0.0)
