@@ -32,6 +32,13 @@ Modüller:
   hedef kapsamını raporlar (``ACTION_TARGET_MAP``, ``ENGINE_TARGET_MAP``,
   ``coverage_table``) ve JSBSim XML geri-dönüşümünü kanıtlar
   (``roundtrip_verify``).
+- ``mesh_export``: per-nesil gerçek geometri mesh export'u —
+  ``export_aircraft_mesh`` sözleşme tanımından (ya da varyant XML'inden)
+  gerçek VLM kanat planformunun + gövde omurgasının tel kafesini üretir
+  (``points``/``edges`` birincil; ``nodes``/``segments`` şema-uyum takma
+  adları; deterministik ``sha256``) ve ``aircraft_mesh.json`` halkasını
+  gerçek üreticiye bağlar (yer tutucu ``orchestrator.run0`` yazıcısının
+  yerine A2 kanıtı).
 - ``_lazy``: AeroSandbox tembel import yardımcısı (kurulu olsa da olmasa da
   çekirdek modüller import edilebilir kalır).
 
@@ -56,6 +63,7 @@ from .evolve import (
     roundtrip_verify,
 )
 from .limit_box import DEFAULT_LIMIT_BOX, LimitBox
+from .mesh_export import MeshExport, export_aircraft_mesh
 from .optimizer import (
     ApplyOptimizedResult,
     ClampedField,
@@ -96,6 +104,7 @@ __all__ = [
     "Geometry",
     "LimitBox",
     "Mass",
+    "MeshExport",
     "OptimizeResult",
     "SkippedAction",
     "TargetSpec",
@@ -106,6 +115,7 @@ __all__ = [
     "compare",
     "convert",
     "coverage_table",
+    "export_aircraft_mesh",
     "export_engine_patch",
     "export_f16_variant",
     "export_jsbsim_xml",

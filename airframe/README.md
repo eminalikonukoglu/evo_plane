@@ -14,6 +14,7 @@ gradyan-tabanlı optimizasyon ve XML + mesh üretimi.
 | `optimizer.py` | ✅ gerçek | **Faz 3 gradyan kanat optimizasyonu (plan.md §7 adım 1):** `objective()`/`objective_report()` — seyir verimliliği hedefi `J = CDi(CL_cruise) + ε·CD0` (k/CD0 gerçek VLM polar fit'inden, CL_cruise seviye uçuş koşulundan W=MTOW); `optimize_wing()` — **VLM-in-the-loop projeksiyonlu gradyan** döngüsü (ileri-fark gradyan, casadi `opti` adım alt-problemi: kutu sınırları + CL_α doğrusallaştırılmış bant, Armijo line search, ceza adaptasyonu; her aday gerçek `analyze_wing`); `OptimizeResult` (en iyi tanım + J eğrisi + iyileşme % + süre) ve `apply_optimized()` (evolve.apply_actions yolu DEĞİL — direkt tanım kopyası + kutu onayı + clamp raporu). **`impose_structural=True` (Faz 3 devamı):** kütle-geribeslemeli `MTOW_est(S)` (kanat kütle kesri ~%13, Raymer kanat-grup bandı; alan çapası donmuş Gen 0 sözleşmesi) + karar 16 (G ≤ 3.0) max-G kuadratik cezası — optimum kutu üst köşeden iç bölgeye çekilir; `False` (varsayılan) yalın davranışı birebir sürer. |
 | `xml_export.py` | ✅ gerçek | **Faz 1 parametrik üretici (scan §5 madde 2):** `locate_f16_xml()` (kurulu jsbsim paketinden gerçek f16.xml) + `export_f16_variant()` (gerçek üretim: metrics/mass_balance/ground_reactions-gear patch, self-contained dizin, reset00 türevi reset, sha256 manifest, deterministik baytlar) + `verify_variant()` (well-formed + imza + patch kanıtı). `jsbsim_model_name()`, `mass_balance_xml()` ve `reset_payload_xml()` şablonları gerçek; `export_jsbsim_xml()` (sıfırdan üretim) hâlâ Faz 1 stub'ı. **`aero_scaling=True` (Faz 3 devamı):** stok f16 aero tablolarının VLM ölçümleriyle geometrik ölçeklenmesi — LIFT α-eksenli tabloların α düğümleri `CLα_new/CLα_stock` oranının tersiyle yeniden örneklenir, polar tablo `CDDh`'ye ΔCD0 ofseti + Δk·CL² düzeltmesi yazılır; oranlar manifest `aero_scaling` bloğuna yazılır; `False` (varsayılan) tablolara dokunmaz. |
 | `evolve.py` | ✅ gerçek | **Faz 2 aksiyon katmanı (RCA→aksiyon→gövde→XML zincirinin gövde tarafı):** `ACTION_TARGET_MAP` (A7 16 hedefin tam kapsam kaydı) + `apply_actions()` (ağırlıkla ölçekli küçük göreli adım, sabit limit kutusu kırpması `clamped`'e raporlu, sahiplik dışı aksiyon `skipped`'e gerekçeyle) + `ApplyResult` (applied/clamped/skipped + yeni tanım; girdi değişmez) + `coverage_table()` + `roundtrip_verify()` (export_f16_variant → verify_variant → XML alan kanıtı, gear z kontak tablosu dahil → gerçek `load_model`, `jsbsim_loaded` bayrağı). |
+| `mesh_export.py` | ✅ gerçek | **Per-nesil gerçek geometri mesh export'u (`aircraft_mesh.json` A2 halkası):** `export_aircraft_mesh(definition \| variant_xml)` → `MeshExport` — kanat, `analyze_wing` VLM planformunun birebir tel kafes serileştirimidir (yarı-açıklık istasyonları: chord/burulma/süpürme düğümleri; açıklık/alan/süpürme değişince uçlar gerçek ölçüyü izler) + gövde omurgası/kuyruk F-16 referans orantılı çizim kabuğu; **`points`/`edges` birincil** (timelapse panel1 tüketimi), `nodes`/`segments` şema-uyum takma adları; deterministik `sha256` (kanonik JSON); varyant XML yolu `<metrics>`'ten ölçü okur (süpürme Gen 0 çapası, `provenance`'ta raporlu). Koşum kanıtı: aşağıda "aircraft_mesh.json Gerçek Üreticisi" bölümü. |
 | `_lazy.py` | ✅ gerçek | `require_aerosandbox()` tembel import; aerosandbox yoksa `"pip install -e '.[sim]'"` yönlendirmeli Türkçe ImportError. |
 
 ## F-16U Dönüşüm Hattı
@@ -734,6 +735,136 @@ Komut satırı kanıtı (tek proses: aerosandbox importu bir kez ödenir):
         r.exit_reason, r.analyze_calls, r.wall_time_s, p['ok'])"
 ```
 
+## aircraft_mesh.json Gerçek Üreticisi — `mesh_export.py`
+
+plan.md §14.1'de `aircraft_mesh.json` A2 ürünüdür; snapshot paketlerindeki
+dosya bugüne dek `orchestrator.run0._aircraft_mesh` / `_generation_mesh`
+**yer tutucusundan** geliyordu (4 düğüm, `nodes` anahtarı, `edges` yok →
+`timelapse` panel1 yer tutucu rozetini gösteriyordu). `mesh_export.py` bu
+eksik halkayı kapatır: `export_aircraft_mesh(definition | variant_xml)` sözleşme
+tanımından (ya da Tier-2 varyant XML'inden) **gerçek VLM kanat planformunun +
+gövde omurgasının** tel kafesini üretir ve `MeshExport` döner (payload +
+deterministik `sha256`).
+
+### Tüketici sözleşmesi (panel1 — `timelapse/build.py`)
+
+`timelapse` JS'i tel kafesi **`mesh.points` + `mesh.edges`** ile çizer
+(`drawWire`/`drawDots`; `makeMap` sınır kutusunu `points || nodes`'tan alır)
+ve yer tutucu rozetini `source` imzası + çizilebilir geometri yokluğu
+üzerine karar verir (`_mesh_is_placeholder`). Bu yüzden çıktıda
+**`points`/`edges` birincil anahtardır**; `nodes`/`segments` aynı verinin
+run0-şema/A8 uyum takma adlarıdır. Ek alanlar tüketicinin okumadığı kanıt
+bilgisidir. Koordinatlar demo biçimiyle aynıdır: `[x, y, z]` metre — `x`
+boyuna (burun +), `y` span (sağ kanat +), `z` yukarı.
+
+### Geometri: VLM temsili birebir, çizim kabuğu dürüst sınırlı
+
+| Bileşen | Kaynak | Dürüstlük notu |
+|---|---|---|
+| Kanat düğümleri/istasyonları | **Gerçek**: `designer.analyze_wing` VLM planformu ile birebir — `c = S/b`, kök `y=0`, uç `y=b/2`, uç LE ötelemesi `tan(sweep)·b/2`, NACA0012, taper 1.0 / burulma 0 (bugünkü A2 modeli) | Kord formülü geneldir (`c_root·(1−(1−t)·f)`, `c_root=2(S/b)/(1+t)`); sözleşmeye taper/burulma girerse mesh kayıpsız gösterir |
+| Gövde omurgası + yatay/dikey kuyruk | F-16 referans orantıları (`L=15.03/9.96·b`, hstab ±0.28·b, fin 0.22·L) | VLM gövdeyi modellemez — **çizim kabuğu**; kanat ölçüleriyle (b, c) tutarlı ölçeklenir, fizik iddiası taşımaz |
+| VLM çözücü | **Koşturulmaz** — tel kafes, çözücünün okuduğu geometrinin serileştirimidir | Ağır import yok; zaman/sürüm çıktıya sızmaz → determinizm |
+
+Düğüm/segment sırası sabittir (determinizmin parçası): gövde omurgası 0-4,
+kanat kök LE/TE 5-6, sağ kanat istasyonları 7-14 (f=0.25…1.0'da LE,TE
+çiftleri), sol ayna 15-22, yatay kuyruk 23-26, fin tepe 27 → toplam 28 düğüm,
+38 segment (omurga 4, kanat 2×(4 zincir+3 zincir+4 kaburga)+kök kaburga+2
+bağlantı, hstab 5, fin 2). İstasyon kesirleri: `0, 0.25, 0.5, 0.75, 1.0`
+(`STATION_FRACTIONS`).
+
+### Şema (zenginleştirilmiş, geriye uyumlu)
+
+```json
+{
+  "generation": 0, "aircraft_id": "...", "units": "m",
+  "source": "airframe.mesh_export (VLM gerçek)",
+  "wing_span_m": 9.96, "wing_area_m2": 27.87, "tail_volume_ratio": 0.72,
+  "points": [[x,y,z], ...],            // birincil (28 düğüm)
+  "edges":  [[i,j], ...],              // birincil (38 segment)
+  "nodes":  "<= points", "segments": "<= edges",   // şema-uyum takma adları
+  "meta":   {"wing_span_m", "wing_area_m2", "mean_chord_m", "aspect_ratio",
+             "sweep_deg", "hstab_span_m", "fin_height_m", "fuselage_length_m",
+             "node_count", "segment_count", ...},
+  "wing":   {"planform", "airfoil", "half_span_m", "mean_chord_m", "sweep_deg",
+             "taper_ratio", "twist_tip_deg", "tip_le_offset_m",
+             "stations": [{"fraction", "y_m", "x_le_m", "x_te_m", "chord_m",
+                           "twist_deg", "local_sweep_deg"}, ...]},
+  "provenance": {"generator", "input", "representation", "vlm_solver_run",
+                 "sweep_source", "station_fractions"},
+  "sha256": "kanonik JSON (sha256'sız, sort_keys, sık ayraç) özeti"
+}
+```
+
+`variant_xml` girişi (`export_f16_variant` üretimi uçak XML'i) `<metrics>`'ten
+`wingspan`(FT)/`wingarea`(FT2)/`chord`(FT, opsiyonel) okur; XML süpürme
+taşımadığından süpürme Gen 0 çapasından alınır ve
+`provenance.sweep_source` ile raporlanır. XML 4 ondalık yazar → geri dönüş
+değerleri tanımla |Δ|<5e-4 bandında tutarlıdır (koşumda doğrulandı).
+
+### Gen 0 çapası: bilinçli kırılma
+
+Stok F-16 tanımının gerçek export'u (28 düğüm) run0 yer tutucusuyla (4 düğüm,
+span 9.45) **birebir uyuşmaz** — bu uyumsuzluk beklentinin kendisidir: yer
+tutucu VLM temsilini hiç içermediğinden, "Gen 0 çapası eşleşir" gibi bir pin
+anlamsız olurdu. Panellerde rozet `points`/`edges` dolu ve `source` imzası
+temiz olduğu için **gerçek** tarafına düşer (koşumla doğrulandı). Yer
+tutucuyu yazan `orchestrator.run0` A2 sahipliği dışındadır ve
+**dokunulmamıştır**; A1'e geçiş notu: `run0._generation_mesh` bu modüle
+devredilmelidir (`export_aircraft_mesh(aircraft_def, generation=...)`).
+
+### Determinizm
+
+Aynı girdi → birebir aynı baytlar. Tüm floatlar 6 ondalığa yuvarlanır
+(`-0.0`→`0.0`), blok sırası sabittir, çıktıda zaman/çevre bilgisi yoktur;
+`sha256` payload'ın `sha256`sız kanonik halinden (`sort_keys`, sık ayraç,
+`allow_nan=False`) hesaplanır → dosyadan bağımsız yeniden doğrulanabilir.
+
+### Gerçek koşum kanıtı (`artifacts/a2_mesh_evidence/`, 18 Aralık 2026)
+
+Zincir: Gen 0 stok F-16 (`AircraftDefinition.example()`) → Gen 1
+`optimize_wing(impose_structural=True)` + `apply_optimized` (A2 gerçek
+gradyan zinciri) → Gen 2 `evolve.apply_actions(wing.area, INCREASE, w=1.0)`:
+
+| Nesil | b (m) | S (m²) | uç yarı-açıklığı (m) | kök kord (m) | mesh `sha256` |
+|---|---|---|---|---|---|
+| Gen 0 | 9.96 | 27.87 | **4.98** | 2.798 | `6c853214…53c12f2` |
+| Gen 1 | **13.999998** | **29.651038** | **6.999999** | 2.118 | `2d002d2b…4d57f` |
+| Gen 2 | 13.999998 | **30.244059** | 6.999999 | **2.160** | `dea05cf3…ebac04` |
+
+- **Yayılan açıklık:** gen 0→1'de istasyon uçları ±4.98 → ±7.0'a açılır
+  (+%40.56 span; optimize kanıtı README'deki yapısal-mod koşumuyla aynı:
+  J %43.29↓, `n_limit` 2.810, MTOW_est 12053 kg); gen 1→2'de açıklık
+  korunur, alan +%2 (evolve aksiyonu) kordu 2.118 → 2.160 büyütür.
+- **Determinizm:** üç nesilde çift-koşum bayt-eşit (`byte_equal=true`),
+  disk dosyası bellek-içi üretimle bayt-aynı, `sha256` alanı dosyadan
+  yeniden hesaplanabilir (`reproducible=true`); varyant XML girişi de
+  bayt-deterministiktir.
+- **VLM çapraz doğrulama:** mesh istasyon düğümleri AeroSandbox
+  `WingXSec` kök/uç koordinatlarıyla birebir (max hata ≤ 1e-6 m = yuvarlama
+  tabanı); `analyze_wing` gerçek VLM koşuları mesh `aspect_ratio` ile
+  eşleşir (gen0 AR 3.55944, gen1 AR 6.610222; cdi_base 0.001517 → 0.001254
+  — 1/AR span kazancı fizikte de görünür).
+- **Uçtan uca tüketici:** gerçek `timelapse.build.PlayerBuilder` ile
+  snapshot kökü kurulup HTML üretildi (`preview_mesh_panel.html`): 3 neslin
+  `mesh.points/edges` dolu, `meta.wing_span_m` 9.96/13.999998/13.999998,
+  rozet mantığının birebir kopyası üçünde de "gerçek" diyor; run0 yer
+  tutucusu aynı kuramda (karşılaştırma kaydı) yer tutucu çıkıyor.
+  Ayrıntı: `mesh_evidence_summary.json` + `consumer_player_summary.json`.
+
+### Kullanım
+
+```python
+from airframe import export_aircraft_mesh
+
+mesh = export_aircraft_mesh(definition)          # AircraftDefinition | şema sözlüğü
+mesh.write_json("artifacts/gen_001/aircraft_mesh.json")
+print(mesh.payload["sha256"])
+
+# Tier-2 varyant XML'inden (ölçüler <metrics>'ten; süpürme Gen 0 çapası):
+mesh = export_aircraft_mesh(variant_xml="artifacts/gen_001/jsbsim/gen_variant.xml",
+                            generation=1)
+```
+
 ## Sınırlar
 
 - **Sabit limit kutusu:** Geometri alanları (`wingspan_m`, `wing_area_m2`,
@@ -784,6 +915,19 @@ Komut satırı kanıtı (tek proses: aerosandbox importu bir kez ödenir):
 - AeroSandbox ara temsilleri (mesh, aero model) sözleşme yapılarına
   sızdırılmaz; yalnızca snapshot'taki `aircraft_mesh.json` üzerinden dışa
   açılır (plan.md §8).
+- **Mesh kapsamı (`mesh_export.py`):** kanat düğümleri gerçek VLM
+  planformunun serileştirimidir; gövde omurgası/yatay kuyruk/dikey kuyruk
+  F-16 referans orantılı **çizim kabuğudur** (VLM gövdeyi modellemez —
+  fizik iddiası yok) ve fin/hstab geometrisi sözleşme kuyruk hacmiyle
+  oranlanmaz (`tail_volume_ratio` yalnız kanıt alanı olarak taşınır).
+  `variant_xml` yolu süpürme açısını XML'den okuyamaz (JSBSim `<metrics>`
+  süpürme taşımaz) → Gen 0 çapası + `provenance.sweep_source` raporu;
+  XML sayıları 4 ondalık yazıldığından tanımdan geri okunan ölçülerde
+  ≤5e-4 bant sapması vardır. VLM çözücüsü koşturulmaz (tel kafes =
+  geometri temsili; determinizm için ölçüm içermeyen yol bilinçli
+  seçilmiştir). `orchestrator.run0` yer tutucusu A2 sahipliği dışında
+  olduğundan değiştirilmedi — A1 geçiş kararına kadar snapshot paketlerindeki
+  dosya yer tutucu olarak kalır; gerçek üretim bu modüldedir.
 
 ## Kurulum notu
 
