@@ -2,6 +2,27 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [0.8.0] - 2026-12-18 (sabah dalgası — 5 ajan + koordinatör)
+
+### Added — Faz 3 derinleşmesi (5 ajan paralel dalgası, koordinatör entegrasyonu)
+- **A2:** Yapısal kanat fiziği — `optimize_wing(impose_structural=True)`: kütle geri-beslemesi (kanat kesri 0.13, alan çapası Gen 0) + karar 16 max-G sert cezası → optimum kutu üst köşesinden **iç bölgeye çekildi** (ölçümlü: b=14.0, **S=29.651 m²**, J %43.29↓, `n_limit=2.81` ≤ 3.0, MTOW_est 12053 kg) (`eada198`).
+- **A2:** **Aero tablo scaling katmanı** — `xml_export(aero_scaling=True)`: LIFT α-eksenli tablolar + CDDh polar'ı VLM oranlarıyla ölçekler (41 tablo stok f16 açıkğı kapandı); Gen 0 çapası tablolara dokunmaz (bayt-uyum), determinizm sha256 eşit, JSBSim iki model yüklendi (α=5° CL 0.4096→0.4461) (`eada198`).
+- **A5:** **Lateral tutuş komple yenileme** — rota→bank PI kaskadı (integral + windup guard), enine-iz PD (`cross_m`), NPFG-ayrımlı integral disiplini, yerde merkez-tutuş, ikiz sadakat ekleri (theta slew, q-kazanç); **kök neden: P-only dış döngü kalıcı crosswind biası** — 6 kök neden raporu + 29 doğrulama vakası (`controller.py` + `verification.py`).
+- **A4:** **Go-around = yarı başarı** koşumda (karar 9): sapma>200 m / flare batış>6 m/s / hız<130 kt tetikleri + AGL ve itki koruyucuları; GA kaza ikamesi değil (grid'de doğrulandı) (`0edf64e`).
+- **A4:** Arıza derinliği — engine **spool-down** (τ=1.8 sn), flap_gear şiddet-bantlı (donma/rampa/normal), cg_shift üstel rampa, sensor_noise baro+hız kanalları (eski RNG dizileri korunur) (`0edf64e`).
+- **A3:** **Stratified arıza profili** — `FailureDistribution` + `gen_failure_stratified`: 20 tür-faz hücresinde dengeli matris, kritik-faz öncelikli ağırlıklar, tür-bantlı şiddet; taban dağılımı yenilendi (karar 33) (`c500dba`).
+- **A1:** **Şampiyon seçim kuralı** — `CompositeScore` (tam×1.0 + yarı×0.5 + G-ceza×0.3 + tailstrike×0.2), promote eşiği +0.0001, HOLD'da tekrar-sarma (reddedilen adayın paketi korunur); plateau şampiyon zincirinden (karar 34) (`09ddd95`).
+- **Koordinatör:** `px4_sitl/container.py` — Tier-2 **Docker B planı** (admin'siz; `wsl --install` gereksiz): tarama + kurulum planı; daemon v29.7.2 canlı doğrulandı (karar 32) (`d790d89`).
+- **Koordinatör:** `_twin_state`'e `cross_m` beslemesi — A5'in enine-iz döngüsü uçuşa bağlandı (karar 37) (`d0fcb26`).
+- **Koordinatör:** Zincir yapısal moda bağlandı — `GRADIENT_IMPOSE_STRUCTURAL=True` (karar 35) (`eada198`).
+
+### Milestone — Yatay tutuş çözüldü (entegrasyon zinciri, gerçek)
+- `run-gens --n 5 --seed 43` (5 ajanın işi tek ağaçta, 125 sn): sapma **246–3292 m → 0,1–0,2 m** (binlerce katı iyileşme), max_g_p99 3.323→**1.593**, şampiyon kuralı + tekrar-sarma + boost merdiveni ×1→×4 + dürüst plateau duruşu canlı. **Kalan tek engel (ölçülmüş):** TD-anı nz sivrilmesi >3,0 g → `hard_landing` (batış 2,0–2,2 m/s zaten yumuşak; flare derotasyon rötuşu — sonraki dalga).
+
+### Changed
+- Test paketi **198 → 206** (container 8, twin doğrulama genişlemesi); `test_twin_state_projects_exactly_state_keys` yeni 10+cross_m sözleşmesine güncellendi.
+- Timelapse yenilendi: `artifacts/preview_night2/index.html` (entegrasyon zincirinin gerçek verisi).
+
 ## [0.7.0] - 2026-12-18 (gece vardiyası 3)
 
 ### Added — Faz 3 açılışı (gradyan evrim + gece koşusu)

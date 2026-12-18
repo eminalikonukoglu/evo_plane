@@ -94,8 +94,11 @@ WSL yolu gerçek bir dağıtım kurulumu (`wsl --install -d Ubuntu-24.04`) ister
 `container.py` bunu **atlamatanın** ikinci kolunu açar: Docker Desktop zaten
 kuruluysa PX4 SITL tamamen konteynerde derlenir/koşulur — **Windows yöneticisi
 gerekmez**. Kaynak ağaç host'ta user-space'e (`%USERPROFILE%\PX4-Autopilot`)
-klonlanır, derleme ve koşum `px4io/px4-dev-simulation` imajıyla mount edilen
-konteynerde çalışır.
+klonlanır, derleme ve koşum resmi **`px4io/px4-dev`** imajıyla (Ubuntu LTS derleme
+tabanı; Docker Hub API doğrulaması 2026-12: eski `px4-dev-simulation` deposu
+kaldırıldı/güncel ad `px4-dev`) mount edilen konteynerde çalışır. Opsiyonel hızlı
+kanıt: resmi **`px4io/px4-sitl`** hazir konteyneri (764 MB, başsız SITL) tek
+komutla "PX4 konteynerde açılıyor mu?" duman testi verir.
 
 Hazırlık merdiveni (`ContainerLevel`): `NO_DOCKER` → `DAEMON_DOWN` →
 `IMAGE_NONE` → `IMAGE_READY`. Tarama yine **salt-okunurdur** (hiçbir şey

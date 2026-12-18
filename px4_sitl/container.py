@@ -52,11 +52,24 @@ __all__ = [
 _DOCKER_TIMEOUT_S = 15.0
 
 #: Planın kullandığı PX4 geliştirme imajı (Docker Hub — PX4 projesinin resmi
-#: simülasyon geliştirme imajı; SITL derleme araç zinciri içerir).
-PX4_DEV_IMAGE = "px4io/px4-dev-simulation"
+#: birleşik derleme tabanı; SITL derleme araç zinciri içerir. NOT: eski
+#: ``px4io/px4-dev-simulation`` deposu YOK — Docker Hub API doğrulaması
+#: 2026-12: güncel ad ``px4io/px4-dev``, Ubuntu LTS tabanlı).
+PX4_DEV_IMAGE = "px4io/px4-dev"
+
+#: Hızlı smoke imajı (opsiyonel adım): resmi hazir SITL konteyneri — PX4 + SIH
+#: sim, tek komut, başsız, çok-mimari (764 MB). Köprü kurulumundan ÖNCE
+#: "PX4 konteynerde açılıyor mu?" kanıtı için planlanır; kendi kaynak ağacımız
+#: ve modelimiz için ``PX4_DEV_IMAGE`` derleme yolu gereklidir.
+PX4_SITL_IMAGE = "px4io/px4-sitl"
 
 #: İmaj taramasında aranan depo önekleri (etiket fark etmez: latest/deneysel).
-_PX4_IMAGE_REPOS: tuple[str, ...] = ("px4io/px4-dev-simulation", "px4io/px4-dev-nuttx")
+_PX4_IMAGE_REPOS: tuple[str, ...] = (
+    "px4io/px4-dev",
+    "px4io/px4-sitl",
+    "px4io/px4-dev-nuttx",
+    "px4io/px4-dev-simulation",
+)
 
 #: Planlanan MAVLink UDP portları (plansal ön tarama — readiness ile aynı set).
 _PLANNED_PORTS: tuple[int, ...] = (14540, 14550, 14560)
@@ -323,8 +336,11 @@ def container_setup_plan(level: ContainerLevel | str) -> list[tuple[str, str]]:
     step_pull = (
         f"docker pull {PX4_DEV_IMAGE}:latest",
         (
-            "PX4 geliştirme imajını çek (SITL derleme araç zinciri içerir; ~2–3 GB "
-            "disk, bağlantıya göre 5–20 dk). Admin gerektirmez."
+            "PX4 derleme imajını çek (SITL derleme araç zinciri içerir; ~2–4 GB "
+            "disk, bağlantıya göre 5–20 dk). Admin gerektirmez. OPSİYONEL hızlı "
+            f"kanıt: `docker pull {PX4_SITL_IMAGE}:latest` (764 MB) — hazir SITL "
+            "konteyneri, köprü kurulumundan önce 'PX4 konteynerde açılıyor mu?' "
+            "duman testi."
         ),
     )
     step_clone = (
