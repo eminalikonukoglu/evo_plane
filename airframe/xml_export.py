@@ -12,13 +12,30 @@ bloklarına patch'ler, motor/system bağımlılık dosyalarını kopyalayarak
 *self-contained* bir model dizini üretir ve yanına ``reset00`` türevi
 payload-taşıyıcı reset dosyası yazar. Patch dışındaki her şey (41 aero
 fonksiyonu, FCS, tanklar, ataletler, ``STRUCTURE`` kontaklar) aynen
-korunur — aero tablolarının parametrik bağlanması Faz 2'dir. İniş takımı
-patch'i oran-ölçeklemedir: ``gear_height_m`` mutlak yazılmaz, yalnız
-``type="BOGEY"`` kontak z'leri Gen 0 ankrajlı çarpanla ölçeklenir. ``verify_variant`` üretim sonrası self-check yapar (well-formed +
+korunur. İniş takımı patch'i oran-ölçeklemedir: ``gear_height_m`` mutlak
+yazılmaz, yalnız ``type="BOGEY"`` kontak z'leri Gen 0 ankrajlı çarpanla
+ölçeklenir. ``verify_variant`` üretim sonrası self-check yapar (well-formed +
 sha256 + patch kanıtı). Şablon katmanının ilk parçaları ``mass_balance_xml``
 ve ``reset_payload_xml`` burada durur; ``jsbsim_model_name`` deterministik
 model adı üretir. ``export_jsbsim_xml`` (sıfırdan ``fdm_config`` üretimi)
 hâlâ Faz 1 stub'ıdır.
+
+**Aero-scaling katmanı (``aero_scaling=True``, Faz 3 devamı):** stok f16'nın
+41 aero tablosu sabit kalırsa geometri büyüyen varyant eski katsayılarla
+uçar (gece bulgusu). Bu katman ``analyze_wing`` (gerçek VLM) ile yeni
+geometrinin CL_α/CD0/k'sını ölçer ve **stok tabloları geometriyle
+ölçekler**: (1) LIFT ekseninin α-eksenli tablolarının α düğüm noktaları
+``CLα_new/CLα_stock`` oranının tersiyle yeniden örneklenir (değerler
+korunur → yeni eğim VLM oranıyla hizalanır); (2) poları taşıyan ``CDDh``
+tablosuna sabit CD0 ofseti + ``Δk·CL²`` düzeltmesi yazılır (indüklenmiş
+dip, VLM k farkıyla hizalanır) ve α ekseni CL eğrisiyle eşlenmiş kalır.
+Ölçek oranları manifest'e yazılır; ``CDmach`` (Mach etkisi) ve
+konfigürasyon/rotary artık tabloları dokunulmadan korunur. Dürüst sınır:
+41 tablonun tamamı VLM'le yeniden YAZILMAZ — poları taşıyan tablolar
+GEOMETRİYLE ÖLÇEKLENİR; VLM yalın kanat olduğundan düzeltmeler referans
+geometriye göre **fark** (delta) olarak uygulanır (sistematik solver
+yanlılığı oranda sönümlenir). Üretim deterministiktir: aynı tanım + aynı
+kwargs → birebir aynı baytlar.
 
 **Doğrulanmış JSBSim 1.3.3 davranışları** (bu venv'deki pip tekerleği ile
 deneysel olarak kanıtlandı, bkz. README "Parametrik JSBSim XML Üretimi"):
@@ -41,11 +58,13 @@ Sahiplik: A2 (plan.md §14.1); yazma hakkı yalnızca ``airframe/`` klasöründe
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import shutil
 import string
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Sequence
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 from xml.dom import minidom
@@ -106,6 +125,498 @@ _GEAR_CONTACT_TYPE: str = "BOGEY"
 
 _MODEL_NAME_RE: re.Pattern[str] = re.compile(r"^[a-z][a-z0-9_-]*$")
 # JSBSim model/dosya adı kabulü: küçük harf ile başlar; harf/rakam/_/- sürer.
+
+# ---------------------------------------------------------------------------
+# Aero-scaling katmanı (aero_scaling=True; Faz 3 devamı)
+# ---------------------------------------------------------------------------
+
+#: VLM analiz çalışma noktası: ``designer.analyze_wing`` varsayılanıyla aynı
+#: (100 m/s ISA-SL); katsayılar boyutsuz olduğundan ölçek oranına etkisi
+#: ikinci mertebedir (``designer`` notu).
+_AERO_SCALING_VELOCITY_MPS: float = 100.0
+
+#: Stok polar tablolarının iki-nokta uyum ankrajları (derece) — ``designer``
+#: VLM'in iki AoA noktasıyla birebir aynıdır; böylece stok tablo fit'i ile
+#: VLM fit'i aynı örneklem noktalarında karşılaştırılır.
+_AERO_SCALING_ANCHORS_DEG: tuple[float, float] = (2.0, 6.0)
+
+#: Poları taşıyan stok fonksiyon/tablo adları (paket-içi f16.xml'den kanıtlı):
+#: ``CLDh`` toplam kaldırma ``CL(α, δe)`` yüzeyini, ``CDDh`` toplam sürüklenme
+#: ``CD(α, δe)`` yüzeyini taşır; iki tablonun α ve δe ızgaraları birebir
+#: aynıdır (CL↔CD eşleşmesi polar hizalamanın temelidir).
+_AERO_CL_POLAR_FUNCTION: str = "aero/coefficient/CLDh"
+_AERO_CD_POLAR_FUNCTION: str = "aero/coefficient/CDDh"
+_AERO_ALPHA_VAR: str = "aero/alpha-rad"
+
+#: VLM referans geometrisi: donmuş Gen 0 sözleşme çapası. Ölçek oranları
+#: ``VLM(yeni geometri) / VLM(Gen 0 çapası)`` olarak alınır — aynı çözücü
+#: iki tarafta olduğundan yalın-kanat solver'ının sistematik yanlılığı
+#: oranda sönümlenir ve kalan fark saf GEOMETRİ etkisidir.
+_AERO_REF_SOURCE: str = "F16_GEN0_SOURCE (donmuş Gen 0 sözleşme çapası)"
+
+#: Yeniden-serileştirme basamakları: α düğüm noktaları kaynak biçimiyle 4
+#: ondalık; CDDh değerleri ofset+k düzeltmesinin çözünürlüğü için 6 ondalık.
+_AERO_KNOT_DIGITS: int = 4
+_AERO_CD_VALUE_DIGITS: int = 6
+
+
+def _find_function_table(root: ET.Element, function_name: str) -> ET.Element:
+    """``<aerodynamics>`` içinde adıyla fonksiyonu bulur ve ilk ``<table>``'ını döndürür.
+
+    Raises:
+        ValueError: Aerodinamik bloğu ya da fonksiyon/tablosu yoksa (beklen-
+            medik şablon; Türkçe mesaj).
+    """
+    aerodynamics = _require_node(root, "aerodynamics", "kaynak f16.xml")
+    for function in aerodynamics.iter("function"):
+        if (function.get("name") or "") == function_name:
+            # <table>, fonksiyonun <product> altındadır (stok f16 düzeni):
+            # descendant-arama gereklidir; yalnız direkt çocuk araması boşa düşer.
+            table = function.find(".//table")
+            if table is None:
+                raise ValueError(f"{function_name}: <table> öğesi yok")
+            return table
+    raise ValueError(f"aerodynamics içinde fonksiyon bulunamadı: {function_name}")
+
+
+def _parse_table_data(
+    table: ET.Element, where: str
+) -> tuple[tuple[float, ...] | None, list[tuple[float, tuple[float, ...]]]]:
+    """``<tableData>`` metnini (kolon başlıkları, satırlar) ayrıştırır.
+
+    Biçimler: 1D — her satır ``x y`` (kolon başlığı ``None``); 2D — ilk
+    satır kolon başlıkları, sonraki satırlar ``satır_başlığı v₁ … v_N``.
+    Satır uzunlukları homojen değilse beklenmedik şablon sayılır ve
+    ``ValueError`` fırlatılır (sessiz veri kaybı yok).
+    """
+    table_data = table.find("tableData")
+    if table_data is None:
+        raise ValueError(f"{where}: <tableData> öğesi yok")
+    lines = [
+        line.strip() for line in (table_data.text or "").splitlines() if line.strip()
+    ]
+    if not lines:
+        raise ValueError(f"{where}: <tableData> boş")
+    token_rows = [line.split() for line in lines]
+    try:
+        numeric_rows = [[float(token) for token in row] for row in token_rows]
+    except ValueError as exc:
+        raise ValueError(f"{where}: tablo satırı sayısal değil ({exc})") from exc
+    if all(len(row) == 2 for row in numeric_rows):
+        return None, [(row[0], (row[1],)) for row in numeric_rows]
+    header_len = len(numeric_rows[0])
+    if header_len < 2 or any(len(row) != header_len + 1 for row in numeric_rows[1:]):
+        raise ValueError(f"{where}: beklenmedik tablo satır düzeni")
+    cols = tuple(numeric_rows[0])
+    rows = [(row[0], tuple(row[1:])) for row in numeric_rows[1:]]
+    return cols, rows
+
+
+def _format_table_data(
+    cols: tuple[float, ...] | None,
+    rows: list[tuple[float, tuple[float, ...]]],
+    *,
+    value_digits: int,
+) -> str:
+    """``<tableData>`` metnini deterministik biçimde yeniden kurar.
+
+    Satır düzeni ve girinti kaynağınkini izler (10 boşluk veri satırı, 8
+    boşluk kapanış hizası); biçim sabit olduğundan aynı girdi her zaman
+    aynı baytları üretir (determinizm).
+    """
+    knot = f"%.{_AERO_KNOT_DIGITS}f"
+    lines: list[str] = []
+    if cols is not None:
+        lines.append(" " * 10 + " ".join(knot % c for c in cols))
+    for header, values in rows:
+        tokens = [knot % header, *(f"{value:.{value_digits}f}" for value in values)]
+        lines.append(" " * 10 + " ".join(tokens))
+    return "\n" + "\n".join(lines) + "\n" + " " * 8
+
+
+def _interp_linear(xs: list[float], ys: list[float], x: float, where: str) -> float:
+    """Sıralı düğüm noktaları arasında doğrusal enterpolasyon (kanıt: JSBSim).
+
+    Args:
+        xs: Artan düğüm noktaları.
+        ys: Aynı uzunlukta değerler.
+        x: Sorgu noktası; aralık dışında ``ValueError`` (sessiz kırpma yok).
+        where: Hata mesajı bağlamı.
+    """
+    if not xs or len(xs) != len(ys):
+        raise ValueError(f"{where}: enterpolasyon dizileri bozuk")
+    if x < xs[0] or x > xs[-1]:
+        raise ValueError(f"{where}: sorgu noktası tablo aralığı dışında: {x}")
+    for i in range(len(xs) - 1):
+        if xs[i] <= x <= xs[i + 1]:
+            span = xs[i + 1] - xs[i]
+            if span <= 0.0:
+                raise ValueError(f"{where}: düğüm noktaları artan değil")
+            weight = (x - xs[i]) / span
+            return ys[i] + weight * (ys[i + 1] - ys[i])
+    return ys[-1]
+
+
+def _stock_polar_fit(root: ET.Element) -> dict[str, Any]:
+    """Stok f16 polarını (``CLDh``/``CDDh``, δe=0 kolonu) iki ankrajda fit'ler.
+
+    ``designer._fit_two_points`` ile aynı yöntem (iki noktadan doğrusal CL–α
+    ve parabolik CD–CL²), fakat veri kaynağı **stok tablodur**: ankraj
+    açılarında δe=0 kolonu doğrusal enterpolasyonla okunur. Böylece stok
+    modelin kendi CL_α/CD0/k'sı ölçeklilik hesabının taban çizgisi olur.
+
+    Returns:
+        ``cl_alpha_per_rad``, ``cd0``, ``k_induced`` ve ankraj ham değerleri.
+
+    Raises:
+        ValueError: Tablo/kolon beklenmedikse ya da dejenere polar fit ise.
+    """
+    lo_deg, hi_deg = _AERO_SCALING_ANCHORS_DEG
+    lo_rad, hi_rad = math.radians(lo_deg), math.radians(hi_deg)
+    cl_table = _find_function_table(root, _AERO_CL_POLAR_FUNCTION)
+    cd_table = _find_function_table(root, _AERO_CD_POLAR_FUNCTION)
+    cl_cols, cl_rows = _parse_table_data(
+        cl_table, f"stok polar fit/{_AERO_CL_POLAR_FUNCTION}"
+    )
+    cd_cols, cd_rows = _parse_table_data(
+        cd_table, f"stok polar fit/{_AERO_CD_POLAR_FUNCTION}"
+    )
+    if cl_cols is None or cd_cols is None:
+        raise ValueError(
+            "stok polar fit: CLDh/CDDh iki-boyutlu (α × δe) tablolar olmalı"
+        )
+    elevator_idx = _zero_column_index(cl_cols, "stok polar fit/CLDh δe kolonu")
+    if cd_cols[elevator_idx] != 0.0:
+        raise ValueError("stok polar fit: CDDh/CLDh δe ızgaraları uyuşmuyor")
+
+    cl_alphas = [header for header, _ in cl_rows]
+    cd_alphas = [header for header, _ in cd_rows]
+    cl_at = [
+        _interp_linear(
+            cl_alphas, [values[elevator_idx] for _, values in cl_rows], alpha,
+            "stok polar fit/CLDh",
+        )
+        for alpha in (lo_rad, hi_rad)
+    ]
+    cd_at = [
+        _interp_linear(
+            cd_alphas, [values[elevator_idx] for _, values in cd_rows], alpha,
+            "stok polar fit/CDDh",
+        )
+        for alpha in (lo_rad, hi_rad)
+    ]
+    cl_lo, cl_hi = cl_at
+    cd_lo, cd_hi = cd_at
+    denom = cl_hi**2 - cl_lo**2
+    if abs(denom) < 1e-9:
+        raise ValueError("stok polar fit: ankraj CL değerleri dejenere")
+    k_induced = (cd_hi - cd_lo) / denom
+    cl_alpha_per_deg = (cl_hi - cl_lo) / (hi_deg - lo_deg)
+    return {
+        "cl_alpha_per_rad": cl_alpha_per_deg * 180.0 / math.pi,
+        "cd0": cd_lo - k_induced * cl_lo**2,
+        "k_induced": k_induced,
+        "anchors_deg": [lo_deg, hi_deg],
+        "cl_anchors": [cl_lo, cl_hi],
+        "cd_anchors": [cd_lo, cd_hi],
+        "cl_table": _AERO_CL_POLAR_FUNCTION,
+        "cd_table": _AERO_CD_POLAR_FUNCTION,
+        "elevator_column_rad": cl_cols[elevator_idx],
+    }
+
+
+def _zero_column_index(cols: tuple[float, ...], where: str) -> int:
+    """δe=0 kolonunun indeksini bulur (stok ızgarada birebir 0.0000 var)."""
+    for idx, value in enumerate(cols):
+        if value == 0.0:
+            return idx
+    raise ValueError(f"{where}: sıfır kolonu bulunamadı")
+
+
+def _lift_alpha_tables(root: ET.Element) -> list[tuple[str, ET.Element]]:
+    """LIFT ekseninde α-eksenli tabloları (fonksiyon adıyla) listeler.
+
+    Kapsam: toplam kaldırma eğrisini taşıyan/α ile haritalanan LIFT tabloları
+    (``CLDh`` + LEF/speedbrake artıkları + rotary CL türevleri). DRAG/SIDE/
+    ROLL/PITCH/YAW eksenleri, ``CDmach`` (Mach etkisi) ve FCS dışarıdadır.
+    """
+    aerodynamics = _require_node(root, "aerodynamics", "kaynak f16.xml")
+    lift_axis = next(
+        (
+            axis
+            for axis in aerodynamics.findall("axis")
+            if (axis.get("name") or "") == "LIFT"
+        ),
+        None,
+    )
+    if lift_axis is None:
+        raise ValueError("aerodynamics: LIFT ekseni bulunamadı")
+    found: list[tuple[str, ET.Element]] = []
+    for function in lift_axis.findall("function"):
+        table = function.find(".//table")
+        if table is None:
+            continue  # sabit <value> fonksiyonları (ör. CLDflaps) tablosuzdur
+        if not any(
+            (var.text or "").strip() == _AERO_ALPHA_VAR
+            for var in table.findall("independentVar")
+        ):
+            continue
+        found.append((function.get("name") or "?", table))
+    if not found:
+        raise ValueError("aerodynamics/LIFT: α-eksenli tablo bulunamadı")
+    return found
+
+
+def _patch_aero_scaling(
+    root: ET.Element, definition: AircraftDefinition
+) -> dict[str, Any]:
+    """Stok f16 aero tablolarını VLM ölçümleriyle geometrik ölçekler.
+
+    Zincir: ``analyze_wing`` (gerçek VLM) yeni geometri + Gen 0 çapa
+    geometrisi için koşturulur → oranlar/deltalar çıkarılır → stok tablolar
+    düzeltilir:
+
+    1. **LIFT α ekseni:** α-eksenli LIFT tablolarının düğüm noktaları
+       ``α × (CLα_stock/CLα_new)`` ile yeniden örneklenir (değerler
+       korunur) — tablo artık ``CL_new(α) = CL_stock(α·CLα_new/CLα_stock)``
+       okur ve yeni eğim VLM oranıyla hizalanır.
+    2. **CD polar hizalaması:** ``CDDh``'nin α ekseni aynı çarpanla
+       yeniden örneklenir (CL↔CD eşleniği korunur), her hücreye
+       ``ΔCD0`` sabit ofseti ve ``Δk·CL_pair²`` düzeltmesi yazılır
+       (``CL_pair`` aynı ızgara noktasındaki stok CL'dir) — böylece model
+       polarının (CD0, k) katsayıları VLM farkıyla hizalanır (indüklenmiş
+       dip VLM k'siyle taşınır).
+    3. **Korunanlar:** ``CDmach`` (Mach etkisi), konfigürasyon artıkları
+       (``CDDlef``/``CDDsb``/``CDgear``/flap sabiti), rotary DRAG türevleri
+       (``CDq``/``CDq_Dlef``), LIFT dışı eksenler, FCS, tanklar, ataletler.
+
+    Katsayılar manifest'e (rapora) tam sayılarla yazılır; ``CL_pair`` eş
+    tablosundan gelmezse beklenmedik şablon ``ValueError`` ile yalanlanır.
+
+    Raises:
+        ImportError: AeroSandbox kurulu değilse (``analyze_wing`` tembel
+            import; ``pip install -e '.[sim]'`` ipucuyla).
+        ValueError: Beklenmedik stok şablonu ya da dejenere ölçek oranı.
+    """
+    # Fonksiyon-düzeyi import: designer → evolve → xml_export zinciri
+    # döngüsel import üretir; xml_export'un modül düzeyinde designer
+    # importu YASAKTIR (ayrıca aerosandbox yalnız çağrı anında yüklenir).
+    from .designer import analyze_wing
+
+    analysis = analyze_wing(definition, velocity_mps=_AERO_SCALING_VELOCITY_MPS)
+    reference = analyze_wing(F16_GEN0_SOURCE, velocity_mps=_AERO_SCALING_VELOCITY_MPS)
+    cl_alpha_new = float(analysis["cl_alpha_per_rad"])
+    cl_alpha_ref = float(reference["cl_alpha_per_rad"])
+    if not (math.isfinite(cl_alpha_new) and math.isfinite(cl_alpha_ref)):
+        raise ValueError("aero-scaling: VLM CL_α sonluluk dışı")
+    if cl_alpha_ref <= 0.0 or cl_alpha_new <= 0.0:
+        raise ValueError(
+            f"aero-scaling: CL_α pozitif olmalı (yeni={cl_alpha_new}, "
+            f"referans={cl_alpha_ref})"
+        )
+    cl_alpha_ratio = cl_alpha_new / cl_alpha_ref
+    alpha_axis_multiplier = 1.0 / cl_alpha_ratio
+    cd0_offset = float(analysis["cd0"]) - float(reference["cd0"])
+    k_correction = float(analysis["k_induced"]) - float(reference["k_induced"])
+
+    stock_fit = _stock_polar_fit(root)
+
+    # Kimlik kısa devresi: tanım Gen 0 çapasıyla aynıysa oran/deltalar 0'a
+    # çöker; tablolara DOKUNULMAZ (birebir kimlik dışa aktarımı — yeniden
+    # biçimlendirme bile yapılmaz, bayt düzeyinde plain-export ile eşittir).
+    if (
+        abs(cl_alpha_ratio - 1.0) <= 1e-12
+        and abs(cd0_offset) <= 1e-12
+        and abs(k_correction) <= 1e-12
+    ):
+        return {
+            "enabled": True,
+            "identity": True,
+            "velocity_mps": _AERO_SCALING_VELOCITY_MPS,
+            "anchors_deg": list(_AERO_SCALING_ANCHORS_DEG),
+            "reference_source": _AERO_REF_SOURCE,
+            "vlm_new": {
+                "cl_alpha_per_rad": cl_alpha_new,
+                "cd0": float(analysis["cd0"]),
+                "k_induced": float(analysis["k_induced"]),
+            },
+            "vlm_reference": {
+                "cl_alpha_per_rad": cl_alpha_ref,
+                "cd0": float(reference["cd0"]),
+                "k_induced": float(reference["k_induced"]),
+            },
+            "stock_table_fit": stock_fit,
+            "scale_factors": {
+                "cl_alpha_ratio": cl_alpha_ratio,
+                "alpha_axis_multiplier": alpha_axis_multiplier,
+                "cd0_offset": cd0_offset,
+                "k_correction": k_correction,
+            },
+            "tables": [],
+            "kept": ["tüm tablolar (kimlik: tanım Gen 0 çapası; ölçek 1, delta 0)"],
+            "notes": [
+                (
+                    "kimlik dışa aktarımı: geometri Gen 0 çapası — VLM "
+                    "oranı/deltaları 1/0'a çöktü, aero tabloları kaynak "
+                    "hâliyle korundu"
+                ),
+                (
+                    "determinizm: aynı tanım + aynı kwargs → birebir aynı "
+                    "baytlar"
+                ),
+            ],
+        }
+
+    cl_cols, cl_rows = _parse_table_data(
+        _find_function_table(root, _AERO_CL_POLAR_FUNCTION),
+        f"aero-scaling/{_AERO_CL_POLAR_FUNCTION}",
+    )
+    elevator_idx = _zero_column_index(cl_cols or (), "aero-scaling/CLDh δe kolonu")
+
+    table_records: list[dict[str, Any]] = []
+
+    def _scale_rows(
+        rows: list[tuple[float, tuple[float, ...]]],
+    ) -> list[tuple[float, tuple[float, ...]]]:
+        """α düğüm noktalarını ölçekler ve düğüm benzersizliğini denetler."""
+        scaled = [(header * alpha_axis_multiplier, values) for header, values in rows]
+        headers = [round(header, _AERO_KNOT_DIGITS) for header, _ in scaled]
+        if any(b <= a for a, b in pairwise(headers)):
+            raise ValueError(
+                f"aero-scaling: ölçekli α düğüm noktaları benzersiz/artan değil "
+                f"(çarpan {alpha_axis_multiplier:.6g})"
+            )
+        return scaled
+
+    def _record(
+        name: str,
+        rows: list[tuple[float, tuple[float, ...]]],
+        scaled: list[tuple[float, tuple[float, ...]]],
+        columns: int | None,
+        values_modified: bool,
+        sample: dict[str, Any] | None,
+    ) -> None:
+        table_records.append(
+            {
+                "function": name,
+                "rows": len(rows),
+                "columns": columns,
+                "alpha_axis_multiplier": alpha_axis_multiplier,
+                "values_modified": values_modified,
+                "alpha_first": {
+                    "old": rows[0][0],
+                    "new": round(scaled[0][0], _AERO_KNOT_DIGITS),
+                },
+                "alpha_last": {
+                    "old": rows[-1][0],
+                    "new": round(scaled[-1][0], _AERO_KNOT_DIGITS),
+                },
+                "value_sample": sample,
+            }
+        )
+
+    for name, table in _lift_alpha_tables(root):
+        cols, rows = _parse_table_data(table, f"aero-scaling/{name}")
+        scaled = _scale_rows(rows)
+        table.find("tableData").text = _format_table_data(
+            cols, scaled, value_digits=_AERO_KNOT_DIGITS
+        )
+        _record(name, rows, scaled, len(cols) if cols is not None else None, False, None)
+
+    cd_table = _find_function_table(root, _AERO_CD_POLAR_FUNCTION)
+    cd_cols, cd_rows = _parse_table_data(cd_table, f"aero-scaling/{_AERO_CD_POLAR_FUNCTION}")
+    if cd_cols is None or cl_cols is None:
+        raise ValueError("aero-scaling: CDDh iki-boyutlu (α × δe) tablo olmalı")
+    if len(cd_rows) != len(cl_rows) or cd_cols != cl_cols:
+        raise ValueError(
+            "aero-scaling: CDDh/CLDh ızgaraları uyuşmuyor (CL↔CD eşleniği yok)"
+        )
+    cd_scaled: list[tuple[float, tuple[float, ...]]] = []
+    cd_samples: dict[str, Any] | None = None
+    mid_index = len(cd_rows) // 2
+    for row_index, ((header, values), (cl_header, cl_values)) in enumerate(
+        zip(cd_rows, cl_rows)
+    ):
+        if abs(header - cl_header) > 1e-9:
+            raise ValueError(
+                f"aero-scaling: CDDh/CLDh α düğümleri uyuşmuyor (satır {row_index})"
+            )
+        corrected = tuple(
+            value + cd0_offset + k_correction * cl_values[col] ** 2
+            for col, value in enumerate(values)
+        )
+        cd_scaled.append((header * alpha_axis_multiplier, corrected))
+        if row_index == mid_index:
+            cd_samples = {
+                "row_index": mid_index,
+                "column_index": elevator_idx,
+                "row_alpha_old": header,
+                "column_elevator_rad": cd_cols[elevator_idx],
+                "old": values[elevator_idx],
+                "new": round(corrected[elevator_idx], _AERO_CD_VALUE_DIGITS),
+            }
+    scaled_headers = [round(header, _AERO_KNOT_DIGITS) for header, _ in cd_scaled]
+    if any(b <= a for a, b in pairwise(scaled_headers)):
+        raise ValueError("aero-scaling: ölçekli CDDh α düğümleri artan değil")
+    cd_table.find("tableData").text = _format_table_data(
+        cd_cols, cd_scaled, value_digits=_AERO_CD_VALUE_DIGITS
+    )
+    _record(
+        _AERO_CD_POLAR_FUNCTION,
+        cd_rows,
+        cd_scaled,
+        len(cd_cols),
+        True,
+        cd_samples,
+    )
+
+    return {
+        "enabled": True,
+        "velocity_mps": _AERO_SCALING_VELOCITY_MPS,
+        "anchors_deg": list(_AERO_SCALING_ANCHORS_DEG),
+        "reference_source": _AERO_REF_SOURCE,
+        "vlm_new": {
+            "cl_alpha_per_rad": cl_alpha_new,
+            "cd0": float(analysis["cd0"]),
+            "k_induced": float(analysis["k_induced"]),
+        },
+        "vlm_reference": {
+            "cl_alpha_per_rad": cl_alpha_ref,
+            "cd0": float(reference["cd0"]),
+            "k_induced": float(reference["k_induced"]),
+        },
+        "stock_table_fit": stock_fit,
+        "scale_factors": {
+            "cl_alpha_ratio": cl_alpha_ratio,
+            "alpha_axis_multiplier": alpha_axis_multiplier,
+            "cd0_offset": cd0_offset,
+            "k_correction": k_correction,
+        },
+        "tables": table_records,
+        "kept": [
+            "CDmach (Mach etkisi korunur)",
+            "konfigürasyon artıkları: CDDlef/CDDsb/CDgear/CLDflaps sabiti",
+            "rotary türevler: CDq/CDq_Dlef",
+            "LIFT dışı eksenler (SIDE/ROLL/PITCH/YAW), FCS, tanklar, ataletler",
+        ],
+        "notes": [
+            (
+                "Faz 3 devam notu: 41 aero fonksiyonunun tamamı VLM'le "
+                "yeniden yazılmaz — LIFT α-eksenli tablolar ve polar tablo "
+                "(CDDh) GEOMETRİYLE ölçeklenir; kalan tablolar korunur"
+            ),
+            (
+                "dürüst sınır: VLM yalın kanattır; düzeltmeler Gen 0 çapa "
+                "geometrisine göre FARK (delta) olarak uygulanır — sistematik "
+                "solver yanlılığı oranda sönümlenir"
+            ),
+            (
+                "determinizm: aynı tanım + aynı kwargs → birebir aynı baytlar "
+                "(VLM deterministiktir; biçim sabit, zaman ölçümleri XML'e "
+                "yazılmaz)"
+            ),
+        ],
+    }
 
 
 def export_jsbsim_xml(definition: dict[str, Any], out_path: str | Path) -> None:
@@ -678,6 +1189,7 @@ def export_f16_variant(
     payload_station_m: float = 0.0,
     avionics_kg: float = 0.0,
     avionics_station_m: float = 0.0,
+    aero_scaling: bool = False,
 ) -> dict[str, Any]:
     """Gerçek f16.xml şablonundan parametrik JSBSim varyant dizini üretir.
 
@@ -718,7 +1230,23 @@ def export_f16_variant(
       (kanat ucu, radom vb.) dokunulmadan kalır; toplam kontak sayısı
       değişmez (bkz. ``_patch_gear_height``).
 
-    Korunanlar (aynen): 41 aero fonksiyonu/tablo (Faz 2), FCS, ``STRUCTURE``
+    **Aero-scaling (``aero_scaling=True``):** stok f16 aero tabloları VLM
+    ölçümleriyle geometrik ölçeklenir — LIFT ekseninin α-eksenli
+    tablolarının α düğümleri ``CLα_new/CLα_stock`` oranının tersiyle
+    yeniden örneklenir (değerler korunur), polar tablo ``CDDh``'ye sabit
+    ``ΔCD0`` ofseti + ``Δk·CL²`` düzeltmesi yazılır (indüklenmiş dip VLM
+    k'siyle hizalanır; α ekseni CL eğrisiyle eşlenmiş kalır). Ölçek
+    oranları, stok tablo fit'i ve per-tablo eski/yeni örnekleri manifest'in
+    ``aero_scaling`` bloğuna yazılır; ``CDmach`` (Mach etkisi) ve
+    konfigürasyon/rotary artıkları korunur. Dürüst sınır: 41 fonksiyonun
+    tamamı yeniden yazılmaz — poları taşıyan tablolar GEOMETRİYLE
+    ölçeklenir (Faz 3 devam notu). ``False`` (varsayılan) aero tablolara
+    hiç dokunmaz ve çıktı, bu parametrenin tanımlanmasından önceki
+    davranışla birebir aynıdır (bayt-uyumluluk). VLM deterministiktir ve
+    zaman ölçümleri XML'e sızmaz: aynı tanım + aynı kwargs → birebir aynı
+    baytlar bu modda da geçerlidir.
+
+    Korunanlar (aynen): kalan aero fonksiyonları/tablolar, FCS, ``STRUCTURE``
     kontak konumları, takım yay/damper/sürtünme değerleri, yakıt tankları,
     atalet değerleri (SLUG*FT2; kütle-oranı ölçeklemesi
     Faz 2), ``system``/``engine`` referansları. Motor itkisi uçak XML'inde
@@ -756,7 +1284,10 @@ def export_f16_variant(
         payload_station_m: Payload istasyonu (CG'den ileri-pozitif metre).
         avionics_kg: Aviyonik paket nokta-kütlesi (kg; ≥ 0; 0 = satır yok,
             kütle boş gövde payında kalır).
-        avionics_station_m: Aviyonik istasyon (CG'den ileri-pozitif metre).
+        avionics_station_m: Aviyonik istasyonu (CG'den ileri-pozitif metre).
+        aero_scaling: Aero tablolarının VLM ölçümleriyle geometrik
+            ölçeklenmesi (varsayılan ``False`` = aero tablolar aynen
+            korunur; ayrıntı yukarıda ve modül docstring'inde).
 
     Returns:
         Üretim raporu (JSON'a dökülebilir manifest; anahtarlar makine-yönelimli
@@ -899,6 +1430,11 @@ def export_f16_variant(
     ground = _require_node(root, "ground_reactions", "kaynak f16.xml")
     gear_info = _patch_gear_height(ground, geometry.gear_height_m, patches)
 
+    # --- <aerodynamics>: aero-scaling katmanı (yalnız istekçe) -------------
+    aero_scaling_info: dict[str, Any] | None = None
+    if aero_scaling:
+        aero_scaling_info = _patch_aero_scaling(root, parsed)
+
     # --- Kendi kendine yeten (self-contained) üretim dizini ---------------
     out_dir_path = Path(out_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
@@ -1019,7 +1555,55 @@ def export_f16_variant(
             f'fdm.load_model("{model}", False)',
         ],
     }
+    if aero_scaling_info is not None:
+        report["aero_scaling"] = aero_scaling_info
+        report["notes"].append(
+            "aero-scaling aktif: LIFT α-eksenli tablolar + CDDh polar hizalaması "
+            "VLM ölçümleriyle ölçeklendi; ayrıntı 'aero_scaling' bloğunda"
+        )
     return report
+
+
+def _verify_aero_scaling_tables(
+    aircraft_root: ET.Element, info: dict[str, Any]
+) -> None:
+    """Manifest'teki aero-scaling örneklerini üretilmiş XML'de kanılar.
+
+    Kontrol zinciri (``verify_variant``'ın 7. adımı): her kayıtlı tablo
+    üretilmiş XML'de bulunur; ilk/son α düğüm noktası manifest'teki
+    ``alpha_first.new``/``alpha_last.new`` ile (4 ondalık biçim tavanıyla)
+    tutarlıdır; değer-düzeltilmiş tablonun (CDDh) örnek hücresi manifest'teki
+    ``value_sample.new`` ile (6 ondalık biçim tavanıyla) eşittir. Aynı
+    muhasebe ``patches`` kanıt kalıbının aero-scaling karşılığıdır.
+    """
+    for record in info["tables"]:
+        name = str(record["function"])
+        table = _find_function_table(aircraft_root, name)
+        _cols, rows = _parse_table_data(table, f"verify aero-scaling/{name}")
+        if not rows:
+            raise ValueError(f"verify aero-scaling/{name}: satır yok")
+        first_new = float(record["alpha_first"]["new"])
+        last_new = float(record["alpha_last"]["new"])
+        if abs(rows[0][0] - first_new) > 5e-5:
+            raise ValueError(
+                f"verify aero-scaling/{name}: ilk α düğümü uyuşmuyor "
+                f"(beklenen {first_new}, üretilen {rows[0][0]})"
+            )
+        if abs(rows[-1][0] - last_new) > 5e-5:
+            raise ValueError(
+                f"verify aero-scaling/{name}: son α düğümü uyuşmuyor "
+                f"(beklenen {last_new}, üretilen {rows[-1][0]})"
+            )
+        sample = record.get("value_sample")
+        if sample is not None:
+            row = rows[int(sample["row_index"])]
+            actual = row[1][int(sample["column_index"])]
+            expected = float(sample["new"])
+            if abs(actual - expected) > 5e-7:
+                raise ValueError(
+                    f"verify aero-scaling/{name}: örnek hücre uyuşmuyor "
+                    f"(beklenen {expected}, üretilen {actual})"
+                )
 
 
 def verify_variant(report: dict[str, Any]) -> bool:
@@ -1038,6 +1622,8 @@ def verify_variant(report: dict[str, Any]) -> bool:
     5. Additif kütle muhasebesi: ``emptywt + Σ pointmass`` beklenen toplam
        boş kütleye eşit mi (JSBSim'in yükleyeceği ağırlık)?
     6. CG düğüm konumu rapordaki ``variant_x_in`` ile tutarlı mı?
+    7. Aero-scaling aktifse manifest'teki tablo örnekleri üretilmiş XML'de
+       gerçekten yazılı mı (``_verify_aero_scaling_tables``)?
 
     Args:
         report: ``export_f16_variant`` tarafından döndürülen rapor sözlüğü.
@@ -1132,4 +1718,8 @@ def verify_variant(report: dict[str, Any]) -> bool:
             f"CG düğüm konumu uyuşmuyor: beklenen={cg_info['variant_x_in']} "
             f"gerçek={actual_x}"
         )
+
+    aero_scaling_info = report.get("aero_scaling")
+    if aero_scaling_info is not None:
+        _verify_aero_scaling_tables(aircraft_root, aero_scaling_info)
     return True

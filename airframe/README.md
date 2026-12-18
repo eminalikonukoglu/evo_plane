@@ -11,8 +11,8 @@ gradyan-tabanlı optimizasyon ve XML + mesh üretimi.
 | `conversion.py` | ✅ gerçek | F-16 → F-16U insansızlaştırma hattı (plan.md §2 karar 29, §5 Gen 1): `ConversionSpec`, `validate_spec`, `convert` (kütle + CG station moment dengesi, MAC kesri), `compare`, gömülü Gen 0 F-16 referansı (`F16_GEN0_SOURCE`). |
 | `limit_box.py` | ✅ gerçek | Sabit geometri limit kutusu (plan.md §2 karar 15) + `clamp()` (düz/iç içe sözlük, girdiyi değiştirmez). |
 | `designer.py` | ✅/ stub | **AeroSandbox köprüsü gerçek (Faz 3 temeli):** `analyze_wing()` — sözleşme geometrisi → yalın kanat → **gerçek VLM** (`AeroBuildup`), 2°/6° iki AoA noktasından CL_α/CL0/CD0/indüklenmiş direnç (JSON-dönüştürülebilir); `sensitivity_check()` — kanat alanı ±%2 **evrim adım boyu** iki ucunun VLM karşılaştırması + deltalar; süre ölçümü (import/VLM) solver bloğunda. `apply_limit_box()` gerçek; `AirframeDesigner.optimize()` RCA-ağırlıklı çok-amaçlı genişleme stub'ı (NotImplementedError; tek-amaçlı çekirdek `optimizer.py`'de gerçektir). |
-| `optimizer.py` | ✅ gerçek | **Faz 3 gradyan kanat optimizasyonu (plan.md §7 adım 1):** `objective()`/`objective_report()` — seyir verimliliği hedefi `J = CDi(CL_cruise) + ε·CD0` (k/CD0 gerçek VLM polar fit'inden, CL_cruise seviye uçuş koşulundan W=MTOW); `optimize_wing()` — **VLM-in-the-loop projeksiyonlu gradyan** döngüsü (ileri-fark gradyan, casadi `opti` adım alt-problemi: kutu sınırları + CL_α doğrusallaştırılmış bant, Armijo line search, ceza adaptasyonu; her aday gerçek `analyze_wing`); `OptimizeResult` (en iyi tanım + J eğrisi + iyileşme % + süre) ve `apply_optimized()` (evolve.apply_actions yolu DEĞİL — direkt tanım kopyası + kutu onayı + clamp raporu). |
-| `xml_export.py` | ✅ gerçek | **Faz 1 parametrik üretici (scan §5 madde 2):** `locate_f16_xml()` (kurulu jsbsim paketinden gerçek f16.xml) + `export_f16_variant()` (gerçek üretim: metrics/mass_balance/ground_reactions-gear patch, self-contained dizin, reset00 türevi reset, sha256 manifest, deterministik baytlar) + `verify_variant()` (well-formed + imza + patch kanıtı). `jsbsim_model_name()`, `mass_balance_xml()` ve `reset_payload_xml()` şablonları gerçek; `export_jsbsim_xml()` (sıfırdan üretim) hâlâ Faz 1 stub'ı. |
+| `optimizer.py` | ✅ gerçek | **Faz 3 gradyan kanat optimizasyonu (plan.md §7 adım 1):** `objective()`/`objective_report()` — seyir verimliliği hedefi `J = CDi(CL_cruise) + ε·CD0` (k/CD0 gerçek VLM polar fit'inden, CL_cruise seviye uçuş koşulundan W=MTOW); `optimize_wing()` — **VLM-in-the-loop projeksiyonlu gradyan** döngüsü (ileri-fark gradyan, casadi `opti` adım alt-problemi: kutu sınırları + CL_α doğrusallaştırılmış bant, Armijo line search, ceza adaptasyonu; her aday gerçek `analyze_wing`); `OptimizeResult` (en iyi tanım + J eğrisi + iyileşme % + süre) ve `apply_optimized()` (evolve.apply_actions yolu DEĞİL — direkt tanım kopyası + kutu onayı + clamp raporu). **`impose_structural=True` (Faz 3 devamı):** kütle-geribeslemeli `MTOW_est(S)` (kanat kütle kesri ~%13, Raymer kanat-grup bandı; alan çapası donmuş Gen 0 sözleşmesi) + karar 16 (G ≤ 3.0) max-G kuadratik cezası — optimum kutu üst köşeden iç bölgeye çekilir; `False` (varsayılan) yalın davranışı birebir sürer. |
+| `xml_export.py` | ✅ gerçek | **Faz 1 parametrik üretici (scan §5 madde 2):** `locate_f16_xml()` (kurulu jsbsim paketinden gerçek f16.xml) + `export_f16_variant()` (gerçek üretim: metrics/mass_balance/ground_reactions-gear patch, self-contained dizin, reset00 türevi reset, sha256 manifest, deterministik baytlar) + `verify_variant()` (well-formed + imza + patch kanıtı). `jsbsim_model_name()`, `mass_balance_xml()` ve `reset_payload_xml()` şablonları gerçek; `export_jsbsim_xml()` (sıfırdan üretim) hâlâ Faz 1 stub'ı. **`aero_scaling=True` (Faz 3 devamı):** stok f16 aero tablolarının VLM ölçümleriyle geometrik ölçeklenmesi — LIFT α-eksenli tabloların α düğümleri `CLα_new/CLα_stock` oranının tersiyle yeniden örneklenir, polar tablo `CDDh`'ye ΔCD0 ofseti + Δk·CL² düzeltmesi yazılır; oranlar manifest `aero_scaling` bloğuna yazılır; `False` (varsayılan) tablolara dokunmaz. |
 | `evolve.py` | ✅ gerçek | **Faz 2 aksiyon katmanı (RCA→aksiyon→gövde→XML zincirinin gövde tarafı):** `ACTION_TARGET_MAP` (A7 16 hedefin tam kapsam kaydı) + `apply_actions()` (ağırlıkla ölçekli küçük göreli adım, sabit limit kutusu kırpması `clamped`'e raporlu, sahiplik dışı aksiyon `skipped`'e gerekçeyle) + `ApplyResult` (applied/clamped/skipped + yeni tanım; girdi değişmez) + `coverage_table()` + `roundtrip_verify()` (export_f16_variant → verify_variant → XML alan kanıtı, gear z kontak tablosu dahil → gerçek `load_model`, `jsbsim_loaded` bayrağı). |
 | `_lazy.py` | ✅ gerçek | `require_aerosandbox()` tembel import; aerosandbox yoksa `"pip install -e '.[sim]'"` yönlendirmeli Türkçe ImportError. |
 
@@ -169,8 +169,9 @@ dizin gerçekten self-contained):
 - **Patch kapsamı (Faz 1):** `metrics` (wingarea/wingspan/chord),
   `mass_balance` (emptywt/CG/pointmass) ve `ground_reactions` BOGEY kontak
   z'leri (gear_height_m oran-ölçeklemesi; aşağıda). Aero tabloları, FCS,
-  tanklar ve atalet değerleri aynen korunur — parametrik bağlanmaları
-  Faz 2'de (scan §5 madde 2'nin devamı). Motor itkisi uçak XML'inde değil
+  tanklar ve atalet değerleri aynen korunur — **istekçe** (`aero_scaling=True`)
+  aero tabloları VLM ölçümleriyle geometrik ölçeklenir (aşağıda; Faz 3
+  devamı). Motor itkisi uçak XML'inde değil
   `engine/F100-PW-229.xml`'de olduğu için korunur ve raporlanır.
 
 ### İniş takımı z ölçeklemesi (gear_height_m)
@@ -197,6 +198,56 @@ tekerlek kontaklarıdır (`NOSE_LG`, `LEFT_MLG`, `RIGHT_MLG`;
   burun/ana gruplu eski/yeni z tablosunu (inç) ve kontak sayılarını taşır;
   `verify_variant` patch kayıtlarını `ground_reactions/contact[@name=...]/
   location/z` yolları üzerinden doğrular.
+
+### Aero-scaling katmanı (`aero_scaling=True`, Faz 3 devamı)
+
+Stok f16'nın 41 aero fonksiyonu sabit kalırsa geometri büyüyen varyant eski
+katsayılarla uçar. Bu opt-in katman `analyze_wing` (gerçek VLM, 100 m/s)
+ile yeni geometri ile donmuş Gen 0 çapa geometrisinin (`F16_GEN0_SOURCE`)
+CL_α/CD0/k'sını ölçer ve **fark** mantığıyla stok tabloları düzeltir —
+aynı çözücü iki tarafta olduğundan yalın-kanat solver'ının sistematik
+yanlılığı oranda sönümlenir, kalan saf geometri etkisidir:
+
+1. **LIFT α ekseni:** LIFT ekseninin α-eksenli tabloları (kanıtlı küme:
+   `CLDh`, `CLDlef`, `CLDsb`, `CLq`, `CLq_Dsb`) α düğümleri
+   `1/f_cl = CLα_stock_fit/CLα_new` çarpanıyla yeniden örneklenir
+   (**değerler korunur**) — sabit-α CL eğimi `f_cl` ile ölçeklenir.
+2. **Polar hizalaması:** poları taşıyan `CDDh`'nin α ekseni aynı çarpanla
+   ölçeklenir (CL↔CD eşleniği korunur) ve her hücreye
+   `ΔCD0 + Δk·CL_pair²` yazılır (`CL_pair` aynı ızgara noktasındaki stok
+   CL'dir) — indüklenmiş dip VLM `k` farkıyla hizalanır. Stok tablo
+   taban-çizgisi (`CLDh`/`CDDh`, δe=0 kolonu, 2°/6° ankrajları — designer
+   VLM'ininkilerle aynı) fit edilir: CL_α ≈ 3.590 /rad, CD0 ≈ 0.02205,
+   k ≈ 0.1286.
+3. **Korunanlar:** `CDmach` (Mach etkisi), konfigürasyon artıkları
+   (`CDDlef`/`CDDsb`/`CDgear`/`CLDflaps` sabiti), rotary türevler
+   (`CDq`/`CDq_Dlef`), LIFT dışı eksenler, FCS, tanklar, ataletler.
+   Dürüst sınır: 41 fonksiyonun tamamı yeniden yazılmaz — poları taşıyan
+   tablolar **geometriyle ölçeklenir** (tam tablo yeniden yazımı Faz 3
+   devamı).
+
+**Gerçek koşum kanıtı (18 Aralık 2026, bu venv):** Gen 0 (27.87 m²) ve
+40 m² varyant (`aero_scaling=True`) üretildi; her ikisi `verify_variant=True`
+(manhifest örnek hücreleri üretilmiş XML'de tek tek kanılandı):
+
+| Ölçek kalemi | Gen 0 (çapa) | 40 m² varyant |
+|---|---|---|
+| `cl_alpha_ratio` (VLM) | 1.000000 (kimlik) | **1.118869** |
+| α eksen çarpanı | 1.0 (tablolar korunur) | **0.893760** (α düğümleri ×0.8938) |
+| `ΔCD0` (VLM farkı) | 0.0 | **−1.203e-05** |
+| `Δk` (VLM farkı) | 0.0 | **−0.029265** |
+| `CDDh` örnek hücre (α=0.349, δe=0) | 0.347 (dokunulmaz) | **0.295455** |
+
+JSBSim 1.3.3 kanıtı: her iki model de `load_model(..., False)` ile yüklendi
+(`jsbsim_loaded=True`); aynı çalışma noktasında (α=5°, VT=328.08 fps,
+h=5000 ft) `CLDh/(qbar·Sw)` normalize katsayı farkı stok→varyant
+**+0.036486** — stok-tablo eğimiyle analitik beklenti +0.037241 ile tutarlı
+(tablo egriliğine kadar). **Determinizm:** aynı tanım + aynı kwargs ile iki
+ayrı üretim → XML sha256 birebir eşit (Gen 0 `ca645c…`, 40 m² `e0554e…`);
+VLM zaman ölçümleri XML'e sızmaz. **Gen 0 kimliği:** çapa tanımda oran 1 /
+deltalar 0'a çöker ve tablolara hiç dokunulmaz — aynı model adıyla
+`aero_scaling=True` üretim, kapalı üretimle **bayt-birebir** eşittir.
+Kanıt JSON'u: `artifacts/a2_is2_aero_scaling_evidence.json`.
 
 ### Doğrulanmış JSBSim 1.3.3 davranışları (bu venv, pip tekerleği)
 
@@ -474,7 +525,7 @@ modül çatısı stdlib-only kalır ve test paketi yavaşlamaz.
 |---|---|
 | Başlangıç J | **0.060451** (CDi 0.055271 + CD0 0.005180; CL_cruise 0.6894) |
 | En iyi J | **0.025248** → iyileşme **%58.23** |
-| En iyi geometri | b = **13.999999 m**, S = **39.999995 m²** (kutu üst köşesi — beklenen fizik: yalın kanat henüz kütleyle bağlanmadığından J, b/S↑ yönünde monoton; yapısal ağırlık/max-G kısıtları Faz 3'ün ilerleyen adımlarında iç optimuma geçirecektir) |
+| En iyi geometri | b = **13.999999 m**, S = **39.999995 m²** (kutu üst köşesi — beklenen fizik: yalın mod (`impose_structural=False`) kütle geri-beslemesi olmadığından J, b/S↑ yönünde monoton; fiziksel kapanış aşağıdaki yapısal moddadır) |
 | En iyi aero | CL_α = **3.7026 /rad** (bant içinde), k = **0.087035**, CD0 = **0.005168** |
 | Çıkış | `converged` — 8 iterasyon (bütçe 60'ta erken yakınsama) |
 | Maliyet | **25** `analyze_wing` çağrısı (50 gerçek VLM noktası), duvar saati **1.8–3.2 s** (iki bağımsız koşum; sıcak VLM) |
@@ -489,6 +540,34 @@ J eğrisi (iterasyon başına en iyi J — monoton azalan):
 | 3 | 0.028148 | 14.0000 | 35.5044 |
 | 4 | 0.025248 | 14.0000 | 39.9997 |
 | 5–8 | 0.025248 | 14.0000 | 40.0000 (yakınsama platosu) |
+
+### Gerçek koşum — yapısal/max-G ceza modu (`impose_structural=True`, 18 Aralık 2026)
+
+`optimize_wing(AircraftDefinition.example(), 60, impose_structural=True)` —
+hedefe kütle-geribeslemeli `MTOW_est(S)` (kanat kütle kesri ~%13, Raymer
+kanat-grup ~%11-14 bandı; alan çapası donmuş Gen 0 sözleşmesi) ve karar 16
+(G ≤ 3.0) eşiğinde yumuşak-start'lı sert kuadratik max-G cezası
+(`n_limit = q·S·CL_max/W_est`, `CL_max` stok f16 tepe ≈ 1.829) eklenir:
+
+| Kanıt kalemi | Yalın mod (köşe) | Yapısal mod (iç bölge) |
+|---|---|---|
+| En iyi (b, S) | 14.000 / 40.000 (kutu üst köşesi) | **14.000 / 29.651** (S iç bölgede) |
+| En iyi J | 0.025248 | 0.034284 (**iyileşme %43.29**) |
+| `n_limit` optimumda | tanımsız (hedefte yok) | **2.810** — 3.0 limitinin feasible tarafında |
+| `MTOW_est` optimumda | 12000 (sabit) | **12053 kg** (alan büyümesinin kütle cezası) |
+| Çıkış / maliyet | `converged`, 8 iter, 25 çağrı | `converged`, 9 iter, 53 çağrı |
+
+J'nin b=14 diliminde S-yönü profili (yapısal mod; yalın mod monoton azalan —
+karşılaştırma için): S = 20→0.0485, 25→0.0392, 27.87→0.0355, **30→0.0343 (iç
+minimum bölgesi)**, 32→0.0366, 36→0.0558, 40→0.0761. Köşe artık minimum
+değildir: ceza yüzeyi optimumu kutu üst köşeden **içeri** çeker.
+
+**Dürüst not (açıklık):** b = 14 m kutu üst sınırında kalır — bu
+indirgenmiş modelde span-bending (eğilme momenti) kütle terimi yoktur ve
+CDi'nin 1/AR span avantajı her makul kanat-kütle kesrinden güçlüdür; span
+cezası Faz 3 devamı işidir. Ayrıca Gen 0 alanında (27.87 m²) kütle
+geri-beslemesi kimliktir: `MTOW_est = MTOW`, ceza = 0 (çapa
+`F16_GEN0_SOURCE`). Kanıt JSON'u: `artifacts/a2_is1_structural_evidence.json`.
 
 ### Tanım yazımı + JSBSim zincir kanıtı (optimize değerlerle)
 
@@ -547,14 +626,19 @@ Komut satırı kanıtı (tek proses: aerosandbox importu bir kez ödenir):
   sızmaz — JSON-dönüştürülebilir düz sayılar.
 - **Gradyan optimizasyon kapsamı (`optimizer.py`):** tasarım değişkenleri
   yalnız kanat açıklığı/alanıdır (süpürme/kamber/kuyruk kanat DV'si değil);
-  hedef tek-amaçlı seyir verimliliğidir. Yalın kanat henüz kütle modeliyle
-  bağlanmadığından J kutu içinde monoton eğimlidir ve çözüm kutu üst
-  (b, S) köşesine yakınsar — bu durum docstring'de gerekçesiyle yazılıdır
-  ve koşumda olduğu gibi çıkar (iter 3–4'te sınıra oturma J eğrisinde
-  görünür); iç optimum, yapısal ağırlık ve max-G/gövde-kuyruk kısıtlarının
-  eklenmesiyle (Faz 3'ün ilerleyen adımları) gelir. CL_α bant kısıtı
-  **doğrusallaştırılmış**tır (adım alt-problemi); aday seviyesinde tam bant
-  feasiblity filtresiyle uygulanır.
+  hedef tek-amaçlı seyir verimliliğidir. Yalın mod
+  (`impose_structural=False`, varsayılan) kütle geri-beslemesi olmadığından
+  J kutu içinde monoton eğimlidir ve çözüm kutu üst (b, S) köşesine
+  yakınsar — bu davranış bayt-uyumluluk için korunur ve docstring'de
+  gerekçesiyle yazılıdır. Yapısal mod (`impose_structural=True`) kütle
+  geri-beslemesi + max-G cezasıyla optimumu S-yönünde iç bölgeye çeker
+  (koşumda S ≈ 29.65, n_limit ≈ 2.81); **açıklık (b) her iki modda da kutu
+  üst sınırında kalır** — modelde span-bending kütle terimi yoktur ve
+  CDi'nin 1/AR span avantajı her makul kanat-kütle kesrinden güçlüdür;
+  span cezası Faz 3 devamıdır. max-G cezası feasiblity kapısı değildir
+  (ceza-guided); CL_α bant kısıtı **doğrusallaştırılmış**tır (adım
+  alt-problemi); aday seviyesinde tam bant feasiblity filtresiyle
+  uygulanır.
 - **Kapsam dışı:** "Kontrol" kök neden etiketleri A5'e aittir; bu modül
   yalnızca fiziksel etiketlere tepki verir (plan.md §4).
 - **Aksiyon kapsamı (`evolve`):** `AUTOPILOT_GAIN`/`AUTOPILOT_STRUCTURE`
@@ -563,8 +647,10 @@ Komut satırı kanıtı (tek proses: aerosandbox importu bir kez ödenir):
   düşer (sayıları nesil günlüğüne taşınır). `payload.margin_kg` için
   donmuş sözleşmede alan yoktur; alan eklemek yerine Faz 2+ karar beklenir.
   XML'de alan kanıtı Faz 1 patch kapsamındakiler için verilir (`metrics` +
-  `mass_balance` + `ground_reactions` BOGEY gear z); aero tablolarının
-  parametrik bağlanması Faz 2'dedir — bakınız "Aksiyon → Gövde Uygulaması"
+  `mass_balance` + `ground_reactions` BOGEY gear z); aero tabloları için
+  opt-in `aero_scaling=True` katmanı vardır (yukarıda; LIFT α-eksenli
+  tablolar + CDDh polar ölçeklenir, 41 fonksiyonun tamamiyle yeniden
+  yazımı Faz 3 devamı) — bakınız "Aksiyon → Gövde Uygulaması"
   kanıt tablosu.
 - AeroSandbox ara temsilleri (mesh, aero model) sözleşme yapılarına
   sızdırılmaz; yalnızca snapshot'taki `aircraft_mesh.json` üzerinden dışa

@@ -33,13 +33,42 @@ gerilim kurulur: b↑ → k↓ (AR↑), S↑ → CL_cruise↓ ama AR↓. ``ε`` 
 payının ağırlığı ayrı sabittir (``_CD0_WEIGHT``; 1.0 → J, toplam seyir
 sürükleme katsayısıdır).
 
-**Dürüst sınırlar:** yalın kanat modeli kütle modeliyle henüz bağlanmadığı
-için J, kutu içinde b/S↑ yönünde monoton eğimli çıkar — bu ilk sorunun
-optimumu kutunun üst (b, S) köşesine yaklaşır ve döngü bunu KKT ölçütüyle
-raporlar. Faz 3'ün ilerleyen adımları (yapısal ağırlık cezası, max-G ve
-gövde-kuyruk dengesi kısıtları) optimumu iç bölgeye çekecektir; gradyan
-makinesi (kutu + bant kısıtları, Armijo kabul/ret, yakınsama kanıtı) bugün
-tam ve gerçektir.
+**Yapısal/max-G cezası (``impose_structural=True``):** yalın J'nin bilinen
+kusuru (aşağıda "Dürüst sınırlar") kütle geri-beslemesi olmadan kutunun
+üst (b, S) köşesine koşmasıdır: sabit MTOW varsayımıyla CDi hem S hem b
+artışıyla azalır, CD0 ise yaklaşık sabittir. Bu mod kusuru iki mekanizma
+ile kapatır:
+
+1. **Kütle geri-beslemesi:** kanat alanı büyüdükçe tahmini kanat yapısal
+   kütlesi ve MTOW bütçesi büyür — ``MTOW_est(S) = MTOW + w·m_empty·
+   (S/S_gen0 − 1)`` (kanat grubu kütle kesri ``w ≈ 0.13``; literatür: Raymer,
+   *Aircraft Design: A Conceptual Approach*, kanat-grup ağırlık tabloları
+   savaşçı/transport sınıfında kanat grubunu boş kütlenin ~%11-14'ü olarak
+   verir — %12-15 bandı bu aralıktır; alan çapası donmuş Gen 0
+   sözleşmesidir, ``_STRUCTURAL_REF_SOURCE``). ``CL_cruise`` bu
+   ``MTOW_est`` ile hesaplanır: geniş kanadın verim avantajı kendi kütle
+   cezasıyla dengelenir (S↑ → CL_cruise↓ avantajı, MTOW↑ ile kısmen
+   geri döner).
+2. **max-G cezası:** ``q_limit`` (seyir çalışma noktası dinamik basıncı)
+   darbesinde ``n_limit = q·S·CL_max/W``; MTOW'un kütle cezayla büyümesi
+   n_limit'i düşürür, n_limit karar 16 (plan.md §2: G ≤ 3.0) eşiğine
+   yaklaşırsa sert kuadratik ceza devreye girer (yumuşak eşik limitin
+   %10 altında başlar → optimum eşiğin feasible tarafında kalır).
+   ``CL_max`` stok f16 CL(α, δe=0) tablosunun tepe değeridir (≈1.829);
+   VLM stall modellemez — dürüst sınır.
+
+Beklenen etki: optimum üst köşeden içeri çekilir — S iç bölgede. Dürüst
+not: **açıklık (b)** bu indirgenmiş kütle modelinde kutu üst sınırında
+kalabilir; modelde span-bending (eğilme momenti) kütle terimi yoktur ve
+CDi'nin 1/AR bavantajı her makul kanat-kütle kesrinden güçlüdür — span
+cezası Faz 3 devamı işidir. Gradyan makinesi (kutu + bant kısıtları,
+Armijo kabul/ret, yakınsama kanıtı) her iki modda da tam ve gerçektir.
+
+**Dürüst sınırlar (yalın mod, ``impose_structural=False``):** yalın kanat
+modeli kütle modeliyle bağlanmadığında J, kutu içinde b/S↑ yönünde monoton
+eğimli çıkar — bu ilk sorunun optimumu kutunun üst (b, S) köşesine yaklaşır
+ve döngü bunu KKT ölçütüyle raporlar. Bu davranış bayt-uyumluluk için
+varsayılan olarak korunur; fiziksel kapanış yukarıdaki yapısal moddur.
 
 Zincir bağlantısı (Faz 3 kanıt zinciri): ``optimize_wing`` → ``apply_optimized``
 → ``evolve.roundtrip_verify`` → ``export_f16_variant`` → JSBSim
@@ -56,6 +85,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ._lazy import require_casadi
+from .conversion import F16_GEN0_SOURCE
 from .definition import AircraftDefinition
 from .designer import analyze_wing
 from .limit_box import DEFAULT_LIMIT_BOX, LimitBox
@@ -93,6 +123,46 @@ _CD0_WEIGHT: float = 1.0
 _CL_ALPHA_MIN_PER_RAD: float = 2.5
 _CL_ALPHA_MAX_PER_RAD: float = 4.5
 
+#: Yapısal kütle geri-beslemesi — kanat grubu kütle kesri (boş kütleye oran).
+#: Literatür gerekçesi: Raymer, *Aircraft Design: A Conceptual Approach*,
+#: kanat-grup ağırlık tabloları savaşçı/transport sınıfında kanat grubunu
+#: boş kütlenin ~%11-14'ü olarak verir; %12-15 bandının ortası alınır.
+#: ``impose_structural=True`` iken alan büyümesi bu kesirle boş kütleye ve
+#: 1:1 MTOW bütçesine yazılır (``_structural_feedback``).
+_WING_MASS_FRACTION: float = 0.13
+
+#: Karar 16 (plan.md §2): görev başarı hedefi **max G ≤ 3.0**. max-G cezası
+#: bu limiti korur; ``q_limit`` darbesinde ``n_limit = q·S·CL_max/W``.
+_G_LIMIT: float = 3.0
+
+#: max-G cezasının yumuşak eşiği: limitin bu marj altında erken başlar
+#: (kuadratik cezanın eğimi limitte zaten baskın olsun ki optimum eşiğin
+#: feasible tarafında dengelensin; sert geçiş/ativasyon sıçraması olmaz).
+_G_SOFT_MARGIN: float = 0.10
+
+#: max-G ceza ağırlığı (J ölçeğinde): J kutu genelinde ~0.02-0.12 bandında
+#: olduğundan ve n_limit aşımı kutu köşesinde ~0.9 G mertebesinde olduğundan
+#: 0.05 ağırlığı, %10 aşımı J'nin tamamına yakın cezalandırır — ceza,
+#: indüklenmiş direnç kazancını kaldıracak büyüklükte ama gradyan döngüsünün
+#: FD ölçeğini bozmayacak kadar yumuşaktır.
+_G_PENALTY_WEIGHT: float = 0.05
+
+#: CL_max referansı (max-G cezasının paydası): stok f16 CL(α, δe=0) tablosunun
+#: (JSBSim paket-içi ``CLDh``, α ≈ 0.611 rad'da) tepe değeri ≈ 1.829. VLM
+#: stall modellemez; bu değer stok şablonun kanıtlanabilir tepe noktasıdır
+#: (dürüst sınır: Faz 3 devamında profil/stall modeliyle güncellenir).
+_CL_MAX_REF: float = 1.829
+
+#: Kütle geri-beslemesinin **alan çapası**: donmuş Gen 0 sözleşme referansı
+#: (``F16_GEN0_SOURCE``; xml_export'un ``_GEN0_CG_FRACTION`` /
+#: ``_GEN0_GEAR_HEIGHT_M`` ankraj kalıbının aynısı). Alan oranı Gen 0 kanat
+#: alanına göredir; kütle kesri ise değerlendirilen tanımın boş kütlesine
+#: uygulanır. Global çapa şarttır: geri-besleme, değerlendirilen noktanın
+#: KENDİSİNİ referans alırsa her noktada kimlik olur ve ceza sıfırlanır
+#: (yalnış-ankraj tuzağı). Gen 0 tanımı çapada kimliktir (ceza 0).
+_STRUCTURAL_REF_AREA_M2: float = float(F16_GEN0_SOURCE["geometry"]["wing_area_m2"])
+_STRUCTURAL_REF_SOURCE: str = "F16_GEN0_SOURCE (donmuş Gen 0 sözleşme alan çapası)"
+
 #: Tasarım değişkenleri (``limit_box`` alan adlarıyla birebir): yalnız
 #: kanat açıklığı ve alanı (plan.md §2 karar 14'ün kanat kolları).
 _DV_NAMES: tuple[str, str] = ("wingspan_m", "wing_area_m2")
@@ -123,11 +193,40 @@ _CONV_STREAK: int = 3
 #: Art arda "hiç kabul" tavanı → duruş (stalled).
 _STALL_STREAK: int = 3
 
+#: Yapısal modda duruş sabrı: max-G ceza yüzeyi, line search'ün tüm
+#: denemelerini reddettiren keskin bir eğimle başlayabilir; ceza yüzeyi
+#: boyunca küçük kabul adımlarının birikmesine fırsat vermek için duruş
+#: tavanı yapısal modda daha sabırlıdır (yalın mod birebir ``_STALL_STREAK``).
+_STALL_STREAK_STRUCTURAL: int = 8
+
+#: Yapısal modda platyo çıkışı: en iyi J bu sayıda ardışık iterasyonda hiç
+#: iyileşmezse ceza yüzeyindeki durağan nokta pratikte KKT'dir ve döngü
+#: ``converged`` ile durur (call ekonomisi; yalın mod bu çıkışı kullanmaz —
+#: bayt-uyumluluk).
+_PLATEAU_STREAK_STRUCTURAL: int = 4
+
 #: Yöntem etiketi (OptimizeResult.method; kanıt/provenance için).
 _METHOD: str = (
     "projected-gradient (VLM-in-loop) + casadi opti adım alt-problemi; "
     "gradyan ileri-fark (feasibl değilse geri-fark), Armijo line search"
 )
+
+#: Yapısal/max-G ceza modunun provenance özeti (``objective_report``'ın
+#: ``structural.spec`` alanına ve ``optimize_wing``'in ``objective_spec``
+#: uzantısına yazılır; sabitler f-string ile gömülür — kayma yapmaz).
+_STRUCTURAL_SPEC: str = (
+    "MTOW_est(S) = MTOW + "
+    f"{_WING_MASS_FRACTION:g}·m_empty·(S/{_STRUCTURAL_REF_AREA_M2:g}−1) "
+    "(kanat kütle kesri; Raymer kanat-grup ~%11-14 bandı; alan çapası "
+    "donmuş Gen 0 sözleşmesi); n_limit = q_limit·S·CL_max/W_est, "
+    f"CL_max = stok f16 tepe ≈ {_CL_MAX_REF:g}; "
+    "ceza = ağırlık·max(0, n_limit−G_limit·(1−marj))², "
+    f"ağırlık {_G_PENALTY_WEIGHT:g}, marj {_G_SOFT_MARGIN:g}, "
+    f"G_limit {_G_LIMIT:g}"
+)
+
+#: Yapısal modda yöntem etiketi (``_METHOD`` + ceza katmanı notu).
+_METHOD_STRUCTURAL: str = _METHOD + "; kütle-geribeslemeli MTOW_est + max-G kuadratik ceza"
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +294,12 @@ class OptimizeResult:
             kutu içindeyse boş demet.
         objective_spec: Hedef formülünün dizge imzası (provenance).
         method: Yöntem etiketi (``_METHOD``).
+        impose_structural: Yapısal/max-G ceza modu bayrağı (``optimize_wing``
+            çağrısının aynısı; varsayılan ``False`` = yalın mod).
+        n_limit_at_best: En iyi noktadaki ``n_limit = q·S·CL_max/W_est``
+            (yapısal modda anlamlı; yalın modda ``nan``).
+        mtow_est_at_best: En iyi noktadaki kütle-geribeslemeli MTOW tahmini
+            (yapısal modda anlamlı; yalın modda ``nan``).
     """
 
     best_definition: AircraftDefinition
@@ -213,6 +318,9 @@ class OptimizeResult:
     start_clamped: tuple[ClampedField, ...]
     objective_spec: str
     method: str
+    impose_structural: bool = False
+    n_limit_at_best: float = float("nan")
+    mtow_est_at_best: float = float("nan")
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,11 +362,64 @@ def _as_definition(value: AircraftDefinition | dict[str, Any], arg: str) -> Airc
     )
 
 
+def _structural_feedback(
+    definition: AircraftDefinition, area_m2: float
+) -> dict[str, float]:
+    """Kütle geri-beslemesi: kanat alanına bağlı tahmini kütle bütçesi.
+
+    Dürüst vekil model (gerçek ağırlık buildup'ı Faz 3 devamıdır):
+
+    * kanat yapısal kütlesi ``m_wing(S) = w·m_empty·(S/S_gen0)`` — kanat
+      grubu kütle kesri ``w = _WING_MASS_FRACTION`` (Raymer kanat-grup
+      ~%11-14 bandı; docstring "Yapısal/max-G cezası" gerekçesi), kütle
+      kesri değerlendirilen tanımın boş kütlesine uygulanır;
+    * MTOW bütçesi 1:1 taşınır: ``MTOW_est(S) = MTOW + w·m_empty·
+      (S/S_gen0 − 1)`` — sabit payload+yakıt politikası (yakıt-yakıt
+      kaskadı Faz 3 devamı).
+
+    Alan çapası **donmuş Gen 0 sözleşmesidir** (``_STRUCTURAL_REF_AREA_M2``;
+    ``_STRUCTURAL_REF_SOURCE``): kütle-geribeslemesi global ve
+    çağıran-bağımsızdır. Değerlendirilen noktanın kendi alanı referans
+    alınsaydı oran her noktada 1 olur ve ceza kimliğe çökerdi (yanlış
+    ankraj tuzağı); Gen 0 tanımı çapada kimliktir (ceza 0), büyüyen alan
+    bütçeyi büyütür, küçülen alan serbest bırakır.
+
+    Args:
+        definition: Değerlendirilen tanım (kütle alanları okunur;
+            değiştirilmez).
+        area_m2: Değerlendirilen kanat alanı (m²).
+
+    Returns:
+        JSON-dönüştürülebilir geri-besleme sözlüğü: çapa/referans değerleri,
+        alan oranı, tahmini kanat kütlesi, ``delta_empty_kg`` ve
+        ``mtow_est_kg``.
+    """
+    ref_empty = float(definition.mass.empty_kg)
+    ref_mtow = float(definition.mass.mtow_kg)
+    ratio = float(area_m2) / _STRUCTURAL_REF_AREA_M2
+    wing_mass = _WING_MASS_FRACTION * ref_empty * ratio
+    delta_empty = _WING_MASS_FRACTION * ref_empty * (ratio - 1.0)
+    mtow_est = ref_mtow + delta_empty
+    return {
+        "spec": _STRUCTURAL_SPEC,
+        "ref_source": _STRUCTURAL_REF_SOURCE,
+        "ref_area_m2": _STRUCTURAL_REF_AREA_M2,
+        "area_ratio": ratio,
+        "empty_kg": ref_empty,
+        "mtow_kg": ref_mtow,
+        "wing_mass_fraction": _WING_MASS_FRACTION,
+        "wing_mass_est_kg": wing_mass,
+        "delta_empty_kg": delta_empty,
+        "mtow_est_kg": mtow_est,
+    }
+
+
 def objective_report(
     definition: AircraftDefinition | dict[str, Any],
     *,
     velocity_mps: float = _CRUISE_VELOCITY_MPS,
     cd0_weight: float = _CD0_WEIGHT,
+    impose_structural: bool = False,
 ) -> dict[str, Any]:
     """Seyir verimliliği hedefinin tam bileşen raporunu üretir.
 
@@ -266,16 +427,28 @@ def objective_report(
     seviye uçuş seyir kalkışı ``CL_cruise = W/(q·S)`` (W = MTOW, ISA deniz
     seviyesi) → ``CDi = k·CL_cruise²`` → ``J = CDi + ε·CD0``.
 
+    ``impose_structural=True`` iken iki fiziksel katman eklenir (modül
+    docstring "Yapısal/max-G cezası"): (1) ``CL_cruise`` kütle-geribeslemeli
+    ``MTOW_est(S)`` ile hesaplanır (geniş kanat kendi kütle cezasını öder);
+    (2) ``n_limit = q_limit·S·CL_max/W_est`` karar 16 (G ≤ 3.0) eşiğine
+    yaklaşırsa J'ye sert kuadratik ceza eklenir. Raporun ``structural``
+    bloğu tüm bileşenleri (dahil cezayı) provenance ile taşır. Bayrak
+    ``False`` (varsayılan) iken çıktı, bayrağın tanımlanmasından önceki
+    davranışla birebir aynıdır (bayt-uyumluluk).
+
     Args:
         definition: Sözleşme tanımı ya da şema sözlüğü; değiştirilmez.
         velocity_mps: Seyir hızı (m/s); ``analyze_wing`` op noktasıyla aynı.
         cd0_weight: CD0 terim ağırlığı (ε; bkz. modül docstring).
+        impose_structural: Kütle geri-beslemesi + max-G cezası katmanı.
 
     Returns:
         JSON-dönüştürülebilir rapor: kimlik, geometri, seyir koşulu
         (``q``, ``weight_n``, ``cl_cruise``), VLM türevleri (``cl_alpha_per_rad``,
         ``cd0``, ``k_induced``), hedef bileşenleri (``cdi_cruise``,
-        ``cd0_term``, ``j``) ve solver süre bloğu.
+        ``cd0_term``, ``j``) ve solver süre bloğu; yapısal modda ek olarak
+        ``cruise.mtow_est_kg`` ve ``structural`` bloğu (kütle geri-beslemesi
+        + ``n_limit``/ceza kanıtı).
 
     Raises:
         TypeError: ``definition`` tanım/sözlük değilse.
@@ -287,14 +460,46 @@ def objective_report(
         raise ValueError(f"velocity_mps pozitif olmalı: {velocity_mps}")
     analysis = analyze_wing(defn, velocity_mps=velocity_mps)
     area = float(analysis["geometry"]["wing_area_m2"])
-    weight_n = float(defn.mass.mtow_kg) * _G0
+    structural: dict[str, float] | None = None
+    mtow_kg = float(defn.mass.mtow_kg)
+    if impose_structural:
+        structural = _structural_feedback(defn, area)
+        mtow_kg = float(structural["mtow_est_kg"])
+    weight_n = mtow_kg * _G0
     q = 0.5 * _ISA_DENSITY_SL * float(velocity_mps) ** 2
     cl_cruise = weight_n / (q * area)
     k_induced = float(analysis["k_induced"])
     cd0 = float(analysis["cd0"])
     cdi_cruise = k_induced * cl_cruise**2
     cd0_term = cd0_weight * cd0
-    return {
+    j = cdi_cruise + cd0_term
+    cruise_block: dict[str, Any] = {
+        "velocity_mps": float(velocity_mps),
+        "density_isa_sl": _ISA_DENSITY_SL,
+        "dynamic_pressure_pa": q,
+        "mtow_kg": float(defn.mass.mtow_kg),
+        "weight_n": weight_n,
+        "cl_cruise": cl_cruise,
+    }
+    if impose_structural and structural is not None:
+        n_limit = q * area * _CL_MAX_REF / weight_n
+        soft_threshold = _G_LIMIT * (1.0 - _G_SOFT_MARGIN)
+        n_excess = max(0.0, n_limit - soft_threshold)
+        g_penalty = _G_PENALTY_WEIGHT * n_excess * n_excess
+        j += g_penalty
+        cruise_block["mtow_est_kg"] = mtow_kg
+        structural_block: dict[str, Any] = {
+            **structural,
+            "q_limit_pa": q,
+            "cl_max_ref": _CL_MAX_REF,
+            "n_limit": n_limit,
+            "g_limit": _G_LIMIT,
+            "g_soft_threshold": soft_threshold,
+            "n_excess": n_excess,
+            "g_penalty_weight": _G_PENALTY_WEIGHT,
+            "g_penalty": g_penalty,
+        }
+    report = {
         "aircraft_id": defn.aircraft_id,
         "generation": defn.generation,
         "geometry": {
@@ -304,14 +509,7 @@ def objective_report(
             "mean_chord_m": float(analysis["geometry"]["mean_chord_m"]),
             "aspect_ratio": float(analysis["geometry"]["aspect_ratio"]),
         },
-        "cruise": {
-            "velocity_mps": float(velocity_mps),
-            "density_isa_sl": _ISA_DENSITY_SL,
-            "dynamic_pressure_pa": q,
-            "mtow_kg": float(defn.mass.mtow_kg),
-            "weight_n": weight_n,
-            "cl_cruise": cl_cruise,
-        },
+        "cruise": cruise_block,
         "aero": {
             "cl_alpha_per_rad": float(analysis["cl_alpha_per_rad"]),
             "cl0": float(analysis["cl0"]),
@@ -322,7 +520,7 @@ def objective_report(
             "cdi_cruise": cdi_cruise,
             "cd0_weight": float(cd0_weight),
             "cd0_term": cd0_term,
-            "j": cdi_cruise + cd0_term,
+            "j": j,
         },
         "solver": {
             "tool": analysis["solver"]["tool"],
@@ -332,6 +530,9 @@ def objective_report(
             "import_time_s": float(analysis["solver"]["import_time_s"]),
         },
     }
+    if impose_structural and structural is not None:
+        report["structural"] = structural_block
+    return report
 
 
 def objective(
@@ -339,6 +540,7 @@ def objective(
     *,
     velocity_mps: float = _CRUISE_VELOCITY_MPS,
     cd0_weight: float = _CD0_WEIGHT,
+    impose_structural: bool = False,
 ) -> float:
     """Seyir verimliliği hedef fonksiyonu: ``J = CDi(CL_cruise) + ε·CD0``.
 
@@ -349,10 +551,18 @@ def objective(
     vekil edilmez. Seyir kalkışı seviye uçuş koşulundan (``W = MTOW``)
     alınır — en ağır koşul, indüklenmiş direnç tahminini muhafazakâr kılar.
 
+    ``impose_structural=True`` iken J'ye iki fiziksel katman eklenir:
+    kütle-geribeslemeli ``MTOW_est(S)`` (geniş kanat kendi kütle cezasını
+    öder) ve karar 16 (G ≤ 3.0) eşiğine yaklaşmada sert kuadratik max-G
+    cezası — ayrıntılar modül docstring "Yapısal/max-G cezası" ve
+    ``objective_report`` içindir. ``False`` (varsayılan) yalın davranışı
+    birebir sürer (bayt-uyumluluk).
+
     Args:
         definition: Sözleşme tanımı ya da şema sözlüğü; değiştirilmez.
         velocity_mps: Seyir hızı (m/s); ``analyze_wing`` ile aynı op nokta.
         cd0_weight: CD0 terim ağırlığı (ε).
+        impose_structural: Kütle geri-beslemesi + max-G cezası katmanı.
 
     Returns:
         Skalar J (daha küçük = daha verimli seyir kanadı).
@@ -361,9 +571,12 @@ def objective(
         TypeError / ImportError / ValueError: ``objective_report`` ile aynı.
     """
     return float(
-        objective_report(definition, velocity_mps=velocity_mps, cd0_weight=cd0_weight)[
-            "objective"
-        ]["j"]
+        objective_report(
+            definition,
+            velocity_mps=velocity_mps,
+            cd0_weight=cd0_weight,
+            impose_structural=impose_structural,
+        )["objective"]["j"]
     )
 
 
@@ -381,7 +594,13 @@ def _dv_bounds(
 
 
 def _is_feasible(report: dict[str, Any]) -> bool:
-    """Aday raporunu kısıtlara göre denetler: CL_α bantı ve k > 0 (+sonluluk)."""
+    """Aday raporunu kısıtlara göre denetler: CL_α bantı ve k > 0 (+sonluluk).
+
+    Not: max-G cezası (yapısal mod) feasiblity kapısı DEĞİLDİR — ceza,
+    hedefin içinde yumuşak/güçlü bir terim olarak çalışır ve n_limit'i
+    eşiğin feasible tarafında dengelemeye itar; CL_α bantı ise fiziksel
+    bandın dışını hâlâ reddeder (gradyan düşüşünün adım alanını korur).
+    """
     j = float(report["objective"]["j"])
     cla = float(report["aero"]["cl_alpha_per_rad"])
     k = float(report["aero"]["k_induced"])
@@ -444,6 +663,7 @@ def optimize_wing(
     *,
     limit_box: LimitBox | None = None,
     velocity_mps: float = _CRUISE_VELOCITY_MPS,
+    impose_structural: bool = False,
 ) -> OptimizeResult:
     """Kanat geometrisini seyir verimliliği hedefiyle gradyan-tabanlı optimize eder.
 
@@ -452,6 +672,19 @@ def optimize_wing(
     değişkenleri yalnızca ``wingspan_m`` ve ``wing_area_m2``'dir (kutu
     alanlarıyla birebir; kamber/yük dağılımı gibi ek değişken yoktur —
     yalın dikdörtgen kanat, ``analyze_wing`` modeliyle tutarlı).
+
+    ``impose_structural=False`` (varsayılan): yalın hedef ``J = CDi(CL_cruise,
+    W=MTOW) + ε·CD0`` — bilinen kusuruyla (kütle geri-beslemesi olmadığından
+    optimum kutu üst köşesine koşar) bugünkü davranışı **birebir** sürer
+    (bayt-uyumluluk; ``run0.py`` çağrısı bu imzayla kırılmaz).
+
+    ``impose_structural=True``: fiziksel kapanış — hedefe (1) kütle
+    geri-beslemesi (``CL_cruise`` kütle-geribeslemeli ``MTOW_est(S)`` ile;
+    kanat kütle kesri ~%13, Raymer kanat-grup bandı) ve (2) karar 16
+    (G ≤ 3.0) eşiğine yaklaşmada sert kuadratik max-G cezası
+    (``n_limit = q_limit·S·CL_max/W_est``) eklenir. Optimum üst köşeden
+    içeri çekilir (S iç bölgede; dürüst not: açıklık bu modelde span-bending
+    cezası olmadığından kutu üst sınırında kalabilir — Faz 3 devamı).
 
     Döngü (VLM-in-the-loop):
 
@@ -477,10 +710,13 @@ def optimize_wing(
         limit_box: Kullanılacak kutu; ``None`` → ``DEFAULT_LIMIT_BOX`` (kutu
             nesiller arası sabittir).
         velocity_mps: Seyir/VLM çalışma noktası hızı (m/s).
+        impose_structural: Kütle geri-beslemesi + max-G cezası modu
+            (``False`` = yalın mod, bayt-uyumluluk).
 
     Returns:
         ``OptimizeResult``: en iyi tanım, J eğrisi (iterasyon geçmişi),
-        iyileşme yüzdesi, süre/maliyet verisi ve çıkış gerekçesi.
+        iyileşme yüzdesi, süre/maliyet verisi, çıkış gerekçesi; yapısal
+        modda ek olarak ``n_limit_at_best``/``mtow_est_at_best`` doludur.
 
     Raises:
         TypeError: Girdi tanım/sözlük değilse; kutu ``LimitBox`` değilse.
@@ -531,7 +767,9 @@ def optimize_wing(
         """z noktasını gerçek VLM ile değerlendirir: (J, feasibl, rapor)."""
         trial = _definition_at(base, z[0] * ref[0], z[1] * ref[1])
         calls["n"] += 1
-        report = objective_report(trial, velocity_mps=velocity_mps)
+        report = objective_report(
+            trial, velocity_mps=velocity_mps, impose_structural=impose_structural
+        )
         return float(report["objective"]["j"]), _is_feasible(report), report
 
     t0 = time.perf_counter()
@@ -545,6 +783,8 @@ def optimize_wing(
     fail_streak = 0
     iterations = 0
     exit_reason = "budget"
+    stall_limit = _STALL_STREAK_STRUCTURAL if impose_structural else _STALL_STREAK
+    plateau_streak = 0  # yalnız yapısal modda tüketilir (platyo çıkışı)
 
     while iterations < budget_iters:
         iterations += 1
@@ -632,13 +872,28 @@ def optimize_wing(
                 break
         elif accepted:
             conv_streak = 0
-        if fail_streak >= _STALL_STREAK:
+        if fail_streak >= stall_limit:
             exit_reason = "stalled"
             break
+        if impose_structural:
+            # Platyo çıkışı (yalnız yapısal mod): en iyi J artık
+            # iyileşmiyorsa ceza yüzeyinde durağan (pratikte KKT) nokta
+            # bulunmuştur; kalan bütçe harcanmaz.
+            plateau_streak = 0 if improvement > _CONV_TOL_REL else plateau_streak + 1
+            if plateau_streak >= _PLATEAU_STREAK_STRUCTURAL:
+                exit_reason = "converged"
+                break
 
     best_j, best_span, best_area, best_report = best
     initial_j = j_history[0]
     improvement_pct = (initial_j - best_j) / abs(initial_j) * 100.0 if initial_j != 0.0 else 0.0
+    structural_at_best = best_report.get("structural")
+    spec = (
+        f"J = CDi(CL_cruise) + {_CD0_WEIGHT:g}·CD0; "
+        f"CL_cruise = W_MTOW/(q·S), V={velocity_mps:g} m/s ISA-SL"
+    )
+    if impose_structural:
+        spec += f"; +yapısal/max-G ({_STRUCTURAL_SPEC})"
     return OptimizeResult(
         best_definition=_definition_at(base, best_span, best_area),
         best_objective=best_j,
@@ -654,9 +909,15 @@ def optimize_wing(
         k_induced_at_best=float(best_report["aero"]["k_induced"]),
         cd0_at_best=float(best_report["aero"]["cd0"]),
         start_clamped=tuple(start_clamped),
-        objective_spec=f"J = CDi(CL_cruise) + {_CD0_WEIGHT:g}·CD0; "
-        f"CL_cruise = W_MTOW/(q·S), V={velocity_mps:g} m/s ISA-SL",
-        method=_METHOD,
+        objective_spec=spec,
+        method=_METHOD_STRUCTURAL if impose_structural else _METHOD,
+        impose_structural=impose_structural,
+        n_limit_at_best=(
+            float(structural_at_best["n_limit"]) if structural_at_best else float("nan")
+        ),
+        mtow_est_at_best=(
+            float(structural_at_best["mtow_est_kg"]) if structural_at_best else float("nan")
+        ),
     )
 
 

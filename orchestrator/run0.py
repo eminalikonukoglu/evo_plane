@@ -33,13 +33,14 @@ kanıtıdır; ölçüm değişimi bonustur.
 Gradyan kanat bacağı (``use_gradient=True``, A2 ``airframe.optimizer`` zinciri):
 kanat hedefi (``wing.area``) aksiyonlarda VARSA kanat yazımı artık kör ±%2
 küçük adımı değildir — ``optimize_wing`` (VLM-in-the-loop gradyan döngüsü,
-``budget_iters=20``) koşulur ve ``apply_optimized`` sonucu sabit limit kutusu
-onayıyla tanıma yazar; açıklık/alan deltaları ``gradient_optimizer`` fark
-bloğuna (iterasyon, iyileşme %, süre, clamp raporu, dürüst köşe notu)
-taşınır. Optimizer patlarsa (casadi/ipopt sorunları) Türkçe
-``gen_gradient_fallback`` olayı yazılır ve tur eski küçük-adım yoluyla sürer
-(gerileme yok); aerosandbox/casadi kurulu değilse (``ImportError``, ``[sim]``
-extra'sı olmadan) düşüş sessizdir ve nedeni diff bloğunda raporlanır.
+``budget_iters=20``, **yapısal mod** ``impose_structural=True`` — karar 35)
+koşulur ve ``apply_optimized`` sonucu sabit limit kutusu onayıyla tanıma
+yazar; açıklık/alan deltaları ``gradient_optimizer`` fark bloğuna (iterasyon,
+iyileşme %, süre, clamp raporu, yapısal mod notu) taşınır. Optimizer
+patlarsa (casadi/ipopt sorunları) Türkçe ``gen_gradient_fallback`` olayı
+yazılır ve tur eski küçük-adım yoluyla sürer (gerileme yok); aerosandbox/
+casadi kurulu değilse (``ImportError``, ``[sim]`` extra'sı olmadan) düşüş
+sessizdir ve nedeni diff bloğunda raporlanır.
 ``use_gradient=False`` bugünkü davranışı birebir sürer (bayt-uyumluluk).
 
 Uyarlanabilir strateji bacağı (``strategy_input``, A7 ``metrics.strategy``
@@ -174,6 +175,14 @@ GRADIENT_BUDGET_ITERS = 20
 #: Evrim turu gradyan bacağına verilen iterasyon bütçesi (sıcak VLM ile
 #: saniyeler mertebesinde koşum; A1 zincir bağlama kararı).
 
+GRADIENT_IMPOSE_STRUCTURAL = True
+#: Kanat gradyanında kütle geri-beslemesi + max-G cezası bayrağı (plan karar
+#: 35): ``optimize_wing(..., impose_structural=True)`` — optimum artık kutu
+#: üst köşesinden iç bölgeye çekilir (ölçüm: S 39.999→29.651 m², n_limit
+#: 2.81 ≤ 3.0). Gece zinciri yayınındaki taban çizgileri yalın mod
+#: (``False``) ile arşivlendi; yalın mod bayt-uyumluluk için optimizer'da
+#: varsayılan kalır, zincirin kendisi yapısal modu seçer.
+
 GRADIENT_FALLBACK_EVENT = "gen_gradient_fallback"
 #: Gradyan optimizer patladığında yazılan olay: Türkçe gerekçe + eski
 #: küçük-adım yola güvenli düşüş (gerileme yok) kanıtı.
@@ -184,12 +193,13 @@ STRATEGY_APPLIED_EVENT = "strategy_applied"
 #: için yazılır; ``strategy_input=None`` turlarda yazılmaz (bayt-uyumluluk).
 
 _GRADIENT_NOTE: str = (
-    "Dürüst not: yalın kanat modeli kütle modeline henüz bağlanmadığından J, "
-    "kutu içinde (açıklık, alan) artış yönünde eğimlidir ve optimum kutu üst "
-    "köşesine yaklaşır (airframe/optimizer.py docstring); yapısal ağırlık "
-    "cezası Faz 3 devamında optimumu iç bölgeye çekecektir."
+    "Yapısal mod (karar 35): kütle geri-beslemesi + max-G cezası optimumu kutu "
+    "üst köşesinden iç bölgeye çeker (ölçümlü: S 39.999→29.651 m², J %43.29, "
+    "n_limit 2.81 ≤ 3.0). Dürüst not: açıklık bu modelde span-bending cezası "
+    "olmadığından kutu üst sınırında kalabilir — span cezası Faz 3 devamı "
+    "(airframe/optimizer.py docstring)."
 )
-#: ``gradient_optimizer`` bloğuna taşınan dürüstlük notu (kutu üst köşesi).
+#: ``gradient_optimizer`` bloğuna taşınan dürüstlük notu (yapısal mod).
 
 _SOURCE_DIR_PATTERN = re.compile(r"^gen_(\d{3,})$")
 #: Kaynak nesil paketi dizin adı deseni (yazıcı ``gen_{generation:03d}``).
@@ -866,7 +876,11 @@ def _wing_gradient_leg(
     """
     t0 = time.perf_counter()
     try:
-        result = optimize_wing(source_definition, budget_iters=GRADIENT_BUDGET_ITERS)
+        result = optimize_wing(
+            source_definition,
+            budget_iters=GRADIENT_BUDGET_ITERS,
+            impose_structural=GRADIENT_IMPOSE_STRUCTURAL,
+        )
         applied = apply_optimized(result, source_definition)
     except Exception as exc:  # noqa: BLE001 — her hata türünde güvenli eski yola düşüş
         wall_failed = round(time.perf_counter() - t0, 3)
