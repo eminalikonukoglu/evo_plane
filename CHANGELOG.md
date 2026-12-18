@@ -2,6 +2,26 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [0.9.0] - 2026-12-18 (gündüz dalgası — 5 ajan + koordinatör)
+
+### Added — Faz 3 dalga 2 (W2: 6 teslim + Tier-2 çift-sim)
+- **A4 (W2-A):** **Flare/temas nz kırıldı** — üç mekanizmanın birleşik kök nedeni: (1) 1500 ft dalışın `th_lo` kıskacında doyması → burun-aşağı 2,3–3,4° temasta nz 4,2–6,5 g; (2) bu FCS'te **pozitif elevator = burun aşağı** (ölçülmüş) → `−kd·q` anti-sönüm yerine karşı-sönümdü; (3) temas sonrası hdot beslemesi sekme döngüsünü besliyordu (14–15 g tepeler). Düzeltme: latch'li AGl+batış kapılı flare penceresi (batış-servosu → 3,0 ft/s hedef, anti-windup), işaret düzeltmesi + temas sonrası pitch-kilit + yumuşak derotasyon (`d680ef5`).
+- **A5 (W2-F):** İkiz flare takip tuning — rate filtre τ 0,20→0,12 (flare faz gecikmesi), kazanç revizyonu, doğrulama vakaları genişledi (`dc1c4e6`).
+- **A2 (W2-C):** **Motor itki kapısı** — `export_engine_patch` (F100 turbofan XML, 5 etiket yaması), ölçülmüş spool yasası **r = 68/(BPR+3) %/s** (wiki'deki 90 sabiti ölçümle reddedildi; τ = 35/r), `ENGINE_TARGET_MAP` ile evrim hattına 3 itki hedefi bağlandı; Gen 0 bayt-bayt kimlik + JSBSim gerçek yükleme kanıtlı (`5efe3fc`).
+- **A6 (W2-B):** **F-16U köprü reçetesi** — `bridge_recipe.py`: PX4 v1.18.0 kaynağından satır referanslı okuma; **1040 slotunun dolu olduğu tespiti** (çift-kaynak çakışması olacaktı) → resmi özel-model aralığından **22000**; 3 yama noktası + kopya haritası üretici (`a65018c`).
+- **A3 (W2-D):** **Tier-2 önceliklendirme** — `tier2_priority.py`: sınırda-skor (0.20 rüzgâr + 0.15 aşırıyük + 0.35 arıza + 0.30 faz) + tür-faz **hücre garantili** seçim; budget=12 → 12/20 hücre, budget=25 → 20/20; determinizm SHA kanıtlı (`575a785`).
+- **A10 (W2-E):** **Senaryo şeması v1.1.0** — opsiyonel `payload.margin_kg` (A2 hedefi sözleşmeye bağlandı), `onset_phase` enum'una `descent`, opsiyonel `phases` dizisi; çift-şema geriye-uyum kanıtı (v1.0.0 örnekler yeni şemada VALID) (`0363faf`).
+- **Koordinatör — Tier-2 çift-sim zinciri (admin'siz):** PX4 v1.18.0 konteynerde derlendi (**1160/1160**, `bin/px4` 50,6 MB); JSBSim C++ **v1.3.3** kaynak kurulumu (pip sürümüyle eşleşen; 4 gizli engel çözüldü: dev başlıkların yokluğu hedef bloğunu sessizce atlıyordu, boost_filesystem, C++17, Engines kopya boşluğu) (`4cfc893`+`b671f29`).
+
+### Milestone — İlk gerçek JSBSim↔PX4 çift-sim koşumu + zincirde ilk tam başarı
+- **F-16U çift-sim boot smoke:** `Simulator connected on TCP port 4560` — JSBSim v1.3.3 FDM + gerçek PX4 otopilot + köprü tek konteynerde; SYS_AUTOSTART=22000 bizim gövde dosyasıyla; 100 sn yaşam kanıtı (`artifacts/a6_bridge_smoke_keylines.txt`).
+- **Zincir 3 (seed 43, 123 sn):** gen_000 baseline **%33,3 tam başarı — zincir tarihinde ilk kez** (batış 0,61–0,63 m/s, tema nz ≤1,73 g); şampiyon kuralı tekrar-sarma + değiştirme + plateau duruşu çalışıyor.
+- **Ölçülmüş yeni hedef:** varyant flare bandı hassasiyeti — evrimleşmiş gövdeler ≤2,2 m/s yaklaşıyor → flare kapısı (`batış >2,2`) ateşlenmiyor → 1,97–2,10 m/s temasta hard_landing. Kapı AGl-birincil/adaptif yapılacak (sonraki dalga, dar hedef).
+
+### Changed
+- Test paketi **206 → 226** (şema v1.1.0: +20). Repo geneli ruff temiz.
+- Disk felaketi temizlendi (eski oturum çöpü 86 GB; boşluk 1,1 → 104 GB).
+
 ## [0.8.0] - 2026-12-18 (sabah dalgası — 5 ajan + koordinatör)
 
 ### Added — Faz 3 derinleşmesi (5 ajan paralel dalgası, koordinatör entegrasyonu)
