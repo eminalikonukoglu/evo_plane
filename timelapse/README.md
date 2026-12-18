@@ -78,8 +78,8 @@ nesil başına panel durumları raporlanır.
 
 | Panel | Gerçek mod davranışı |
 |---|---|
-| 1 · 3D Jet Morfolojisi | Paket tel kafesi yer tutucuysa (çizilebilir geometri yok veya `source`'ta "yer tutucu" imzası) panelde **"yer tutucu — A2/A5 devrede olunca gerçek"** rozeti görünür; `nodes` noktaları yine de basit nokta bulutu olarak çizilir |
-| 2 · Otopilot Mimari Evrimi | `run0` yer tutucu türetim imzası (`kazançları:` düğümü) bulunursa rozet görünür; A5'in gerçek üreticisi devreye girip imzayı kaldırdığında rozet kendiliğinden kalkar (sezgisel tespit) |
+| 1 · 3D Jet Morfolojisi | Paket tel kafesi yer tutucuysa panelde **"yer tutucu — A2/A5 devrede olunca gerçek"** rozeti görünür (kural aşağıdaki rozet matrisinde). Gerçek tel kafes (`points`/`edges` dolu, `source` imzası temiz) rozetsizdir ve `nodes`/`segments` takma adları yedek olarak okunur |
+| 2 · Otopilot Mimari Evrimi | Rozet **dosyadan sussuz saptanır** (rozet matrisi aşağıda): metinde açık "yer tutucu" imzası olan eski dosyalarda rozet DURUR; koşumun gerçek autopilot tanımından türeyen bağlı şemada (PX4 zinciri, ≥ 5 Mermaid bağı) rozet GİZLİDİR — `kazançları:` düğümü o türetimin gerçek kazanç notudur, tek başına yer tutucu kanıtı değildir |
 | 3 · Temsili Görev Karşılaştırması | `champion_flight.jsonl` gerçek zaman serisi okunur; **alan adları dosyadan tespit edilir** (zaman: `t_s`→`t`→…, irtifa: `alt_ft`→`alt_m`→`alt`→`agl_ft`→…, sapma: `cross_m`→`cross_track_m`→`x_m`→…). Üst alt grafik **irtifa-zaman**, alt alt grafik **yatay sapma-zaman**; uydurma demo referansı biçim karşılaştırması için üstte ölçekli gri kesikli örtülür. Gerçek dosya yoksa eski tek grafik (uydurma referans) + sarı dürüstlük notu gösterilir |
 | 4 · Performans ve Risk Eğrisi | `metrics.json` gerçek sayıları: sonuç yığını çubuğu (tam/kısmi/kaza/diğer başarısız), `max_g_p99` + `tailstrike_rate` + `plateau` rozetleri, **RCA dağılımı** (fiziksel/kontrol sayımları — varsa). Nesil sayısı 1 ise eğri yerine tek nokta + **"Gen 1 bekleniyor"** notu |
 
@@ -92,6 +92,70 @@ edilmez, kanıtlanır. Örnek Gen 0 kanıtı: iniş anı sapması 17.3 m (A4
 
 HTML çıktısı gitignored `artifacts/` altına yazılır; repoya büyük dosya
 girmez.
+
+## Gerçek mesh paneli + çok-nesil evrim animasyonu (W3)
+
+W3-A2 bağlantısından itibaren `aircraft_mesh.json` **gerçek VLM
+geometrisidir** (`airframe.mesh_export.export_aircraft_mesh`): `points`
+(28) + `edges` (38) birincil anahtarlar, `nodes`/`segments` şema-uyum
+takma adları, `wing_span_m`/`wing_area_m2` üst düzey alanlar ve
+`source: "airframe.mesh_export (VLM gerçek)"`. Panel1 bu tel kafesi
+izometrik projeksiyonla çizer; `--from-run` birden çok kökle üretildiğinde
+aynı panel **nesil morfu** moduna geçer.
+
+### Çok-nesil animasyon (`--from-run` birden çok kez)
+
+```bash
+# 3 kökü TEK HTML'de birleştir: panel1'de nesil seçici + 0.6 sn/nesil morf
+python -m timelapse.build \
+  --from-run artifacts/gen0_run \
+  --from-run artifacts/gen1_run \
+  --from-run artifacts/gen2_run \
+  --out artifacts/preview_w3
+```
+
+* `--from-run` artık **birden çok kez** verilebilir; kökler
+  `PlayerBuilder.collect_from_runs` ile birleştirilir (nesil numarasına göre
+  artan sıra; aynı nesil iki kökte de varsa İLK kökteki kazanır, Türkçe
+  uyarı basılır). Tek `--from-run` eski davranışın aynısıdır.
+* Çoklu nesilde panel1: **nesil seçici çipleri** (Gen 0 / Gen 1 / …), panel
+  yerel **Oynat (0.6 sn/nesil)** düğmesi ve CSS geçişli **SVG morf** —
+  kanat istasyon düğümleri transform geçişiyle (0.45 s) bir önceki
+  nesilden yeni nesle yumuşak kayar; kenarlar da x1/y1/x2/y2 CSS geçişi
+  destekleyen tarayıcılarda morflar (desteklemeyenlerde anında konumlanır —
+  WebGL gerekmez). Hayalet katman (önceki nesil, gri kesikli) korunur.
+* **Metrik etiketi nesil başına değişir**: "Gen N · kanat açıklığı X m ·
+  kanat alanı Y m² · tel kafes P nokta/E kesim" (`wing_span_m`,
+  `wing_area_m2`; alan yoksa "—").
+* Çoklu nesilde alt genel Oynat düğmesi 1.2 sn/nesil hızını korur; panel1
+  düğmesi 0.6 sn/nesildir — iki hızdan biri çalışırken diğeri basılırsa
+  o hızda yeniden başlar. Tek nesilde panel1 çipleri/oynatıcısı görünmez
+  (canvas çizim + eski etiket biçimi aynen).
+
+### Rozet matrisi (gerçek vs yer tutucu)
+
+Rozetler dosyadan **sussuz** saptanır; hangi durumda göründüğü aşağıdadır.
+Eski artifacts geriye-uyumlu kalır: yer tutucu JSON'larda rozet DUR, gerçek
+exporter çıktısında rozet DÜŞMEZ.
+
+| Girdi | panel1 (mesh) rozeti | panel2 (graph) rozeti |
+|---|---|---|
+| Gerçek exporter mesh'i (28 nokta/38 kesim, `source` temiz) | **yok** | — |
+| `run0` eski stub'u (`nodes`-only, 4 düğüm) | **var** | — |
+| Boş/bozuk mesh (`points`+`edges` < 12 geometri kaynağı) | **var** | — |
+| `source` içinde "yer tutucu"/"placeholder" imzası | **var** | — |
+| Bağlı gerçek şema (≥ 5 Mermaid bağı; PX4 zinciri + gerçek kazanç notu) | — | **yok** |
+| Metinde açık "yer tutucu"/"placeholder" imzası | — | **var** |
+| `.mmd` yok/boş | — | **var** |
+| Dejenere şema (< 5 bağ — çizilemez) | — | **var** |
+
+Tespit fonksiyonları: `_mesh_is_placeholder` (kural 1: `source` imzası,
+kural 2: `_MESH_MIN_GEOMETRY = 12` eşik) ve `_mmd_is_placeholder` (kural 1:
+boş, kural 2: açık imza, kural 3: `_GRAPH_MIN_EDGES = 5` bağ eşiği). Eski
+`_GRAPH_PLACEHOLDER_MARKERS` ("kazançları:", "yer tutucu") sabiti korunur:
+"faz2'den beri `kazançları:` imzası koşumun GERÇEK autopilot türetiminde de
+geçtiği için tek başına rozet sebebi değildir; açık 'yer tutucu' imzası ise
+daima rozetlendirir."
 
 ## Sahiplik (plan.md §14.2, §14.4)
 
@@ -109,6 +173,13 @@ python -m timelapse.build --demo
 # gerçek koşum verisi: gen0_run paketlerinden oynatıcı (Faz 2)
 python -m timelapse.build --from-run artifacts/gen0_run --out artifacts/preview_a9_real
 
+# ÇOK-NESİL: 3 kökü birleştir — panel1'de nesil seçici + 0.6 sn/nesil morf
+python -m timelapse.build \
+  --from-run artifacts/gen0_run \
+  --from-run artifacts/gen1_run \
+  --from-run artifacts/gen2_run \
+  --out artifacts/preview_w3
+
 # gerçek snapshot arşivinden üret (varsayılan çıktı: timelapse/index.html)
 python -m timelapse.build
 
@@ -124,5 +195,7 @@ python -c "import timelapse; print(timelapse.PlayerBuilder)"
 
 API özeti: `PlayerBuilder(snapshots_root=Path("evolution_snapshots"))`;
 `collect() -> list[dict]`, `build(out_path: Path) -> Path` (payload boşsa
-`ValueError`); gerçek koşum için `collect_from_run(run_dir) -> list[dict]` ve
-`build_from_run(run_dir, out_path) -> tuple[Path, list[dict]]`.
+`ValueError`); gerçek koşum için `collect_from_run(run_dir) -> list[dict]`
+ve `build_from_run(run_dir, out_path) -> tuple[Path, list[dict]]`; çoklu
+kök için `collect_from_runs([run_dir, ...]) -> list[dict]` ve
+`build_from_runs([run_dir, ...], out_path) -> tuple[Path, list[dict]]`.

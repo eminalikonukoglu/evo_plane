@@ -29,6 +29,14 @@ uydurma (demo) referans eğrisi biçim karşılaştırması için üstte örtül
 max G p99, RCA dağılımı). Tel kafes/şema yer tutucu kalırsa panelde
 "yer tutucu — A2/A5 devrede olunca gerçek" rozeti görünür.
 
+Çok-nesil birleşim (W3): ``--from-run`` birden çok kez verilebilir; kökler
+``collect_from_runs`` ile tek HTML'de birleşir ve panel1'de nesil seçici +
+0.6 sn/nesil oynatma + CSS geçişli kanat morfu etkinleşir (5-nesil tasarım
+evrimi animasyonu). Tek kök verildiğinde eski tek-nesil davranış aynen kalır.
+Gerçeklik rozetleri dosyadan sussuz saptanır: ``aircraft_mesh.json`` için
+``source`` imzası + geometri eşiği (``_mesh_is_placeholder``), ``.mmd`` için
+açık imza + Mermaid bağ eşiği (``_mmd_is_placeholder``).
+
 Sahiplik: A9 (plan.md §14.2) — yazma hakkı yalnızca ``timelapse/`` klasöründe;
 ``--demo`` yalnızca gitignored ``artifacts/preview_a9/``, ``--from-run``
 varsayılanı gitignored ``artifacts/preview_a9_real/`` altına yazar.
@@ -41,6 +49,7 @@ import hashlib
 import json
 import math
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import escape
@@ -118,7 +127,28 @@ _CROSS_FIELDS: tuple[str, ...] = (
 )
 
 #: ``run0`` yer tutucu ``autopilot_graph.mmd`` imzası (A5 gelince kalkar).
+#: Not (W3): faz2'den bu yana ``orchestrator.run0._autopilot_graph_mmd``
+#: koşumun GERÇEK autopilot tanımından (blok zinciri + gerçek kazanç notu)
+#: türediği için ``kazançları:`` imzası artık tek başına yer tutucu kanıtı
+#: değildir; etkin tarama ``_GRAPH_EXPLICIT_MARKERS`` + yapı eşiğindedir.
+#: Sabit, eski paketlerin kimlik imzası ve belge amaçlı korunur.
 _GRAPH_PLACEHOLDER_MARKERS: tuple[str, ...] = ("kazançları:", "yer tutucu")
+
+#: Açık yer tutucu imzaları (büyük/küçük harfsiz taranır): metinde geçen
+#: dosya her koşulda rozetlidir — eski run0 dönemi paketleri geriye-uyumlu.
+_GRAPH_EXPLICIT_MARKERS: tuple[str, ...] = ("yer tutucu", "placeholder")
+
+#: Gerçek PX4 yapı zincirinin en az Mermaid bağ sayısı: ``RC → MUX → bloklar
+#: → Aktüatörler`` zinciri + GAINS girişi her gerçek türetimde ≥ 5 bağımdır
+#: (gen_000: 7; demo gen 0: 5). Eşiğin altındaki metin çizilebilir şema
+#: değildir — yer tutucu sayılır (rozet DURUR).
+_GRAPH_MIN_EDGES: int = 5
+
+#: Tel kafesin "gerçek" sayılması için en az geometri kaynağı toplamı
+#: (``points``/``nodes`` + ``edges``/``segments`` girdileri): ``run0``'ın eski
+#: 4-düğümlük ``nodes``-only yer tutucusu bu eşiğin altında kalır; gerçek
+#: exporter çıktısı (28 nokta + 38 kesim) üzerindedir.
+_MESH_MIN_GEOMETRY: int = 12
 
 #: Eski (``collect``) yolun HTML üst bilgisindeki kaynak etiketi.
 _LEGACY_SOURCE_LABEL: str = "evolution_snapshots/gen_NNN (A8)"
@@ -150,6 +180,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .panel .where { float: right; font-size: 11px; color: #5d7290; }
   #mesh-canvas { width: 100%; height: auto; background: #0b111c;
                  border-radius: 6px; }
+  #mesh-svg { display: none; width: 100%; aspect-ratio: 560 / 300;
+              background: #0b111c; border-radius: 6px; }
+  .mesh-gens { display: flex; align-items: center; gap: 8px; margin: 6px 0 0;
+               flex-wrap: wrap; }
+  .mesh-gens[hidden] { display: none; }
+  .mesh-chip { font-size: 11px; padding: 3px 10px; border-radius: 999px;
+               border: 1px solid #33415e; background: #101827;
+               color: #9fb4d0; cursor: pointer;
+               transition: background 0.2s ease, border-color 0.2s ease,
+                           color 0.2s ease; }
+  .mesh-chip:hover { border-color: #ffd166; }
+  .mesh-chip.active { background: #1d4ed8; border-color: #3b82f6;
+                      color: #ffffff; }
+  #btn-play-mesh { font-size: 11px; padding: 3px 12px; border-radius: 999px;
+                   border: 1px solid #ffd166; background: transparent;
+                   color: #ffd166; cursor: pointer; }
+  #btn-play-mesh:hover { background: #2a2410; }
+  .mesh-node { fill: #ffd166; transition: transform 0.45s ease; }
+  .mesh-edge { stroke: #4fd1c5; stroke-width: 1.6;
+               transition: x1 0.45s ease, y1 0.45s ease,
+                           x2 0.45s ease, y2 0.45s ease; }
+  .mesh-ghost-line { stroke: #8aa0b8; stroke-width: 1.2; opacity: 0.35;
+                     stroke-dasharray: 4 3; }
+  .mesh-ghost-dot { fill: #8aa0b8; opacity: 0.4; }
   .legend { font-size: 12px; color: #9fb4d0; margin-top: 6px; }
   .sw { display: inline-block; width: 18px; height: 3px; vertical-align: middle;
         margin: 0 6px 0 14px; }
@@ -209,6 +263,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         class="ph-badge" id="badge-mesh" hidden>yer tutucu — A2/A5 devrede
         olunca gerçek</span></h2>
     <canvas id="mesh-canvas" width="560" height="300"></canvas>
+    <svg id="mesh-svg" viewBox="0 0 560 300" role="img"
+         aria-label="Kanat morfolojisi nesil geçişi (CSS morf)">
+      <g id="mesh-ghost"></g>
+      <g id="mesh-edges"></g>
+      <g id="mesh-nodes"></g>
+    </svg>
+    <div id="mesh-gens" hidden class="mesh-gens">
+      <button id="btn-play-mesh" type="button">▶ Oynat (0.6 sn/nesil)</button>
+      <span id="mesh-chips">%%MESH_CHIPS%%</span>
+    </div>
     <div class="legend"><span class="sw current"></span>Aktif nesil
       <span class="sw ghost"></span>Önceki nesil (hayalet)</div>
     <div id="mesh-info" class="info"></div>
@@ -264,6 +328,22 @@ APP_JS = r"""(function () {
   document.querySelectorAll("#mmd-store .mmd-src").forEach(function (el) {
     MMD[el.getAttribute("data-gen")] = el.getAttribute("data-mmd");
   });
+
+  /* Çoklu-nesil modu: --from-run birden çok kökle üretildiğinde panel1,
+     nesil seçici + 0.6 sn/nesil yerel oynatma + SVG morf geçişine geçer
+     (tek nesilde bu blok pasiftir — eski davranış aynen). */
+  var canvas = document.getElementById("mesh-canvas");
+  var svgMesh = document.getElementById("mesh-svg");
+  var gensRow = document.getElementById("mesh-gens");
+  var chipsBox = document.getElementById("mesh-chips");
+  var btnMesh = document.getElementById("btn-play-mesh");
+  var MESH_PERIOD_MS = 600;   /* nesil başına 0.6 sn (çok-nesil morf) */
+  var multiGen = N > 1;
+  if (multiGen) {
+    canvas.style.display = "none";
+    svgMesh.style.display = "block";
+    gensRow.hidden = false;
+  }
 
   var slider = document.getElementById("gen-slider");
   var label = document.getElementById("gen-label");
@@ -334,7 +414,7 @@ APP_JS = r"""(function () {
       ctx.fill();
     });
   }
-  function drawMesh() {
+  function drawMeshCanvas() {
     var cv = document.getElementById("mesh-canvas");
     var ctx = cv.getContext("2d");
     ctx.clearRect(0, 0, cv.width, cv.height);
@@ -350,6 +430,156 @@ APP_JS = r"""(function () {
     var span = num(meta.wing_span_m) ? meta.wing_span_m.toFixed(1) + " m" : "—";
     info.textContent = "Gen " + GEN[idx].generation +
       " · kanat açıklığı ≈ " + span;
+  }
+
+  /* ---- 1b. panel (çoklu nesil): SVG morf + nesil seçici + 0.6 sn oynatma --
+     Tek HTML'de birleşik nesiller arasında kanat istasyon düğümleri CSS
+     geçişiyle (transform 0.45 s) morflanır; WebGL gerekmez. Ölçek, TÜM
+     nesillerin birleşik sınırlarından bir kez hesaplanır (rezidyel zıplama
+     olmaz). Metin etiketi nesil başına açıklık + alan + tel kafes boyutu
+     gösterir. */
+  var SVG_W = 560, SVG_H = 300;
+  var gGhost = document.getElementById("mesh-ghost");
+  var gEdges = document.getElementById("mesh-edges");
+  var gNodes = document.getElementById("mesh-nodes");
+  var nodeEls = [], edgeEls = [];
+  var morphSig = "";
+  var morphMapCache = null;
+  var chipEls = [];
+  function meshPts(m) {
+    return (m && m.points) || (m && m.nodes) || [];
+  }
+  function meshEdgeList(m) {
+    return (m && m.edges) || (m && m.segments) || [];
+  }
+  function svgElNS(tag, cls) {
+    var e = document.createElementNS(NSVG, tag);
+    e.setAttribute("class", cls);
+    return e;
+  }
+  function morphMap() {
+    /* Tüm nesillerin birleşik sınırlarına göre tek seferlik projeksiyon. */
+    if (morphMapCache !== null) return morphMapCache;
+    var all = [];
+    GEN.forEach(function (g) {
+      if (meshPts(g.mesh || {}).length) all.push(g.mesh);
+    });
+    morphMapCache = all.length ? makeMap(all, SVG_W, SVG_H) : false;
+    return morphMapCache;
+  }
+  function buildGhostLayer(prev, map) {
+    gGhost.textContent = "";
+    var pts = meshPts(prev);
+    if (!pts.length) return;
+    meshEdgeList(prev).forEach(function (e) {
+      var a = pts[e[0]], b = pts[e[1]];
+      if (!a || !b) return;
+      var pa = map(a), pb = map(b);
+      var ln = svgElNS("line", "mesh-ghost-line");
+      ln.setAttribute("x1", pa[0].toFixed(1));
+      ln.setAttribute("y1", pa[1].toFixed(1));
+      ln.setAttribute("x2", pb[0].toFixed(1));
+      ln.setAttribute("y2", pb[1].toFixed(1));
+      gGhost.appendChild(ln);
+    });
+    pts.forEach(function (p) {
+      var q = map(p);
+      var dot = svgElNS("circle", "mesh-ghost-dot");
+      dot.setAttribute("cx", q[0].toFixed(1));
+      dot.setAttribute("cy", q[1].toFixed(1));
+      dot.setAttribute("r", "1.8");
+      gGhost.appendChild(dot);
+    });
+  }
+  function buildMorphLayers(nPts, nEdges) {
+    gNodes.textContent = "";
+    gEdges.textContent = "";
+    nodeEls = [];
+    for (var i = 0; i < nPts; i += 1) {
+      var c = svgElNS("circle", "mesh-node");
+      c.setAttribute("r", "2.4");
+      c.setAttribute("cx", "0");
+      c.setAttribute("cy", "0");
+      gNodes.appendChild(c);
+      nodeEls.push(c);
+    }
+    edgeEls = [];
+    for (var k = 0; k < nEdges; k += 1) {
+      var ln = svgElNS("line", "mesh-edge");
+      gEdges.appendChild(ln);
+      edgeEls.push(ln);
+    }
+  }
+  function updateMorphPositions(pts, edges, map) {
+    var pos = pts.map(function (p) { return map(p); });
+    nodeEls.forEach(function (c, i) {
+      if (!pos[i]) return;
+      c.style.transform =
+        "translate(" + pos[i][0].toFixed(1) + "px," +
+        pos[i][1].toFixed(1) + "px)";
+    });
+    edgeEls.forEach(function (ln, i) {
+      var e = edges[i];
+      if (!e) return;
+      var a = pos[e[0]], b = pos[e[1]];
+      if (!a || !b) return;
+      ln.setAttribute("x1", a[0].toFixed(1));
+      ln.setAttribute("y1", a[1].toFixed(1));
+      ln.setAttribute("x2", b[0].toFixed(1));
+      ln.setAttribute("y2", b[1].toFixed(1));
+      /* CSS geçişini destekleyen tarayıcılarda kenarlar da yumuşak morflar. */
+      ln.style.x1 = a[0].toFixed(1) + "px";
+      ln.style.y1 = a[1].toFixed(1) + "px";
+      ln.style.x2 = b[0].toFixed(1) + "px";
+      ln.style.y2 = b[1].toFixed(1) + "px";
+    });
+  }
+  function drawMeshMorph() {
+    var info = document.getElementById("mesh-info");
+    var cur = GEN[idx].mesh || {};
+    var prev = idx > 0 ? (GEN[idx - 1].mesh || null) : null;
+    var pts = meshPts(cur);
+    var edges = meshEdgeList(cur);
+    if (!pts.length || !morphMap()) {
+      morphSig = "";
+      gGhost.textContent = "";
+      gEdges.textContent = "";
+      gNodes.textContent = "";
+      nodeEls = [];
+      edgeEls = [];
+      info.textContent = "Bu nesil için tel kafes verisi yok.";
+      return;
+    }
+    var map = morphMap();
+    gGhost.textContent = "";
+    if (prev && meshPts(prev).length) buildGhostLayer(prev, map);
+    var sig = pts.length + "x" + edges.length;
+    if (sig !== morphSig) {
+      buildMorphLayers(pts.length, edges.length);
+      morphSig = sig;
+    }
+    updateMorphPositions(pts, edges, map);
+    /* Metrik etiketi nesil başına değişir: açıklık + alan + tel kafes boyutu */
+    var meta = cur.meta || cur;
+    var span = num(meta.wing_span_m) ? meta.wing_span_m.toFixed(2) + " m" : "—";
+    var area = num(meta.wing_area_m2) ? meta.wing_area_m2.toFixed(2) + " m²" : "—";
+    info.textContent = "Gen " + GEN[idx].generation +
+      " · kanat açıklığı " + span + " · kanat alanı " + area +
+      " · tel kafes " + pts.length + " nokta/" + edges.length + " kesim";
+  }
+  function drawMesh() {
+    if (multiGen) { drawMeshMorph(); return; }
+    drawMeshCanvas();
+  }
+  if (multiGen) {
+    /* Statik HTML'den gelen nesil çiplerini bağla (nesil seçici). */
+    chipsBox.querySelectorAll(".mesh-chip").forEach(function (b, i) {
+      b.addEventListener("click", function () {
+        stopPlay();
+        setIndex(i);
+      });
+      chipEls.push(b);
+    });
   }
 
   /* ---- 2. panel: Mermaid blok şeması (CDN yoksa <pre> fallback) ---- */
@@ -805,24 +1035,42 @@ APP_JS = r"""(function () {
     var badgeGraph = document.getElementById("badge-graph");
     if (badgeMesh) badgeMesh.hidden = !GEN[idx].mesh_placeholder;
     if (badgeGraph) badgeGraph.hidden = !GEN[idx].graph_placeholder;
+    chipEls.forEach(function (chip, ci) {
+      chip.className = ci === idx ? "mesh-chip active" : "mesh-chip";
+    });
     drawMesh();
     drawFlight();
     drawPerf();
     renderGraph();
   }
+  var playPeriod = PERIOD_MS;
   function stopPlay() {
     if (timer) { clearInterval(timer); timer = null; }
     btn.textContent = "Oynat";
+    if (btnMesh) btnMesh.textContent = "▶ Oynat (0.6 sn/nesil)";
   }
-  function togglePlay() {
-    if (timer) { stopPlay(); return; }
+  function startPlay(period) {
+    stopPlay();
+    playPeriod = period;
+    timer = setInterval(function () { setIndex((idx + 1) % N); }, period);
     btn.textContent = "Duraklat";
-    timer = setInterval(function () { setIndex((idx + 1) % N); }, PERIOD_MS);
+    if (btnMesh) btnMesh.textContent = "⏸ Duraklat";
+  }
+  /* İki oynatma hızı: altta genel 1.2 sn/nesil; panel1'de 0.6 sn/nesil
+     (çoklu-nesil morf). Farklı hızda düğmeye basmak o hızda yeniden başlatır. */
+  function togglePlay(period) {
+    if (timer && playPeriod === period) { stopPlay(); return; }
+    startPlay(period);
   }
   slider.addEventListener("input", function () {
     setIndex(Number(slider.value));
   });
-  btn.addEventListener("click", togglePlay);
+  btn.addEventListener("click", function () { togglePlay(PERIOD_MS); });
+  if (btnMesh) {
+    btnMesh.addEventListener("click", function () {
+      togglePlay(MESH_PERIOD_MS);
+    });
+  }
   document.addEventListener("keydown", function (ev) {
     if (ev.key === "ArrowRight") setIndex(idx + 1);
     if (ev.key === "ArrowLeft") setIndex(idx - 1);
@@ -956,6 +1204,81 @@ class PlayerBuilder:
         source = f"{run_dir} (GERÇEK koşum — orchestrator run-gen0)"
         return self._render_and_write(payloads, out_path, source), payloads
 
+    def collect_from_runs(
+        self, run_dirs: Sequence[Path]
+    ) -> list[dict[str, Any]]:
+        """Birden çok gerçek koşum kökünü BİRLEŞTİRİP payload listesi döner.
+
+        5-nesil tasarım-evrimi animasyonunun veri kaynağıdır: her kök
+        ``collect_from_run`` ile okunur, payload'lar nesil numarasına göre
+        artan sıralanır ve tek HTML'e gömülür. Aynı nesil numarası iki kökte
+        de bulunursa İLK kökteki payload kullanılır ve Türkçe uyarı basılır
+        (deterministik birleşim; sonradan gelen kök sessizce ezmez).
+
+        Args:
+            run_dirs: Koşum çıktı kökleri (``--from-run`` birden çok kez).
+
+        Returns:
+            Nesil numarasına göre artan payload sözlükleri; manifesti/
+            bütünlüğü/metrikleri bozuk paketler ``collect_from_run`` kuralları
+            gereği Türkçe uyarıyla düşer.
+
+        Raises:
+            FileNotFoundError: Köklerden herhangi biri dizin değilse (ilk
+                hatada).
+        """
+        merged: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for run_dir in run_dirs:
+            for payload in self.collect_from_run(run_dir):
+                gen = int(payload["generation"])
+                if gen in seen:
+                    print(
+                        f"UYARI: {run_dir}/{payload['directory']} nesil {gen} "
+                        "birleşik listede zaten var — ilk kökteki veri "
+                        "kullanılıyor.",
+                        file=sys.stderr,
+                    )
+                    continue
+                seen.add(gen)
+                merged.append(payload)
+        merged.sort(key=lambda p: (int(p["generation"]), str(p["directory"])))
+        return merged
+
+    def build_from_runs(
+        self, run_dirs: Sequence[Path], out_path: Path
+    ) -> tuple[Path, list[dict[str, Any]]]:
+        """Birden çok gerçek koşum kökünü TEK oynatıcıda birleştirir.
+
+        Çoklu kök verildiğinde oynatıcı çok-nesil moda geçer: panel1'de nesil
+        seçici + 0.6 sn/nesil oynatma + CSS geçişli kanat morfu etkinleşir
+        (gömülü JS ``GEN.length > 1`` dalı). Tek kök verildiğinde
+        ``build_from_run`` davranışı aynen korunur.
+
+        Args:
+            run_dirs: Koşum çıktı kökleri (ör. ``artifacts/gen0_run``,
+                ``artifacts/gen1_run``, ...).
+            out_path: Çıktı HTML dosyası (veya ``index.html`` yazılacak dizin).
+
+        Returns:
+            ``(yazılan HTML yolu, birleşik nesil payload sözlükleri)``.
+
+        Raises:
+            FileNotFoundError: Köklerden biri dizin değilse.
+            ValueError: Hiçbir kökten geçerli nesil payload'ı toplanamadıysa.
+        """
+        payloads = self.collect_from_runs(run_dirs)
+        if not payloads:
+            raise ValueError(
+                "Verilen koşum köklerinde timelapse'e alınabilir gen_NNN "
+                "paketi yok: " + ", ".join(str(d) for d in run_dirs)
+            )
+        source = (
+            " + ".join(str(d) for d in run_dirs)
+            + f" (GERÇEK koşum — {len(payloads)} nesil birleşik)"
+        )
+        return self._render_and_write(payloads, out_path, source), payloads
+
     def _render_and_write(
         self, payloads: list[dict[str, Any]], out_path: Path, source_label: str
     ) -> Path:
@@ -998,12 +1321,26 @@ class PlayerBuilder:
                 f'data-mmd="{esc}"></div>'
             )
 
+        # Çok-nesil mod: panel1 nesil seçici çipleri statik HTML'de yazılır.
+        # Tek-nesilde boş bırakılır — davranış değişmez (geriye uyum).
+        # Kanıt değeri: çipler index.html kaynağında doğrudan sayılabilir.
+        chips: list[str] = (
+            [
+                f'<button type="button" class="mesh-chip" data-idx="{i}">'
+                f"Gen {escape(str(p['generation']), quote=True)}</button>"
+                for i, p in enumerate(payloads)
+            ]
+            if len(payloads) > 1
+            else []
+        )
+
         html_text = (
             HTML_TEMPLATE
             .replace("%%MERMAID_CDN%%", MERMAID_CDN_URL)
             .replace("%%BUILD_STAMP%%", _utc_stamp())
             .replace("%%SOURCE_LABEL%%", escape(source_label, quote=True))
             .replace("%%GEN_MAX%%", str(len(payloads) - 1))
+            .replace("%%MESH_CHIPS%%", "".join(chips))
             .replace("%%MMD_ATTRS%%", "\n".join(attrs))
             .replace("%%APP_JS%%", APP_JS.rstrip())
             .replace("%%EVO_DATA%%", data_json)
@@ -1423,23 +1760,49 @@ def _extract_real_series(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
 def _mesh_is_placeholder(mesh: dict[str, Any]) -> bool:
     """Tel kafesin yer tutucu olup olmadığını sussuz biçimde saptar.
 
-    Kural: ``source`` alanında "yer tutucu"/"placeholder" imzası varsa ya da
-    çizilebilir geometri (``points``/``edges``) hiç yoksa yer tutucudur.
+    Sıralı kurallar (geriye-uyumlu; rozet matrisi timelapse/README'de):
+
+    1. ``source`` alanında açık imza ("yer tutucu"/"placeholder") varsa yer
+       tutucudur — eski paketlerdeki rozet böylece DURUR.
+    2. Çizilebilir geometri kaynağı (``points``/``nodes`` + ``edges``/
+       ``segments``) toplam ``_MESH_MIN_GEOMETRY`` altındaysa yer tutucudur.
+       ``run0``'ın eski 4-düğümlük ``nodes``-only stub'ı bu eşiğin altında
+       kaldığı için artık rozetlenir; eski kural (``not points and not
+       edges``) stub'ı rozetsiz geçiriyordu — dürüstlük düzeltmesi budur.
+
+    Gerçek exporter çıktısı (ör. 28 nokta / 38 kesim,
+    ``source: airframe.mesh_export``) eşiğin üzerinde olduğu için rozetsizdir.
     """
     source = str(mesh.get("source", "")).lower()
     if "yer tutucu" in source or "placeholder" in source:
         return True
-    return not mesh.get("points") and not mesh.get("edges")
+    points = mesh.get("points") or mesh.get("nodes") or []
+    edges = mesh.get("edges") or mesh.get("segments") or []
+    return len(points) + len(edges) < _MESH_MIN_GEOMETRY
 
 
 def _mmd_is_placeholder(text: str) -> bool:
-    """Mermaid metninin ``run0`` yer tutucu türetimi olup olmadığını saptar.
+    """Mermaid metninin yer tutucu olup olmadığını sussuz biçimde saptar.
 
-    ``orchestrator.run0`` kazanç özetini ``"kazançları:"`` düğümüyle yazar;
-    A5'in gerçek şema üreticisi devreye girdiğinde bu imza kaybolur ve rozet
-    kendiliğinden kalkar (sezgisel tespit — timelapse/README'de belgeli).
+    Sıralı kurallar (rozet matrisi timelapse/README'de):
+
+    1. Metin boşsa (dosya yok/boş) yer tutucudur.
+    2. Metinde AÇIK "yer tutucu"/"placeholder" imzası varsa yer tutucudur —
+       eski run0 dönemi dosyalarda rozet DURUR (geriye uyumluluk).
+    3. Mermaid bağ sayısı ``_GRAPH_MIN_EDGES`` üzeriyse graf gerçek sayılır ve
+       rozet GİZLENİR: ``orchestrator.run0._autopilot_graph_mmd`` koşumun
+       GERÇEK autopilot tanımından (blok zinciri + gerçek kazanç notu)
+       türediği için ``kazançları:`` düğümü yer tutucu kanıtı değildir.
+    4. Eşiğin altındaki dejenere metin çizilebilir şema olmadığı için
+       rozetlidir (imzası da olsa da olmasa da).
     """
-    return any(marker in text for marker in _GRAPH_PLACEHOLDER_MARKERS)
+    stripped = text.strip()
+    if not stripped:
+        return True
+    lowered = stripped.lower()
+    if any(marker in lowered for marker in _GRAPH_EXPLICIT_MARKERS):
+        return True
+    return stripped.count("-->") < _GRAPH_MIN_EDGES
 
 
 def _utc_stamp() -> str:
@@ -1636,21 +1999,28 @@ def _run_demo(out: Path | None) -> int:
     return 0
 
 
-def _run_from_run(run_dir: Path, out: Path | None) -> int:
+def _run_from_run(run_dirs: Sequence[Path], out: Path | None) -> int:
     """``--from-run``: gerçek koşum paketlerinden oynatıcı üretir ve raporlar.
+
+    Tek kök verildiyse eski davranış AYNEN çalışır (etiket + rapor satırları);
+    birden çok kök verildiyse kökler ``collect_from_runs`` ile birleştirilir
+    ve panel1 çok-nesil moda geçer (nesil seçici + 0.6 sn/nesil oynatma).
 
     Rapor satırları: yazılan ``index.html`` boyutu ve nesil başına panel
     durumları (tel kafes/şema: yer tutucu mu, uçuş: gerçek satır→nokta
     seyreltmesi ve tespit edilen alanlar, metrik: gerçek).
     """
     builder = PlayerBuilder()
-    target, payloads = builder.build_from_run(
-        run_dir, out if out is not None else Path(_RUN_DEFAULT_OUT)
-    )
+    single = len(run_dirs) == 1
+    default_out = Path(_RUN_DEFAULT_OUT)
+    if single:
+        target, payloads = builder.build_from_run(run_dirs[0], out or default_out)
+    else:
+        target, payloads = builder.build_from_runs(run_dirs, out or default_out)
     size_kb = target.stat().st_size / 1024
     print(
-        f"Timelapse oynatıcı (GERÇEK) üretildi: {target.resolve()} "
-        f"({size_kb:.1f} KB)"
+        f"Timelapse oynatıcı (GERÇEK{' · BİRLEŞİK' if not single else ''}) "
+        f"üretildi: {target.resolve()} ({size_kb:.1f} KB)"
     )
     for payload in payloads:
         real = payload.get("real")
@@ -1668,6 +2038,11 @@ def _run_from_run(run_dir: Path, out: Path | None) -> int:
             f"  {payload['directory']}: panel1(mesh)={mesh_note} · "
             f"panel2(graph)={graph_note} · panel3(uçuş)={flight_note} · "
             "panel4(metrics)=GERÇEK"
+        )
+    if not single:
+        print(
+            f"  panel1 çok-nesil modu: {len(payloads)} nesil · nesil seçici + "
+            "0.6 sn/nesil morf oynatma"
         )
     return 0
 
@@ -1695,12 +2070,16 @@ def main(argv: list[str] | None = None) -> int:
         "--from-run",
         dest="from_run",
         type=Path,
+        action="append",
         default=None,
         metavar="RUN_DIR",
         help=(
             "GERÇEK koşum kökü (ör. artifacts/gen0_run): gen_NNN paketleri "
             "manifest üzerinden keşfedilir, 3. ve 4. panel gerçek veriyle "
-            "çizilir. Varsayılan çıktı: artifacts/preview_a9_real/"
+            "çizilir. Birden çok kez verilebilir (5-nesil evrim animasyonu): "
+            "kökler tek HTML'de birleşir, panel1'de nesil seçici + 0.6 "
+            "sn/nesil oynatma etkinleşir. Varsayılan çıktı: "
+            "artifacts/preview_a9_real/"
         ),
     )
     parser.add_argument(
@@ -1712,7 +2091,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.demo:
         return _run_demo(args.out)
     if args.from_run is not None:
-        return _run_from_run(args.from_run, args.out)
+        return _run_from_run(list(args.from_run), args.out)
     builder = PlayerBuilder()
     out = args.out if args.out is not None else Path("timelapse/index.html")
     print(f"Timelapse oynatıcı üretildi: {builder.build(out).resolve()}")
