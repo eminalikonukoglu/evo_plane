@@ -521,6 +521,10 @@ def run_generation(
             "partial_success_rate": float(metrics["partial_success_rate"]),
             "crash_rate": float(metrics["crash_rate"]),
             "max_g_p99": float(metrics["max_g_p99"]),
+            # A5 seçim kuralının dördüncü bileşeni (tailstrike ters, ×0.2):
+            # özet artık kuyruk vuruşu oranını da taşır; multigen şampiyon
+            # zinciri bu alanı CompositeScore'a besler.
+            "tailstrike_rate": float(metrics["tailstrike_rate"]),
             "max_g_peak": max(float(item.get("max_g", 0.0)) for item in summaries),
             "outcomes": dict(sorted(outcome_counts.items())),
             "champion_scenario_id": champion_id,
@@ -1313,6 +1317,7 @@ def evolve_generation(
     *,
     use_gradient: bool = True,
     strategy_input: StrategyInput | None = None,
+    target_generation: int | None = None,
 ) -> dict[str, Any]:
     """Kaynak neslin gerçek sonuçlarından bir sonraki nesli üretir (evrim turu).
 
@@ -1365,6 +1370,14 @@ def evolve_generation(
             uyarlanmış aksiyonlar o turun apply bacaklarına geçer; blok
             ``strategy_applied`` olayına ve özetin ``strategy`` alanına
             taşınır. ``None`` (varsayılan) → tablo ağırlıkları aynen.
+        target_generation: Hedef nesil numarası override'ı; ``None``
+            (varsayılan) → kaynak + 1 (bayt-uyumluluk). Çok-nesilli
+            sürücünün şampiyon kuralı HOLD'da sonraki turu ŞAMPİYON
+            tanımından tekrar türetir (tekrar-sarma): kaynak gen_N iken tur
+            numarası kaynak+1'den ileride olabilir; override bu numarayı
+            taşır ki her deneme kendi ``gen_M`` paketini unique dizine yazsın
+            (reddedilen adayın kanıtı üstüne yazılmaz, tohum zinciri
+            ``base_seed + tur`` ile hizalı kalır).
 
     Returns:
         Evrim turu özeti: aksiyon sayıları (``actions_applied`` /
@@ -1383,6 +1396,8 @@ def evolve_generation(
 
     Raises:
         FileNotFoundError: Kaynak paket/metrics.json yoksa.
+        ValueError: ``target_generation`` kaynağın nesil numarasından büyük
+            değilse (evrim geriye/ileri-atlamasız ilerler).
         RuntimeError: Herhangi bir katman (kanıt/uygulama/koşum/özet) hata
             verirse; olay günlüğüne ``gen_evolve_failed`` yazılır, özgün
             hata ``from`` ile korunur.
@@ -1394,7 +1409,16 @@ def evolve_generation(
     try:
         evidence = _load_source_metrics(source)
         source_generation = _source_generation(source, evidence)
-        target_generation = source_generation + 1
+        target_generation = (
+            source_generation + 1
+            if target_generation is None
+            else int(target_generation)
+        )
+        if target_generation <= source_generation:
+            raise ValueError(
+                f"hedef nesil kaynaktan büyük olmalı: hedef {target_generation}, "
+                f"kaynak {source_generation} (evrim geriye dönmez)"
+            )
         actions = recommend(evidence)
         # A7 uyarlanabilir strateji (boost'u çağıran uygular): recommend her
         # tur aynı statik tabloyu üretir; durgunluk yanıtı ağırlık override

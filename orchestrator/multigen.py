@@ -7,10 +7,24 @@ nesil zincirini TEK çağrıda koşar::
     build_ledger → plateau_check → durgunlukta A7 boost merdiveni →
     tavan adımdan sonra da durgunsa ERKEN DUR
 
-Durma kuralları:
+Durma ve şampiyon kuralları:
 
+* **Şampiyon/seçim kuralı (plan.md §14.2 A5 maddesi)** — zincir "son nesil"
+  tanımını DOĞRUSAL taşımaz (gerileme koruması yoktu): gen_000 taban
+  şampiyonla başlar; her evrim turunun adayı
+  ``orchestrator.selection.decide_promotion`` ile bileşik skorla kıyaslanır
+  (tam başarı ×1.0 + yarı başarı ×0.5 + ``max_g_p99`` ters/G cezası ×0.3 +
+  ``tailstrike_rate`` ters ×0.2; aday şampiyonu en az %0.01 pp fazla
+  geçmelidir — tie breaker). Aday eşiği aşarsa şampiyon değişir
+  (``promoted``); aşamazsa aday REDDEDİLİR ve sonraki tur ŞAMPİYON
+  tanımından TEKRAR türetilir (``held``; tekrar-sarma — son tanımdan değil),
+  gerileme zincire taşınmaz. Her turun kararı ``promotion`` olayına ve
+  zincir kaydının ``score`` / ``promotion`` alanlarına yazılır; tur
+  numarası (paket/dizin/tohum) deneme sırasıdır, şampiyon soyu
+  ``source_generation`` ile izlenir.
 * **Plateau** (plan.md §2 karar 17, A7 bağlantısıyla) — son
-  ``PLATEAU_WINDOW`` (3) geçerli neslin tam başarı oranı net iyileşmesi
+  ``PLATEAU_WINDOW`` (3) turda iktidardaki şampiyonun bileşik skoru
+  (``orchestrator.selection.score``) net iyileşmesi
   ``PLATEAU_THRESHOLD_PCT`` (%0.05 pp) eşiğinin altında/eşitte olduğunda
   plateau kararı VERİLİR ama zinciri ANINDA durdurmaz: A7 boost merdiveni
   (×2/×3/×4) adım komşuluğunu büyütüp plateau kırma şansını kullanır.
@@ -61,10 +75,11 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from metrics.strategy import StrategyInput
 from orchestrator.run0 import evolve_generation, gradient_line, run_generation
+from orchestrator.selection import PromotionDecision, decide_promotion, score
 from orchestrator.state import EVENTS_FILENAME, append_event
 from snapshots.ledger import (
     GenerationRow,
@@ -83,6 +98,7 @@ __all__ = [
     "GEN_FAILED_EVENT",
     "GEN_STARTED_EVENT",
     "MULTIGEN_COMPLETE_EVENT",
+    "PROMOTION_EVENT",
     "STOP_BASE_FAILED",
     "STOP_COMPLETED",
     "STOP_PLATEAU",
@@ -112,7 +128,13 @@ GEN_FAILED_EVENT = "gen_failed"
 #: Sürücünün nesil hata olayı (koşum katmanının kendi olayına EK olarak).
 
 MULTIGEN_COMPLETE_EVENT = "multigen_complete"
-#: Sürücünün kapanış olayı: plan/sonuç sayıları + durma nedeni + plateau.
+#: Sürücünün kapanış olayı: plan/sonuç sayıları + durma nedeni + plateau +
+#: final şampiyon (nesil + skor).
+
+PROMOTION_EVENT = "promotion"
+#: Şampiyon karar olayı (A5 seçim kuralı): karar (``promoted``/``held``),
+#: aday/şampiyon bileşik skorları, fark, eşik ve yeni şampiyon nesli.
+#: Zincir kaydının ``score``/``promotion`` alanlarıyla aynı kanıttır.
 
 STOP_COMPLETED = "completed"
 #: Durma nedeni: planlanan tüm nesiller koşuldu.
@@ -194,8 +216,24 @@ def _failed_payload(generation: int, exc: Exception) -> dict[str, str]:
     }
 
 
-def _ok_record(summary: dict[str, Any], plateau_status: str) -> dict[str, Any]:
-    """Başarılı neslin zincir kaydını üretir (success_rate/max_g zinciri)."""
+def _ok_record(
+    summary: dict[str, Any],
+    plateau_status: str,
+    score_value: float,
+    promotion: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Başarılı neslin zincir kaydını üretir (oranlar + G + şampiyon skoru).
+
+    Args:
+        summary: Koşum/evrim özeti (``run_generation``/``evolve_generation``).
+        plateau_status: Şampiyon zinciri üzerinden verilmiş plateau durumu.
+        score_value: Bu neslin bileşik şampiyon skoru (``selection.score``).
+        promotion: Evrim turlarında promosyon karar bloğu; taban nesilde
+            ``None`` (taban hiç kıyaslanmaz, şampiyon doğar).
+
+    Returns:
+        Zincir kaydı sözlüğü.
+    """
     record: dict[str, Any] = {
         "generation": int(summary["generation"]),
         "status": _STATUS_OK,
@@ -207,11 +245,15 @@ def _ok_record(summary: dict[str, Any], plateau_status: str) -> dict[str, Any]:
         "crash_rate": float(summary["crash_rate"]),
         "max_g_p99": float(summary["max_g_p99"]),
         "max_g_peak": float(summary["max_g_peak"]),
+        "tailstrike_rate": float(summary["tailstrike_rate"]),
+        "score": float(score_value),
         "wall_s": float(summary["wall_s"]),
         "run_dir": str(summary["run_dir"]),
         "snapshot_dir": str(summary["snapshot_dir"]),
         "plateau_status": plateau_status,
     }
+    if promotion is not None:
+        record["promotion"] = promotion
     if record["mode"] == "evolve":
         record.update(
             {
@@ -254,12 +296,105 @@ def _error_brief(generation: int, exc: Exception) -> dict[str, Any]:
     }
 
 
+class _IncumbentStep(NamedTuple):
+    """Şampiyon zincirinin bir adımı (A5 seçim kuralının tur başına izi).
+
+    Attributes:
+        generation: Tur (deneme) numarası; zincir ekseni budur.
+        score: O turun SONUNDA iktidardaki şampiyonun bileşik skoru
+            (``orchestrator.selection.score``; 0..1).
+        champion_dir: İktidardaki şampiyonun snapshot paket dizini.
+    """
+
+    generation: int
+    score: float
+    champion_dir: Path
+
+
+def _incumbent_rows(chain: list[_IncumbentStep]) -> list[GenerationRow]:
+    """Şampiyon zincirini plateau kararına defter satırı görünümüne çevirir.
+
+    ``plateau_check`` (A8) kararı satırların ``success_rate`` alanını okur;
+    şampiyon zincirinde bu alana bileşik SKOR yazılır (her turun sonundaki
+    iktidardaki şampiyonun skoru — plan A5 maddesi: plateau artık son X
+    neslin ham oranı değil, şampiyon zincirinin skoru üzerinden değerlenir).
+    Satırlar sentetiktir: ``run_dir`` o turun şampiyon paketini gösterir,
+    ``note`` kanıtı etiketler; bütünlük/metrics alanları boştur (karar
+    yalnız skora bakar — varsayım yok).
+
+    Args:
+        chain: ``run_generations``'ın tur sırasıyla tuttuğu şampiyon adımları.
+
+    Returns:
+        ``plateau_check``'e doğrudan verilebilir ``GenerationRow`` listesi.
+    """
+    return [
+        GenerationRow(
+            generation=step.generation,
+            run_dir=step.champion_dir,
+            sha_short="",
+            success_rate=step.score,
+            crash_rate=None,
+            max_g_p99=None,
+            rca_top="",
+            file_count=0,
+            total_bytes=0,
+            created_utc="",
+            valid=True,
+            note="şampiyon bileşik skor satırı (orchestrator.selection.score)",
+        )
+        for step in chain
+    ]
+
+
+def _promotion_block(
+    decision: PromotionDecision, champion_generation: int
+) -> dict[str, Any]:
+    """Promosyon kararının zincir kaydı bloğunu üretir (karar + skorlar).
+
+    Args:
+        decision: ``decide_promotion`` kararı.
+        champion_generation: Karar SONRASINDA iktidardaki şampiyon nesli.
+
+    Returns:
+        ``score``/``promotion`` alanlarına gömülecek sözlük.
+    """
+    return {
+        "decision": decision.decision,
+        "candidate_score": decision.candidate_score,
+        "incumbent_score": decision.incumbent_score,
+        "margin": decision.margin,
+        "threshold": decision.threshold,
+        "champion_generation": int(champion_generation),
+        "note": decision.note,
+    }
+
+
+def _promotion_payload(
+    generation: int, decision: PromotionDecision, champion_generation: int
+) -> dict[str, str]:
+    """``promotion`` olay yükünü kurar (değerler metin; JSONL güvenliği)."""
+    return {
+        "generation": f"{generation:03d}",
+        "decision": decision.decision,
+        "candidate_score": f"{decision.candidate_score:.6f}",
+        "incumbent_score": f"{decision.incumbent_score:.6f}",
+        "margin": f"{decision.margin:+.6f}",
+        "threshold": f"{decision.threshold:.6f}",
+        "champion_generation": f"{champion_generation:03d}",
+        "note": decision.note,
+    }
+
+
 def _merge_ledger(roots: list[Path]) -> list[GenerationRow]:
     """Bu koşumun ürettiği run köklerinin defter satırlarını birleştirir.
 
     Yalnızca bu sürücünün başarılı tamamladığı nesillerin kökleri taranır:
-    plateau kararı BU koşumun zinciri üzerinde verilir; eski turlardan kalan
-    paketler karara karışmaz (defterin dürüst aynası zincir başına kurulur).
+    A7 ``StrategyInput``'un tam ölçüm geçmişi (oranlar, ``max_g``) BU koşumun
+    zincirinden gelir; eski turlardan kalan paketler karara karışmaz (defterin
+    dürüst aynası zincir başına kurulur). Plateau KARARI ise artık bu defterin
+    ham oranlarından değil, şampiyon zincirinin bileşik skorlarından verilir
+    (``_incumbent_rows``; plan A5 maddesi).
 
     Args:
         roots: Başarılı nesillerin run kökleri (``artifacts/genN_run``).
@@ -305,9 +440,10 @@ def _strategy_input(
 
     Args:
         rows: Zincirin ürettiği nesillerin defter satırları (artan sıralı).
-        plateau_state: ``plateau_check`` durumu (``plateau``/``evolving``/
-            ``insufficient``) — StrategyInput'a aynen geçer; boost kararı
-            A7 merdiveninindir (çağıran özel durum eklemez).
+        plateau_state: Şampiyon zinciri üzerinden verilmiş ``plateau_check``
+            durumu (``plateau``/``evolving``/``insufficient`` —
+            ``_incumbent_rows`` skorları) — StrategyInput'a aynen geçer;
+            boost kararı A7 merdiveninindir (çağıran özel durum eklemez).
         memory: Önceki turun etkin ağırlık sözlüğü (``action_weights``).
 
     Returns:
@@ -348,14 +484,30 @@ def run_generations(
     (``evolve_generation`` varsayılanı; kazanç aksiyonları uçuşu değiştirir).
 
     A7 adaptif strateji (``metrics.strategy`` import edilir, değiştirilmez):
-    her evrim çağrısından ÖNCE defter + ``plateau_check`` kararı + zincir
-    hafızası (önceki turun etkin ağırlıkları) ile ``StrategyInput`` kurulur;
-    ``recommend``'ın statik tablo ağırlıkları ``adapt_actions`` ile override
-    edilir — durgun tur sayısına göre boost merdiveni (×1/×2/×3/×4 tavan),
-    iniş baskınlığında landing-lehine/seyir-aleyhine eğim. Her turun
-    uyarlaması ``strategy_applied`` olayına ve zincir kaydının boost
-    alanlarına yazılır; tur çıktısı bir sonraki turun hafızası olur
-    (durgunlukta adım büyür, iyileşmede tabloya geri adım).
+    her evrim çağrısından ÖNCE defter + şampiyon zinciri ``plateau_check``
+    kararı + zincir hafızası (önceki turun etkin ağırlıkları) ile
+    ``StrategyInput`` kurulur; ``recommend``'ın statik tablo ağırlıkları
+    ``adapt_actions`` ile override edilir — durgun tur sayısına göre boost
+    merdiveni (×1/×2/×3/×4 tavan), iniş baskınlığında landing-lehine/
+    seyir-aleyhine eğim. Her turun uyarlaması ``strategy_applied`` olayına
+    ve zincir kaydının boost alanlarına yazılır; tur çıktısı bir sonraki
+    turun hafızası olur (durgunlukta adım büyür, iyileşmede tabloya geri
+    adım).
+
+    Şampiyon/seçim kuralı (``orchestrator.selection`` import edilir,
+    değiştirilmez; plan A5 maddesi): zincir başında şampiyon gen_000'dır
+    (taban). Her evrim turunun adayı bileşik skorla şampiyona kıyaslanır;
+    aday şampiyonu tie-breaker eşiğinden (%0.01 pp) fazla geçiyorsa şampiyon
+    değişir (``promoted``) ve zincir aday paketinden sürer; geçemiyorsa aday
+    reddedilir (``held``) ve sonraki tur ŞAMPİYON tanımından TEKRAR
+    türetilir (tekrar-sarma — son reddedilen tanımdan değil; reddedilen
+    adayın kanıt paketi üstüne yazılmaz, her tur unique ``gen_M`` paketine
+    yazar). Plateau kararı ham nesil zinciri yerine ŞAMPİYON zinciri
+    üzerinden verilir: son ``PLATEAU_WINDOW`` turdaki iktidardaki şampiyon
+    skorlarının net iyileşmesi eşik altındaysa plateau (A7 merdiveni
+    tetiklenir; tavan ×4'ten sonra da durgunsa erken duruş). Her turun
+    kararı ``promotion`` olayına ve zincir kayıtlarının ``score`` /
+    ``promotion`` alanlarına yazılır.
 
     Args:
         n_generations: Toplam nesil sayısı (gen_000 dahil); en az 1.
@@ -370,12 +522,14 @@ def run_generations(
     Returns:
         Sürücü raporu: ``n_planned`` / ``count`` / ``base_seed`` /
         ``max_minutes``, nesil başına ``generations`` zinciri (``success_rate``,
-        ``max_g_p99``, ``max_g_peak``, ``wall_s``, plateau durumu; evrim
-        turlarında aksiyon sayıları, ``gradient_wall_s`` ve adaptif strateji
-        alanları ``strategy_boost``/``strategy_stagnant``/``strategy_rescale``
-        /``strategy_rescaled``), ``errors`` hata
-        listesi, ``completed``
-        / ``failed`` sayıları, son ``plateau`` kararı, ``stopped_reason``
+        ``max_g_p99``, ``max_g_peak``, ``tailstrike_rate``, bileşik ``score``,
+        ``wall_s``, plateau durumu; evrim turlarında aksiyon sayıları,
+        ``gradient_wall_s``, adaptif strateji alanları
+        ``strategy_boost``/``strategy_stagnant``/``strategy_rescale``
+        /``strategy_rescaled`` ve ``promotion`` karar bloğu), ``errors`` hata
+        listesi, ``completed`` / ``failed`` sayıları, final ``champion``
+        bloğu (``generation``/``score`` — taban patladıysa ``None``), son
+        ``plateau`` kararı (şampiyon zinciri üzerinden), ``stopped_reason``
         (``completed`` | ``plateau`` | ``time_budget`` |
         ``base_generation_failed``), toplam ``wall_s`` ve ``events_path``.
         Taban nesil dışında bir hata koşumu durdurmaz; rapor dürüst kalır.
@@ -405,6 +559,16 @@ def run_generations(
     # çıktısındaki action_weights); ilk evrim turunda boş — tablo ağırlıkları
     # boost temeli olur (varsayım yok).
 
+    # A5 şampiyon zinciri: ``incumbent`` iktidardaki şampiyonun koşum
+    # özetidir (başlangıç None; taban koşumu şampiyonu doğurur).
+    # ``incumbent_chain`` her turun sonundaki şampiyon durumunu tutar
+    # (tur numarası, şampiyon skoru, şampiyon paketi) — plateau kararı bu
+    # zincirin SKORLARI üzerinden verilir, ham oranlardan değil.
+    incumbent: dict[str, Any] | None = None
+    champion_score = 0.0
+    champion_generation = -1
+    incumbent_chain: list[_IncumbentStep] = []
+
     # ---- gen_000: zincirin tabanı (evrim turlarının kanıt kaynağı) --------
     gen_t0 = time.perf_counter()
     append_event(
@@ -427,27 +591,37 @@ def run_generations(
 
     if base_ok:
         produced_roots.append(Path(base["run_dir"]))
-        verdict = plateau_check(_merge_ledger(produced_roots))
-        generations.append(_ok_record(base, verdict.status))
+        # Şampiyon zinciri başlar: taban (gen_000) ilk şampiyondur; skoru
+        # bileşik kuraldan gelir (selection.score; A5 seçim kuralı).
+        incumbent = base
+        champion_score = score(base)
+        champion_generation = 0
+        incumbent_chain.append(
+            _IncumbentStep(0, champion_score, Path(base["snapshot_dir"]))
+        )
+        prev_package = Path(base["snapshot_dir"])
+        verdict = plateau_check(_incumbent_rows(incumbent_chain))
+        generations.append(_ok_record(base, verdict.status, champion_score))
         append_event(
             events_path, GEN_COMPLETED_EVENT, _completed_payload(base, verdict.status)
         )
-        prev_package = Path(base["snapshot_dir"])
 
-        # ---- evrim turları: prev → gen_N+1 → defter → plateau --------------
+        # ---- evrim turları: şampiyon → aday → karar → (tekrar-)sarma ------
         for generation in range(1, n_generations):
             elapsed_min = (time.perf_counter() - t0) / 60.0
             if elapsed_min >= max_minutes:
                 stopped_reason = STOP_TIME_BUDGET
                 break
             seed = base_seed + generation
-            # A7 adaptif strateji: her evrim çağrısından ÖNCE defter +
-            # plateau kararı + zincir hafızası → StrategyInput; boost kararı
-            # A7 merdivenindir (insufficient/evolving'de oranlar yönetir,
-            # plateau'da merdiven otoritatiftir — çağıran özel durum eklemez).
+            # A7 adaptif strateji: her evrim çağrısından ÖNCE defter + şampiyon
+            # zinciri plateau kararı + zincir hafızası → StrategyInput; boost
+            # kararı A7 merdivenindir (insufficient/evolving'de oranlar
+            # yönetir, plateau'da merdiven otoritatiftir — çağıran eklemez).
             pre_rows = _merge_ledger(produced_roots)
             strategy_si = _strategy_input(
-                pre_rows, plateau_check(pre_rows).status, strategy_weights
+                pre_rows,
+                plateau_check(_incumbent_rows(incumbent_chain)).status,
+                strategy_weights,
             )
             gen_t0 = time.perf_counter()
             append_event(
@@ -463,8 +637,9 @@ def run_generations(
                     out_root=root,
                     use_gradient=True,  # kanat hedefi varsa optimize_wing bacağı devrede
                     strategy_input=strategy_si,
+                    target_generation=generation,
                 )
-            except Exception as exc:  # noqa: BLE001 — zincir son sağlam paketten sürer
+            except Exception as exc:  # noqa: BLE001 — zincir şampiyondan sürer
                 generations.append(
                     _error_record(
                         generation, seed, round(time.perf_counter() - gen_t0, 3), exc
@@ -474,14 +649,40 @@ def run_generations(
                 append_event(events_path, GEN_FAILED_EVENT, _failed_payload(generation, exc))
                 continue
             produced_roots.append(Path(summary["run_dir"]))
-            verdict = plateau_check(_merge_ledger(produced_roots))
-            generations.append(_ok_record(summary, verdict.status))
+            # A5 şampiyon kuralı: aday bileşik skorla şampiyona kıyaslanır.
+            candidate_score = score(summary)
+            decision = decide_promotion(summary, incumbent)
+            if decision.promoted:
+                # Şampiyon değişir: sonraki tur aday paketinden türetilir.
+                incumbent = summary
+                champion_score = candidate_score
+                champion_generation = generation
+            # HOLD'da şampiyon KALIR: ``prev_package`` şampiyon paketinde
+            # kalır → sonraki tur şampiyon tanımından TEKRAR türetilir
+            # (tekrar-sarma; son reddedilen tanımdan değil).
+            prev_package = Path(incumbent["snapshot_dir"])
+            incumbent_chain.append(
+                _IncumbentStep(generation, champion_score, Path(incumbent["snapshot_dir"]))
+            )
+            verdict = plateau_check(_incumbent_rows(incumbent_chain))
+            generations.append(
+                _ok_record(
+                    summary,
+                    verdict.status,
+                    candidate_score,
+                    _promotion_block(decision, champion_generation),
+                )
+            )
             append_event(
                 events_path,
                 GEN_COMPLETED_EVENT,
                 _completed_payload(summary, verdict.status),
             )
-            prev_package = Path(summary["snapshot_dir"])
+            append_event(
+                events_path,
+                PROMOTION_EVENT,
+                _promotion_payload(generation, decision, champion_generation),
+            )
             # Zincir hafızası: bu turun ETKİN ağırlıkları sonraki turun
             # current_action_weights'i olur (durgunlukta boost birikir,
             # iyileşmede tabloya geri adım — A7 semantiği).
@@ -513,18 +714,25 @@ def run_generations(
     completed = sum(1 for row in generations if row["status"] == _STATUS_OK)
     failed = len(errors)
     wall_total = round(time.perf_counter() - t0, 3)
-    append_event(
-        events_path,
-        MULTIGEN_COMPLETE_EVENT,
-        {
-            "n_planned": str(n_generations),
-            "completed": str(completed),
-            "failed": str(failed),
-            "stopped_reason": stopped_reason,
-            "plateau_status": verdict.status,
-            "total_wall_s": f"{wall_total:.2f}",
-        },
-    )
+    champion: dict[str, Any] | None = None
+    if incumbent is not None:  # taban patladıysa şampiyon da yoktur (dürüst rapor)
+        champion = {
+            "generation": int(champion_generation),
+            "score": float(champion_score),
+            "snapshot_dir": str(incumbent["snapshot_dir"]),
+        }
+    complete_payload: dict[str, str] = {
+        "n_planned": str(n_generations),
+        "completed": str(completed),
+        "failed": str(failed),
+        "stopped_reason": stopped_reason,
+        "plateau_status": verdict.status,
+        "total_wall_s": f"{wall_total:.2f}",
+    }
+    if champion is not None:
+        complete_payload["champion_generation"] = f"{champion['generation']:03d}"
+        complete_payload["champion_score"] = f"{champion['score']:.6f}"
+    append_event(events_path, MULTIGEN_COMPLETE_EVENT, complete_payload)
     return {
         "n_planned": int(n_generations),
         "count": int(count),
@@ -534,6 +742,7 @@ def run_generations(
         "errors": errors,
         "completed": completed,
         "failed": failed,
+        "champion": champion,
         "plateau": _verdict_to_dict(verdict),
         "stopped_reason": stopped_reason,
         "wall_s": wall_total,

@@ -17,7 +17,8 @@ yalnızca akışı ilerletir ve her faz geçişinde `gen_state.json` dosyasını
 | `state.py` | `GenState` — faz makinesi (`idle → … → done`) + JSON kalıcılık; ayrıca `gen_events.jsonl` olay günlüğü (`append_event`/`read_events`) |
 | `gen0.py` | `Gen0Plan` — Gen 0 taban çizgisi plan üretici (`build_plan`/`validate_plan`/`to_json`) |
 | `run0.py` | `run_mini_generation` — uçtan uca mini-nesil koşumu; `run_generation` (parametreli çekirdek) + `evolve_generation` — otomatik evrim turu (plan → senaryo → koşum → metrik → snapshot → olay) |
-| `multigen.py` | `run_generations` — çok-nesilli otomatik koşu sürücüsü: gen_000 → evrim turları → defter + plateau erken duruşu (plan.md §8 gece koşusu) |
+| `multigen.py` | `run_generations` — çok-nesilli otomatik koşu sürücüsü: gen_000 → şampiyon kuralı (A5) → evrim turları → şampiyon zinciri plateau erken duruşu (plan.md §8 gece koşusu) |
+| `selection.py` | `CompositeScore`/`score`/`decide_promotion` — şampiyon/seçim kuralı: bileşik skor (karar 16 hizalı) + `promoted`/`held` yükseltme kararı (gerileme koruması; plan A5 maddesi) |
 | `cli.py` | `status`, `run`, `plan-gen0`, `run-gen0` (`--evolve` dahil) ve `run-gens` alt komutları |
 
 ## Komutlar (depo kökünden)
@@ -278,35 +279,76 @@ Plateau : insufficient (karar için en az 3 geçerli nesil gerekli)
 ## Çok-Nesilli Koşu (`run-gens`, plan.md §8 gece koşusu)
 
 `run-gens`, nesil zincirini **tek komutta** koşan otomatik sürücüdür —
-gece koşusunun kalbi: gen_000 taban koşumu → her turda evrim turu → defter +
-plateau denetimi. Orkestrasyon `orchestrator/multigen.py` içindedir;
+gece koşusunun kalbi: gen_000 taban koşumu → her turda evrim turu → şampiyon
+seçim kararı (A5) → defter + plateau denetimi. Orkestrasyon
+`orchestrator/multigen.py` içindedir;
 A2/A4/A5/A7/A8 kodları değiştirilmez, yalnızca import edilir (plan.md §14.2):
 
 1. **Taban** — `run_generation(generation=0, seed=base_seed)`: gen_000
-   GERÇEK koşumu (`artifacts/gen0_run/gen_000`).
-2. **Evrim turu** — `evolve_generation(son sağlam paket, seed=base_seed+g)`:
-   RCA → aksiyon → evrilmiş tanım/otopilotla gen_N GERÇEK koşumu (twin real)
-   → `artifacts/genN_run/` paketi.
-3. **Defter + plateau** — bu koşumun ürettiği köklerden
-   `snapshots.ledger.build_ledger` ile birleşik defter kurulur ve
-   `plateau_check` karar verir: karar **plateau** ise döngü ERKEN DURAR
-   (plan.md §2 karar 17: 3 geçerli nesilde <%0.05 pp net iyileşme → dur).
-   Pencere dolmadıysa karar `insufficient`'tir ve koşum SÜRER — yetersiz
-   veri plateau sayılmaz, varsayım YOKTUR.
-4. **Süre bütçesi** — `--max-minutes` aşıldığında YENİ nesil başlatılmaz
+   GERÇEK koşumu (`artifacts/gen0_run/gen_000`) ve İLK ŞAMPİYON.
+2. **Evrim turu** — `evolve_generation(şampiyon paketi, seed=base_seed+g,
+   target_generation=g)`: RCA → aksiyon → evrilmiş tanım/otopilotla
+   GERÇEK koşum (twin real) → `artifacts/genN_run/` paketi. Tur numarası
+   deneme sırasıdır; şampiyon soyu `source_generation` ile izlenir.
+3. **Şampiyon kararı (A5)** — aday `orchestrator.selection.decide_promotion`
+   ile bileşik skorla şampiyona kıyaslanır: aday şampiyonu **%0.01 pp'den
+   fazla** geçerse `promoted` (şampiyon değişir, zincir aday paketinden
+   sürer); geçemezse `held` — aday REDDEDİLİR ve **sonraki tur şampiyon
+   tanımından TEKRAR türetilir** (tekrar-sarma; son tanımdan değil).
+   Gerileme zincire taşınmaz; reddedilen adayın paketi kanıt olarak kalır.
+4. **Defter + plateau** — plateau kararı ham nesil zinciri yerine
+   **şampiyon zinciri** üzerinden verilir: son 3 turdaki iktidardaki
+   şampiyonun bileşik skorlarının net iyileşmesi <%0.05 pp ise plateau
+   (plan.md §2 karar 17) → karar zinciri ANINDA durdurmaz, A7 boost
+   merdiveni devreye girer; yalnız tavan adımdan (×4) sonra da durgunluk
+   sürerse ERKEN DURAR. Pencere dolmadıysa karar `insufficient`'tir ve
+   koşum SÜRER — yetersiz veri plateau sayılmaz, varsayım YOKTUR.
+5. **Süre bütçesi** — `--max-minutes` aşıldığında YENİ nesil başlatılmaz
    (yumuşak sınır: denetim nesil sınırlarında yapılır, koşan nesil
    kesilmez).
-5. **Hata toleransı** — bir nesil patlarsa kalan nesiller DURMAZ: hata
-   rapora + olay günlüğüne yazılır ve zincir **son sağlam paketten** sürer.
+6. **Hata toleransı** — bir nesil patlarsa kalan nesiller DURMAZ: hata
+   rapora + olay günlüğüne yazılır ve zincir **şampiyon paketten** sürer.
    Yalnız taban (gen_000) patlarsa zincir kurulamaz → çıkış kodu 2.
-6. **Olay günlüğü** — sürücü katmanı `gen_started` / `gen_completed` /
-   `gen_failed` / `multigen_complete` satırları ekler; koşum katmanının
-   kendi olayları (`gen0_run_complete`, `gen_evolved`, `gen_evolve_failed`)
-   aynen sürer.
+7. **Olay günlüğü** — sürücü katmanı `gen_started` / `gen_completed` /
+   `gen_failed` / `promotion` / `multigen_complete` satırları ekler;
+   koşum katmanının kendi olayları (`gen0_run_complete`, `gen_evolved`,
+   `gen_evolve_failed`) aynen sürer.
 
 Tohum politikası: nesil g, `seed = base_seed + g` havuzuyla koşar; ardışık
 nesiller farklı havuzlarla koştığı için nesiller arası oran kıyası
 göstergeseldir (evrim turu dürüstlük notuyla aynı ilke).
+
+### Şampiyon Seçim Kuralı (plan A5 maddesi, `orchestrator.selection`)
+
+Gece zinciri önce "son nesil" tanımını **doğrusal** taşıyordu: kötüleşen bir
+tur sonraki turların tabanı olmaya devam ediyor, gerileme kalıcılaşıyordu
+(gerileme koruması yok). Şimdi zincir bir **şampiyon** taşır ve her aday
+bileşik skorla kıyaslanır:
+
+| Bileşen | Ağırlık | Yön | Gerekçe (plan.md) |
+|---|---|---|---|
+| `success_rate` | 1.0 | yukarı | karar 16: "%99 görev başarısı" birincil hedef |
+| `partial_success_rate` | 0.5 | yukarı | §6: go-around = yarı başarı (tamın yarısı değer) |
+| `max_g_p99` | 0.3 | ters (normalize) | karar 16: max G ≤ 3.0 ikincil kısıt |
+| `tailstrike_rate` | 0.2 | ters | ikincil risk göstergesi |
+
+- **G Ceza ölçeği** (`max_g_p99` bileşeni, [-1, 1]): `g ≤ 1.0` → tam puan;
+  `1.0–3.0` arası karar 16 sınırına lineer (1.0 → 0.0); **`g > 3.0` sert
+  ceza** — ceza eğimi ödül eğiminin iki katıdır ve `g ≥ 4.0`'ta doyar
+  (bileşen -1.0; ağırlıkla -0.3).
+- **Skor** 0..1 aralığında ve mono yukarıdır; ölçülemeyen bileşen skora
+  girmez, ağırlığı normalizatörden düşer (varsayım yok — eksik ölçüm sıfır
+  SAYILMAZ).
+- **Karar eşiği**: `aday > şampiyon + 0.0001` (%0.01 pp — tie breaker;
+  küçük havuz gürültüsünde kura-üstü farklar şampiyon değiştiremez).
+  Aksi her durumda `held`: şampiyon tanımı zincirde KALIR.
+- **Plateau artık şampiyon zinciri üzerindendir**: son 3 turdaki
+  İKTİDARDAKİ şampiyon skorlarının net iyileşmesi ölçülür; held turlarda
+  şampiyon skoru tekrarlanır ve pencere dürüstçe "iyileşme yok" der.
+
+`CompositeScore` bileşen katkılarını `contributions()` ile de raporlar;
+`promotion` olayı ve zincir kayıtları aday/şampiyon skorlarını ayrı ayrı
+taşır (kanıt denetlenebilir).
 
 ### Örnek çıktı (GERÇEK koşum, 2026-12-17)
 
@@ -315,8 +357,9 @@ $ python -m orchestrator.cli run-gens --n 2 --count 3 --seed 43
 Çok-nesilli koşum tamamlandı (plan.md §8 gece koşusu sürücüsü)
 Plan / sonuç     : 2 nesil → 2 tamam, 0 hata
 Nesil zinciri:
-  gen_000 tohum=43  tam=%0.00  max_g_p99=3.323  süre=41.6sn  OK
-  gen_001 tohum=44  tam=%0.00  max_g_p99=1.552  süre=46.3sn  OK  (aksiyon: 4 uygulandı / 1 atlandı)
+  gen_000 tohum=43  tam=%0.00  max_g_p99=3.323  skor=0.xxxx  süre=41.6sn  OK
+  gen_001 tohum=44  tam=%0.00  max_g_p99=1.552  skor=0.xxxx  süre=46.3sn  OK  [şampiyon ...]  (aksiyon: 4 uygulandı / 1 atlandı)
+Şampiyon        : gen_00x (skor 0.xxxx)
 Hata listesi     : yok
 Plateau kararı   : insufficient — plateau kararı için en az 3 geçerli nesil gerekli; defterde 2 ölçülebilir geçerli satır var (gen_000, gen_001)
 Durma nedeni     : completed (planlanan nesiller tamamlandı)
@@ -326,10 +369,10 @@ Olay günlüğü     : gen_events.jsonl
 
 Zincir tablosu (her paket `OK`, bütünlük SHA-256 doğrulu):
 
-| Nesil | Tohum | Mod | Tam başarı | max_g (p99) | Süre | Aksiyonlar |
-|---|---|---|---|---|---|---|
-| gen_000 | 43 | taban | %0.00 | 3.323 | 41.6 sn | — |
-| gen_001 | 44 | evolve | %0.00 | 1.552 | 46.3 sn | 5 üretildi → 4 uygulandı / 1 atlandı |
+| Nesil | Tohum | Mod | Tam başarı | max_g (p99) | Skor | Süre | Aksiyonlar | Şampiyon kararı |
+|---|---|---|---|---|---|---|---|---|
+| gen_000 | 43 | taban | %0.00 | 3.323 | 0.xxxx | 41.6 sn | — | taban = ilk şampiyon |
+| gen_001 | 44 | evolve | %0.00 | 1.552 | 0.xxxx | 46.3 sn | 5 üretildi → 4 uygulandı / 1 atlandı | promoted/held |
 
 Olay günlüğündeki sürücü zinciri (koşum katmanı olayları araya serpilir):
 
@@ -338,8 +381,19 @@ gen_completed      generation=000 success_rate=0.0000 max_g_p99=3.323 plateau=in
 gen_started        generation=001 seed=44 source=artifacts\gen0_run\gen_000
 gen_evolved        ... actions_total="5 (4 uygulandı, 0 kırpıldı, 1 atlandı)" max_g_p99="3.323 → 1.552" twin_mode=real
 gen_completed      generation=001 success_rate=0.0000 max_g_p99=1.552 plateau=insufficient actions="4 uygulandı / 1 atlandı"
-multigen_complete  n_planned=2 completed=2 failed=0 stopped_reason=completed plateau_status=insufficient total_wall_s=116.09
+multigen_complete  n_planned=2 completed=2 failed=0 stopped_reason=completed plateau_status=insufficient champion_generation=001 champion_score=0.xxxx total_wall_s=116.09
 ```
+
+`promotion` olayı (held kanıtı — gerileme koruması devrede):
+
+```text
+promotion          generation=001 decision=held candidate_score=0.xxxxxx incumbent_score=0.xxxxxx margin=-0.xxxxxx threshold=0.000100 champion_generation=000 note="aday skoru ..., şampiyon ... eşiğini aşamadı → şampiyon korunur, sonraki tur şampiyon tanımından türetilir (gerileme koruması)"
+```
+
+`held` durumunda sonraki turun `gen_started.source` alanı ŞAMPİYONUN
+paketini gösterir (tekrar-sarma kanıtı: kaynak, reddedilen son tur değil
+şampiyondur); `promoted` durumunda ise adayın paketini gösterir ve
+`champion_generation` ilerler.
 
 ### Dürüstlük notu (bu çıktı nasıl okunur)
 
@@ -353,20 +407,34 @@ multigen_complete  n_planned=2 completed=2 failed=0 stopped_reason=completed pla
   `throttle_pid.kp`, `flare.trigger_altitude_m` bloğu, `wing.area`)
   gen_001'de G yükünü düşürmüş görünür; farklı havuzlar (43 vs 44)
   nedeniyle göstergeseldir, nedensel kanıt değildir.
-- **Plateau kararı yalnız bu koşumun zincirinden gelir**: sürücü defteri
-  yalnız ürettiği kökleri tarar; eski turlardan kalan paketler karara
-  karışmaz.
+- **Plateau kararı şampiyon zincirinden gelir**: karar, son 3 turdaki
+  iktidardaki şampiyonun bileşik skorları üzerinden verilir (ham oran
+  defteri yalnız A7 strateji girdisinde kullanılır); eski turlardan kalan
+  paketler karara karışmaz.
 
 ### API
 
 - `orchestrator.multigen.run_generations(n_generations=2, count=3,
   base_seed=43, max_minutes=30.0, out_root=None)` — sürücü çekirdeği.
   Dönen rapor: `generations` (nesil başına `success_rate` / `max_g_p99` /
-  `max_g_peak` / `wall_s` + `plateau_status`; evrim turlarında aksiyon
-  sayıları), `errors` (hata listesi), `completed` / `failed`, son
-  `plateau` kararı (status/detected/improvement_pct/evaluated/note),
-  `stopped_reason` (`completed` | `plateau` | `time_budget` |
-  `base_generation_failed`), toplam `wall_s` ve `events_path`.
+  `max_g_peak` / `tailstrike_rate` / bileşik `score` / `wall_s` +
+  `plateau_status`; evrim turlarında aksiyon sayıları ve `promotion`
+  karar bloğu: `decision`/`candidate_score`/`incumbent_score`/`margin`/
+  `threshold`/`champion_generation`), `errors` (hata listesi), `completed`
+  / `failed`, final `champion` bloğu (`generation`/`score`/`snapshot_dir`),
+  son `plateau` kararı (şampiyon zinciri üzerinden;
+  status/detected/improvement_pct/evaluated/note), `stopped_reason`
+  (`completed` | `plateau` | `time_budget` | `base_generation_failed`),
+  toplam `wall_s` ve `events_path`.
+- `orchestrator.selection.score(metrics)` / `composite_score(metrics)` —
+  ölçüm sözlüğünü bileşik şampiyon skoruna indirger (0..1; ağırlık tablosu
+  yukarıda; eksik bileşen hariç tutulur, varsayım yok).
+- `orchestrator.selection.decide_promotion(candidate, incumbent)` —
+  `PromotionDecision` üretir: `decision` (`promoted`/`held`), skorlar,
+  `margin`, `threshold` (%0.01 pp tie-breaker) ve Türkçe `note`.
+- `orchestrator.selection.CompositeScore` — donmuş bileşen kaydı;
+  `value` (skor), `contributions()` (ağırlıklı bileşen kanıtı),
+  `g_component` (G Ceza ölçeği) erişimcileri.
 
 ## Gen 0 Planlama (plan.md §11 Faz 1)
 

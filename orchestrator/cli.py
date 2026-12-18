@@ -31,10 +31,12 @@ devrededir (varsayılan; düşüşte küçük-adım yolu raporlanır). ``--dry-r
 bu turun önizlemesini basar.
 
 ``run-gens`` (Faz 3) çok-nesilli otomatik koşu sürücüsüdür — gece koşusunun
-kalbi (plan.md §8): gen_000 taban koşumu → döngüde evrim turu → defter +
-plateau denetimi; plateau (3 geçerli nesilde <%0.05 pp net iyileşme) veya
-süre bütçesinde erken durur, tekil nesil hatalarında zinciri son sağlam
-paketten sürdürür. ``--dry-run`` koşulacak zincirin planını basar.
+kalbi (plan.md §8): gen_000 taban koşumu → döngüde evrim turu → şampiyon
+seçim kararı (A5: bileşik skor, ``promoted``/``held``) → defter + plateau
+denetimi (şampiyon zinciri üzerinden); plateau (3 turda şampiyon skorunda
+<%0.05 pp net iyileşme) veya süre bütçesinde erken durur, tekil nesil
+hatalarında zinciri şampiyon paketten sürdürür. ``--dry-run`` koşulacak
+zincirin planını basar.
 """
 
 from __future__ import annotations
@@ -565,8 +567,9 @@ def _chain_row(record: dict[str, Any]) -> str:
             (``status="ok"`` ya da ``status="error"``).
 
     Returns:
-        ``gen_NNN tohum=... tam=%.. max_g_p99=.. süre=..sn OK`` biçiminde
-        satır; hata kayıtlarında hata mesajı taşınır.
+        ``gen_NNN tohum=... tam=%.. max_g_p99=.. skor=.. süre=..sn OK``
+        biçiminde satır; evrim turlarında şampiyon kararı ve aksiyon
+        özeti, hata kayıtlarında hata mesajı taşınır.
     """
     head = f"gen_{int(record['generation']):03d} tohum={record['seed']}"
     if record.get("status") != "ok":
@@ -574,8 +577,17 @@ def _chain_row(record: dict[str, Any]) -> str:
     line = (
         f"{head}  tam=%{float(record['success_rate']) * 100:.2f}  "
         f"max_g_p99={float(record['max_g_p99']):.3f}  "
+        f"skor={float(record.get('score', 0.0)):.4f}  "
         f"süre={float(record['wall_s']):.1f}sn  OK"
     )
+    promotion = record.get("promotion")
+    if isinstance(promotion, dict):  # A5 şampiyon kuralının tur kararı
+        decision = str(promotion.get("decision", "-"))
+        line += (
+            f"  [{_PROMOTION_LABELS.get(decision, decision)}:"
+            f" aday {float(promotion.get('candidate_score', 0.0)):.4f} vs "
+            f"şampiyon {float(promotion.get('incumbent_score', 0.0)):.4f}]"
+        )
     if record.get("mode") == "evolve":
         line += (
             f"  (aksiyon: {record['actions_applied']} uygulandı /"
@@ -598,6 +610,12 @@ _STOP_REASON_LABELS: dict[str, str] = {
 }
 #: ``stopped_reason`` değerlerinin Türkçe açıklamaları (CLI çıktısı).
 
+_PROMOTION_LABELS: dict[str, str] = {
+    "promoted": "şampiyon değişti",
+    "held": "şampiyon korundu (tekrar-sarma)",
+}
+#: ``promotion.decision`` değerlerinin Türkçe açıklamaları (CLI çıktısı).
+
 
 def _run_gens_command(args: argparse.Namespace) -> int:
     """``run-gens`` alt komutunu yürütür: çok-nesilli otomatik koşu sürücüsü.
@@ -605,13 +623,14 @@ def _run_gens_command(args: argparse.Namespace) -> int:
     ``--dry-run``: koşulacak zincirin planını (nesil tohumları, plateau
     kuralı, süre bütçesi) basar; koşmaz, dosya yazmaz, olay kaydetmez.
     Gerçek modda ``orchestrator.multigen.run_generations`` çağrılır: gen_000
-    taban koşumu, ardından her nesilde evrim turu + defter + plateau
-    kararı; plateau kararında A7 boost merdiveni devreye girer ve yalnız
-    tavan adımdan (×4) sonra da durgunluk sürerse — ya da süre bütçesi
-    dolarsa — erken duruş olur; tekil nesil hatalarında zincir son sağlam
-    paketten sürdürülür. Çıkış kodu:
-    taban nesil patlarsa 2 (zincir kurulamaz), aksi halde 0 — nesil
-    hataları raporda listelenir; sürücü görevini yine de tamamlamıştır.
+    taban koşumu, ardından her nesilde evrim turu + şampiyon seçim kararı
+    (A5 kuralı) + defter + plateau kararı (şampiyon zinciri üzerinden);
+    plateau kararında A7 boost merdiveni devreye girer ve yalnız tavan
+    adımdan (×4) sonra da durgunluk sürerse — ya da süre bütçesi dolarsa —
+    erken duruş olur; tekil nesil hatalarında zincir şampiyon paketten
+    sürdürülür. Çıkış kodu: taban nesil patlarsa 2 (zincir kurulamaz), aksi
+    halde 0 — nesil hataları raporda listelenir; sürücü görevini yine de
+    tamamlamıştır.
 
     Args:
         args: Çözümlenmiş CLI argümanları (``--n``, ``--count``, ``--seed``,
@@ -640,9 +659,16 @@ def _run_gens_command(args: argparse.Namespace) -> int:
         print(f"Tohumlar         : {seeds} (taban {base_seed}; nesil g → seed+g)")
         print(f"Süre bütçesi     : {max_minutes:g} dk (yumuşak; nesil ortasında kesilmez)")
         print(
-            f"Plateau kuralı   : son {PLATEAU_WINDOW} geçerli nesilde net iyileşme "
-            f"< %{PLATEAU_THRESHOLD_PCT:g} → A7 boost merdiveni (×2/×3/×4); "
-            f"×4 tavanında da durgunsa dur (plan.md §2 karar 17)"
+            f"Plateau kuralı   : son {PLATEAU_WINDOW} turda şampiyon bileşik "
+            f"skoru net iyileşme < %{PLATEAU_THRESHOLD_PCT:g} → A7 boost "
+            f"merdiveni (×2/×3/×4); ×4 tavanında da durgunsa dur "
+            f"(plan.md §2 karar 17)"
+        )
+        print(
+            "Şampiyon kuralı  : bileşik skor (tam ×1.0 + yarı ×0.5 + G ters "
+            "×0.3 + tailstrike ters ×0.2); aday şampiyonu %0.01 pp aşarsa "
+            "yükselir, aşamazsa şampiyon tanımından tekrar türetilir "
+            "(plan A5 maddesi)"
         )
         print(
             f"Koşmak için      : python -m orchestrator.cli run-gens "
@@ -671,6 +697,14 @@ def _run_gens_command(args: argparse.Namespace) -> int:
     print("Nesil zinciri:")
     for record in report["generations"]:
         print(f"  {_chain_row(record)}")
+    champion = report.get("champion")
+    if isinstance(champion, dict):
+        print(
+            f"Şampiyon        : gen_{int(champion['generation']):03d} "
+            f"(skor {float(champion['score']):.4f})"
+        )
+    else:
+        print("Şampiyon        : yok (taban nesil başarısız)")
     if report["errors"]:
         print(f"Hata listesi     : {report['failed']} hata")
         for item in report["errors"]:

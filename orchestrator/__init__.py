@@ -15,6 +15,8 @@ Alt modüller:
 * ``orchestrator.gen0``    — ``Gen0Plan``: Gen 0 taban çizgisi plan üretici.
 * ``orchestrator.run0``    — ``run_mini_generation``: uçtan uca mini-nesil koşumu.
 * ``orchestrator.multigen`` — ``run_generations``: çok-nesilli otomatik koşu sürücüsü.
+* ``orchestrator.selection`` — şampiyon/seçim kuralı: ``CompositeScore`` +
+  ``decide_promotion`` (plan A5 maddesi; gerileme koruması).
 * ``orchestrator.cli``     — ``status`` / ``run`` / ``plan-gen0`` / ``run-gen0`` / ``run-gens`` komutları.
 """
 
@@ -22,6 +24,14 @@ from __future__ import annotations
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.gen0 import Gen0Plan, build_plan, to_json, validate_plan
+from orchestrator.selection import (
+    HOLD,
+    PROMOTE,
+    CompositeScore,
+    PromotionDecision,
+    decide_promotion,
+    score,
+)
 from orchestrator.state import (
     EVENTS_FILENAME,
     PHASES,
@@ -32,13 +42,19 @@ from orchestrator.state import (
 
 __all__ = [
     "EVENTS_FILENAME",
+    "HOLD",
     "PHASES",
+    "PROMOTE",
+    "CompositeScore",
     "Gen0Plan",
     "GenState",
     "OrchestratorConfig",
+    "PromotionDecision",
     "append_event",
     "build_plan",
+    "decide_promotion",
     "read_events",
+    "score",
     "to_json",
     "validate_plan",
 ]
