@@ -86,20 +86,39 @@ PHASE_NAME_TO_ONSET_PHASE: dict[str, str] = {
     "YAKLASMA": "approach",
     "INIS": "landing",
 }
-#: Görev faz adı → şema ``failure.onset_phase`` enum karşılığı. Şemada ayrı
-#: bir "descent" değeri yoktur; ALCALMA en yakın faz olan "cruise"a
-#: eşlenir (bu kısıt koordinatör kararına raporlanmıştır).
+#: Görev faz adı → şema ``failure.onset_phase`` enum karşılığı (GERİYE-UYUM
+#: eşlemesi). Şema 1.1.0 ``descent`` değerini ``onset_phase`` enum'una
+#: ekledi; ancak arıza başlangıç-fazı örneklemesi 5 klasik fazda kaldığından
+#: ALCALMA eşlemesi ``cruise``ta bırakılmıştır — davranış değişmez,
+#: ``descent`` onset'i üretici tarafında A4'ün enjeksiyon seçimine açık
+#: kalır (şema tarafı: ``tests/test_schema_v110``).
+
+PHASE_NAME_TO_SCHEMA_PHASE: dict[str, str] = {
+    "KALKIS": "takeoff",
+    "TIRMANIS": "climb",
+    "SEYIR": "cruise",
+    "ALCALMA": "descent",
+    "YAKLASMA": "approach",
+    "INIS": "landing",
+}
+#: Görev faz adı → şema v1.1.0 ``phases[].name`` enum karşılığı (şema söz
+#: dağarcığı İngilizce'dir). ``ALCALMA`` artık KENDİ ``descent`` değerine
+#: eşlenir; ``failure.onset_phase`` tarafındaki eski ``cruise`` eşlemesi
+#: (``PHASE_NAME_TO_ONSET_PHASE``) geriye-uyum için aynen yaşar — arıza
+#: başlangıç-fazı örneklemesi 5 klasik fazda kalır (determinizm korunur).
 
 PROFILE_CONTRACT_NOTE: str = (
-    "scenario.schema.json 1.0.0 profil bilgisini yalnizca 'profile' enum "
-    "string'i olarak tasir; faz-bazli detay dizisi (phases/segments) YOKTUR. "
-    "inject_phase bu yuzden yalnizca 'profile' alanini yazar; 6 fazli detay "
-    "kodda (FULL_MISSION) yasar ve tuketiciler (A4/A6) profili buradan "
-    "genisletir. Faz-detay alani eklemek donmus sozlesmeyi kirar (surum "
-    "artisi + A1 onayi gerekir); karar koordinatore raporlanmistir."
+    "scenario.schema.json 1.1.0 profil bilgisini 'profile' enum string'i "
+    "YANINDA opsiyonel 'phases' detay dizisi olarak da tasir: üretim akışı "
+    "artık her kayda 6 fazlı detayı yazıyor (bkz. phases_to_schema; alan "
+    "yoksa tüketici v1.0.0 davranışıyla koddaki FULL_MISSION'dan okur). "
+    "1.0.0 döneminde faz-detay alanı YOKTU ve inject_phase yalnızca "
+    "'profile' alanını yazardı; tüm eklemeler opsiyonel olduğundan eski "
+    "üretimler 1.1.0 altında geçerli kalır."
 )
-#: Sözleşme kısıtı notu: şemada faz-detay alanı bulunmadığı için ayrıntılı
-#: profil kodda yaşar; bu engel koordinatör kararına raporlanmıştır.
+#: Sözleşme notu: şema v1.1.0 (geriye-uyumlu) faz detayını opsiyonel
+#: ``phases`` dizisinde taşır; üretici bu diziyi doldurur, ``inject_phase``
+#: ise yalnızca ``profile`` alanını yazmaya devam eder (donmuş davranış).
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,6 +428,53 @@ def _as_profile_tuple(
     return items
 
 
+def phases_to_schema(profile: Sequence[MissionPhase] | None = None) -> list[dict[str, Any]]:
+    """Profil demetini şema v1.1.0 ``phases`` dizisine çevirir (üretim dolgusu).
+
+    ``scenario.schema.json`` 1.1.0'ın opsiyonel ``phases`` alanı, A3'ün
+    ``PROFILE_CONTRACT`` notundaki faz-bazlı detay dizisinin şema
+    karşılığıdır; bu fonksiyon o çeviriyi TEK noktada yapar:
+
+    * ``name``: ``PHASE_NAME_TO_SCHEMA_PHASE`` ile şema söz dağarcığına
+      (İngilizce) çevrilir; ``ALCALMA`` → ``descent`` — A4'ün ``descent``
+      faz enjeksiyonu gerçek faz üstünde ifade edilebilir.
+    * ``duration_s``: faz süresi (şemada ZORUNLU alan).
+    * ``altitude_ft``/``speed_kt``: fazın hedef irtifası/hızı (opsiyonel).
+    * ``wind_envelope_kt``: fazın mission zarf payı (kalkış/iniş 40, seyir
+      24 ...). Bu SABİT paydır — senaryo rüzgârından ölçeklenmez; senaryoya
+      özgü etkin rüzgâr (``apply_wind_scale``) şema ``phases`` alanı
+      olmadığından YAZILMAZ (üretici çıktısı şema söz dağarcığının dışına
+      çıkmaz).
+    * ``evaluation_gate``: faz kapanış başarı kapısı (A4/A6 değerlendirme
+      izi için).
+
+    Args:
+        profile: Çevrilecek faz demeti; ``None`` → ``FULL_MISSION``.
+            ``apply_profile_actions`` çıktısı gibi evrilmiş bir demet de
+            verilebilir (girdi değiştirilmez).
+
+    Returns:
+        Şema v1.1.0 ``phases`` dizisi: JSON-uyumlu faz sözlükleri listesi
+        (görev sırasında).
+
+    Raises:
+        TypeError: ``profile`` demet/liste değilse ya da öğeleri
+            ``MissionPhase`` değilse.
+        ValueError: Boş ya da kanonik 6 faz adını/sırasını taşmayan demette.
+    """
+    return [
+        {
+            "name": PHASE_NAME_TO_SCHEMA_PHASE[phase.name],
+            "duration_s": phase.duration_s,
+            "altitude_ft": phase.altitude_ft,
+            "speed_kt": phase.speed_kt,
+            "wind_envelope_kt": phase.wind_envelope_kt,
+            "evaluation_gate": phase.evaluation_gate,
+        }
+        for phase in _as_profile_tuple(FULL_MISSION if profile is None else profile, "profile")
+    ]
+
+
 def apply_profile_actions(
     actions: Sequence[EvolutionAction],
     profile: Sequence[MissionPhase] | None = None,
@@ -573,11 +639,11 @@ def apply_profile_actions(
 def inject_phase(profile: str, scenario: dict[str, Any]) -> dict[str, Any]:
     """Scenario sözlüğüne profil bilgisini sözleşmeye uygun biçimde yazar.
 
-    Donmuş ``scenario.schema.json`` (1.0.0) profil bilgisini yalnızca
-    ``profile`` enum string'i olarak taşır (bkz. ``PROFILE_CONTRACT_NOTE``);
-    bu nedenle faz detayı sözlüğe eklenmez, yalnızca ``profile`` alanı
-    yazılır. Şemada faz-detay alanı olmadığı için alternatif yol yoktur; bu
-    engel koordinatör kararına raporlanmıştır.
+    ``inject_phase`` bilinçli olarak YALNIZCA ``profile`` alanını yazar ve
+    başka hiçbir anahtara dokunmaz (pin'li davranış: girdi + ``profile``
+    dışında birebir aynı sözlük döner). Şema v1.1.0'daki opsiyonel
+    ``phases`` dolgusu üretim akışının işidir (``Scenario.to_dict`` ve
+    ``gen_mission_scenarios``); bu fonksiyon onları değiştirmez.
 
     Args:
         profile: Yazılacak profil değeri; ``PROFILE_VALUES`` içinde olmalı.
@@ -624,11 +690,14 @@ def gen_mission_scenarios(
     evrilmiş profille üretir). Girdi doğrulanır: ``MissionPhase`` demeti,
     boş olamaz ve kanonik 6 faz adını/sırasını taşımak zorundadır —
     kayıtlara yazılan ``profile`` enum değeri ``"full_mission"`` sözü
-    verir; başka bir demet bu sözü yalanlar. Dürüstlük kısıtı: donmuş
-    ``scenario.schema.json`` faz detayını taşımadığı için kayıtlar profil
-    sürümünden bağımsızdır (bkz. ``PROFILE_CONTRACT_NOTE``); evrilmiş
-    fazlar tüketiciye (A4/A6) ``scenarios.mission`` üzerinden, A1 evrim
-    zincirinin bağlantısıyla ulaşır.
+    verir; başka bir demet bu sözü yalanlar. Şema v1.1.0 dolgusu: her
+    kayıt 6 fazlı opsiyonel ``phases`` dizisi taşır — varsayımda kanonik
+    ``FULL_MISSION`` detayı (``Scenario.to_dict``), evrilmiş profil
+    verildiğinde o profilin GERÇEK detayı (``phases_to_schema(profile)``;
+    artık kayıt profil sürümünü taşır, dürüstlük notu v1.0.0'daki
+    "kayıtlar profilden bağımsızdır" kısıtını kaldırmıştır). Fazların
+    kayıtlara yazılması RNG zincirini etkilemez: tohum ve çekirdek alanlar
+    aynı seed'de birebir aynıdır.
 
     Args:
         count: Üretilecek senaryo sayısı (0 → boş liste).
@@ -650,10 +719,20 @@ def gen_mission_scenarios(
         return []
     generator = ScenarioGenerator(seed=seed)
     pool = generator.build_pool(count, small_ok=True)
+    # Şema v1.1.0: evrilmiş profil verildiyse phases, o profilin gerçek
+    # detayıyla yazılır (varsayımda Scenario.to_dict kanonik detayı yazar).
+    # Şablon kayıt başına izole kopyalanır (paylaşılan nesne mutasyonu yok).
+    phases_detail = (
+        [dict(phase) for phase in phases_to_schema(profile)]
+        if profile is not None
+        else None
+    )
     scenarios: list[dict[str, Any]] = []
     for index, item in enumerate(pool):
         record = item.to_dict()
         record["scenario_id"] = f"m{seed}-{index:06d}"
+        if phases_detail is not None:
+            record["phases"] = [dict(phase) for phase in phases_detail]
         scenarios.append(inject_phase("full_mission", record))
     return scenarios
 

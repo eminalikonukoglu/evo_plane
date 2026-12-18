@@ -10,9 +10,11 @@ alan setini (''type'', ''onset_phase'', ''severity'') asla değiştirmez —
 ``scenario.schema.json`` 1.0.0 DONMUŞTUR.
 
 Başlangıç-faz ağırlıkları (gerekçe: kritik fazlar riskli). Şema
-``onset_phase`` enum'u 5 fazlıdır (alçalma ayrı değildir;
-``mission.PHASE_NAME_TO_ONSET_PHASE`` ALCALMA'yı ``cruise``a eşler) —
-alçalma payı seyir/yaklaşma ağırlıklarına yansıtılmıştır:
+``onset_phase`` enum'u 1.1.0'da 6 değerlidir (``descent`` eklendi);
+ÖRNEKLEME evreni ise geriye-uyum ve determinizm için 5 klasik fazda kalır
+(``models.ONSET_PHASES``) — ``mission.PHASE_NAME_TO_ONSET_PHASE`` ALCALMA'yı
+yine ``cruise``a eşler, alçalma payı seyir/yaklaşma ağırlıklarına
+yansıtılmıştır:
 
 * ``engine``: tırmanış %30 (motor kaybında irtifa+hız enerji marjı en dar,
   tek motorlu tırmanış gradyanı en kritik), seyir %25 (süre uzun, enerji
@@ -249,6 +251,11 @@ def gen_failure_stratified(count: int, seed: int = 42) -> list[dict[str, Any]]:
     olduğundan ``none`` üretmez; temiz köşeler grid'in ``none`` hücrelerinden
     gelir. Kimlikler ``f{seed}-{index:06d}`` (f: failure-stratified) ile
     ``s``/``m`` havuzlarından ayrışır.
+
+    Şema v1.1.0 dolgusu: kayıtlar ``Scenario.to_dict`` üzerinden opsiyonel
+    6 fazlı ``phases`` dizisiyle ve MTOW üstü kütlelerde
+    ``payload.margin_kg`` ile gelir; onset hücre evreni 5 klasik fazda
+    kalır (determinizm korunur).
 
     Args:
         count: Üretilecek senaryo sayısı (0 → boş liste).

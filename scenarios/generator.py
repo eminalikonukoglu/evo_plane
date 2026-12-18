@@ -11,6 +11,23 @@ karar 4 senaryo tarafı derinliği; gerekçe ``failure_profile`` docstring'inde)
 arşivlenmiştir; aynı seed eski havuzu birebir üretemez. Yeni taban
 stratified/bantlıdır ve Tier-1 filtresinin arıza kapsamasını gerçek olarak
 iyileştirir — kabul, koordinatöre raporlanmıştır.
+
+Şema v1.1.0 üretim bağlantısı (geriye-uyumlu): ürettiği her senaryo
+
+* ``phases`` dizisini taşır (``Scenario.to_dict`` →
+  ``mission.phases_to_schema``: FULL_MISSION'dan ``duration_s`` +
+  ``altitude_ft``/``speed_kt`` + fazın mission rüzgâr zarf payı +
+  değerlendirme kapısı; ``ALCALMA`` şema söz dağarcığında ``descent``
+  olarak durur — A4'ün ``descent`` faz enjeksiyonu gerçek faz üstünde
+  ifade edilebilir) ve
+* MTOW ÜSTÜ aşırıyük varyantlarında ``payload.margin_kg``'i gerçek aşırıyük
+  miktarından (``kütle − MTOW``) türetir; türetilemezse (kütle ≤ MTOW)
+  alan hiç yazılmaz — alan yoksa tüketiciler nötr davranır.
+
+RNG çizim sırası (hız → yön → kütle → CG → arıza) DEĞİŞMEDİ: tohum ve
+çekirdek alanlar (scenario_id/seed/wind/mass_kg/cg_offset_m/failure) aynı
+seed'de birebir aynıdır; v1.1.0 alanları çekirdeğin ÜZERİNE EKLENİR.
+
 Yalnızca Python standart kütüphanesi kullanılır; havuz bellek içi
 ``list[Scenario]`` olarak döner, parquet serileştirme tüketici agent'ın
 (A4) işidir.
@@ -148,7 +165,18 @@ class ScenarioGenerator:
         severity: float,
         onset_phase: str,
     ) -> Scenario:
-        """Alt bileşenleri kurup kimlikli ``Scenario`` üretir (id: s{seed}-{index:06d})."""
+        """Alt bileşenleri kurup kimlikli ``Scenario`` üretir (id: s{seed}-{index:06d}).
+
+        Şema v1.1.0 üretim dolgusunun kütle ayağı burada türetilir: kütle
+        MTOW ÜSTÜNDEYSE ``payload.margin_kg = kütle − MTOW`` (aşırıyük
+        miktarı, 3 ondalıkta); MTOW ve altında alan YAZILMAZ (``None``) —
+        şema v1.1.0'da ``payload`` bloğu opsiyoneldir ve alan yoksa
+        tüketiciler nötr davranır. MTOW tanımı bu üreticinin kurucu
+        parametresidir (``airframe`` modülünün 12.000 kg varsayılanıyla
+        hizalı; ``airframe/`` paralel ajan sahipliğinde olduğu için
+        çalışma-zamanı bağımlılığı KURULMAZ). ``phases`` dolgusu ise
+        ``Scenario.to_dict`` içinde tek noktadan yapılır (models.py).
+        """
         wind = Wind(
             speed_kt=speed_kt,
             direction_deg=direction_deg,
@@ -157,6 +185,9 @@ class ScenarioGenerator:
             shear_top_alt_m=_SHEAR_TOP_ALT_M,
         )
         failure = Failure(type=failure_type, onset_phase=onset_phase, severity=severity)
+        payload_margin_kg: float | None = None
+        if mass_kg > self.mtow_kg + 1e-9:
+            payload_margin_kg = round(mass_kg - self.mtow_kg, 3)
         return Scenario(
             scenario_id=f"s{seed}-{index:06d}",
             seed=seed,
@@ -164,6 +195,7 @@ class ScenarioGenerator:
             mass_kg=mass_kg,
             cg_offset_m=cg_offset_m,
             failure=failure,
+            payload_margin_kg=payload_margin_kg,
         )
 
     def build_grid_corners(self) -> list[Scenario]:
@@ -178,7 +210,10 @@ class ScenarioGenerator:
         ağırlıklarına göre tohumlu çizimle seçilir — aynı seed aynı
         grid'i verir (**not:** eski izinli-faz uniform seçiminden geçişte
         grid fazları değişti; determinizm kırılması modül docstring'inde
-        kabul edilmiştir).
+        kabul edilmiştir). Şema v1.1.0 dolgusu: MTOW×1.2 aşırıyük
+        köşelerinde ``payload.margin_kg`` = 0.2 × MTOW (varsayılanlarda
+        2400.0 kg); 6 fazlı ``phases`` dizisi ``Scenario.to_dict`` üzerinden
+        tüm köşelere yazılır (``ALCALMA`` → ``descent``).
         """
         rng = random.Random(self.seed)
         scenarios: list[Scenario] = []
@@ -224,7 +259,10 @@ class ScenarioGenerator:
         0.25-1.00 ...) tekdüze çizilir ve 3 ondalığa yuvarlanır — şema
         ``failure`` alan seti {type, onset_phase, severity} aynen
         kullanılır. ``none`` için severity 0.0'a sabitlenir (nötr faz
-        cruise; şiddet çizimi atlanır).
+        cruise; şiddet çizimi atlanır). Şema v1.1.0 dolgusu: MTOW üstü
+        MC kütlelerinde ``payload.margin_kg`` = kütle − MTOW (3 ondalık;
+        MTOW ve altında alan yazılmaz) ve 6 fazlı ``phases`` dizisi tüm
+        kayıtlara yazılır — çizim sırası ve çekirdek alanlar değişmeden.
 
         **Determinizm kırılması (kabul):** eski zincir (şiddet uniform
         0.1-1.0 → tür ağırlıklı kümülatif çizim → faz uniform seçimi)

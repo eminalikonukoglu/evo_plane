@@ -31,11 +31,18 @@ arttıkça skor MONOTON artar. Aynı girdi her zaman aynı skoru verir
   ucu A4 enjeksiyonunda "kompanize edilemez" bölgeye denk gelir (örn.
   engine %60 altı itki kaybı otopilot marjıyla silinir); bant içi şiddet,
   sonucu kıran en güçlü tek değişkendir.
-* ``görev fazı kritikliği``: şema ``onset_phase``'inin ``mission``
-  tam görev profilindeki rüzgâr zarfı payı (SALT hizalı; tablo
-  gerekçeleri sabitin üstündedir). Arızasız (``none``) senaryoda faz
-  aşırılık taşımaz → bileşen 0.0'dır; temiz köşeler skor sırasında
-  doğal olarak dibe düşer (Tier-2 bütçesi temiz köşeye harcanmamalı).
+* ``görev fazı kritikliği``: şema ``onset_phase``'inin görev-faz riski.
+  Kayıt şema v1.1.0 opsiyonel ``phases`` dizisi TAŞIYORSA kritiklik
+  KAYITTAN okunur: başlangıç fazıyla eşleşen giriin ``wind_envelope_kt``
+  payının 40 kt'ye oranı (üreticinin GERÇEK mission payları — örn. seyir
+  24/40 = 0.60; eski muhafazakâr %70 tablo değerinden ayrışır). Girişte
+  zarf alanı yoksa ya da faz ``phases`` içinde bulunamazsa tablo değerine
+  DÜŞÜLÜR (sessiz sıfır yok). Kayıt ``phases`` taşımıyorsa (v1.0.0
+  üretimi) bugünkü ``PHASE_CRITICALITY`` tablosu aynen kullanılır — iki
+  kaynak da deterministiktir: aynı kayıt her zaman aynı bileşeni verir.
+  Arızasız (``none``) senaryoda faz aşırılık taşımaz → bileşen 0.0'dır;
+  temiz köşeler skor sırasında doğal olarak dibe düşer (Tier-2 bütçesi
+  temiz köşeye harcanmamalı).
 
 Seçim stratejisi (``select_for_tier2``), plan risk 2 önleminin üç ayağı:
 
@@ -129,6 +136,12 @@ PHASE_CRITICALITY: dict[str, float] = {
 #: evreni (``TIER2_CELLS``) stratified matrisle uyumlu 20 hücrede kalır
 #: (``models.ONSET_PHASES``); ``descent`` hücreleri evren dışıdır ve skor
 #: sırasıyla seçilir (hücre garantisi yoktur).
+#:
+#: v1.1.0 üretim dolgusuyla gelen kayıtlar ``phases`` dizisi taşıdığında
+#: kritiklik TABLODAN DEĞİL, kayıttaki fazın ``wind_envelope_kt`` mission
+#: payından okunur (``_phase_criticality_value``; örn. seyir 24/40 = 0.60
+#: — bu tablodaki muhafazakâr %70 üst yalnızca ``phases``'siz kayıtlarda
+#: geçerli kalır). Tablo, faz detayı taşmayan kayıtların yedeğidir.
 
 TIER2_CELLS: tuple[str, ...] = tuple(
     f"{kind}/{phase}" for kind in FAILURE_KINDS for phase in ONSET_PHASES
@@ -292,6 +305,42 @@ def _clamp01(value: float) -> float:
     return min(1.0, max(0.0, value))
 
 
+def _phase_criticality_value(scenario: dict[str, Any], phase: str) -> float:
+    """Görev-faz kritikliğini kayıttan okur: ``phases`` varsa zarf payı.
+
+    Şema v1.1.0 üretim dolgusuyla gelen kayıtlar ``phases`` dizisinde her
+    fazın ``wind_envelope_kt`` mission payını taşır; kritiklik bu payın
+    40 kt rüzgâr bandına oranıdır (üreticinin gerçek değerleri; tablo
+    gerekçesinin kaynağıyla birebir aynı ölçek). Okuma kuralları:
+
+    * ``phases`` yok / dizi değil → ``PHASE_CRITICALITY[phase]`` (v1.0.0
+      davranışı aynen).
+    * Başlangıç fazıyla eşleşen giriş YOK → tablo değeri (sessiz sıfır
+      yok; ``descent`` onset'i ``phases``'siz eski kayıtta tablodan 0.70).
+    * Eşleşen girişte ``wind_envelope_kt`` sayısal değil → tablo değeri.
+    * Sayısal → ``_clamp01(zarf / 40)`` (örn. SEYIR 24/40 = 0.60).
+
+    Args:
+        scenario: Senaryo sözlüğü (opsiyonel ``phases`` anahtarı taşuyabilir).
+        phase: Doğrulanmış ``failure.onset_phase`` değeri (tablo anahtarı).
+
+    Returns:
+        [0, 1] aralığında faz kritikliği; deterministik (rastgelelik yok).
+    """
+    table_value = PHASE_CRITICALITY[phase]
+    phases = scenario.get("phases")
+    if not isinstance(phases, list):
+        return table_value
+    for item in phases:
+        if not isinstance(item, dict) or item.get("name") != phase:
+            continue
+        envelope = item.get("wind_envelope_kt")
+        if isinstance(envelope, bool) or not isinstance(envelope, (int, float)):
+            return table_value
+        return _clamp01(float(envelope) / _WIND_MAX_KT)
+    return table_value
+
+
 def _validated_scenario(scenario: dict[str, Any]) -> tuple[float, float, str, str, float]:
     """Senaryo sözlüğünü doğrulayıp skor girdilerini düz veriye indirger.
 
@@ -342,13 +391,20 @@ def score_components(scenario: dict[str, Any]) -> dict[str, float]:
     ``wind``, ``mass_overload``, ``failure_severity``, ``phase_criticality``.
     Hata ayıklama ve rapor amaçlıdır; ``score_scenario`` bu bileşenleri
     varsayılan ağırlıklarla birleştirir. Deterministiktir (rastgelelik yok).
+
+    Faz kritikliği kaynağı (şema v1.1.0): kayıt opsiyonel ``phases``
+    dizisi taşıyorsa bileşen kayıttan okunur (başlangıç fazının
+    ``wind_envelope_kt`` mission payı / 40 kt — örn. seyir 0.60, alçalma
+    0.70); taşımayan kayıtlarda ``PHASE_CRITICALITY`` tablosu aynen
+    kullanılır (v1.0.0 davranışı; cruise muhafazakâr %70 üst). Ayrıntı:
+    ``_phase_criticality_value``.
     """
     speed_kt, mass_kg, kind, phase, severity = _validated_scenario(scenario)
     wind_component = _clamp01(speed_kt / _WIND_MAX_KT)
     mass_component = _clamp01((mass_kg - _BASE_EMPTY_KG) / _MASS_SPAN_KG)
     failure_component = _clamp01(severity * TYPE_CRITICALITY[kind])
     phase_gate = 0.0 if kind == "none" else 1.0
-    phase_component = _clamp01(PHASE_CRITICALITY[phase] * phase_gate)
+    phase_component = _clamp01(_phase_criticality_value(scenario, phase) * phase_gate)
     return {
         "wind": wind_component,
         "mass_overload": mass_component,

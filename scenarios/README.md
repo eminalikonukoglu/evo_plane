@@ -79,9 +79,11 @@ yalnızca ÖRNEKLEME davranışını belirler.
 | cg_shift | %25 | %20 | %10 | %25 | %20 | Düşük hız + yüksek hücum açısında trim yetkisi dar; seyirde yüksek hız kompanize eder |
 | sensor_noise | %10 | %15 | %20 | %35 | %20 | Kapı hassasiyeti + hız marjı yaklaşmada en dar; seyirde uzun süre/birikim |
 
-Not: şemada `onset_phase` enum'u 5 fazlıdır (`descent` yok);
-`mission.PHASE_NAME_TO_ONSET_PHASE` ALCALMA'yı `cruise`a eşler ve alçalma
-payı seyir/yaklaşma ağırlıklarına yansıtılmıştır.
+Not: şema `onset_phase` enum'u 1.1.0'da 6 değerlidir (`descent` eklendi);
+örnekleme evreni ise geriye-uyum için 5 klasik fazda kalır ve
+`mission.PHASE_NAME_TO_ONSET_PHASE` ALCALMA'yı yine `cruise`a eşler —
+alçalma payı seyir/yaklaşma ağırlıklarına yansıtılmıştır (determinizm
+korunur; `descent` onset'i A4 enjeksiyonuna açık kalır).
 
 ### Şiddet bantları (A4 enjeksiyon semantiğine göre)
 
@@ -186,14 +188,86 @@ record = inject_phase("full_mission", scenario_dict)  # şema 'profile' alanın�
 
 ### Sözleşme Uyumu ve Bilinen Kısıtlar
 
-- `scenario.schema.json` 1.0.0 profil bilgisini **yalnızca** `profile`
-  enum string'i olarak taşır; faz-bazlı detay dizisi (phases/segments)
-  **yoktur**. Bu nedenle 6 fazlı detay kodda (`FULL_MISSION`) yaşar ve
-  tüketici (A4/A6) profili `scenarios.mission` üzerinden genişletir. Faz
-  detayı alanı eklemek donmuş sözleşmeyi kırar (sürüm artışı + A1 onayı
-  gerekir) — karar koordinatöredir.
-- Şema `failure.onset_phase` enum'unda ayrı bir "descent" değeri yoktur;
-  `PHASE_NAME_TO_ONSET_PHASE` ALCALMA'yı `cruise`a eşler.
+- Şema v1.0.0 döneminde profil bilgisini **yalnızca** `profile` enum
+  string'i olarak taşıyordu; faz detayı kodda (`FULL_MISSION`) yaşıyordu.
+  Şema **1.1.0** (geriye-uyumlu) bu kısıtı opsiyonel `phases` dizisiyle
+  kaldırdı — aşağıdaki "Şema v1.1.0 üretim kapsamı" bölümüne bakın.
+- `failure.onset_phase` eşlemesi (`PHASE_NAME_TO_ONSET_PHASE`) ALCALMA'yı
+  yine `cruise`a yazar: arıza başlangıç-fazı ÖRNEKLEME evreni 5 klasik
+  fazda kalır (determinizm). Şema 1.1.0 `descent` değerini enum'a ekledi;
+  A4 enjeksiyonu `descent` seçebilir, üreticinin örneklemesi değişmedi.
+
+## Şema v1.1.0 Üretim Kapsamı (`phases` + `payload.margin_kg`)
+
+`scenario.schema.json` 1.1.0 (geriye-uyumlu) opsiyonel iki alan ekledi ve
+üretici (A3) akışı artık ikisini de doldurur. Üretim çıktısının anahtar
+düzeni korunur: şema 1.0.0 required alanları (`scenario_id`, `seed`,
+`profile`, `wind`, `mass_kg`, `cg_offset_m`, `failure`) aynı sırayla
+durur, yeni alanlar yalnızca **SONA eklenir**. RNG çizim sırası değişmedi:
+aynı seed → aynı tohum/çekirdek alanlar; alan sayısı artabilir.
+
+### `phases` — 6 fazlı görev detayı
+
+Her senaryo kaydı `mission.phases_to_schema()` üzerinden 6 fazlı detay
+taşır (şema söz dağacığı İngilizce; `ALCALMA` → `descent` — A4'ün
+`descent` faz enjeksiyonu gerçek faz üstünde ifade edilebilir):
+
+| Alan | Kaynak | Şema kuralı |
+|---|---|---|
+| `name` | `PHASE_NAME_TO_SCHEMA_PHASE` | enum: takeoff/climb/cruise/descent/approach/landing |
+| `duration_s` | `MissionPhase.duration_s` | zorunlu |
+| `altitude_ft` / `speed_kt` | fazın hedef irtifası/hızı | opsiyonel |
+| `wind_envelope_kt` | fazın mission zarf payı (40/32/24/28/36/40) | opsiyonel; SABİT pay — senaryo rüzgârından ölçeklenmez |
+| `evaluation_gate` | faz kapanış kapısı | opsiyonel |
+
+Senaryoya özgü etkin rüzgâr (`apply_wind_scale`) şema `phases` alanı
+olmadığından yazılmaz; üretici çıktısı şema söz dağcığının dışına çıkmaz.
+`gen_mission_scenarios(..., profile=evrilmiş)` çağrısında `phases`,
+evrilmiş profilin GERÇEK detayıyla yazılır (v1.0.0'daki "kayıtlar profil
+sürümünden bağımsızdır" kısıtı böylece kalktı).
+
+### `payload.margin_kg` — aşırıyük türetimi
+
+`ScenarioGenerator` kütle MTOW üstündeyse marjı gerçek aşırıyük
+miktarından türetir: `margin_kg = round(kütle − MTOW, 3)`. Kütle MTOW ve
+altındaysa `payload` bloğu hiç yazılmaz — şema 1.1.0'da blok opsiyoneldir
+ve alan yoksa tüketiciler (A2 `payload.margin_kg` hedefi) nötr davranır.
+Grid köşelerinde `1.2` kütle kesri → `2400.0 kg` (MTOW'un %20'si); MC
+kütlelerinde MTOW üstü bandın (~%30) gerçek farkı yazılır. MTOW tanımı
+üreticinin kurucu parametresidir (`aircraft` varsayılanıyla hizalı; hava
+gövdesi modülüne çalışma-zamanı bağımlılığı kurulmaz).
+
+### Örnek: gen0 üretiminden gerçek kayıt (`m42-000019`)
+
+```json
+{
+  "scenario_id": "m42-000019",
+  "seed": 43,
+  "profile": "full_mission",
+  "wind": {
+    "speed_kt": 26.592142799829915,
+    "direction_deg": 55.47762726748432,
+    "gust_kt": 4.0,
+    "shear": {"enabled": true, "top_alt_m": 600.0}
+  },
+  "mass_kg": 12859.752995224184,
+  "cg_offset_m": -0.03910592295969423,
+  "failure": {"type": "sensor_noise", "onset_phase": "approach", "severity": 0.36},
+  "phases": [
+    {"name": "takeoff",   "duration_s": 40.0,  "altitude_ft": 500.0,   "speed_kt": 180.0, "wind_envelope_kt": 40.0, "evaluation_gate": "lateral_dev < 15 ft"},
+    {"name": "climb",     "duration_s": 120.0, "altitude_ft": 22000.0, "speed_kt": 350.0, "wind_envelope_kt": 32.0, "evaluation_gate": "vspeed > 500 fpm"},
+    {"name": "cruise",    "duration_s": 300.0, "altitude_ft": 22000.0, "speed_kt": 450.0, "wind_envelope_kt": 24.0, "evaluation_gate": "alt_dev < 200 ft"},
+    {"name": "descent",   "duration_s": 150.0, "altitude_ft": 8000.0,  "speed_kt": 300.0, "wind_envelope_kt": 28.0, "evaluation_gate": "sink_rate < 3000 fpm"},
+    {"name": "approach",  "duration_s": 90.0,  "altitude_ft": 1500.0,  "speed_kt": 180.0, "wind_envelope_kt": 36.0, "evaluation_gate": "glim_slip < 5 deg"},
+    {"name": "landing",   "duration_s": 60.0,  "altitude_ft": 0.0,     "speed_kt": 140.0, "wind_envelope_kt": 40.0, "evaluation_gate": "sink_rate < 600 fpm"}
+  ],
+  "payload": {"margin_kg": 859.753}
+}
+```
+
+`margin_kg = 12859.753 − 12000.0` (3 ondalık). Aynı kütleye sahip eski
+(v1.0.0) kayıtlar `phases`/`payload` olmadan hâlâ geçerlidir
+(`tests/test_schema_v110.py` geriye-uyum kanıtı).
 
 ## Profil Evrimi (`scenarios.mission.apply_profile_actions`)
 
@@ -243,12 +317,12 @@ kademiyi aşmamalı, ağırlık (0-1) ise RCA önceliğini payın büyüklüğü
 - Verilen profil doğrulanır: `MissionPhase` demeti, boş olamaz ve kanonik
   6 faz adını/sırasını taşımak zorundadır (`"full_mission"` enum sözü;
   `str`/tek faz reddedilir).
-- **Sözleşme kısıtı (dürüstlük notu):** `scenario.schema.json` 1.0.0 faz
-  detayını taşımadığı için kayıtlar profil sürümünden bağımsız kalır (bkz.
-  "Sözleşme Uyumu ve Bilinen Kısıtlar"); evrilmiş fazlar tüketiciye
-  (A4/A6) `scenarios.mission` üzerinden, A1 evrim zincirinin bağlantısıyla
-  ulaşır. Kayıtlara faz-detay alanı eklemek donmuş sözleşmeyi kırar
-  (sürüm artışı + A1 onayı gerekir).
+- **Sözleşme güncellemesi (v1.1.0):** şema artık opsiyonel `phases`
+  detayını taşıdığı için kayıtlar profil sürümünü taşır: varsayımda
+  kanonik `FULL_MISSION` detayı, evrilmiş profil verildiğinde O profilin
+  gerçek fazları (`phases_to_schema`). Eski davranışa (kayıtlar profilden
+  bağımsız) dönmek gerekmez; alan opsiyoneldir ve eski üretimler geçerli
+  kalır.
 
 ## Tier-2 Önceliklendirme (`scenarios.tier2_priority`)
 
@@ -270,7 +344,7 @@ ağırlıklandırılır:
 | rüzgâr | `speed_kt / 40` | 0.20 | 0–40 kt bandın üst bölgesi lateral dar kapıyı ve shear enerjisini vurur (plan karar 5). Gust ve shear hızı monoton izlediğinden ayrı terim yoktur; yön döngüsel olduğundan aşırılık ekseni değildir |
 | aşırı yük | `(mass − 6400) / 8000` | 0.15 | Boş ağırlık→MTOW+%20 bandında lineer; MTOW üstü alt bandı ölçeğin üst %30'una denk gelir (plan karar 6; çapalar `ScenarioGenerator` varsayılanları) |
 | arıza şiddeti | `severity × tür kritikliği` | 0.35 | En güçlü tek sinyal: A4 enjeksiyon bantlarının alt ucundan itibaren etki kompanize edilemez (engine 1.00, cg_shift 0.95, flap_gear 0.90, sensor_noise 0.80; `flight.py` semantiği SALT-okundu) |
-| görev fazı kritikliği | `PHASE_CRITICALITY[faz]` | 0.30 | `mission.FULL_MISSION` rüzgâr zarf payları (SALT): takeoff/landing 1.00, approach 0.90, climb 0.80, cruise/descent 0.70. `none` senaryoda bileşen 0.0'dır (temiz köşe dibe düşer) |
+| görev fazı kritikliği | `phases` varsa fazın `wind_envelope_kt`/40, yoksa `PHASE_CRITICALITY[faz]` | 0.30 | Kayıt şema v1.1.0 `phases` dizisi taşıyorsa kritiklik KAYITTAN okunur (üreticinin gerçek mission payları: takeoff/landing 1.00, approach 0.90, climb 0.80, cruise **0.60**, descent 0.70 — eski muhafazakâr cruise %70 üstü yalnızca `phases`'siz kayıtlarda). `none` senaryoda bileşen 0.0'dır (temiz köşe dibe düşer) |
 
 ```python
 from scenarios.failure_profile import gen_failure_stratified
@@ -310,16 +384,17 @@ bu üyeler yalnız skor sırasıyla girebilir. Seçim raporu
 hücre kapsama oranı, kapsanmayan hücreler, seçim matrisi ve skor
 dağılım özeti (min/p25/medyan/p75/maks/ortalama).
 
-**Gerçek örnek çıktı** (`gen_failure_stratified(40, seed=42)` →
+**Gerçek örnek çıktı** (`gen_failure_stratified(40, seed=42)` → 
 
 `select_for_tier2(budget=12, seed=42)`; bütçe < 20 hücre olduğundan
-kapsama bütçeyle sınırlıdır):
+kapsama bütçeyle sınırlıdır; kayıtlar şema v1.1.0 `phases` taşıdığından
+cruise hücresi gerçek mission payından (0.60) okunur):
 
 ```text
 Tier-2 secim raporu: havuz=40 butce=12 seed=42
 secilen=12 (hucre garantisinden=12, skor doldurmadan=0) red=28
 hucre kapsamasi: 12/20; kapsanmayan=8
-skor (secilen): min=0.7013 orta=0.7509 maks=0.8775 ort=0.7555
+skor (secilen): min=0.6864 orta=0.7509 maks=0.8775 ort=0.7530
 ust 3: f42-000036=0.8775, f42-000024=0.8151, f42-000038=0.7873
 
 hucre kapsama: 12/20 (%60.0); havuzda bulunan hucre=20
@@ -330,7 +405,7 @@ engine              1         1         1         1         1
 flap_gear           1         0         0         1         1
 cg_shift            1         1         0         0         1
 sensor_noise        1         0         0         0         0
-skor (secilen): min=0.7013 p25=0.7157 orta=0.7493 p75=0.7787 maks=0.8775 ort=0.7555
+skor (secilen): min=0.6864 p25=0.7123 orta=0.7493 p75=0.7787 maks=0.8775 ort=0.7530
 ```
 
 Bütçe hücre sayısına ulaşınca tam kapsama garanti edilir
@@ -340,7 +415,7 @@ Bütçe hücre sayısına ulaşınca tam kapsama garanti edilir
 Tier-2 secim raporu: havuz=40 butce=25 seed=42
 secilen=25 (hucre garantisinden=20, skor doldurmadan=5) red=15
 hucre kapsamasi: 20/20
-skor (secilen): min=0.4719 orta=0.7080 maks=0.8775 ort=0.6941
+skor (secilen): min=0.4419 orta=0.7013 maks=0.8775 ort=0.6881
 ust 3: f42-000036=0.8775, f42-000024=0.8151, f42-000038=0.7873
 ```
 
@@ -358,7 +433,7 @@ python -m scenarios.generator 40 --tier2-select 12 --seed 42
 Tier-2 secim raporu: havuz=40 butce=12 seed=42
 secilen=12 (hucre garantisinden=12, skor doldurmadan=0) red=28
 hucre kapsamasi: 12/20; kapsanmayan=2
-skor (secilen): min=0.5581 orta=0.7550 maks=0.8566 ort=0.7356
+skor (secilen): min=0.5581 orta=0.7550 maks=0.8566 ort=0.7306
 ust 3: s43-000004=0.8566, s42-000751=0.8550, s42-000767=0.8350
 
 hucre kapsama: 12/20 (%60.0); havuzda bulunan hucre=14
@@ -369,7 +444,7 @@ engine              1         0         0         1         1
 flap_gear           1         0         0         1         1
 cg_shift            0         1         1         1         1
 sensor_noise        0         0         1         1         0
-skor (secilen): min=0.5581 p25=0.6193 orta=0.7512 p75=0.8240 maks=0.8566 ort=0.7356
+skor (secilen): min=0.5581 p25=0.6193 orta=0.7363 p75=0.8240 maks=0.8566 ort=0.7306
 ```
 
 Not: `build_pool(40, small_ok=True)` havuzu 20 grid alt kümesi + 20 MC
@@ -377,7 +452,11 @@ karışımıdır ve yalnız 14 hücre içerir; kapsama evreni yine 20 hücredir
 ve rapor havuzda hiç bulunmayan hücreleri de dürüstçe gösterir
 (`pool_cells_present=14`). Tier-2 bütçe planı Tier-1 filtresi çıktısı
 üzerinden beslendiğinde (sınırda kalanlar) aynı çağrı doğrudan
-kullanılır.
+kullanılır. Şema v1.1.0 notu: havuz kayıtları `phases` taşıdığından
+cruise hücresinin faz bileşeni tablodaki muhafazakâr %70 yerine
+kayittaki gerçek mission payından (24/40 = 0.60) okunur; seçim
+kimlikleri ve kapsama matrisi değişmez, yalnızca cruise-onset skorları
+hafifçe düşer (yukarıdaki bloklar güncel koşum çıktısıdır).
 
 ### Determinizm
 
