@@ -6,7 +6,9 @@ kilitlenir; değişiklik ancak aşağıdaki sürüm kuralı ile yapılabilir.
 
 Tüm şemalar **JSON Schema draft 2020-12** kullanır (`$schema` alanı zorunludur)
 ve `contracts/examples/` altında aynı kök adla doğrulanmış örneklerle eşleşir.
-Doğrulama: `python -m pytest tests -q` (bkz. `tests/test_contracts.py`).
+Doğrulama: `python -m pytest tests -q` (bkz. `tests/test_contracts.py`;
+`scenario` sözleşmesinin sürüm/geriye-uyum testleri ayrıca
+`tests/test_schema_v110.py` içindedir).
 
 ## Sözleşme Listesi
 
@@ -46,3 +48,47 @@ Notlar:
    tüketici tarafı güncellenmelidir.
 5. Bu dizindeki **her değişiklik A10 tarafından yapılır**; diğer agent'lar
    yalnızca okur.
+
+## Sürüm Geçmişi
+
+### `scenario` 1.0.0 → 1.1.0 (geriye-uyumlu; 2026-12-18)
+
+Gece koşumu bulguları (C1/C2/C3) üzerine koordinatör onayıyla yapılan
+**minor** sürüm artışı. A1 onay kaydı: koordinatör onayladı (kullanıcı
+talimatı: "admin'siz her şey tamamlandı"); tüketen agent etkisi aşağıda
+madde madde işlendi ve kanıt testleri merge kapısında koşuldu
+(`tests/test_schema_v110.py`).
+
+Değişiklikler (üçü de **opsiyonel**; `required` listesi değişmedi):
+
+1. **`payload.margin_kg` eklendi** (opsiyonel `payload` bloğu, `number >= 0`).
+   C1: A2'nin evrim hedef parametresi `payload.margin_kg` sözleşmede yer
+   almadığı için ilgili aksiyonlar `pending` kalıyordu (`airframe/evolve.py`
+   `TargetSpec`, `metrics/actions.py`). Nokta-adresli hedef adı, şemadaki
+   `payload` → `margin_kg` yuvalanmasıyla birebir eşleşir.
+2. **`failure.onset_phase` enum'una `descent` eklendi.** C2: enum genişletmesi
+   geriye-uyumludur; v1.0.0'daki 5 değerin tamamı geçerli kalmıştır. Bu
+   alan yokken alçalma `cruise`'a yaklaşık eşleniyordu
+   (`scenarios/mission.py` `PHASE_NAME_TO_ONSET_PHASE`) ve koşumcu
+   `runner_jsbsim/flight.py` `_ONSET_PHASE_INDEX` tablosu `descent`'i
+   bilmiyordu (tüketici güncellemesi A4 penceresindedir; şema artık engel
+   değil).
+3. **Opsiyonel `phases` dizisi eklendi** (görev faz detayı; A3'ün
+   `PROFILE_CONTRACT` notu). C3: profil izi `profile.json`'da dolambaçlı
+   taşıyordu; artık şemada da taşınabilir. Faz adları şema söz dağarcığında
+   (`takeoff/climb/cruise/descent/approach/landing`); girişte `name` +
+   `duration_s` zorunlu, `altitude_ft/speed_kt/wind_envelope_kt/
+   evaluation_gate` opsiyoneldir. Alan yoksa faz detayı üreticinin kod
+   tanımında yaşamaya devam eder (v1.0.0 davranışı).
+
+Geriye-uyum kanıtı (gerçek örneklerle, `tests/test_schema_v110.py`):
+
+| Örnek | Kaynak | 1.1.0 şeması |
+|---|---|---|
+| `contracts/examples/scenario.example.json` | commit'lenmiş v1.0.0 era örnek | **VALID** |
+| `tests/data/scenarios_v100_samples.json` (3 senaryo) | `artifacts/gen0_run/scenarios.json` gerçek üretimi | **VALID** |
+| `artifacts/gen0_run/scenarios.json` (canlı, gitignore'lu) | gen0 üretimi | **VALID** (varsa) |
+| `tests/test_schema_v110.py::SCENARIO_V110` | üç yeni alanla üretilmiş örnek | **VALID** |
+
+Not: `scenarios/` üreticisi (A3) bu sürüme dokunulmamıştır; yeni alanların
+dolması A3'ün paralel işine (W2-D) bırakılmıştır.

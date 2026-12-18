@@ -1,0 +1,65 @@
+[
+  {
+    "scenario_id": "m43-000000",
+    "seed": 43,
+    "profile": "full_mission",
+    "wind": {
+      "speed_kt": 0.0,
+      "direction_deg": 0.0,
+      "gust_kt": 0.0,
+      "shear": {
+        "enabled": false,
+        "top_alt_m": 600.0
+      }
+    },
+    "mass_kg": 6400.0,
+    "cg_offset_m": -0.05,
+    "failure": {
+      "type": "none",
+      "onset_phase": "cruise",
+      "severity": 0.0
+    }
+  },
+  {
+    "scenario_id": "m43-000001",
+    "seed": 44,
+    "profile": "full_mission",
+    "wind": {
+      "speed_kt": 16.34143517017975,
+      "direction_deg": 195.10992327765464,
+      "gust_kt": 2.5,
+      "shear": {
+        "enabled": true,
+        "top_alt_m": 600.0
+      }
+    },
+    "mass_kg": 13296.292931834185,
+    "cg_offset_m": -0.03233343558045562,
+    "failure": {
+      "type": "none",
+      "onset_phase": "cruise",
+      "severity": 0.0
+    }
+  },
+  {
+    "scenario_id": "m43-000002",
+    "seed": 44,
+    "profile": "full_mission",
+    "wind": {
+      "speed_kt": 1.1638901307244431,
+      "direction_deg": 41.99419203943097,
+      "gust_kt": 0.2,
+      "shear": {
+        "enabled": false,
+        "top_alt_m": 600.0
+      }
+    },
+    "mass_kg": 6470.445007096535,
+    "cg_offset_m": -0.03433096649166362,
+    "failure": {
+      "type": "cg_shift",
+      "onset_phase": "approach",
+      "severity": 0.472
+    }
+  }
+]

@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "scenario.schema.json",
-  "x-version": "1.0.0",
+  "x-version": "1.1.0",
   "title": "scenario",
-  "description": "Senaryo kaydı sözleşmesi: rüzgâr + gust + shear, kütle, CG kayması, arıza enjeksiyonu ve görev faz profili. Üretici: A3 (Senaryo Üretici, grid + Monte Carlo hibrit). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur.",
+  "description": "Senaryo kaydı sözleşmesi: rüzgâr + gust + shear, kütle, CG kayması, arıza enjeksiyonu ve görev faz profili. Üretici: A3 (Senaryo Üretici, grid + Monte Carlo hibrit). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur. v1.1.0 (geriye-uyumlu): opsiyonel payload.margin_kg, failure.onset_phase enum'una 'descent' ve opsiyonel phases görev-faz detay dizisi eklendi; tüm eklemeler opsiyonel olduğundan v1.0.0 üretimleri bu şema altında geçerli kalır.",
   "type": "object",
   "required": [
     "scenario_id",
@@ -35,7 +35,7 @@
         "landing",
         "full_mission"
       ],
-      "description": "Görev fazı profili; tam görev kalkış → tırmanış → seyir → yaklaşma → iniş."
+      "description": "Görev fazı profili; tam görev kalkış → tırmanış → seyir → alçalma → yaklaşma → iniş. Faz-bazlı ayrıntı v1.1.0'dan itibaren opsiyonel 'phases' dizisinde taşınabilir."
     },
     "wind": {
       "type": "object",
@@ -91,6 +91,20 @@
       "type": "number",
       "description": "Baz CG'ye göre ileri/geri kayma (metre); işaret üretici kuralına göredir (limit dahili ve sınır aşımı denemeleri)."
     },
+    "payload": {
+      "type": "object",
+      "description": "Faydalı yük bütçesi bloğu (v1.1.0, opsiyonel). A2'nin evrim hedef parametresi 'payload.margin_kg' bu sözleşmeye bağlanmıştır; alan yokken ilgili hedef aksiyonları 'pending' kalıyordu.",
+      "required": [
+        "margin_kg"
+      ],
+      "properties": {
+        "margin_kg": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Faydalı yük marjı (kg); hedeflenen taşınabilir ek yük. 0 = marj yok."
+        }
+      }
+    },
     "failure": {
       "type": "object",
       "description": "Arıza enjeksiyonu; 4 arıza türü motor, flap/iniş takımı, CG kayması/aşırı yük, sensör gürültüsü/gecikme.",
@@ -117,16 +131,65 @@
             "takeoff",
             "climb",
             "cruise",
+            "descent",
             "approach",
             "landing"
           ],
-          "description": "Arızanın başladığı görev fazı."
+          "description": "Arızanın başladığı görev fazı. v1.1.0'da 'descent' eklendi; öncesinde alçalma en yakın faz olan 'cruise'a eşleniyordu (bkz. scenarios/mission.py PHASE_NAME_TO_ONSET_PHASE)."
         },
         "severity": {
           "type": "number",
           "minimum": 0,
           "maximum": 1,
           "description": "Arıza şiddeti (0 = yok etkisi, 1 = tam şiddet)."
+        }
+      }
+    },
+    "phases": {
+      "type": "array",
+      "description": "Görev faz detayı (v1.1.0, opsiyonel): 'profile' enum string'inin ayrıntı katmanı; A3'ün PROFILE_CONTRACT notundaki faz-bazlı detay dizisi. Üretici görev sırasına göre yazar; tüketici (A4/A6) profil izini buradan okur. Alan yoksa faz detayı üreticinin kod tanımında yaşar (v1.0.0 davranışı).",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "duration_s"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": [
+              "takeoff",
+              "climb",
+              "cruise",
+              "descent",
+              "approach",
+              "landing"
+            ],
+            "description": "Faz adı (şema söz dağarcığı İngilizce'dir; üreticinin ALCALMA fazı 'descent'e karşılık gelir)."
+          },
+          "duration_s": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Faz süresi (saniye)."
+          },
+          "altitude_ft": {
+            "type": "number",
+            "description": "Faz sonunda hedeflenen irtifa (feet, MSL)."
+          },
+          "speed_kt": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Faz hedef hızı (knot)."
+          },
+          "wind_envelope_kt": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Bu faza ölçeklenen rüzgâr zarfı (knot; 0-40 aralığından)."
+          },
+          "evaluation_gate": {
+            "type": "string",
+            "description": "Faz kapanışında değerlendirilen başarı kapısı ifadesi (örn. 'glim_slip < 5 deg')."
+          }
         }
       }
     }
