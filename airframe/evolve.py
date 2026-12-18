@@ -15,6 +15,10 @@ Kapsam:
   kapsamını** taşır: gövde hedefleri bugün uygulanır, otopilot hedefleri
   A5'e, görev profili hedefleri A3/A1'e aittir, kütle bütçesi hedefi sözleşme
   alanı bekler (Faz 2+). ``coverage_table()`` bu kapsamı makine-okur listeler.
+* ``ENGINE_TARGET_MAP`` — motor itki hedefleri (``engine.thrust``,
+  ``engine.spool_tau``, ``engine.sfc``): A7 tablosunda henüz RCA üretmediği
+  itki kolları ayrı haritada **gerçek** ``Engine`` alanlarına bağlanır ve
+  ``export_f16_variant(engine_patch=True)`` ile motor XML'ine yazılır.
 * ``apply_actions`` — ağırlığa göre ölçeklenen **küçük** göreli adımlarla
   alan güncellemesi; sabit limit kutusu (plan.md §2 karar 15) aşılamaz,
   kırpmalar ``ApplyResult.clamped``'e raporlanır, sahiplik dışı aksiyonlar
@@ -58,10 +62,22 @@ from metrics.actions import (
 from .conversion import F16_GEN0_SOURCE
 from .definition import AircraftDefinition, Engine, Geometry, Mass
 from .limit_box import DEFAULT_LIMIT_BOX, LimitBox
-from .xml_export import export_f16_variant, jsbsim_model_name, locate_f16_xml, verify_variant
+from .xml_export import (
+    ENGINE_SFC_SCALE_BAND,
+    ENGINE_SPOOL_TAU_BAND_S,
+    ENGINE_THRUST_SCALE_BAND,
+    GEN0_SPOOL_TAU_S,
+    bypass_ratio_from_spool_tau,
+    export_f16_variant,
+    jsbsim_model_name,
+    locate_f16_xml,
+    locate_stock_engine_xml,
+    verify_variant,
+)
 
 __all__ = [
     "ACTION_TARGET_MAP",
+    "ENGINE_TARGET_MAP",
     "AppliedAction",
     "ApplyResult",
     "ClampedAction",
@@ -92,6 +108,18 @@ _GEAR_FIELD_PATH: str = "geometry.gear_height_m"
 #: xml_export'un özel adı import edilmez (modül başındaki kural); aynı
 #: kaynaktan (``F16_GEN0_SOURCE``) yerel sabit olarak okunur.
 _GEN0_GEAR_M: float = float(F16_GEN0_SOURCE["geometry"]["gear_height_m"])
+
+#: İtki kapısı delta alanları. XML kanıtı aircraft XML'de değil **motor
+#: dosyasında** aranır (``export_f16_variant(engine_patch=True)``) ve
+#: ``_XML_PROOF_SPECS`` kalıbına (tek düğüm + sabit çarpan) uymaz —
+#: ``_engine_xml_proof`` özel işler (stok şablonla oran/çarpan denetimi).
+_ENGINE_PROOF_FIELDS: frozenset[str] = frozenset(
+    {
+        "engine.max_thrust_n",
+        "engine.spool_tau_s",
+        "engine.sfc_scale",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +270,75 @@ ACTION_TARGET_MAP: dict[str, TargetSpec] = {
     ),
 }
 
+# --- İtki kapısı hedefleri (ENGINE_TARGET_MAP) ------------------------------
+#
+# A7 ``ACTION_TABLE``'ında motor itkisi RCA'sı henüz yoktur; itki kolları
+# burada AYRI haritada tutulur ki ``set(ACTION_TARGET_MAP)`` sözleşmesi
+# (A7 tablosu birebir kapsamı) bozulmasın. ``apply_actions`` araması önce
+# ``ACTION_TARGET_MAP``, sonra bu haritaya düşer. Alan yolları ``Engine``
+# veri sınıfının gerçek alanlarıdır: ``max_thrust_n`` donmuş sözleşme
+# alanıdır; ``spool_tau_s``/``sfc_scale`` sözleşmeye eklenmeyen A2 içi
+# evrim kollarıdır (plan.md §14.3 — motor XML'ine ``engine_patch`` ile
+# yazılır). A7 itki RCA'sı eklediğinde aksiyon ``AIRFRAME_GEOMETRY`` türüyle
+# bu hedeflere akar; harita o gün hazır bekler.
+ENGINE_TARGET_MAP: dict[str, TargetSpec] = {
+    "engine.thrust": TargetSpec(
+        target_param="engine.thrust",
+        owner="a2-airframe",
+        field_path="engine.max_thrust_n",
+        step_fraction=0.02,
+        note=(
+            "Motor itkisi ±%2/nesil (Gen 0 ankajı 129000 N; thrust_scale "
+            "bantı 0.7-1.3); XML'de engine/F100-PW-229.xml "
+            "milthrust/maxthrust (engine_patch=True)."
+        ),
+    ),
+    "engine.spool_tau": TargetSpec(
+        target_param="engine.spool_tau",
+        owner="a2-airframe",
+        field_path="engine.spool_tau_s",
+        step_fraction=0.05,
+        note=(
+            "N2 spool zaman ölçeği ±%5/nesil (bant 1.6-2.6 sn; Gen 0 1.75 sn "
+            "= stok bypass 0.4); XML'de engine bypassratio (ölçülmüş "
+            "FGSpoolUp yasası: r = 68/(BPR+3) %/s)."
+        ),
+    ),
+    "engine.sfc": TargetSpec(
+        target_param="engine.sfc",
+        owner="a2-airframe",
+        field_path="engine.sfc_scale",
+        step_fraction=0.02,
+        note=(
+            "Yakıt özgül tüketim ölçeği ±%2/nesil (bant 0.7-1.4; None = 1.0); "
+            "XML'de engine tsfc/atsfc (engine_patch=True)."
+        ),
+    ),
+}
+
+#: İtki kollarının uygulama bantları — xml_export üretim bantlarından
+#: (``ENGINE_*_BAND``) türetilir; ``engine.max_thrust_n`` LimitBox'ta
+#: olmadığından (kutu geometri alanlarıdır) kırpma bu bantlarla yapılır.
+_GEN0_MAX_THRUST_N: float = float(F16_GEN0_SOURCE["engine"]["max_thrust_n"])
+
+_ENGINE_BANDS: dict[str, tuple[float, float]] = {
+    "engine.max_thrust_n": (
+        _GEN0_MAX_THRUST_N * ENGINE_THRUST_SCALE_BAND[0],
+        _GEN0_MAX_THRUST_N * ENGINE_THRUST_SCALE_BAND[1],
+    ),
+    "engine.spool_tau_s": ENGINE_SPOOL_TAU_BAND_S,
+    "engine.sfc_scale": ENGINE_SFC_SCALE_BAND,
+}
+
+#: ``None`` (atanmamış) itki kollarının Gen 0 baseline değerleri: adım bu
+#: değerden itibaren mutlaklaştırılır (``engine.spool_tau_s`` None = stok
+#: bypass davranışı; ``engine.sfc_scale`` None = ölçeksiz). Haritada olmayan
+#: ``None`` alanlar genel kurala uyar: skip ("opsiyonel alan ve atanmamış").
+_ENGINE_FIELD_DEFAULTS: dict[str, float] = {
+    "engine.spool_tau_s": GEN0_SPOOL_TAU_S,
+    "engine.sfc_scale": 1.0,
+}
+
 #: Bu modülün (gövde tarafının) sahiplik türleri; diğer türler skip'e düşer.
 _AIRFRAME_OWNED_TYPES: frozenset[ActionType] = frozenset(
     {ActionType.AIRFRAME_GEOMETRY, ActionType.WEIGHT_BUDGET}
@@ -373,11 +470,14 @@ def _as_definition(value: AircraftDefinition | dict[str, Any], arg: str) -> Airc
 
 
 def _validate_map() -> None:
-    """Haritayı içe aktarımda doğrular (A7 tablosu + alan yolu düzeni).
+    """Haritaları içe aktarımda doğrular (A7 tablosu + alan yolu düzeni).
 
-    1. A7 ``ACTION_TABLE``'ındaki her hedef dizgesi haritada kayıtlı olmalı —
-       A7 yeni hedef eklediğinde eksik kayıt import anında yakalanır.
-    2. Her ``field_path`` bilinen bir bölümde (``geometry``/``mass``/``engine``)
+    1. A7 ``ACTION_TABLE``'ındaki her hedef dizgesi ``ACTION_TARGET_MAP``'te
+       kayıtlı olmalı — A7 yeni hedef eklediğinde eksik kayıt import anında
+       yakalanır.
+    2. ``ENGINE_TARGET_MAP`` hedefleri ``ACTION_TARGET_MAP`` ile çakışamaz
+       (arama sırası belirsizleşirdi) ve her hedef dizgesi benzersizdir.
+    3. Her ``field_path`` bilinen bir bölümde (``geometry``/``mass``/``engine``)
        var olan bir veri alanına işaret etmelidir; ``definition.py`` alan
        adları buradan çapraz denetlenir (hedef: "alan adını TESPİT ET").
     """
@@ -387,7 +487,12 @@ def _validate_map() -> None:
         raise RuntimeError(
             f"ACTION_TARGET_MAP A7 tablosundaki hedefleri eksik biliyor: {sorted(missing)}"
         )
-    for spec in ACTION_TARGET_MAP.values():
+    overlap = set(ACTION_TARGET_MAP) & set(ENGINE_TARGET_MAP)
+    if overlap:
+        raise RuntimeError(
+            f"ENGINE_TARGET_MAP hedefleri ACTION_TARGET_MAP ile çakışıyor: {sorted(overlap)}"
+        )
+    for spec in (*ACTION_TARGET_MAP.values(), *ENGINE_TARGET_MAP.values()):
         if spec.field_path is None:
             continue
         section, _, field = spec.field_path.partition(".")
@@ -397,7 +502,7 @@ def _validate_map() -> None:
             or field not in (f.name for f in fields(_SECTIONS[section]))
         ):
             raise RuntimeError(
-                f"ACTION_TARGET_MAP[{spec.target_param!r}] alan yolu tanımsız: {spec.field_path!r}"
+                f"hedef haritası[{spec.target_param!r}] alan yolu tanımsız: {spec.field_path!r}"
             )
 
 
@@ -432,6 +537,12 @@ def _delta_map(
     return deltas
 
 
+def _lookup_target(target_param: str) -> TargetSpec | None:
+    """Hedef dizgesini iki haritada arar (A7 tablosu, sonra itki kapısı)."""
+    spec = ACTION_TARGET_MAP.get(target_param)
+    return spec if spec is not None else ENGINE_TARGET_MAP.get(target_param)
+
+
 def apply_actions(
     definition: AircraftDefinition | dict[str, Any],
     actions: Sequence[EvolutionAction],
@@ -442,8 +553,10 @@ def apply_actions(
     Her aksiyon için etki büyüklüğü **ağırlıkla ölçeklenen küçük bir göreli
     adımdır**: ``signed_step = yön × ağırlık × adım_boyu`` ve yeni değer
     ``current × (1 + signed_step)``. Adım boyları ``ACTION_TARGET_MAP``'ten
-    gelir (kanat alanı ±%2, iniş takımı ±%5, kuyruk hacmi ±%5, kontrol yüzeyi
-    ±%5); gerekçe modül docstring'indedir ("küçük adımlar, evrim yakınsaması").
+    (kanat alanı ±%2, iniş takımı ±%5, kuyruk hacmi ±%5, kontrol yüzeyi
+    ±%5) ve itki kollarında ``ENGINE_TARGET_MAP``'ten (itki ±%2, spool ±%5,
+    SFC ±%2) gelir; gerekçe modül docstring'indedir ("küçük adımlar, evrim
+    yakınsaması").
     Aksiyonlar **sırayla** uygulanır: aynı hedefe birden fazla aksiyon
     gelirse ikincisi birincinin çıktısı üzerinden hesaplanır (``recommend``
     birleşmesi zaten aynı hedefi tek aksiyonda toplar).
@@ -456,9 +569,14 @@ def apply_actions(
     2. Hedefin sözleşme alanı yoksa (ör. ``payload.margin_kg``) aksiyon
        ``skipped``'e düşer; donmuş sözleşmeye alan **eklenmez** (plan.md
        §14.3 — değişiklik yalnız sürüm artışıyla).
-    3. Uygulanabilir aksiyonun istenen değeri sabit limit kutusunun dışına
-       çıkarsa kutu sınırına kırpılır ve ``clamped``'e raporlanır: istenen
-       değer, uygulanan değer ve vurulan sınır birlikte taşınır.
+    3. İtki kollarında hedef alan ``None`` (Gen 0 baseline) ise adım baseline
+       değerinden itibaren mutlaklaştırılır: ``engine.spool_tau_s`` için
+       ``GEN0_SPOOL_TAU_S``, ``engine.sfc_scale`` için 1.0 (``None`` =
+       "stok davranış" demektir; ilk adım tanımı açık değere bağlar).
+    4. Uygulanabilir aksiyonun istenen değeri sabit limit kutusunun dışına
+       çıkarsa (geometri alanları: kutu; itki kolları: ``_ENGINE_BANDS``)
+       kutu sınırına kırpılır ve ``clamped``'e raporlanır: istenen değer,
+       uygulanan değer ve vurulan sınır birlikte taşınır.
 
     Args:
         definition: Uygulanacak baz tanım (``AircraftDefinition`` ya da şema
@@ -497,7 +615,7 @@ def apply_actions(
     for action in actions:
         if not isinstance(action, EvolutionAction):
             raise TypeError(f"aksiyon EvolutionAction olmalı: {action!r}")
-        spec = ACTION_TARGET_MAP.get(action.target_param)
+        spec = _lookup_target(action.target_param)
         if spec is None:
             skipped.append(
                 SkippedAction(
@@ -505,7 +623,10 @@ def apply_actions(
                     action_type=action.action_type,
                     direction=action.direction,
                     weight=action.weight,
-                    reason="bilinmeyen hedef: ACTION_TARGET_MAP'te kayıt yok",
+                    reason=(
+                        "bilinmeyen hedef: ACTION_TARGET_MAP/ENGINE_TARGET_MAP'te "
+                        "kayıt yok"
+                    ),
                 )
             )
             continue
@@ -538,16 +659,19 @@ def apply_actions(
         source = getattr(base, section)
         current = updates[spec.field_path] if spec.field_path in updates else getattr(source, field)
         if current is None:
-            skipped.append(
-                SkippedAction(
-                    target_param=action.target_param,
-                    action_type=action.action_type,
-                    direction=action.direction,
-                    weight=action.weight,
-                    reason=f"{spec.field_path} opsiyonel alan ve atanmamış",
+            baseline = _ENGINE_FIELD_DEFAULTS.get(spec.field_path)
+            if baseline is None:
+                skipped.append(
+                    SkippedAction(
+                        target_param=action.target_param,
+                        action_type=action.action_type,
+                        direction=action.direction,
+                        weight=action.weight,
+                        reason=f"{spec.field_path} opsiyonel alan ve atanmamış",
+                    )
                 )
-            )
-            continue
+                continue
+            current = baseline
 
         sign = 1.0 if action.direction is Direction.INCREASE else -1.0
         signed_step = sign * action.weight * spec.step_fraction
@@ -556,6 +680,11 @@ def apply_actions(
         bound: str | None = None
         if field in box_fields:
             low, high = getattr(box, field)
+        elif spec.field_path in _ENGINE_BANDS:
+            low, high = _ENGINE_BANDS[spec.field_path]
+        else:
+            low = high = None
+        if low is not None:
             clipped = min(max(requested, low), high)
             if clipped != requested:  # min/max aynı nesneyi döndürür: kırpma yoksa eşit
                 final_value = clipped
@@ -651,6 +780,9 @@ def _xml_proofs(deltas: dict[str, dict[str, Any]], aircraft_xml: Path) -> list[d
     for path, change in sorted(deltas.items()):
         if path == _GEAR_FIELD_PATH:
             proofs.append(_gear_xml_proof(change, aircraft_xml))
+            continue
+        if path in _ENGINE_PROOF_FIELDS:
+            proofs.append(_engine_xml_proof(path, change, aircraft_xml))
             continue
         spec = next((s for s in _XML_PROOF_SPECS if s.field_path == path), None)
         if spec is None:
@@ -808,6 +940,140 @@ def _gear_xml_proof(change: dict[str, Any], aircraft_xml: Path) -> dict[str, Any
     }
 
 
+def _engine_xml_proof(path: str, change: dict[str, Any], aircraft_xml: Path) -> dict[str, Any]:
+    """İtki kapısı deltalarının motor XML kanıtı (``engine_patch`` kapısı).
+
+    ``export_f16_variant(engine_patch=True)`` itki kollarını **motor
+    dosyasına** yazar; kanıt, üretilen turbine XML'inin etiket değerlerini
+    stok şablon değerleriyle ölçek ilişkisi içinde denetler:
+
+    * ``engine.max_thrust_n`` → ``milthrust``/``maxthrust`` tek çarpanı
+      (``thrust_scale = N / Gen0_129000``; iki etiket de aynı çarpanı
+      taşımalıdır).
+    * ``engine.spool_tau_s`` → ``bypassratio = 68·τ/35 − 3`` (ölçülmüş
+      FGSpoolUp yasası; ``None`` = stok bypass davranışı).
+    * ``engine.sfc_scale`` → ``tsfc``/``atsfc`` çarpanı (``None`` = 1.0).
+
+    Şablon/dosya okunamaması ya da beklenmedik etiket, generic kanıt
+    davranışıyla tutarlı biçimde ``visible=False`` kayıtta gerekçelenir
+    (exception yükseltmez — koşum kanıtı engellenmez, yalanlanır).
+    """
+    base: dict[str, Any] = {
+        "field_path": path,
+        "xml_field": "engine/<turbine>.xml (motor dosyası)",
+        "before": change["before"],
+        "after": change["after"],
+        "expected_xml": None,
+        "actual_xml": None,
+        "visible": False,
+        "note": (
+            "engine_patch kapısı: motor dosyası etiketleri tanım kollarıyla "
+            "ölçeklenir (expected_xml/actual_xml ölçek ya da çarpan düzeyidir)"
+        ),
+    }
+
+    def fail(reason: str) -> dict[str, Any]:
+        """Eşleşememe kaydı: aynı şema, ``visible=False`` + gerekçe."""
+        return {**base, "visible": False, "note": f"{base['note']}; {reason}"}
+
+    def tag_value(root: ET.Element, tag: str) -> float:
+        """Motor XML kökünden etiket değerini sayısal okur; yoksa ValueError."""
+        node = root.find(tag)
+        if node is None:
+            raise ValueError(f"<{tag}> etiketi motor XML'inde yok")
+        return float((node.text or "").strip())
+
+    try:
+        engine_name, template_path = locate_stock_engine_xml()
+        variant_engine = aircraft_xml.parent / "engine" / f"{engine_name}.xml"
+        if not variant_engine.is_file():
+            return fail(f"üretilen motor dosyası yok: {variant_engine}")
+        stock_root = ET.parse(template_path).getroot()
+        variant_root = ET.parse(variant_engine).getroot()
+    except (OSError, ValueError, ET.ParseError) as exc:
+        return fail(f"motor XML okunamadı: {exc}")
+
+    rel = {"rel_tol": _XML_REL_TOL, "abs_tol": 1e-9}
+    try:
+        if path == "engine.max_thrust_n":
+            stocks = {tag: tag_value(stock_root, tag) for tag in ("milthrust", "maxthrust")}
+            variants = {tag: tag_value(variant_root, tag) for tag in ("milthrust", "maxthrust")}
+            expected = change["after"] / _GEN0_MAX_THRUST_N
+            before = change["before"] / _GEN0_MAX_THRUST_N
+            scales = {tag: variants[tag] / stocks[tag] for tag in stocks}
+            uniform = all(
+                isclose(value, scales["milthrust"], **rel) for value in scales.values()
+            )
+            matched = isclose(scales["milthrust"], expected, rel_tol=_XML_REL_TOL,
+                              abs_tol=_XML_ABS_TOL)
+            differs = not isclose(scales["milthrust"], before, **rel)
+            return {
+                **base,
+                "xml_field": f"engine/{engine_name}.xml:milthrust,maxthrust",
+                "expected_xml": expected,
+                "actual_xml": scales["milthrust"],
+                "tag_scales": scales,
+                "stock_values": stocks,
+                "variant_values": variants,
+                "visible": bool(uniform and matched and differs),
+                "note": (
+                    "max_thrust_n → milthrust/maxthrust tek çarpan "
+                    "(thrust_scale = N/129000; Gen 0 ankajlı)"
+                    + ("" if uniform else "; etiket ölçekleri tutarsız")
+                ),
+            }
+        if path == "engine.spool_tau_s":
+            stock_bpr = tag_value(stock_root, "bypassratio")
+            variant_bpr = tag_value(variant_root, "bypassratio")
+            expected = bypass_ratio_from_spool_tau(float(change["after"]))
+            before_tau = (
+                GEN0_SPOOL_TAU_S if change["before"] is None else float(change["before"])
+            )
+            before = bypass_ratio_from_spool_tau(before_tau)
+            matched = isclose(variant_bpr, expected, **rel)
+            differs = not isclose(variant_bpr, before, **rel)
+            return {
+                **base,
+                "xml_field": f"engine/{engine_name}.xml:bypassratio",
+                "expected_xml": expected,
+                "actual_xml": variant_bpr,
+                "stock_value": stock_bpr,
+                "visible": bool(matched and differs),
+                "note": (
+                    "spool_tau_s → bypassratio (ölçülmüş FGSpoolUp yasası "
+                    "r = 68/(BPR+3) %/s; τ = 35/r sn; None = stok bypass)"
+                ),
+            }
+        if path == "engine.sfc_scale":
+            stocks = {tag: tag_value(stock_root, tag) for tag in ("tsfc", "atsfc")}
+            variants = {tag: tag_value(variant_root, tag) for tag in ("tsfc", "atsfc")}
+            after = 1.0 if change["after"] is None else float(change["after"])
+            before = 1.0 if change["before"] is None else float(change["before"])
+            ratios = {tag: variants[tag] / stocks[tag] for tag in stocks}
+            uniform = all(isclose(value, ratios["tsfc"], **rel) for value in ratios.values())
+            matched = isclose(ratios["tsfc"], after, rel_tol=_XML_REL_TOL, abs_tol=_XML_ABS_TOL)
+            differs = not isclose(ratios["tsfc"], before, rel_tol=_XML_REL_TOL,
+                                  abs_tol=_XML_ABS_TOL)
+            return {
+                **base,
+                "xml_field": f"engine/{engine_name}.xml:tsfc,atsfc",
+                "expected_xml": after,
+                "actual_xml": ratios["tsfc"],
+                "tag_ratios": ratios,
+                "stock_values": stocks,
+                "variant_values": variants,
+                "visible": bool(uniform and matched and differs),
+                "note": (
+                    "sfc_scale → tsfc/atsfc çarpanı (None = 1.0; oturmuş "
+                    "itkiye etkisi yok)"
+                    + ("" if uniform else "; etiket çarpanları tutarsız")
+                ),
+            }
+    except (ValueError, ZeroDivisionError) as exc:
+        return fail(str(exc))
+    return fail(f"itki kanıtı tanımsız alan: {path}")
+
+
 def _load_model_in_jsbsim(out_dir: Path, model: str) -> tuple[bool, bool, str]:
     """Üretilen modeli gerçek JSBSim'de yüklemeyi dener.
 
@@ -867,6 +1133,13 @@ def roundtrip_verify(
     kanıtlıdır — kanıt kaydının ``contacts`` alanında kontak bazlı eski/yeni
     z tablosu (inç) ve gözlenen ölçek çarpanı durur.
 
+    İtki kapısı notu (Faz 2): dışa aktarım ``engine_patch=True`` ile yapılır;
+    ``engine.*`` deltaları üretilen **motor dosyasında** kanılanır
+    (``_engine_xml_proof`` — milthrust/maxthrust ölçeği, bypassratio spool
+    yasası, tsfc/atsfc çarpanı) ve ``engine_patch`` manifest bloğu kanıt
+    sözlüğünde aynen taşınır. Kimlik (Gen 0) deltada görünmez; motor dosyası
+    bayt-bayta korunur.
+
     Args:
         definition_before: Aksiyon öncesi tanım (sözlük kabul edilir).
         definition_after: Aksiyon sonrası tanım (sözlük kabul edilir).
@@ -888,6 +1161,9 @@ def roundtrip_verify(
           beklenti XML'de gerçekten görünüyor mu?); ``gear_height_m`` kaydı
           kontak bazlı ``contacts`` tablosu taşır (eski/yeni z, inç).
         * ``xml_visible``: en az bir değişen alan XML'de kanıtlandı mı.
+        * ``engine_patch``: ``export_f16_variant`` manifest bloğu (itki
+          kollarının motor dosyasına yazım kanıtı; ``None`` olmaz — dışa
+          aktarım daima ``engine_patch=True`` ile yapılır).
         * ``jsbsim_attempted`` / ``jsbsim_loaded`` / ``jsbsim_detail``:
           gerçek yükleme kanıtı (jsbsim kurulu değilse ``jsbsim_loaded=False``,
           ayrıntıda kurulum ipucu).
@@ -912,6 +1188,7 @@ def roundtrip_verify(
         after,
         out_dir,
         reset_name=jsbsim_model_name(after.to_dict()),
+        engine_patch=True,
     )
     aircraft_xml = Path(report["paths"]["aircraft"])
 
@@ -942,6 +1219,7 @@ def roundtrip_verify(
         "verify_error": verify_error,
         "xml_proofs": proofs,
         "xml_visible": any(proof["visible"] for proof in proofs),
+        "engine_patch": report.get("engine_patch"),
         "jsbsim_attempted": attempted,
         "jsbsim_loaded": loaded,
         "jsbsim_detail": detail,
@@ -949,7 +1227,7 @@ def roundtrip_verify(
     }
 
 
-def coverage_table() -> list[dict[str, Any]]:
+def coverage_table(*, include_engine: bool = False) -> list[dict[str, Any]]:
     """A7 tablosundaki 16 aksiyonun bugünkü gövde kapsamını listeler.
 
     Her satır bir ``EvolutionAction``'a karşılık gelir (A7 ``ACTION_TABLE``
@@ -957,6 +1235,12 @@ def coverage_table() -> list[dict[str, Any]]:
     ``status`` değerleri: ``"apply"`` (bugün uygulanır), ``"foreign"``
     (sahiplik başka agent'ta), ``"pending"`` (sözleşme alanı bekler —
     Faz 2+). README'deki kapsam tablosunun makine kaynağıdır.
+
+    ``include_engine=True`` itki kapısı hedeflerini (``ENGINE_TARGET_MAP``)
+    sona EKLER: motor itki RCA'sı A7 tablosunda henüz olmadığından bu satırlar
+    varsayılan 16 satırlık kapsam sözleşmesine karışmaz; satır şeması aynıdır
+    (``root_cause="engine_gate"``, ``action_type="engine_propulsion"``,
+    ``status="apply"``, ``detail`` alan yolu + adım boyu).
     """
     rows: list[dict[str, Any]] = []
     for label, actions in ACTION_TABLE.items():
@@ -979,6 +1263,23 @@ def coverage_table() -> list[dict[str, Any]]:
                     "owner": spec.owner,
                     "status": status,
                     "detail": detail,
+                }
+            )
+    if include_engine:
+        for spec in ENGINE_TARGET_MAP.values():
+            rows.append(
+                {
+                    "root_cause": "engine_gate",
+                    "action_type": "engine_propulsion",
+                    "target_param": spec.target_param,
+                    "direction": "increase_or_decrease",
+                    "weight": 0.0,
+                    "owner": spec.owner,
+                    "status": "apply",
+                    "detail": (
+                        f"{spec.field_path} (adım ±%{spec.step_fraction * 100:.0f}/nesil; "
+                        "engine_patch=True ile motor XML'ine yazılır)"
+                    ),
                 }
             )
     return rows

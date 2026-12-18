@@ -90,11 +90,26 @@ class Engine:
 
     A3 arıza üreticisi, motor arızası senaryolarını bu yapıyla eşleştirir
     (plan.md §2 karar 4).
+
+    ``spool_tau_s`` ve ``sfc_scale`` **sözleşme alanı DEĞİLDİR** (donmuş
+    ``aircraft_def.schema.json`` v1.0.0'a eklenmez — plan.md §14.3): A2'nin
+    itki kapısı için içsel evrim kollarıdır ve ``base_model`` gibi davranır —
+    ``to_dict`` çıktısına dahil edilmez, ``from_dict`` varsa okur. ``None``
+    değer "Gen 0 baseline" demektir:
+
+    * ``spool_tau_s``: N2 spool zaman ölçeği (sn; ``None`` = stok F100
+      ``bypassratio=0.4`` davranışı). ``xml_export.spool_tau_from_bypass_ratio``
+      ile motor XML'inin ``<bypassratio>`` alanına çevrilir (ölçülmüş JSBSim
+      1.3.3 spool yasası; ``airframe/xml_export.py`` engine-patch bölümü).
+    * ``sfc_scale``: yakıt özgül tüketim ölçeği (``None`` = 1.0; motor XML'inin
+      ``<tsfc>``/``<atsfc>`` değerlerine çarpan olarak yazılır).
     """
 
     type: str
     count: int
     max_thrust_n: float
+    spool_tau_s: float | None = None
+    sfc_scale: float | None = None
 
     def __post_init__(self) -> None:
         """Motor türü söz dağarcığını ve pozitiflik koşullarını doğrular."""
@@ -106,6 +121,10 @@ class Engine:
             raise ValueError(f"engine.count en az 1 olmalı: {self.count}")
         if self.max_thrust_n <= 0.0:
             raise ValueError(f"engine.max_thrust_n pozitif olmalı: {self.max_thrust_n}")
+        for name in ("spool_tau_s", "sfc_scale"):
+            value = getattr(self, name)
+            if value is not None and value <= 0.0:
+                raise ValueError(f"engine.{name} None ya da pozitif olmalı: {value}")
 
 
 @dataclass(slots=True, kw_only=True)
@@ -113,8 +132,9 @@ class AircraftDefinition:
     """Parametrik gövde tanımı (A2 → A4/A6 sözleşme kaydı).
 
     Alanlar ``aircraft_def.schema.json`` v1.0.0 ile birebir eşleşir;
-    ``base_model`` sözleşmede tanımlı olmayan A2 içi bilgidir (geometrinin
-    hangi JSBSim baz modelinden yeniden-parametreleştirildiği, plan.md §4)
+    ``base_model`` ve ``engine.spool_tau_s`` / ``engine.sfc_scale`` sözleşmede
+    tanımlı olmayan A2 içi bilgidir (geometrinin hangi JSBSim baz modelinden
+    yeniden-parametreleştirildiği ve motorun evrim kolları, plan.md §4)
     ve ``to_dict`` çıktısına dahil edilmez.
 
     Raises:
@@ -240,6 +260,10 @@ class AircraftDefinition:
                 type=cls._required(engine_data, "type"),
                 count=cls._required(engine_data, "count"),
                 max_thrust_n=cls._required(engine_data, "max_thrust_n"),
+                # A2 içi itki kapısı kolları: sözleşme sözlüğünde varsa okunur,
+                # yoksa None (= Gen 0 baseline) kalır (base_model kalıbı).
+                spool_tau_s=engine_data.get("spool_tau_s"),
+                sfc_scale=engine_data.get("sfc_scale"),
             ),
             base_model=data.get("base_model", ""),
         )

@@ -23,13 +23,15 @@ Modüller:
 - ``conversion``: F-16 → F-16U insansızlaştırma dönüşüm hattı (plan.md §2
   karar 29, §5 Gen 1): ``ConversionSpec``, ``convert``, ``compare``.
 - ``xml_export``: Faz 1 parametrik JSBSim XML üreticisi (gerçek üretim:
-  ``locate_f16_xml`` + ``export_f16_variant`` + ``verify_variant``), stub
-  ``export_jsbsim_xml`` + ``jsbsim_model_name`` + kütle-denge/reset payload
-  XML şablonları.
+  ``locate_f16_xml`` + ``export_f16_variant`` + ``verify_variant``), motor
+  itki kapısı (``export_engine_patch``/``EnginePatchResult`` — Faz 2),
+  stub ``export_jsbsim_xml`` + ``jsbsim_model_name`` + kütle-denge/reset
+  payload XML şablonları.
 - ``evolve``: Faz 2 aksiyon uygulama katmanı (plan.md §4/§7 zincirinin gövde
   tarafı): A7 ``EvolutionAction``'larını tanıma uygular (``apply_actions``),
-  hedef kapsamını raporlar (``ACTION_TARGET_MAP``, ``coverage_table``) ve
-  JSBSim XML geri-dönüşümünü kanıtlar (``roundtrip_verify``).
+  hedef kapsamını raporlar (``ACTION_TARGET_MAP``, ``ENGINE_TARGET_MAP``,
+  ``coverage_table``) ve JSBSim XML geri-dönüşümünü kanıtlar
+  (``roundtrip_verify``).
 - ``_lazy``: AeroSandbox tembel import yardımcısı (kurulu olsa da olmasa da
   çekirdek modüller import edilebilir kalır).
 
@@ -43,6 +45,7 @@ from .definition import AircraftDefinition, Engine, Geometry, Mass
 from .designer import AirframeDesigner, analyze_wing, apply_limit_box, sensitivity_check
 from .evolve import (
     ACTION_TARGET_MAP,
+    ENGINE_TARGET_MAP,
     AppliedAction,
     ApplyResult,
     ClampedAction,
@@ -64,6 +67,8 @@ from .optimizer import (
     optimize_wing,
 )
 from .xml_export import (
+    EnginePatchResult,
+    export_engine_patch,
     export_f16_variant,
     export_jsbsim_xml,
     jsbsim_model_name,
@@ -76,6 +81,7 @@ from .xml_export import (
 __all__ = [
     "ACTION_TARGET_MAP",
     "DEFAULT_LIMIT_BOX",
+    "ENGINE_TARGET_MAP",
     "AircraftDefinition",
     "AirframeDesigner",
     "AppliedAction",
@@ -85,6 +91,7 @@ __all__ = [
     "ClampedField",
     "ConversionSpec",
     "Engine",
+    "EnginePatchResult",
     "FieldChange",
     "Geometry",
     "LimitBox",
@@ -99,6 +106,7 @@ __all__ = [
     "compare",
     "convert",
     "coverage_table",
+    "export_engine_patch",
     "export_f16_variant",
     "export_jsbsim_xml",
     "jsbsim_model_name",

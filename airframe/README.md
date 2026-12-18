@@ -172,7 +172,9 @@ dizin gerçekten self-contained):
   tanklar ve atalet değerleri aynen korunur — **istekçe** (`aero_scaling=True`)
   aero tabloları VLM ölçümleriyle geometrik ölçeklenir (aşağıda; Faz 3
   devamı). Motor itkisi uçak XML'inde değil
-  `engine/F100-PW-229.xml`'de olduğu için korunur ve raporlanır.
+  `engine/F100-PW-229.xml`'de olduğu için korunur ve raporlanır; Faz 2'de
+  **istekçe** (`engine_patch=True`) itki kolları motor dosyasına yazılır
+  (aşağıda "Motor İtki Kapısı").
 
 ### İniş takımı z ölçeklemesi (gear_height_m)
 
@@ -378,6 +380,133 @@ zincirinin uçuş kanıtı:
 Bu koşumun ürettiği model dizini (`evolve_roundtrip_*`) diskte kanıt olarak
 bırakılır (`cleanup=False` varsayılanı); gece koşularında `cleanup=True`
 ile otomatik silinebilir.
+
+## Motor İtki Kapısı (Faz 2 — `engine_patch=True`)
+
+Stok varyantta motor dosyası (`engine/F100-PW-229.xml`) aynen kopyalanırdı:
+itki uçak XML'inde değil motor dosyasında olduğundan evrim çizgisi F100
+itkisine dokunamıyordu — oysa A4 koşumcusunun motor arıza modellemesi
+(spool-down: `runner_jsbsim/flight.py`, `ENGINE_SPOOL_TAU_S = 1.8` sn) motor
+itkisinin **evrilmesini** gerektiriyor. Bu kapı tanımın itki kollarını motor
+dosyasına yazar (`xml_export.export_engine_patch` + `export_f16_variant`
+içine entegre; metin-düzeyi regex cerrahisi — biçimlendirme/yorumlar
+korunur, yalnız beş etiketin değeri değişir):
+
+| Tanım kolu | Motor XML etiketi(leri) | Kural |
+|---|---|---|
+| `engine.max_thrust_n` (sözleşme alanı) | `milthrust` + `maxthrust` | tek çarpan: `thrust_scale = max_thrust_n / 129000 N` (Gen 0 ankajı) |
+| `engine.spool_tau_s` (A2 içi kol*) | `bypassratio` | ölçülmüş FGSpoolUp yasası: `BPR = 68·τ/35 − 3`; `None` = stok bypass (0.4) |
+| `engine.sfc_scale` (A2 içi kol*) | `tsfc` + `atsfc` | çarpan; `None` = 1.0 |
+
+\* `spool_tau_s`/`sfc_scale` donmuş `aircraft_def.schema.json` v1.0.0'a
+**eklenmez** (plan.md §14.3); `Engine` veri sınıfında `base_model` gibi
+opsiyonel A2 içi bilgidir — `to_dict()` çıktısına sızmaz, `from_dict`
+varsa okur, `None` = "Gen 0 baseline".
+
+**Ölçülmüş JSBSim 1.3.3 spool yasası (probe kanıtı):** N2'nin doğrusal
+bandındaki (60%→95%) eğim `r = 68/(BPR+3) %/s` — stok F100 (BPR 0.4)
+r = **20.0 %/s** ölçüldü; BPR 2.4 → 12.6 %/s, BPR 0.0 → 22.6 %/s (yasa üç
+noktada oturur; FlightGear wiki'deki 90 sabiti bu tekerlekte ölçümle red
+edildi). Spool zaman ölçeği tanımı: **τ = N2 60→95% geçiş süresi =
+35/r sn** → Gen 0 **τ₀ = 1.75 sn**, A4'ün `ENGINE_SPOOL_TAU_S = 1.8` sn
+spool-down sabitiyle aynı ölçek. `spool_tau_from_bypass_ratio` /
+`bypass_ratio_from_spool_tau` dönüşümleri `xml_export`'tadır (tek kaynak:
+`ENGINE_THRUST_SCALE_BAND` 0.7–1.3, `ENGINE_SPOOL_TAU_BAND_S` 1.6–2.6 sn,
+`ENGINE_SFC_SCALE_BAND` 0.7–1.4).
+
+**Kimlik ve determinizm:** kimlik denetimi sayısaldır — hesaplanan beş
+hedef değer stokla özdeşse (Gen 0: ölçek 1, kollar `None`) motor dosyası
+**bayt-bayt** korunur (yeniden üretim bile fark yaratmaz). Aynı tanım +
+aynı kwargs → birebir aynı baytlar; `export_engine_patch` tek-başına motor
+dosyası üretir (turbofan dışı tanım `ValueError`).
+
+### Kullanım
+
+```python
+from pathlib import Path
+from airframe import (
+    AircraftDefinition, Engine, apply_actions, export_engine_patch,
+    export_f16_variant, verify_variant,
+)
+from airframe.conversion import F16_GEN0_SOURCE
+
+# Tek-başına motor dosyası üretimi (Gen 0 → kimlik, bayt-bayta stok):
+out = Path("artifacts/gen_001/jsbsim")
+res = export_engine_patch(F16_GEN0_SOURCE, out)
+print(res.identity, res.output_sha256 == res.source_sha256)   # True True
+
+# Ya da tam varyant üretimi içinde (kopya SONRASI üzerine yazma):
+report = export_f16_variant(F16_GEN0_SOURCE, out, engine_patch=True)
+assert verify_variant(report)                       # engine_patch bloğunu da kanılar
+print(report["engine_patch"]["values"])             # milthrust/maxthrust/tsfc/atsfc/bypassratio
+```
+
+### İtki hedefleri evrim hattında (`ENGINE_TARGET_MAP`)
+
+`apply_actions` araması önce `ACTION_TARGET_MAP` (A7 tablosu birebir
+sözleşmesi), sonra itki haritasına düşer; kırpma itki bantlarıyla yapılır
+(`engine.max_thrust_n` LimitBox'ta değildir — kutu geometri alanlarıdır).
+`None` baseline'lı kollarda adım baseline'dan itibaren mutlaklaştırılır
+(`spool_tau_s` için 1.75 sn, `sfc_scale` için 1.0):
+
+```python
+from metrics.actions import ActionType, Direction, EvolutionAction
+
+actions = [
+    EvolutionAction(ActionType.AIRFRAME_GEOMETRY, "engine.thrust",
+                    Direction.INCREASE, 0.90, "itki +%", "a2_gate_evidence"),
+    EvolutionAction(ActionType.AIRFRAME_GEOMETRY, "engine.spool_tau",
+                    Direction.INCREASE, 0.60, "spool +%", "a2_gate_evidence"),
+    EvolutionAction(ActionType.AIRFRAME_GEOMETRY, "engine.sfc",
+                    Direction.INCREASE, 0.40, "sfc +%", "a2_gate_evidence"),
+]
+result = apply_actions(F16_GEN0_SOURCE, actions)
+print(result.definition.engine.max_thrust_n)   # 131322.0 (+%1.8)
+print(result.definition.engine.spool_tau_s)    # 1.8025  (baseline 1.75'ten +%3)
+print(result.definition.engine.sfc_scale)      # 1.008
+
+proof = roundtrip_verify(F16_GEN0_SOURCE, result.definition)
+print(proof["ok"], [p["visible"] for p in proof["xml_proofs"]
+                    if p["field_path"].startswith("engine.")])  # True [True, True, True]
+```
+
+Kapsam raporu: `coverage_table()` varsayılan 16 satır (A7 sözleşmesi
+değişmez); `coverage_table(include_engine=True)` sona 3 itki satırı ekler
+(`root_cause="engine_gate"` — motor itki RCA'sı A7 tablosuna eklendiğinde
+aksiyonlar `AIRFRAME_GEOMETRY` türüyle bu hedeflere akar, harita hazır
+bekler).
+
+### Doğrulanmış kanıt (bu venv, JSBSim 1.3.3, 18 Aralık 2026)
+
+Koşum: `artifacts/a2_engine_evidence/evidence_run.py` (çıktı:
+`evidence_run.json`; spool-yasa keşfi: `probe_spool.py` →
+`probe_result.json`).
+
+| Kanıt kalemi | Değer |
+|---|---|
+| Gen 0 kimlik | `engine/F100-PW-229.xml` sha256 **= stok şablon** (`92fd101f…27e69`), `identity=True`, `changes={}`; uçak XML `engine_patch=False` çıktısıyla **bayt-eşit** |
+| Determinizm | iki kez üretim → tüm dosyalar (aircraft/reset/engine/System) **bayt-eşit** |
+| `apply_actions` (itki) | `engine.thrust` +%1.8 → **129000 → 131322 N** · `engine.spool_tau` +%3 → **1.75 → 1.8025 sn** · `engine.sfc` +%0.8 → **1.0 → 1.008**; skip yok; `to_dict()` iç kol sızmıyor |
+| XML kanıtları (roundtrip) | üç itki kanıtı da `visible=True`: thrust_scale beklenen **1.018 = ölçülen 1.018**, sfc **1.008 = 1.008**, bypass **0.502 = 0.502** |
+| Gerçek yükleme | `roundtrip_verify` → `verify_variant_ok=True`, **`jsbsim_loaded=True`** (`load_model`, produced engine XML ile) |
+| Statik SL mil çalışma noktası (JSBSim koşumu, n1=n2=100'de oturmuş) | itki oranı gen1/gen0 = **1.018058** (istenen thrust_scale 1.018 — %0.006 sapma); `tsfc` özelliği oranı = **1.008000** (istenen 1.008 — birebir); rölanti itkisi oranı **1.018015** (milthrust ölçeğini izler) |
+| Spool koşumu | N2 60→95% geçişi: Gen 0 **1.75 sn** (τ₀ beklentisi 1.75), gen1 **1.80 sn** (istenen τ 1.8025; 1/120 sn çerçeve kuantizasyonu) |
+| Aykırı koruma | uçak XML `engine_patch=False/True` ile **bayt-eşit** (evrilmiş tanımda bile) — itki yalnız motor dosyasında |
+
+### Dürüst sınırlar
+
+* Kapı **tek turbine motor dosyasını** yazar (f16: F100-PW-229); `engine.count`
+  çoğullaştırması ve jet kanat impingement gibi ikinci-mertebe etkiler kapsam
+  dışıdır.
+* `tsfc/atsfc` çarpanı oturmuş **itkiye** dokunmaz (ölçüm: oran 1.000);
+  yakıt akışı üzerindeki etki çalışma noktasına göre doğrusal olmayan
+  JSBSim off-design modelinden geçer — rölantide birebir (×s), mil
+  çalışma noktasında `tsfc` özelliği birebir (×s) ölçülür.
+* Bantlar sabittir (0.7–1.3 itki; 1.6–2.6 sn spool; 0.7–1.4 SFC) ve
+  `apply_actions` kırpması ile `export_engine_patch` doğrulaması aynı
+  kaynaktan okur — bant dışı tanım üretimde `ValueError` ile yalanlanır.
+* Motor itki RCA'sı (hangi kök neden itkiyi artırır/azaltır) A7
+  sahipliğindedir; bu kapı uygulama ve kanıt tarafını bugün sağlar.
 
 ## AeroSandbox Köprüsü (Faz 3 Temeli)
 
