@@ -26,3 +26,8 @@ Thumbs.db
 .DS_Store
 
 gen_events.jsonl
+
+# Ham görsel/video kaynakları — repoda yalnızca assets/ altındakiler tutulur
+/Gemini_Generated_Image_*
+/gemini_generated_video_*
+/SON.jpeg

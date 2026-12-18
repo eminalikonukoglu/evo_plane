@@ -5,7 +5,7 @@
 # Değişiklik yalnızca sürüm artışı + A1 onayı ile yapılır (contracts/README.md).
 
 [agents]
-a1 = ["orchestrator/*", "README.md", "pyproject.toml", "CHANGELOG.md"]
+a1 = ["orchestrator/*", "README.md", "pyproject.toml", "CHANGELOG.md", "CITATION.cff"]
 a2 = ["airframe/*"]
 a3 = ["scenarios/*"]
 a4 = ["runner_jsbsim/*"]

@@ -1,0 +1,14 @@
+changelog:
+  exclude:
+    labels: [skip-changelog]
+  categories:
+    - title: Yeni özellikler
+      labels: [enhancement]
+    - title: Hata düzeltmeleri
+      labels: [bug]
+    - title: Dokümantasyon
+      labels: [documentation]
+    - title: Bağımlılıklar
+      labels: [dependencies]
+    - title: Diğer değişiklikler
+      labels: ["*"]

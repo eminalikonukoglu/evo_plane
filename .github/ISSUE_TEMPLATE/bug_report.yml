@@ -1,0 +1,48 @@
+name: Hata bildirimi
+description: Beklenmeyen davranış veya hata raporu
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: Ne oldu?
+      description: Beklediğiniz davranışı da yazın.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Yeniden üretim adımları
+      description: Çalıştırdığınız komutu ve varsa senaryo tohumunu (`--seed`) ekleyin.
+    validations:
+      required: true
+  - type: dropdown
+    id: module
+    attributes:
+      label: İlgili modül
+      options:
+        - orchestrator
+        - airframe
+        - scenarios
+        - runner_jsbsim
+        - px4_twin
+        - px4_sitl
+        - metrics
+        - snapshots
+        - timelapse
+        - contracts / tests
+        - Emin değilim
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Ortam
+      placeholder: Windows 11, Python 3.12, evo_plane 0.9.1
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log çıktısı
+      render: text

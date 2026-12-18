@@ -2,6 +2,21 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [Unreleased]
+
+### Added
+- `CITATION.cff`, `CODEOWNERS`, form tabanlı issue şablonları ve sürüm notu kategorileri.
+- CI: Python 3.11, 3.12 ve 3.13 matrisi; salt-okunur token izni; eski koşuların iptali.
+- Paket üst verisi: anahtar kelimeler, sınıflandırıcılar, proje bağlantıları.
+
+### Changed
+- README: mermaid akış şeması ve ölçülen sonuçlarla **Mevcut Durum** bölümü; hedefler ile ölçümler ayrıldı, Tier-2 toplu koşumunun henüz uygulanmadığı belirtildi.
+- Gradyan ve flare bölümleri README'den `docs/engineering/` altına taşındı.
+
+### Fixed
+- README'de bozuk durum rozeti ve GitHub'da oynatılmayan video etiketi.
+- `SECURITY.md` desteklenen sürüm tablosu (0.4.x → 0.9.x).
+
 ## [0.9.1] - 2026-12-18 (bağlantı kapanış dalgası — 3 ajan + koordinatör)
 
 ### Added — Faz 3 bağlantı zinciri kapatıldı
