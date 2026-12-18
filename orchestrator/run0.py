@@ -227,51 +227,21 @@ _TELEMETRY_FLOAT_COLUMNS: tuple[str, ...] = (
 #: ``run_flight`` 100 Hz telemetri CSV'sinin float sütunları (``phase`` int).
 
 
-def _aircraft_mesh(plan: Gen0Plan) -> dict[str, Any]:
-    """Gen 0 referans gövdesi için yer tutucu mesh sözlüğü üretir (A2 bekleniyor).
-
-    Gerçek mesh üreticisi A2'dedir (plan.md §14.1); A2 devreye girene kadar
-    snapshot paketi boş kalmasın diye planın referans gövdesi (karar 29:
-    insanlı F-16) için minimum bir yer tutucu geometri yazılır. Alan adları
-    A8 yazıcının demo biçimiyle uyumludur.
-
-    Args:
-        plan: Koşumun Gen 0 plan kaydı (``aircraft_id`` kayda yazılır).
-
-    Returns:
-        ``aircraft_mesh.json`` içeriği olarak yazılacak sözlük.
-    """
-    span = 9.45  # F-16 referans kanat açıklığı (m)
-    return {
-        "generation": MINI_GENERATION,
-        "aircraft_id": plan.aircraft_id,
-        "source": (
-            "orchestrator.run0 yer tutucusu "
-            "(gerçek üretici: A2, plan.md §14.1; koşum: JSBSim paket-içi f16)"
-        ),
-        "units": "m",
-        "wing_span_m": span,
-        "nodes": [
-            [-0.5 * span, 0.0, 0.0],
-            [0.5 * span, 0.0, 0.0],
-            [-0.25 * span, 2.5, 0.0],
-            [0.25 * span, 2.5, 0.0],
-        ],
-    }
-
-
 def _generation_mesh(
     plan: Gen0Plan,
     aircraft_def: dict[str, Any] | None,
     generation: int,
 ) -> dict[str, Any]:
-    """Nesil snapshot'ının ``aircraft_mesh`` sözlüğünü üretir.
+    """Nesil snapshot'ının ``aircraft_mesh`` sözlüğünü üretir (GERÇEK ÜRETİCİ).
 
-    ``aircraft_def`` verilmezse (Gen 0 yolu) ``_aircraft_mesh`` yer tutucusu
-    aynen kullanılır. Verilirse (evrim turu) evrilmiş tanımın açıklığı, kanat
-    alanı ve kuyruk hacmi okunarak gerçek değerli bir mesh sözlüğü yazılır:
-    geometri Tier-1 fizikte etkisizdir (paket-içi f16); kanıt snapshot
-    paketinde ve Tier-2 XML zincirinde görünür (dürüstlük notu).
+    W3-A'dan itibaren gerçek üretici ``airframe.mesh_export.export_aircraft_mesh``
+    devrede (A2 sahipliği; plan.md §14.1): kanat VLM planform istasyonları,
+    gövde omurgası ve kuyruk kabuğundan wireframe (``points``/``edges``) —
+    açıklık/alan/süpürme değiştiğinde düğümler gerçek ölçüyü izler
+    (kanıt: gen0 ±4,98 m → gen1 ±7,0 m, %40,6 açıklık artışı, sha256
+    deterministik). ``aircraft_def`` verilmezse (Gen 0 yolu) taban tanım
+    (``AircraftDefinition.example()``) gerçek exporter'a verilir — 4-düğümlük
+    yer tutucu dönemi kapandı (bilinçli kırılma: Gen 0 çapı artık VLM gerçek).
 
     Args:
         plan: Koşum planı (yedek ``aircraft_id`` kaynağı).
@@ -281,27 +251,17 @@ def _generation_mesh(
     Returns:
         ``aircraft_mesh.json`` içeriği olarak yazılacak sözlük.
     """
+    from airframe.mesh_export import export_aircraft_mesh  # lazy import
+
     if aircraft_def is None:
-        return _aircraft_mesh(plan)
-    geometry = aircraft_def.get("geometry") or {}
-    span = float(geometry.get("wingspan_m", 9.45))
-    return {
-        "generation": generation,
-        "aircraft_id": str(aircraft_def.get("aircraft_id", plan.aircraft_id)),
-        "source": (
-            "evrilmiş aircraft_def'ten (A2 apply_actions; koşum: JSBSim paket-içi f16)"
-        ),
-        "units": "m",
-        "wing_span_m": span,
-        "wing_area_m2": float(geometry.get("wing_area_m2", 27.87)),
-        "tail_volume_ratio": float(geometry.get("tail_volume_ratio", 0.72)),
-        "nodes": [
-            [-0.5 * span, 0.0, 0.0],
-            [0.5 * span, 0.0, 0.0],
-            [-0.25 * span, 2.5, 0.0],
-            [0.25 * span, 2.5, 0.0],
-        ],
-    }
+        aircraft_def = AircraftDefinition.example().to_dict()
+    aircraft_id = str(aircraft_def.get("aircraft_id", plan.aircraft_id))
+    export = export_aircraft_mesh(
+        aircraft_def,
+        generation=generation,
+        aircraft_id=aircraft_id,
+    )
+    return export.to_dict()
 
 
 def _autopilot_graph_mmd(autopilot_def: dict[str, Any]) -> str:
