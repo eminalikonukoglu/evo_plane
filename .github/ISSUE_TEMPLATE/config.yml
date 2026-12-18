@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Güvenlik açığı bildirimi
+    url: https://github.com/eminalikonukoglu/evo_plane/blob/main/SECURITY.md
+    about: Güvenlik açıkları için herkese açık issue açmayın; önce politikayı okuyun.

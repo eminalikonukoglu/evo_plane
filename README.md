@@ -10,19 +10,21 @@
 *Dört nesil, tek tünel: trainer'dan F-15 ve F-35 sınıfına, oradan geleceğin flying-wing İHA'sına — sinir ağları eşliğinde evrim (kavramsal görsel, Gemini).*
 
 [![CI](https://github.com/eminalikonukoglu/evo_plane/actions/workflows/ci.yml/badge.svg)](https://github.com/eminalikonukoglu/evo_plane/actions/workflows/ci.yml)
-![Python](https://img.shields.io/badge/python-3.11%2B-blue)
+![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Agents](https://img.shields.io/badge/agents-10-8A2BE2)
-![Status](https://img.shields.io/badge/status-Faz%202-evrim%20d%C3%B6ng%C3%BCs%C3%BC-orange)
+![Status](https://img.shields.io/badge/status-Faz%203%20%7C%20aktif%20geli%C5%9Ftirme-orange)
 
-[Plan (30 Karar)](plan.md) · [Mimari](docs/architecture.md) · [Sözleşmeler](contracts/) · [Katkı](CONTRIBUTING.md)
+[Plan (30 Karar)](plan.md) · [Mimari](docs/architecture.md) · [Sözleşmeler](contracts/) · [Değişiklikler](CHANGELOG.md) · [Katkı](CONTRIBUTING.md)
 
 </div>
 
 ---
 
 > ### 🇬🇧 TL;DR
-> **evo_plane** is a closed-loop co-design engine: every *generation*, it evolves **both** the aircraft's airframe (AeroSandbox, gradient-based, fixed limit-box) **and** the autopilot control laws (**real PX4 SITL**) against ~1M stress scenarios (full mission profile, 0–40 kt wind + gust + shear, MTOW+20%, 4 failure types). A two-tier funnel keeps it fast: **Tier-1** screens ~1M runs with a high-fidelity Python twin of the champion PX4 laws; **Tier-2** validates 30–50k borderline runs on **real PX4 SITL**. Target: **≥99% mission success, max G ≤ 3.0**. Ten specialized agents build it in parallel under frozen JSON contracts and a single-writer ownership rule.
+> **evo_plane** is a closed-loop co-design engine for simulated jet UAVs. Each *generation* evolves **both** the airframe (AeroSandbox, gradient-based, inside a fixed limit box) **and** the autopilot control laws, then flies them through stress scenarios: full mission profile, 0–40 kt wind with gust and shear, MTOW+20%, 4 failure types. The design is a two-tier funnel: **Tier-1** screens on JSBSim with a Python twin of the PX4 control laws, **Tier-2** validates the borderline cases on real PX4 SITL. Target: **≥99% mission success, max G ≤ 3.0**.
+>
+> **Status (v0.9.1):** the Tier-1 loop runs end to end. Tier-2 has booted JSBSim and PX4 together, but batch validation is not implemented yet. Simulation only, no real hardware.
 
 ---
 
@@ -34,27 +36,21 @@ Geleneksel döngüde uçak tasarlanır, sonra otopilot "uydurulur". Sınırda bi
 
 ## ⚙️ Nasıl Çalışır?
 
+```mermaid
+flowchart TD
+    A["Nesil N: gövde<br/>AeroSandbox, sabit limit kutusu"] -->|JSBSim XML| B["Senaryo havuzu<br/>grid köşeleri + Monte Carlo"]
+    B --> C["Tier-1: JSBSim + PX4 ikizi<br/>hızlı eleme"]
+    C -->|sınırda kalanlar + örneklem| D["Tier-2: gerçek PX4 SITL<br/>doğrulama (geliştiriliyor)"]
+    C --> E["Metrik + kök neden analizi"]
+    D -.-> E
+    E -->|fiziksel| F["Gövde optimizasyonu"]
+    E -->|kontrol| G["Otopilot kazançları"]
+    F --> H["Snapshot"]
+    G --> H
+    H -->|nesil N+1| A
 ```
-   [ NESİL N: GÖVDE (AeroSandbox) ]        ← gradyan tabanlı, sabit limit kutusu
-   kanat · kuyruk · iniş takımı · sweep · CG · kontrol yüzeyleri
-                         │   JSBSim XML
-                         ▼
-   [ SENARYO HAVUZU — grid köşeleri + Monte Carlo ]
-   tam görev profili · 0–40 kt + gust + shear · MTOW+%20 · 4 arıza türü
-                         │
-                         ▼
-   [ TIER-1 · ~1M koşu · JSBSim + PX4 İKİZİ ]   ← şampiyon yasaların hızlı Python replikası
-                         │   sınırda kalanlar + örneklem
-                         ▼
-   [ TIER-2 · 30–50k koşu · GERÇEK PX4 SITL ]   ← 2–3 eşzamanlı süreç (16 GB)
-                         │   en kötü %X
-                         ▼
-   [ KÖK NEDEN ANALİZİ ]
-   ├─ fiziksel → AeroSandbox gövdeyi yeniden optimize eder ──┐
-   └─ kontrol  → PX4 kazanç + yapı evrilir ──────────────────┤
-                         ▼                                    │
-   [ SNAPSHOT ] ───────────────────  NESİL N+1 ◄──────────────┘
-```
+
+Tablodaki koşu sayıları **tasarım hedefleridir**; bugüne kadar ölçülenler [Mevcut Durum](#-mevcut-durum) bölümündedir.
 
 | Sayı | Değer | Neden önemli |
 |------|-------|--------------|
@@ -64,6 +60,28 @@ Geleneksel döngüde uçak tasarlanır, sonra otopilot "uydurulur". Sınırda bi
 | ⏱️ Nesil | ölçüldü: 0,44 uçuş/sn (5 işçi) → gece ~16k koşu · Tier-1 hedefi revize: 15–30k/nesil ([kalibrasyon](plan.md)) | Gerçek uçuş 8,96 sn (760 sn sim) |
 | 💾 Depolama | ~50–100 MB / 20 nesil | Snapshot-only politika |
 | 🧠 Otopilot havuzu | PID · LQR · MPC(CasADi) · uyarlamalı | Plan §2 karar 10 |
+
+## 📈 Mevcut Durum
+
+v0.9.1 itibarıyla ölçülen sonuçlar (zincir 4: `run-gens --n 5 --seed 43`, 105 sn, hatasız):
+
+| Nesil | gen_000 | gen_001 | gen_002 | gen_003 | gen_004 |
+|-------|---------|---------|---------|---------|---------|
+| Tam başarı | %33 | %33 | %33 | **%100** | %67 |
+
+Şampiyon skoru 0,3015 → **0,6202** (+%106).
+
+> **Örneklem küçük:** bu zincirde nesil başına varsayılan 3 uçuş koşuldu ve her nesil farklı bir senaryo tohumu kullanır. Sonuçlar döngünün uçtan uca çalıştığını gösterir; istatistiksel bir başarı oranı kanıtı değildir.
+
+| Bileşen | Durum |
+|---------|-------|
+| Tier-1 döngüsü (JSBSim + PX4 ikizi), RCA, snapshot, timelapse | ✅ çalışıyor |
+| Gradyan tabanlı kanat optimizasyonu | ✅ çalışıyor |
+| Tier-2: JSBSim ↔ PX4 SITL bağlantısı | 🔄 ilk çift-sim açılışı yapıldı |
+| Tier-2: toplu doğrulama koşuları | ⏳ henüz uygulanmadı |
+| LQR / MPC / uyarlamalı otopilot yarışı | ⏳ Faz 4 |
+
+**Mühendislik notları:** [Gradyanlı evrim turu](docs/engineering/gradient_evolution.md) · [Flare ve temas düzeltmesi](docs/engineering/flare_touchdown.md) · [Jet modeli taraması](docs/jet_model_scan.md)
 
 ## 🖼️ Galeri
 
@@ -82,14 +100,14 @@ Geleneksel döngüde uçak tasarlanır, sonra otopilot "uydurulur". Sınırda bi
 
 **3 · Kavram Videosu**
 
-<video src="assets/evolution_concept.mp4" controls muted width="720"></video>
+[![Kavram videosunu aç](assets/evolution_concept_poster.jpeg)](assets/evolution_concept.mp4)
 
-*Video oynatılmazsa: [assets/evolution_concept.mp4](assets/evolution_concept.mp4)*
+*Videoyu açmak için görsele tıklayın.*
 
 </details>
 
 <details>
-<summary><b>Oynatıcıdan gerçek çıktı neye benzeyecek?</b> (Faz 5'te)</summary>
+<summary><b>Timelapse oynatıcısı ne gösterir?</b></summary>
 
 Timelapse oynatıcısı (`timelapse/`) her nesil için diske yazılan 4 dosyalık paketi (`aircraft_mesh.json`, `autopilot_graph.mmd`, `champion_flight.parquet`, `metrics.json`) tek sayfalık HTML'de 4 senkron panelde birleştirir:
 
@@ -154,73 +172,10 @@ Simülasyon bağımlılıkları (aerosandbox, jsbsim, casadi) ağır olduğundan
 
 ```bash
 pip install -e ".[sim]"    # px4_twin, runner_jsbsim, airframe tam gücünü kullanır
+
+python -m orchestrator.cli run-gen0 --count 3          # Gen 0 taban çizgisi
+python -m orchestrator.cli run-gens --n 5 --seed 43    # 5 nesillik evrim zinciri
 ```
-
-## 🎯 Gradyanlı Evrim Turu
-
-Faz 3'te gövde evrimi **gerçek gradyanla** yön buluyor: `run-gen0 --evolve` (ve `run-gens` zinciri) kanat hedefini (`wing.area`) taşıyan her evrim turunda A2 çekirdeği [`airframe/optimizer.py`](airframe/optimizer.py) içindeki `optimize_wing`'i koşar — RCA'nın kanat hedefi artık kör ±%2 küçük adımı değil, **VLM-in-the-loop projeksiyonlu gradyan döngüsünün** (AeroSandbox + CasADi/ipopt adım alt-problemi, sabit limit kutusu + CL_α bant kısıtı, Armijo line search) ürettiği geometridir. Sonuç `apply_optimized` ile sabit limit kutusu onayıyla tanıma yazılır.
-
-```bash
-python -m orchestrator.cli run-gen0 --evolve --count 3 --seed 43   # gradyan varsayılan AÇIK
-```
-
-Turun kanıtları:
-
-- **`gradient_optimizer` fark bloğu** (`evolution_diff.json`): iterasyon sayısı, çıkış gerekçesi, J iyileşme yüzdesi, süre, VLM çağrı sayısı, `wingspan_m`/`wing_area_m2` deltaları, clamp raporu (optimizer başlangıcı + son kutu onayı) ve dürüst köşe notu.
-- **`gen_evolved.gradient`** olay alanı ve CLI `Gradyan bacağı` satırı; `run-gens` zincir kayıtlarında `gradient_wall_s` (`+grad` soneki) ile nesil başına süre etkisi ayrıca ölçülür.
-- **Dürüst köşe notu:** yalın kanat modeli kütle modeline henüz bağlanmadığı için hedef fonksiyon J kutu içinde (açıklık, alan) artış yönünde eğimlidir — gerçek koşumda çözüm kutunun üst köşesine (≈13.999 m / ≈39.999 m²) yaklaşır. Bu ilk sorunun bilinen sınırıdır; yapısal ağırlık cezası Faz 3'ün devamında optimumu iç bölgeye çekecek (modül docstring'inde aynı not).
-- **Güvenli düşüş:** optimizer patlarsa (casadi/ipopt sorunları) Türkçe `gen_gradient_fallback` olayı yazılır ve tur eski küçük-adım yoluyla sürer — gerileme yok. Aerosandbox/casadi kurulu değilse (`[sim]` extra'sı olmadan, CI ortamı) düşüş sessizdir ve nedeni diff bloğunda raporlanır.
-- **Süre etkisi (ölçümlü):** sıcak süreçte nesil başına ~0.6–1 sn (ölçüm: 8 iterasyonda 0.59 sn); ilk tur aerosandbox/casadi import maliyetini süreç başına bir kez öder (~20–25 sn). `use_gradient=False` vererek bugünkü küçük-adım davranışına birebir dönebilirsiniz.
-
-## 🛬 flare/temas nz — sert iniş düzeltmesi (Gen-0 baseline)
-
-Gen-0 baseline'inın INIS bacağının son 15 saniyesi üç mekanizmanın bileşkesinde **temas anında 4.2–6.5 g'lik takım nz sivrilmesi** üretiyor ve her koşuyu `hard_landing`'e gönderiyordu (3 senaryonun 3'ü failure). Kök neden üç katmanlıydı ve üçü de düzeltildi:
-
-1. **Doymuş dalış + gecikmiş toparlanma:** 1500 ft'lik INIS dalışı pitch clamp'i `th_lo=-0.12` rad'ta doyar; kıskacın bıraktığı yükseklikten itibaren doğal toparlanma, sürek/akort gecikmesi yüzünden geç kalır ve uçak **burun-aşağı (−2.3°…−3.4°) ve 2.3–3.4 m/s batışla** takıma girer. Takım yükü batışla hızla ölçeklenir (ölçüm: 0.62 m/s → 1.57 g; 2.4–3.2 m/s → 3.8–6.5 g, yaklaşma 206–227 kt bandında).
-2. **Karşı-sönümlü sönümleme işareti:** Bu F16 FCS'inde **pozitif elevator komutu burun AŞAĞI** döndürür (`f16.xml` Cm tablosu: pos-rad +0.436 → Cm −0.18; açık-çevrim probu: e=−0.3 → theta yükselir). Baz yasadaki `−kd·q` bu işarette **anti-damping**'tir: burun düşerken burunu daha çok aşağı iter; son 13 ft'te burun-yukarı hedefe karşın theta −1°→−3.4°'e düştü (e_cmd'in kd payı toplamı ters yöne çeviriyordu). Düzeltme `+kd·q` — ama **yalnızca flare/temas penceresinde**: go-around acil çekilişi eski işaretle akort edildiği için genel davranış bit-identical kalır (m7-000003 gerileme denemesiyle doğrulandı).
-3. **Temas sonrası hdot geri beslemesi:** İlk temastan sonra `−hdot` payı sekme (porpoise) döngüsünü besler — geri sekme tırmanışlarında burun-aşağı komut üretir ve ikinci/üçüncü temasta 14–15 g zirveler görülür. Düzeltme: temasta hdot geri beslemesi kapanır, hedef önce temas anındaki değerine **kilitlenir** (`TD_DEROT_DELAY_S=0.8`), sonra 0'a yumuşak süreklenir (`TD_SLEW`).
-
-Yeni flare yasası (yalnızca faz-5, go-around hariç, **AGL + batış kapılı**): 45 ft altında ve batış > 2.2 m/s iken **batış-servosu** devreye girer — oransal burun-yukarı (`FLARE_HDOT_GAIN·(−hdot)`) + yavaş integral (batışı `FLARE_SINK_TARGET_FPS=3.0` ft/s ≈ 0.91 m/s hedefine kilitler; P-only döngünün ~1.8° trim droop'unu ezer). Kapı **kilitlidir** (latch): bir kez açılınca temasa dek açık — adım-başı kapı, servonun batışı eşiğin altına indirdiği son adımlarda eski dalış yasasını geri getirip temasi bozuyordu. Hedef sıfırdan büyüktür (takım yüksekliğinde hover yok; 5.6 ft temas-algılama eşiği ancak gerçek batışta geçilir) ve flare penceresinde pitch kazancı `FLARE_KP=4.5`'e yükselir (baz 2.2'de hedef-gerçek droop'u teması 1.6+ m/s'e sokuyordu).
-
-**Önce/sonra nz eğrisi** (m42-000000, temas ±0.6 sn, 120 Hz):
-
-```
-nz (g)   ÖNCE: burun-aşağı 3.2 m/s temas → 6.5 g çekiç + sekmeler 14-15 g
-  6.5 ┤              ║
-  4   ┤           ╔══╝╔═╗
-  2   ┤  ╔════════╝   ╚═╩═╗     ╔═╗        ( PIO: her sekme yeni çekiç )
-  1   ┤══╝                ╚═════╝ ╚═════
- -2   ┼────┬────┬────┬────┬────┬────┬───→ t (temas t=0)
-        -0.6      temas      +0.6  sn
-
-nz (g)   SONRA: flare 45 ft → 0.6 m/s temas → tek yumuşak yük tepesi
- 1.7 ┤                   ╔╗
- 1.0 ┤═══════════════════╝ ╚══════════════════════════ ( sekme yok )
-     ┼────┬────┬────┬────┬────┬────┬───→ t (temas t=0)
-        -0.6      temas      +0.6  sn
-```
-
-**Ölçülmüş önce/sonra tablosu** (telemetri, temas ±0.5 sn pencere tepe |nz|):
-
-| Senaryo | ÖNCE batış | ÖNCE theta | ÖNCE tepe nz | ÖNCE sonuç | SONRA batış | SONRA theta | SONRA tepe nz | SONRA sonuç |
-|---------|-----------|------------|--------------|------------|-------------|-------------|---------------|-------------|
-| m42-000000 | 3.24 m/s | −2.32° | 6.45 g | hard_landing | 0.64 m/s | −0.14° | 1.73 g | full_success |
-| m42-000001 | 2.88 m/s | −2.76° | 4.16 g | hard_landing | 0.63 m/s | −0.10° | 1.60 g | full_success |
-| m42-000002 | 2.27 m/s | −2.84° | 4.90 g | hard_landing | 0.65 m/s | −0.03° | 1.60 g | full_success |
-| m7-000000 | 3.24 m/s | −2.48° | 6.45 g | hard_landing | 0.64 m/s | −0.14° | 1.73 g | full_success |
-| m7-000004 | 2.41 m/s | +2.17° | 3.81 g | hard_landing | 0.56 m/s | −0.50° | 1.63 g | full_success |
-| m7-000006 | 2.70 m/s | −2.99° | 5.18 g | hard_landing | 0.53 m/s | −0.23° | 1.35 g | full_success |
-| m7-000009 | 1.02 m/s | −1.93° | 2.35 g | full_success | 0.79 m/s | −0.23° | 1.80 g | full_success |
-| m7-000010 | 1.28 m/s | −2.31° | 1.68 g | full_success | 0.70 m/s | −0.42° | 1.88 g | full_success |
-| m7-000011 | 2.65 m/s | −3.07° | 5.75 g | hard_landing | 0.72 m/s | −0.10° | 1.73 g | full_success |
-
-Genişletilmiş havuz (seed 7, 12 senaryo): önce **2 full / 4 partial / 6 failure** → sonra **8 full / 3 partial / 1 failure**. Kalan tek failure m7-000003'ün 10.61 m/s'lik go-around dalış çakışmasıdır — önce ve sonra birebir aynı (kasıtlı olarak dokunulmadı; bakınız "DİKKAT (kapsam)"). Doğrulama: `pytest` 226/226, `ruff` temiz, aynı tohumla iki bağımsız koşum özetleri birebir aynı (belirleyicilik korunur).
-
-### Varyant-adaptif flare + yetki devri (W3-C)
-
-Zincir 3'ün teşhisi iki katmanlıydı: (1) **gerçek modda ikiz, tabanın flare komutlarını eziyordu** — flare penceresinde tabanın filtreli elevator + rölanti gazı ikiz yazımından sonra kanala yeniden yazılır (GA devri emsali); yatay kanal/süruptör ikizde kalır. (2) **Dar-niyet kapı** (>2,2 m/s) yumuşak gelen varyantları kapsamıyordu → kapı AGl-birincil: pencere girişi eşiksiz tek-atımlık flare, balloon/dik girişte `FLARE_REARM_SINK_MS=2.2` ile yeniden silahlanma (latch chatter korumasıyla). Şema v1.1.0 tüketimi bağlandı: `onset_phase: descent` gerçek faz olarak enjekte edilir, `payload.margin_kg` doğrulama olarak kütle hattına girer (marj üreticide türetilir; naif eklemeye karşı çift-sayım ölçülerek reddedildi).
-
-m44 gerçek-mod üçlüsü: önce 3× hard_landing (1,97–2,10 m/s) → sonra **1 full_success (0,427 m/s) + 2 partial_success, hard_landing sıfır, nz ≤ 1,59 g**. Kalıntı (dürüst): iki kısmi sonuçta ikiz 204–216 kt hız yasasıyla gelip 5,6 ft eşiğinde takımı sıktöriyor (temas yok, failure yok) — kalıcı çözüm ikizin hız yasası (A5 sahası), burada bilinçli kapsam dışı. Taban regresyonu: m42 üçlüsü `--smoke-gen` 3/3 full_success (0,61–0,63 m/s) — değişiklik-öncesi koşumla `fc` içerik özdeş.
 
 ## 📜 Donmuş Sözleşmeler
 
@@ -294,6 +249,10 @@ Detay: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 ## 🤝 Katkı
 
 10-agent iş akışı, sahiplik kuralları ve dal adları için [CONTRIBUTING.md](CONTRIBUTING.md). Kısa versiyon: **tek yazar**, **donmuş sözleşme**, **PR + QA kapısı**.
+
+## 📚 Atıf
+
+Bu projeyi araştırmanızda kullanırsanız [CITATION.cff](CITATION.cff) dosyasındaki bilgileri kullanın; GitHub'daki **Cite this repository** düğmesi BibTeX ve APA çıktısı verir.
 
 ## 📄 Lisans
 

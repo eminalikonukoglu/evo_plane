@@ -1,0 +1,37 @@
+name: Özellik isteği
+description: Yeni özellik veya iyileştirme önerisi
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Hangi ihtiyacı karşılıyor? İlgili plan.md bölümü varsa belirtin.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Önerilen çözüm
+    validations:
+      required: true
+  - type: dropdown
+    id: module
+    attributes:
+      label: İlgili modül
+      options:
+        - orchestrator
+        - airframe
+        - scenarios
+        - runner_jsbsim
+        - px4_twin
+        - px4_sitl
+        - metrics
+        - snapshots
+        - timelapse
+        - contracts / tests
+        - Emin değilim
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatifler
