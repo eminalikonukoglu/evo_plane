@@ -1,0 +1,35 @@
+[
+  {
+    "scenario_id": "m47-000000",
+    "tier": "tier1",
+    "outcome": "full_success",
+    "max_g": 1.587,
+    "failure_reasons": [],
+    "sink_rate_ms": 0.427,
+    "tailstrike": false,
+    "runway_deviation_m": 0.1,
+    "recovery_time_s": 0.0
+  },
+  {
+    "scenario_id": "m47-000001",
+    "tier": "tier1",
+    "outcome": "full_success",
+    "max_g": 1.587,
+    "failure_reasons": [],
+    "sink_rate_ms": 0.013,
+    "tailstrike": false,
+    "runway_deviation_m": 2.9,
+    "recovery_time_s": 0.0
+  },
+  {
+    "scenario_id": "m47-000002",
+    "tier": "tier1",
+    "outcome": "partial_success",
+    "max_g": 1.619,
+    "failure_reasons": [],
+    "sink_rate_ms": 0.0,
+    "tailstrike": false,
+    "runway_deviation_m": 95.9,
+    "recovery_time_s": 0.0
+  }
+]

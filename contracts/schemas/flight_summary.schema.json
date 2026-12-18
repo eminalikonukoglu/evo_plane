@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "flight_summary.schema.json",
-  "x-version": "1.0.0",
+  "x-version": "1.2.0",
   "title": "flight_summary",
-  "description": "Görev sonucu sözleşmesi: başarı etiketi, iniş G yükü, sink rate, tailstrike, pist sapması, toparlanma süresi. ÖNEMLİ: go-around = partial_success; go-around yapan uçuş tam başarı sayılmaz (plan §2 karar #9), nihai hâlâ iniş zorunludur. Üretici: A4 (JSBSim Koşumcu) ve A6 (PX4 SITL Katmanı). Tüketici: A7 (Metrik & Kök Neden).",
+  "description": "Görev sonucu sözleşmesi: başarı etiketi, iniş G yükü, sink rate, tailstrike, pist sapması, toparlanma süresi. ÖNEMLİ: go-around = partial_success; go-around yapan uçuş tam başarı sayılmaz (plan §2 karar #9), nihai hâlâ iniş zorunludur. Üretici: A4 (JSBSim Koşumcu) ve A6 (PX4 SITL Katmanı). Tüketici: A7 (Metrik & Kök Neden). 1.2.0: failure_reasons enum'una temassız/GA/shear kalıntı etiketleri eklendi (no_touchdown_float, goaround_abort, shear_energy_unmanaged — W4 plan §2f/A4 üretimi) ve opsiyonel touchdown temas bloğu eklendi (a4 doldurur; a9 panel4 ve a7 tüketir). Her iki ekleme de opsiyoneldir; 1.0.0-era özetler değişmeden geçerlidir.",
   "type": "object",
   "required": [
     "scenario_id",
@@ -41,17 +41,52 @@
     },
     "failure_reasons": {
       "type": "array",
-      "description": "Opsiyonel: outcome = failure ise doldurulur; herhangi biri tek başına başarısızlık yeter.",
+      "description": "Opsiyonel: outcome = failure ise doldurulur; herhangi biri tek başına başarısızlık yeter. 1.2.0'da kalıntı etiketleri de taşınır: temassız-bitmiş uçuş (no_touchdown_float) ve GA'ya kaçış (goaround_abort) partial_success altında, shear-enerji yönetimsizliği (shear_energy_unmanaged) her iki sonuç altında üretici (A4) tarafından eklenebilir.",
       "items": {
         "type": "string",
         "enum": [
           "crash",
           "hard_landing",
           "runway_exit",
-          "mission_target_missed"
+          "mission_target_missed",
+          "no_touchdown_float",
+          "goaround_abort",
+          "shear_energy_unmanaged"
         ]
       },
       "uniqueItems": true
+    },
+    "touchdown": {
+      "type": "object",
+      "description": "Opsiyonel: iniş temas anının ölçüm bloğu (W4 plan §2f; A4 temas-algılama penceresi doldurur). Alan yoksa temas ölçümü üretilmemiştir — varsayım yok. Tüketici: A9 (timelapse panel4), A7 (ileriye RCA).",
+      "required": [
+        "agl_ft",
+        "sink_ms",
+        "vc_kt",
+        "timestamp"
+      ],
+      "properties": {
+        "agl_ft": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Temas anındaki yerden yükseklik (feet); 0 = tam pist teması."
+        },
+        "sink_ms": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Temas anındaki alçalma hızı (m/s); 0 = kilitlenmiş (sink=0) temas adımı."
+        },
+        "vc_kt": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Temas anındaki hız (knot); sıfırdan büyük zorunlu (durmuş uçak temas anı değildir)."
+        },
+        "timestamp": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Temas anının görev zamanı (saniye; uçuş başlangıcına göre)."
+        }
+      }
     },
     "sink_rate_ms": {
       "type": "number",

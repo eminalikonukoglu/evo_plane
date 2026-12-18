@@ -1,0 +1,11 @@
+{
+  "scenario_id": "m42-000000",
+  "tier": "tier1",
+  "outcome": "full_success",
+  "max_g": 2.472,
+  "failure_reasons": [],
+  "sink_rate_ms": 0.615,
+  "tailstrike": false,
+  "runway_deviation_m": 2.0,
+  "recovery_time_s": 0.0
+}

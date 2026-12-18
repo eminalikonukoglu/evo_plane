@@ -1,0 +1,192 @@
+{
+  "what": "A2 mesh_export gerçek koşum kanıtı (airframe/mesh_export.py)",
+  "date": "2026-12-18",
+  "env": "self_evolving_uav .venv (aerosandbox 4.2.10, casadi/ipopt, Python 3.14)",
+  "runs": {
+    "gen0": {
+      "definition": {
+        "wingspan_m": 9.96,
+        "wing_area_m2": 27.87,
+        "sweep_deg": 40.0
+      },
+      "mesh": {
+        "wing_span_m": 9.96,
+        "wing_area_m2": 27.87,
+        "node_count": 28,
+        "edge_count": 38,
+        "tip_y_m": 4.98,
+        "tip_le_x_m": -2.77962,
+        "sha256": "6c853214a2219fd1958a02617f328843af6111c1a1ecada62e6e84f1253c12f2"
+      }
+    },
+    "gen1": {
+      "chain": "optimize_wing(impose_structural=True) -> apply_optimized (A2 gerçek zincir)",
+      "optimize": {
+        "exit_reason": "converged",
+        "iterations": 10,
+        "analyze_calls": 53,
+        "wall_s": 20.71,
+        "improvement_pct": 43.2864,
+        "n_limit_at_best": 2.810204,
+        "mtow_est_at_best": 12053.169,
+        "best_objective": 0.03428392
+      },
+      "definition": {
+        "wingspan_m": 13.999997640662565,
+        "wing_area_m2": 29.651037955228823,
+        "sweep_deg": 40.0
+      },
+      "mesh": {
+        "wing_span_m": 13.999998,
+        "wing_area_m2": 29.651038,
+        "node_count": 28,
+        "edge_count": 38,
+        "tip_y_m": 6.999999,
+        "tip_le_x_m": -4.814731,
+        "sha256": "2d002d2bf6859e5d67c9a115de65c0399ba25dcb14d5827df72d97aed9b4d57f"
+      }
+    },
+    "gen2": {
+      "chain": "evolve.apply_actions(wing.area, INCREASE, weight=1.0) @ gen1 optimized",
+      "applied": [
+        {
+          "field": "geometry.wing_area_m2",
+          "before": 29.651037955228823,
+          "after": 30.2440587143334,
+          "signed_step": 0.02
+        }
+      ],
+      "definition": {
+        "wingspan_m": 13.999997640662565,
+        "wing_area_m2": 30.2440587143334
+      },
+      "mesh": {
+        "wing_span_m": 13.999998,
+        "wing_area_m2": 30.244059,
+        "node_count": 28,
+        "edge_count": 38,
+        "tip_y_m": 6.999999,
+        "tip_le_x_m": -4.793551,
+        "root_chord_m": 2.16029,
+        "sha256": "dea05cf34faa7f091756bb3a93e9d72e13fabc9e79e3929435a57397e2ebac04"
+      }
+    }
+  },
+  "determinism": {
+    "gen0": {
+      "byte_equal": true,
+      "sha256_recorded": "6c853214a2219fd1958a02617f328843af6111c1a1ecada62e6e84f1253c12f2",
+      "sha256_recomputed_from_file": "6c853214a2219fd1958a02617f328843af6111c1a1ecada62e6e84f1253c12f2",
+      "reproducible": true,
+      "disk_byte_equal": true
+    },
+    "gen1": {
+      "byte_equal": true,
+      "sha256_recorded": "2d002d2bf6859e5d67c9a115de65c0399ba25dcb14d5827df72d97aed9b4d57f",
+      "sha256_recomputed_from_file": "2d002d2bf6859e5d67c9a115de65c0399ba25dcb14d5827df72d97aed9b4d57f",
+      "reproducible": true
+    },
+    "gen2": {
+      "byte_equal": true,
+      "sha256_recorded": "dea05cf34faa7f091756bb3a93e9d72e13fabc9e79e3929435a57397e2ebac04",
+      "sha256_recomputed_from_file": "dea05cf34faa7f091756bb3a93e9d72e13fabc9e79e3929435a57397e2ebac04",
+      "reproducible": true
+    },
+    "variant_xml": {
+      "xml_file": "mesh_proof_variant.xml",
+      "byte_equal": true,
+      "wingspan_m": 14.000013,
+      "wing_area_m2": 29.651036,
+      "mean_chord_m": 2.117929,
+      "sweep_source": "Gen 0 çapa 40° (varyant XML süpürme taşımaz; f16 şablonu)",
+      "sha256": "93d45e899265ba54f8b1d0293fd0b98504404b242efb605ec333d902f231cac6"
+    }
+  },
+  "vlm_crosscheck": {
+    "gen0": {
+      "b_ref": 9.96,
+      "s_ref": 27.87,
+      "c_ref": 2.798192771084337,
+      "tip_le_offset_asb_m": 4.178716,
+      "tip_le_offset_mesh_m": 4.178716,
+      "root_chord_asb_m": 2.798193,
+      "root_chord_mesh_m": 2.798193,
+      "tip_y_mesh_m": 4.98,
+      "max_abs_node_error_m": 0.0,
+      "analyze_wing": {
+        "vlm_aspect_ratio": 3.55944,
+        "mesh_aspect_ratio": 3.55944,
+        "vlm_cd0": 0.00518007,
+        "vlm_k_induced": 0.11629986,
+        "vlm_cdi_base": 0.00151749,
+        "vlm_time_s": 0.0193
+      }
+    },
+    "gen1": {
+      "b_ref": 13.999997640662565,
+      "s_ref": 29.651037955228823,
+      "c_ref": 2.117931639438873,
+      "tip_le_offset_asb_m": 5.873696,
+      "tip_le_offset_mesh_m": 5.873697,
+      "root_chord_asb_m": 2.117932,
+      "root_chord_mesh_m": 2.117932,
+      "tip_y_mesh_m": 6.999999,
+      "max_abs_node_error_m": 1e-06,
+      "analyze_wing": {
+        "vlm_aspect_ratio": 6.610222,
+        "mesh_aspect_ratio": 6.610222,
+        "vlm_cd0": 0.00520403,
+        "vlm_k_induced": 0.06721653,
+        "vlm_cdi_base": 0.0012535,
+        "vlm_time_s": 0.0191
+      }
+    }
+  },
+  "consumer": {
+    "gen0": {
+      "points_edges_present": true,
+      "aliases_match": true,
+      "bad_edge_count": 0,
+      "bbox": {
+        "x_extent_m": 15.03,
+        "y_extent_m": 9.96
+      },
+      "mesh_is_placeholder": false,
+      "source": "airframe.mesh_export (VLM gerçek)"
+    },
+    "gen1": {
+      "points_edges_present": true,
+      "aliases_match": true,
+      "bad_edge_count": 0,
+      "bbox": {
+        "x_extent_m": 21.126502,
+        "y_extent_m": 13.999998
+      },
+      "mesh_is_placeholder": false,
+      "source": "airframe.mesh_export (VLM gerçek)"
+    },
+    "gen2": {
+      "points_edges_present": true,
+      "aliases_match": true,
+      "bad_edge_count": 0,
+      "bbox": {
+        "x_extent_m": 21.126502,
+        "y_extent_m": 13.999998
+      },
+      "mesh_is_placeholder": false,
+      "source": "airframe.mesh_export (VLM gerçek)"
+    },
+    "run0_placeholder_for_comparison": {
+      "source": "orchestrator.run0 yer tutucusu (gerçek üretici: A2, plan.md §14.1)",
+      "mesh_is_placeholder": true,
+      "note": "4 düğüm + nodes anahtarı; edges yok → panel yer tutucu rozeti gösterir"
+    }
+  },
+  "span_spread": {
+    "gen0_tip_half_span_m": 4.98,
+    "gen1_tip_half_span_m": 6.999999,
+    "gen2_tip_half_span_m": 6.999999,
+    "span_growth_pct_g1_vs_g0": 40.562,
+    "area_growth_pct_g2_vs_g1": 2.0
+  }
+}

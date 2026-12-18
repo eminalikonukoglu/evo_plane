@@ -19,3 +19,11 @@ jobs:
         run: ruff check .
       - name: Testler
         run: pytest -q
+      # W4 plan §2f (A10): fresh-clone import dumanı — her modül kökü, sade
+      # ortamda (aerosandbox/jsbsim'siz; [sim] job'ı bilinçli eklenmez) tek
+      # import zincirinde yüklenmelidir. Pytest'in kendisi dolaylı import
+      # yaptığından tek başına yeterli değildir: adım, checkout'tan gelen
+      # TEMİZ ağaçta bozuk __init__/lazy-import zincirini yakalar.
+      - name: Fresh-clone import dumanı
+        run: |
+          python -c "import orchestrator, airframe, runner_jsbsim, px4_twin, px4_sitl, scenarios, metrics, snapshots, timelapse"

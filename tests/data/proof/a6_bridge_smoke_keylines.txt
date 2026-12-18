@@ -1,0 +1,12 @@
+﻿JSBSim<->PX4 cift-sim boot smoke kaniti (2026-12-18 08:49) - konteyner: px4dev-jsbsim:v1
+Zincir: px4-dev:v1.18.0 derleme imaji -> JSBSim C++ v1.3.3 kaynak kurulumu -> jsbsim_bridge (C++17 yamali)
+      -> F-16U model paketi (22000_jsbsim_f16u + configs/f16u.xml + Engines) -> sitl_run.sh f16u LSZH
+KANITLAR:
+  L1358: INFO [simulator_mavlink] Waiting for simulator to accept connection on TCP port 4560
+  L1359: INFO [simulator_mavlink] Simulator connected on TCP port 4560.
+  L1333: Successfully connected to socket for output ...   (JSBSim FDM cikis soketi)
+  JSBSim v1.3.3 banner + F-16U yakit duzeni (2x3486 + 2x2991 lbs) + aero/FCS yukleme loglari
+  SYS_AUTOSTART=22000 -> bizim 22000_jsbsim_f16u govde dosyasi bulundu/kullanildi
+  pxh> kabugu yasiyor; log ~8200 satir / 100 sn kosum; tek uyari: GCS yok (QGC bagli degil - normal)
+Cikis: RC=124 (timeout ile sonlandirma - cokme yok)
+Tam log: artifacts/a6_bridge_smoke_full.log

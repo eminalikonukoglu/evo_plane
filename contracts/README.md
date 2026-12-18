@@ -92,3 +92,72 @@ Geriye-uyum kanıtı (gerçek örneklerle, `tests/test_schema_v110.py`):
 
 Not: `scenarios/` üreticisi (A3) bu sürüme dokunulmamıştır; yeni alanların
 dolması A3'ün paralel işine (W2-D) bırakılmıştır.
+
+### `flight_summary` 1.0.0 → 1.2.0 (geriye-uyumlu; 2026-12-18)
+
+W4 plan §2f (A10) kapsamında, koordinatör onayıyla yapılan **minor** sürüm
+artışı. İki geriye-uyumlu ekleme tek sürümde birleştirildi (her ikisi de
+opsiyonel; `required` listesi değişmedi). A1 onay kaydı: W4 plan §2f görev
+kartı koordinatör planına işlenmiştir; kanıt testleri `tests/test_schema_v120.py`
+merge kapısında koşulur (W2-E çift-şema deseni, `test_schema_v110.py`
+dokunulmadan pin davranışı korunur).
+
+Değişiklikler (ikisi de **opsiyonel**):
+
+1. **`failure_reasons` enum genişletmesi** — `no_touchdown_float`
+   (temassız-bitmiş), `goaround_abort` (GA'ya kaçış),
+   `shear_energy_unmanaged` (shear-enerji yönetimsizliği). Üretici: A4
+   (W4 plan §2a `runner_jsbsim/flight.py` kalıntı reason üretimi); tüketici:
+   A7 (RCA kural anahtarları), A9 (timelapse sebep etiketi — opsiyonel).
+   Enum genişletmesi geriye-uyumludur: eski 4 değerin tamamı geçerli kalmıştır.
+   Kalıntı etiketler `partial_success` altında da taşınabilir (temassız/GA
+   uçuşlar failure değildir).
+2. **Opsiyonel `touchdown` temas bloğu eklendi** — `{agl_ft ≥0, sink_ms ≥0,
+   vc_kt >0, timestamp ≥0}`; blok görünüyorsa dört alan da zorunludur (W2-E
+   `payload.margin_kg` deseni). Üretici: A4 (temas algılama penceresi);
+   tüketici: A9 (panel4), A7 (ileriye). `vc_kt` sıfır dışıdır: durmuş uçak
+   temas anı değildir. Alan yoksa temas ölçümü üretilmemiştir — varsayım yok.
+
+Geriye-uyum kanıtı (çift-şema koşumu; gerçek örneklerle
+`tests/test_schema_v120.py`):
+
+| Örnek | Kaynak | 1.2.0 şeması | donmuş 1.0.0 şeması |
+|---|---|---|---|
+| `contracts/examples/flight_summary.example.json` | commit'lenmiş v1.0.0 era örnek | **VALID** | **VALID** |
+| `tests/data/flight_summaries_v110_samples.json` (3 özet) | `artifacts/gen4_run/flight_summaries.json` gerçek üretimi | **VALID** | **VALID** |
+| `artifacts/gen4_run/flight_summaries.json` (canlı, gitignore'lu) | gen4 koşumu | **VALID** (varsa) | — |
+| `tests/test_schema_v120.py::SUMMARY_V120` | yeni enum + temas bloğu | **VALID** | enum reddedilir (değişiklik kanıtı) |
+
+## Kanıt-Tier Kuralı (ham log dışarıda, özet repoda)
+
+`artifacts/` gitignore'ludur (`.gitignore`: `artifacts/*`); gece koşumlarının
+ham logları (CSV, 8 bin satırlık bridge logları, telemetri dökümleri) repoya
+GİRMEZ. Ancak "hatasız" ilkesi kanıtsız kapanışa izin vermez; bu yüzden
+kanıtlar üç katmana ayrılır:
+
+| Katman | Konum | İçerik | Örnek |
+|---|---|---|---|
+| 1 — ham kanıt | `artifacts/` (git dışı) | tam log, CSV, JSONL üretimleri | `artifacts/a6_bridge_smoke_full.log` |
+| 2 — özet/keyline | `tests/data/proof/` (repoda) | log anahtar satırları, koşum özeti JSON, evidence özeti | `a6_bridge_smoke_keylines.txt`, `a2_mesh_evidence_summary.json` |
+| 3 — sözleşme kanıtı | `tests/` (repoda) | şema çift-koşum örnekleri, birim/integrasyon testleri | `tests/data/flight_summaries_v110_samples.json` |
+
+Kurallar:
+
+1. **Katman 2'ye yalnızca ÖZET girer:** tek dosya ≤ ~2 KB hedef; ham satır
+   dökümü değil, kanıt satırı (timestamp + olay + sonuç) taşır. Her dosyanın
+   kaynağı (artifacts yolu + tarih) aşağıdaki tabloda yazılıdır.
+2. **Katman 3 testle bağlanır:** özet dosyası yalnızca onu tüketen bir test
+   varsa anlamlıdır (ör. rozet matrisi 28/38 değerleri
+   `a2_mesh_evidence_summary.json`'dan gelir;
+   `tests/test_timelapse_build.py` bu değerleri pinler).
+3. **Kopya sabit yazmak yasaktır:** kanıt değerleri (G_LIMIT gibi eşikler,
+   enum adları) şemadan/A7 sabit modülünden import edilir; özet dosyaları
+   yalnızca ölçüm sonuçlarını taşır.
+
+`tests/data/proof/` mevcut içerik ve kaynakları:
+
+| Dosya | Kaynak (artifacts) | Ne taşır |
+|---|---|---|
+| `a6_bridge_smoke_keylines.txt` | `artifacts/a6_bridge_smoke_keylines.txt` (2026-12-18) | JSBSim↔PX4 çift-sim boot smoke kanıt satırları (TCP 4560, SYS_AUTOSTART=22000, RC=124 timeout) |
+| `a2_mesh_evidence_summary.json` | `artifacts/a2_mesh_evidence/mesh_evidence_summary.json` (2026-12-18) | A2 mesh_export gerçek koşum: 28 düğüm/38 kesim, optimize_wing converged (10 iter, %43.3 iyileşme) |
+| `a4_flare_fix_flight_summary_m42-000000.json` | `artifacts/a4_flare_fix/smoke42_post/flight_summary_m42-000000.json` | W4-A4 flare düzeltme sonrası m42 özeti (full_success, max_g 2.472, sink 0.615) |
