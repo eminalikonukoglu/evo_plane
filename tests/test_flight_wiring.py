@@ -92,7 +92,14 @@ def test_drivable_channels_match_twin_command_channels() -> None:
 
 
 def test_twin_state_projects_exactly_state_keys() -> None:
-    """``_twin_state`` fat fdm durumundan yalnız 10 zorunlu anahtarı alır."""
+    """``_twin_state`` fat fdm durumundan 10 zorunlu + opsiyonel ``cross_m`` alır.
+
+    Zorunlu 10 anahtar ``STATE_KEYS`` sözleşmesidir (pin'li). ``cross_m``
+    A5'in koordinatör aktarımıdır: ikizin enine-iz PD döngüsünü besler
+    (opsiyonel — bozuk/eksik değerde ikiz heading-only yola sessiz düşer,
+    ``px4_twin.verification`` P-savunma vakası). Diğer fat alanları
+    (``p/q/r/nz/was_airborne``) izdüşüme SIZMAZ.
+    """
     fat: dict[str, float] = {
         **{key: float(index) for index, key in enumerate(STATE_KEYS)},
         "p": 0.1,
@@ -105,10 +112,12 @@ def test_twin_state_projects_exactly_state_keys() -> None:
 
     projected = _twin_state(1.25, fat)
 
-    assert set(projected) == set(STATE_KEYS)
+    assert set(projected) == {*STATE_KEYS, "cross_m"}
     assert projected["t"] == 1.25
     assert projected["vc"] == float(STATE_KEYS.index("vc"))
-    assert "p" not in projected and "cross" not in projected
+    assert projected["cross_m"] == 4.2  # enine-iz hata metre cinsinden taşınır
+    assert "p" not in projected and "nz" not in projected
+    assert "was_airborne" not in projected
 
 
 # --------------------------------------------------------- komut yazım yolu

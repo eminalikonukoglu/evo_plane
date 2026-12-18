@@ -248,7 +248,15 @@ def _wrap_pi(a: float) -> float:
 
 
 def _twin_state(t: float, s: dict[str, float]) -> dict[str, float]:
-    """İkiz ``step`` girdisini kurar: zorunlu 10 anahtar (STATE_KEYS sözleşmesi)."""
+    """İkiz ``step`` girdisini kurar: zorunlu 10 anahtar (STATE_KEYS sözleşmesi).
+
+    10 pinli anahtarın yanına **opsiyonel** ``cross_m`` (enine-iz hata, m)
+    eklenir (A5'in koordinatör aktarımı): ikizin ``fw_roll_xtk_*`` enine-iz
+    PD döngüsünü besler (``m42-000001`` motor-arızası asimetrik itkisinin
+    ana çaresi). Anahtar yoksa/eski ikizde tanımsızsa ikiz sessizce
+    heading-only yola düşer (``px4_twin.verification`` P-savunma vakası) —
+    bayt-uyum kırılması değildir; yeni ikizle yeni koşum beklenen davranıştır.
+    """
     return {
         "t": t,
         "alt": s["alt"],
@@ -260,6 +268,7 @@ def _twin_state(t: float, s: dict[str, float]) -> dict[str, float]:
         "theta": s["theta"],
         "psi": s["psi"],
         "phase": s["phase"],
+        "cross_m": s["cross"],
     }
 
 
