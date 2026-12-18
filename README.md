@@ -216,6 +216,12 @@ nz (g)   SONRA: flare 45 ft → 0.6 m/s temas → tek yumuşak yük tepesi
 
 Genişletilmiş havuz (seed 7, 12 senaryo): önce **2 full / 4 partial / 6 failure** → sonra **8 full / 3 partial / 1 failure**. Kalan tek failure m7-000003'ün 10.61 m/s'lik go-around dalış çakışmasıdır — önce ve sonra birebir aynı (kasıtlı olarak dokunulmadı; bakınız "DİKKAT (kapsam)"). Doğrulama: `pytest` 226/226, `ruff` temiz, aynı tohumla iki bağımsız koşum özetleri birebir aynı (belirleyicilik korunur).
 
+### Varyant-adaptif flare + yetki devri (W3-C)
+
+Zincir 3'ün teşhisi iki katmanlıydı: (1) **gerçek modda ikiz, tabanın flare komutlarını eziyordu** — flare penceresinde tabanın filtreli elevator + rölanti gazı ikiz yazımından sonra kanala yeniden yazılır (GA devri emsali); yatay kanal/süruptör ikizde kalır. (2) **Dar-niyet kapı** (>2,2 m/s) yumuşak gelen varyantları kapsamıyordu → kapı AGl-birincil: pencere girişi eşiksiz tek-atımlık flare, balloon/dik girişte `FLARE_REARM_SINK_MS=2.2` ile yeniden silahlanma (latch chatter korumasıyla). Şema v1.1.0 tüketimi bağlandı: `onset_phase: descent` gerçek faz olarak enjekte edilir, `payload.margin_kg` doğrulama olarak kütle hattına girer (marj üreticide türetilir; naif eklemeye karşı çift-sayım ölçülerek reddedildi).
+
+m44 gerçek-mod üçlüsü: önce 3× hard_landing (1,97–2,10 m/s) → sonra **1 full_success (0,427 m/s) + 2 partial_success, hard_landing sıfır, nz ≤ 1,59 g**. Kalıntı (dürüst): iki kısmi sonuçta ikiz 204–216 kt hız yasasıyla gelip 5,6 ft eşiğinde takımı sıktöriyor (temas yok, failure yok) — kalıcı çözüm ikizin hız yasası (A5 sahası), burada bilinçli kapsam dışı. Taban regresyonu: m42 üçlüsü `--smoke-gen` 3/3 full_success (0,61–0,63 m/s) — değişiklik-öncesi koşumla `fc` içerik özdeş.
+
 ## 📜 Donmuş Sözleşmeler
 
 Bileşenler birbirine kod ile değil, **sürümlü JSON sözleşmeleriyle** bağlanır — dalga 0'da donduruldu, değişiklik ancak sürüm artışı + orkestratör onayıyla olur:

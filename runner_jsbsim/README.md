@@ -194,6 +194,108 @@ inişi tamamlanır (bir senaryo `full_success`), vasıflı taban otopilotun
 flare hattı iki senaryoda `hard_landing` (G > 3.0) verir — kaza yoktur,
 kapı ihlalleri (ör. ALCALMA 3000 fpm) izlemede raporlanır.
 
+## Varyant-adaptif flare (v1.1 flare, 2026-12-18)
+
+### Kök neden (ölçülmüş)
+
+Evrimleşmiş varyant koşumları (gen_001+) gerçek modda uçar: ikiz her
+fizik adımında 6 kanalı da yazar. Taban otopilotun batış-servolu flare
+yasası FCS'e normal yoldan ulaşamaz — ikizin pitch/gaz yasalarının
+batış-hedefli flare hattı yoktur. Ölçüm (`gen1_run`, m44 üçlüsü): flare
+penceresine (45 ft) 3,05–3,14 m/s batışla GİRİLEN üç uçuş da temasa
+~2,0 m/s ile oturup `hard_landing` üretti (2,096/1,969/2,099 m/s;
+land_nz > 3,0 g). Kazanç deltası boştu (`gains_delta={}`) — sorun
+kazançta değil, flare kapsamıydı: kapı açılıyor AMA komutu ikiz eziyordu.
+
+İkinci kopukluk kapıda: eski açılış koşulu `agl < 45 ft VE batış > 2,2
+m/s` DAR-NİYET eşiğiydi. Pencerede 1,9–2,2 m/s ile yumuşak gelen
+profiller kapıyı hiç açtırmıyor; flare servis hedefi zaten
+`FLARE_SINK_TARGET_FPS = 3,0 ft/s ≈ 0,91 m/s` (sıfırdan büyük) olduğundan
+eşiğin koruma işlevi yoktu — batış-servosu hedefe kendi çeker.
+
+### Değişiklik (yalnız `runner_jsbsim/flight.py`)
+
+1. **AGl-birincil kapı, iki katman** (`_BaselineAutopilot.step`):
+   - *Yumuşak giriş (yeni kapsam):* yaklaşımın İLK pencere girişinde
+     (agl < 45 ft, henüz flare etkin değilken) kapı EŞİKSİZ açılır
+     (tek-atımlık `_flare_used` bayrağı).
+   - *Dik giriş / yeniden silahlanma (eskisiyle birebir):* pencere
+     girişinde batış > `FLARE_REARM_SINK_MS` (2,2 m/s — eski
+     `FLARE_ENGAGE_MIN_SINK_MS` sabitinin yeniden adlandırılmış rolü)
+     kapıyı eskisi gibi açar. Balloon (pencere üstüne yüzen) adımlar
+     latch'i düşürür; yeniden silahlanma dik batış şartına döner — bu,
+     dik-girişli taban profillerinin bayt-uyumunu koruyan enerji
+     ayrıştırıcıdır (ölçüm: eşiksiz yeniden silahlanma m43-000001'i
+     4,285 → 7,277 m/s kaza kaydırdı; iki katman geri aldı).
+   - *Latch:* kapı açıldıktan sonra flare_active sürdüğü sürece TUTULUR
+     (kapı titremesi/chatter koruması); flare rejimi dışına çıkışta
+     (temas / faz değişimi / go-around) sıfırlanır.
+2. **Gerçek modda flare yetki devri** (`run_flight`): flare penceresinde
+   (latch açık, temastan önce, go-around DEĞİL) taban yasasının
+   FİLTRELİ elevator komutu (`flare_servo_cmd`) ve rölanti gaz komutu
+   (`flare_thr_cmd`) ikiz yazımlarından SONRA ilgili kanallara yeniden
+   yazılır. Yalnız elevator yetmiyor: gaz devri olmadan uçak takım
+   yüksekliğinde ~195 kt GÜÇLÜ süzülmede kalıp temasa geçemiyordu
+   (ikizin gaz yasasının flare/rölanti hattı yok). Yatay kanal ve
+   süruptör ikizde kalır (sapma koruması kesilmez). Go-around
+   penceresinde devir YOKTUR (GA'da taban zaten tam yetkidedir; flare
+   kapısı GA'da açılmaz) — GA politikası (batış > 6 m/s, sapma > 200 m,
+   hız < 130 kt) hiç tetiklenmez.
+
+### Şema v1.1.0 tüketimi
+
+- `failure.onset_phase = "descent"`: `_ONSET_PHASE_INDEX`'e `"descent": 3`
+  eklendi (ALCALMA, `FULL_MISSION[3]`); `run_flight` satırı
+  `_ONSET_PHASE_INDEX.get(onset, 99)` aracılığıyla arıza etkilerini
+  alçalma fazından itibaren enjekte eder. Legacy `"approach": 3` /
+  `"landing": 4` değerleri 5-fazlı eski dizilimin donmuş kalıntısıdır ve
+  v1.0.0 senaryolarının bayt-uyumu için DEĞİŞTİRİLMEDİ (yalnız yeni enum
+  değeri eklendi). Kanıt: aynı senaryonun `approach` ↔ `descent`
+  onset'lu ikiz koşuları birebir aynı sonucu verir (ikisi de 3'e
+  bağlanır; 99'a düşseydi sonuçlar ayrışırdı).
+- `payload.margin_kg` (opsiyonel): üretici semantiği
+  `margin_kg = round(mass_kg − MTOW, 3)` TÜRETİMİDİR — `mass_kg` marjı
+  zaten içerir; marj aşırıyükün beyanıdır, EK YÜK DEĞİLDİR. Tüketim bu
+  yüzden DOĞRULAMADIR: alan varken tip/aralık zorlanır (negatif/NaN/inf →
+  Türkçe `ValueError`), kütle hattı her koşulda `mass_kg` ile aynıdır.
+  Naif "ekleme" çifte sayımdır ve ölçüldü: m43-000001 (13.296 kg,
+  marj 1.296) ekleme ile 14.592 kg'a çıkar, kaza batışı 4,285 → 7,277
+  m/s kayar — taban uçuşu bozar; ekleme reddedildi. Alan yokken davranış
+  bayt-bayt bugünkü gibidir (arka-uyum).
+
+### Önce / sonra (m44 üçlüsü, `gen_mission_scenarios(3, seed=44)`, real mod)
+
+| Senaryo | ÖNCE (eskî kapı + devirsiz) | SONRA (AGl-birincil + yetki devri) |
+|---|---|---|
+| `m44-000000` (temiz, 6.400 kg) | `failure` hard_landing, batış 2,096 m/s | **`full_success`**, batış 0,427 m/s, sapma 0,1 m |
+| `m44-000001` (7.055 kg) | `failure` hard_landing, batış 1,969 m/s | **`partial_success`** (temas yok — bkz. not) |
+| `m44-000002` (7.342 kg, engine sev 0,627) | `failure` hard_landing, batış 2,099 m/s | **`partial_success`** (temas yok — bkz. not) |
+
+Not (kalıntı): iki kısmi sonuç, ikizin yaklaşma enerjisinin flare
+yasasının zarfının dışında olmasıdır — flare penceresinde 204–216 kt
+(taban yaklaşması 140–150 kt) ile gelen uçak 5,6 ft temas eşiğinde takımı
+yalnız ~0,02–0,03 ft sıkıştırıp sekiyor; değişiklik-öncesi taban
+telemetrisi (m43-000000) da eşeğin 0,01 ft kıyısından geçiyor. Kalıntı
+batış-eşik ihlali DEĞİL: failure/hard_landing YOK, temas nz tepesi
+1,59 g'ın altında (önce/sonra aynı), outcome full/partial. Kalıcı çözüm
+ikizin yaklaşma hız yasasıdır (px4_twin — A5 sahipliği) veya
+yaklaşma-fazı enerji devri (bu görevin kapsamı dışı).
+
+### Doğrulama özeti (2026-12-18)
+
+- `ruff check .` temiz; `pytest` **226/226** (206 + 20 pin değişmedi).
+- **Taban bayt-uyumu:** m43 üçlüsü fallback, değişiklik-öncesi koşumla
+  `fc` İÇERİK ÖZDEŞ (0,615 full / 4,285 crash / partial).
+- **`--smoke-gen` (seed=42, fallback): 3/3 `full_success`**, batış
+  0,61 / 0,61 / 0,63 m/s — taban bandı korundu.
+- **m44 real:** failure 3/3 → 0; full/partial/partial; temas batışı
+  0,427 m/s (≤ 1,5 bandı).
+- **Determinizm:** aynı seed çift koşum `fc` İÇERİK ÖZDEŞ.
+- Yeni sabit: `FLARE_REARM_SINK_MS = 2.2` (eski
+  `FLARE_ENGAGE_MIN_SINK_MS`'in yeniden silahlanma rolü; açılış eşiği
+  rolü kaldırıldı). Kaldırılan sabit: yok (yeniden adlandırma + rol
+  ayrımı).
+
 ## İkiz Modları (A5 gerçek `PX4Twin.step` bağlantısı)
 
 `PX4Twin.step(state, dt) → dict[kanal_adı → float]` dönüş sözleşmesi

@@ -169,6 +169,9 @@ FLARE_ENGAGE_AGL_FT: float = 45.0
 #: 45 ft'te dalış son hızını taşır, flare teması ~755 sn'de tamamlar
 #: (bütçe: görev sonu 760 sn) ve zaten yumuşak gelen yaklaşımayı fazla
 #: yüzdürmez. Girdiler agl (temiz) + hdot'tur; sensor_noise kirletmez.
+#: Kapı AGl-BİRİNCİLDİR (v1.1 flare): pencereye giriş tek başına kapıyı
+#: açar — batış eşiği kapı koşulu DEĞİLDİR (bkz. "Varyant-adaptif flare"
+#: bölümü, runner_jsbsim/README.md).
 
 FLARE_HDOT_GAIN: float = 0.0035
 #: Flare burun kazancı (rad / (ft/s)): hdot −20 ft/s → +0.070 rad (~4°).
@@ -215,16 +218,20 @@ FLARE_THETA_MAX_RAD: float = 0.10
 #: Flare burun üst sınırı (rad ≈ 5.7°): pull-up yetkisi; tailstrike
 #: bandından (12°) ve stall korumasından uzak.
 
-FLARE_ENGAGE_MIN_SINK_MS: float = 2.2
-#: Flare açılış batış eşiği (m/s): 45 ft'in altında ve batış bu eşiğin
-#: ÜSTÜNDEYSE flare devreye girer. Gerekçe: eski yasanın doğal toparlanma
-#: eğrisi bazı yaklaşımaları zaten yumuşak getirir (m7-000009: 45 ft'te
-#: 3.4 m/s → temas 1.03 m/s, 2.35 g; m7-000010: 1.6 → 1.22 m/s, 1.68 g);
-#: bu uçaklara müdahale etmek yüzdürme + rüzgâr sürüklenmesi üretir
-#: (m7-000010 engage=45'te sapma 4.8 → 171.6 m, temas yok). Eşik üstü
-#: dik gelen yaklaşma (m42 üçlüsü 3.2-4.0 m/s; m7-000011 4.35) flare ile
-#: 0.6-1.0 m/s temasa oturur. Kapı adım-başı değerlendirilir: 45 ft
-#: altında yeniden dikleşen profil flare'i o anda açar (geç ama işe yarar).
+FLARE_REARM_SINK_MS: float = 2.2
+#: Flare yeniden silahlanma batış eşiği (m/s): flare penceresinde
+#: DIK batışla gelen (veya balloon sonrası yeniden dikleşen) profilde
+#: kapı bu batışın ÜSTÜNDE açılır. TARİHÇE (v1.1 flare): bu değer bir
+#: dönem tek başına açılış koşuluydu (``FLARE_ENGAGE_MIN_SINK_MS``);
+#: ölçüm, eşiğin dar-niyet eşiği olduğunu gösterdi — yumuşak yaklaşan
+#: profiller pencerede ~1.9-2.2 m/s ile kapıyı atlayıp ~2.0 m/s temasla
+#: hard_landing üretiyordu (m42 serisi çözümleri + gen1_run m44 üçlüsü).
+#: Bugün açılış AGl-birincildir (yumuşak giriş: yaklaşım başına tek
+#: atımlık, eşiksiz — bkz. ``_BaselineAutopilot.step`` kapı bloğu);
+#: 2.2 m/s eşiği yalnızca balloon-sonrası YENİDEN silahlanmanın enerji
+#: ayrıştırıcısı olarak kalır (dik-girişli taban profilleriyle
+#: bayt-uyum; ölçüm: eşiksiz yeniden silahlanma m43-000001'i
+#: 4,285 → 7,277 m/s kazaya kaydırdı).
 
 TD_SB_DELAY_S: float = 0.4
 #: Temas sonrası süruptör gecikmesi (sn): ilk temas anında süruptör anında
@@ -308,6 +315,20 @@ _ONSET_PHASE_INDEX: dict[str, int] = {
     "takeoff": 0,
     "climb": 1,
     "cruise": 2,
+    # scenario.schema.json 1.1.0: "descent" meşru enum değeridir ve kod
+    # görevindeki ALCALMA fazına (FULL_MISSION[3], 22.000→8.000 ft kontrollü
+    # alçalma) SALT-OKUMA bağlanır — faz tanımları değiştirilmez, yalnızca
+    # indeks okunur. Alan yokken (v1.0.0) alçalma "cruise"a yaklaşık
+    # eşleniyordu (scenarios/mission.py PHASE_NAME_TO_ONSET_PHASE); şema
+    # engeli kalktığı için koşumcu artık descent'i gerçek faz olarak enjekte
+    # eder: failure_phase=3 → arıza etkileri ALCALMA'dan itibaren uygulanır.
+    "descent": 3,
+    # "approach"/"landing" değerleri 5-fazlı eski görev indeksleridir
+    # (ALCALMA eklenmeden önce 0-4 dizilimi) ve v1.0.0 senaryolarının
+    # arıza zamanlamasıyla BAYT-UYUMLU kalmak için DONMUŞTUR: yaklaşma
+    # başlangıçlı arıza etkileri ALCALMA'dan (3), iniş başlangıçlılar
+    # YAKLASMA'dan (4) itibaren uygulanmaya devam eder. Değişiklik yeni
+    # enum değeri ("descent") ile sınırlıdır.
     "approach": 3,
     "landing": 4,
 }
@@ -402,11 +423,16 @@ class _BaselineAutopilot:
     burun-tekeri yön tutuşu. Komutlar yumuşatıcı (1. derece alçak geçiren)
     ve pitch talebi sürek (slew) üzerinden geçer — G sıçramalarını ve
     PIO'yu bastırır. INIS'te faz-özel pitch zinciri vardır: üst kısımda
-    dalış yasası (th_lo kıskacı), son ~100 ft'te (FLARE_ENGAGE_AGL_FT)
-    batışı götüren AGL flare yasası, ilk temastan sonra pitch-hedef kilidi
-    + yumuşak derotasyon (TD_DEROT_DELAY_S / TD_SLEW); pitch-rate sönümü
-    bu fazda doğru işaretle (+kd*q) uygulanır (bkz. README "flare/temas
-    nz" bölümü).
+    dalış yasası (th_lo kıskacı), flare penceresinden itibaren
+    (FLARE_ENGAGE_AGL_FT, **AGl-birincil kapı + latch**) batışı götüren
+    AGL flare yasası, ilk temastan sonra pitch-hedef kilidi + yumuşak
+    derotasyon (TD_DEROT_DELAY_S / TD_SLEW); pitch-rate sönümü bu fazda
+    doğru işaretle (+kd*q) uygulanır (bkz. README "flare/temas nz"
+    bölümü). Flare penceresinde üretilen filtreli elevator ve gaz komutları
+    ``flare_servo_cmd`` / ``flare_thr_cmd`` yuvalarına yazılır;
+    ``run_flight`` bunları gerçek modda ikiz komutlarından sonra
+    elevator/throttle kanallarına yeniden yazar (yetki devri) — bkz.
+    runner_jsbsim/README.md "Varyant-adaptif flare".
     """
 
     def __init__(self, psi0: float, failure: dict[str, Any]) -> None:
@@ -416,12 +442,40 @@ class _BaselineAutopilot:
         self.gear_state = 1.0
         self.theta_s = 0.0
         self.flare_on = False
-        #: INIS flare kapısı: pencere + batış eşiği (FLARE_ENGAGE_MIN_SINK_MS)
-        #: bir kez açılınca temasa dek KİLİTLİ kalır — adım-başı kapı, servonun
-        #: batışı eşiğin altına indirdiği son adımlarda yasayı KAPATIP eski
-        #: burun-aşağı yasasını geri getirebilir (kapı titremesi; üçlü
-        #: koşumda teması 0.6'dan 1.7 m/s'e bozmuştu). Latch flare dışı her
-        #: adımda (temas / go-around / faz değişimi) sıfıra çekilir.
+        #: INIS flare kapısı latch'i (v1.1 flare, İKİ KATMAN): DIK giriş
+        #: (batış > FLARE_REARM_SINK_MS) eskisi gibi kapıyı açar; yaklaşımın
+        #: İLK pencere girişi ayrıca EŞİKSİZ açılır (yumuşak yol,
+        #: ``_flare_used`` tek atımlık). Kapı açıldıktan sonra flare_active
+        #: sürdüğü sürece latch TUTULUR — servonun batışı düşürmesi kapıyı
+        #: kapatamaz (kapı titremesi / chatter koruması). flare_active sona
+        #: eren her adımda (balloon dahil) latch düşer; yeniden silahlanma
+        #: dik batış şartına döner (eski enerji ayrıştırıcı korunur).
+        self.flare_servo_cmd: float | None = None
+        #: Flare servosunun bu adımda yazdığı FİLTRELİ elevator komutu
+        #: (flare_active değilse None). ``run_flight`` gerçek modda ikiz
+        #: komutlarını yazdıktan SONRA bu değeri elevator kanalına yeniden
+        #: yazar — flare penceresinde batış-servosu elevator yetkisini
+        #: devralır (ikiz pitch yasasının batış-hedefli flare hattı
+        #: yoktur; ölçüm: real modda her iniş ~2,0 m/s sert iniş).
+        #: Go-around penceresinde kapı zaten kapalıdır (None) — GA yetki
+        #: devri bozulmaz.
+        self.flare_thr_cmd: float | None = None
+        #: Flare penceresinde taban yasasının ÜRETTİĞİ FİLTRELİ gaz komutu
+        #: (flare_active değilse None). ``run_flight`` gerçek modda bunu
+        #: ikiz gaz komutundan SONRA throttle kanalına yeniden yazar:
+        #: flare enerji yönetimi rölanti gaz ister — ikizin gaz yasasının
+        #: flare/rölanti hattı yoktur ve ölçümde real modda flare takımı
+        #: yüksekliğinde ~195 kt GÜÇLÜ süzülme üretti (sıfır batış, temas
+        #: algılanmadı → partial_success; m44-000000/2). Fallback'te taban
+        #: gazı (0.10/0.20) aynı senaryoları 0,6-0,65 m/s ile indirir.
+        #: Yatay kanal ve süruptör ikizde kalır (sapma koruması kesilmez).
+        self._flare_used = False
+        #: Yumuşak giriş yolunun tek-atımlık tüketim bayrağı: flare
+        #: penceresinde flare bir kez etkin olunca True olur; flare
+        #: rejiminin dışına çıkışta (temas / faz değişimi / go-around)
+        #: sıfırlanır. Pencere üstü balloon adımlarında TUTULUR — balloon
+        #: sonrası yeniden silahlanma yalnız dik batışla olur (bkz.
+        #: FLARE_REARM_SINK_MS).
         self.flare_int = 0.0
         #: INIS flare bütünleyicisi (rad): batışı FLARE_SINK_TARGET_FPS'e
         #: kilitleyen yavaş integral; flare dışı her adımda sıfıra çekilir.
@@ -541,8 +595,17 @@ class _BaselineAutopilot:
             thr_cap = THR_MIL * decay
         self.thr_cap = thr_cap
         #: Karar anındaki gaz kapasitesi (go-around itki şartı bunu okur).
+        self.flare_servo_cmd = None
+        self.flare_thr_cmd = None
+        #: Her adım sıfırdan başlar; flare penceresinde FİLTRELİ elevator
+        #: ve gaz komutlarıyla dolar (aşağıda, yazım sonrası). run_flight
+        #: gerçek modda ikiz yazımlarından SONRA bunları elevator/throttle
+        #: kanallarına yeniden yazar.
         thr, e_cmd, a_cmd, r_cmd, steer = 0.2, 0.0, 0.0, 0.0, 0.0
         kp, kd = 2.4, 1.3  # faz 0 değerleri; fazlar 1-5 kendi değerini kurar
+        flare_active = False
+        #: Faz-0'da hiçbir zaman flare yoktur; fazlar 1-5 kendi kapısını
+        #: kurar (aşağıda). Ortak kuyrukta flare_servo_cmd bu bayrakla dolar.
 
         if phase == 0:  # KALKIS: idle→askeri rampa, rotasyon, takım aşağı
             thr = 0.0 if t < 0.5 else _clamp((t - 0.5) / 3.0, 0.0, 1.0) * thr_cap
@@ -594,14 +657,44 @@ class _BaselineAutopilot:
                 kp, kd, a_lim = 2.2, 1.5, 0.40
                 thr = 0.10 if vc > 150.0 * KT2FPS else 0.20
             theta_t = _clamp(theta_raw, th_lo, th_hi)
-            flare_active = False
             if phase == 5 and not self.go_around and td_time < 0.0:
-                if (
-                    agl < FLARE_ENGAGE_AGL_FT
-                    and max(0.0, -hdot) * FPS2MS > FLARE_ENGAGE_MIN_SINK_MS
+                # AGl-birincil flare kapısı (v1.1 flare) — İKİ KATMAN:
+                #
+                # 1. YUMUŞAK giriş (yeni kapsam): yaklaşımın İLK pencere
+                #    girişinde (henüz flare etkin olmamışken; ``_flare_used``
+                #    False) agl < 45 ft TEK BAŞINA kapıyı açar — batış
+                #    eşiği YOKTUR. Eski ``batış > 2.2 m/s`` koşulu DAR-NİYET
+                #    eşiğiydi: yumuşak yaklaşan profiller pencerede
+                #    ~1.9-2.2 m/s ile kapıyı atlıyor, flare hiç açılmıyor
+                #    ve temas ~2.0 m/s ile hard_landing üretiyordu
+                #    (gen1_run: m44 üçlüsü). Servonun hedefi zaten
+                #    FLARE_SINK_TARGET_FPS (3.0 ft/s ≈ 0.91 m/s, sıfırdan
+                #    büyük) olduğundan eşik koruma sağlamıyordu.
+                # 2. DIK giriş / yeniden silahlanma (eskisiyle birebir):
+                #    pencere girişinde batış > FLARE_REARM_SINK_MS ise kapı
+                #    eskisi gibi açılır. Balloon (pencere üstüne yüzen)
+                #    adımlar flare'i durdurur ve latch düşer; yeniden
+                #    silahlanma ancak yeniden DIK batışla olur — bu, eski
+                #    kodun enerji ayrıştırıcıdır ve dik-girişli taban
+                #    profillerinin (m43-000001 zoom-climb→GA hattı)
+                #    bayt-uyumunu korur (ölçüm: eşiksiz yeniden silahlanma
+                #    aynı senaryoyu 4,285 → 7,277 m/s kaza kaydırdı).
+                #    ``_flare_used`` tek atımlıktır: flare bir kez etkin
+                #    olduktan sonra yumuşak yol bu yaklaşım için tükenir.
+                # Latch: kapı açıldıktan sonra flare_active sürdüğü sürece
+                # latch TUTULUR — servonun batışı düşürmesi kapıyı
+                # KAPATAMAZ (kapı titremesi / chatter koruması).
+                # flare_active sona eren her adımda (balloon dahil) latch
+                # düşer (aşağıdaki else, eski davranışla birebir); balloon
+                # sonrası yeniden silahlanma dik batış şartına döner.
+                if agl < FLARE_ENGAGE_AGL_FT and (
+                    max(0.0, -hdot) * FPS2MS > FLARE_REARM_SINK_MS
+                    or not self._flare_used
                 ):
-                    self.flare_on = True  # kapı açıldı: temas dek KİLİTLİ
+                    self.flare_on = True  # kapı açıldı (latch: temas dek)
                 flare_active = self.flare_on and agl < FLARE_ENGAGE_AGL_FT
+                if flare_active:
+                    self._flare_used = True  # yumuşak yol tek atımlık
             if flare_active:
                 # FLARE (ilk temastan önce): batış servosu. MSL alt-hatası
                 # yasası 1500 ft'lik dalışta th_lo kıskacında doyar; kıskacın
@@ -645,8 +738,15 @@ class _BaselineAutopilot:
                         if td_el < TD_DEROT_DELAY_S
                         else 0.0
                     )
-                self.flare_on = False  # flare dışı adım: kapı kapalı
-                self.flare_int = 0.0  # bütünleyici sıfırda
+                self.flare_on = False  # flare dışı adım: kapı kapalı (birebir eski)
+                if phase != 5 or self.go_around or td_time >= 0.0:
+                    # flare rejimi dışına çıkış (faz değişimi / go-around /
+                    # temas): tek-atımlık yumuşak yol YENİLENİR. Pencere
+                    # üstü balloon adımlarında _flare_used TUTULUR:
+                    # yeniden silahlanma dik batış şartına döner (eski
+                    # enerji ayrıştırıcı korunur).
+                    self._flare_used = False
+                self.flare_int = 0.0  # bütünleyici flare dışı her adımda sıfırda
             if phase == 2 and vc < 240.0 * KT2FPS:  # mush koruması
                 theta_t = min(theta_t, 0.05)
             if phase >= 4 and vc < 160.0 * KT2FPS:  # stall dalışı koruması
@@ -739,8 +839,24 @@ class _BaselineAutopilot:
         if on_ground:  # yuvarlanmada burun tekeri yön tutuşu (her fazda)
             steer = _clamp(3.2 * psi_err - 1.0 * r - 0.020 * s["cross"], -0.7, 0.7)
 
-        self._write(fdm, "fcs/throttle-cmd-norm", self._filt("thr", thr, 0.25, dt))
-        self._write(fdm, "fcs/elevator-cmd-norm", self._filt("e", e_cmd, 0.08, dt))
+        elev_out = self._filt("e", e_cmd, 0.08, dt)
+        self._write(fdm, "fcs/elevator-cmd-norm", elev_out)
+        thr_out = self._filt("thr", thr, 0.25, dt)
+        if flare_active:
+            # Flare penceresi yetki-devri yuvaları (v1.1 flare): filtreli
+            # elevator + gaz komutları. run_flight gerçek modda (twin real)
+            # ikiz tüm kanalları ezdiği için flare yasası normal yoldan
+            # FCS'e ulaşamaz — run_flight bu değerleri ikiz yazımlarından
+            # SONRA elevator/throttle kanallarına yeniden yazar (bkz.
+            # "Varyant-adaptif flare", runner_jsbsim/README.md). Gaz devri
+            # zorunludur: flare enerji yönetimi rölanti ister, ikizin gaz
+            # yasasının flare hattı yoktur (ölçüm: yalnız elevator devri
+            # ile m44-000000/2 takım yüksekliğinde ~195 kt güçlü süzülmede
+            # kaldı, temas algılanmadı). fallback modda yuvalar boş kalır
+            # (twin_cmds yok) — davranış birebir taban çizgisi.
+            self.flare_servo_cmd = elev_out
+            self.flare_thr_cmd = thr_out
+        self._write(fdm, "fcs/throttle-cmd-norm", thr_out)
         self._write(fdm, "fcs/aileron-cmd-norm", self._filt("a", a_cmd, 0.08, dt))
         self._write(fdm, "fcs/rudder-cmd-norm", self._filt("r", r_cmd, 0.08, dt))
         self._write(fdm, "fcs/steer-cmd-norm", steer)
@@ -815,20 +931,62 @@ def _read_state(fdm: Any, failure: dict[str, Any], rng: random.Random) -> dict[s
     return state
 
 
+def _payload_margin_kg(scenario: dict[str, Any]) -> float:
+    """Senaryonun opsiyonel ``payload.margin_kg`` alanını okur/doğrular.
+
+    scenario.schema.json 1.1.0 alanı. ÜRETİCİ SEMANTİĞİ (scenarios/
+    generator.py): alan yalnız kütle MTOW üstündeyse yazılır ve değer
+    ``round(mass_kg − MTOW, 3)`` OLARAK TÜRETİLİR — yani ``mass_kg``
+    marjı ZATEN İÇERİR; marj aşırıyükün türetilmiş beyanıdır, EK YÜK
+    DEĞİLDİR. Bu yüzden tüketime kütle EKLENMEZ: ekleme çifte sayımdır
+    (ölçüm: m43-000001 13.296 kg'lık senaryo ekleme ile 14.592 kg'a
+    çıkar, kaza batışı 4,285 → 7,277 m/s kayar — taban uçuşu bozar).
+    Kütle/CG hattı bugün ``mass_kg``'yı birebir taşıdığından marj
+    fiziksel olarak zaten manifestedır; bu işlevin görevi alanın
+    VARSA tip/aralık sözleşmesini zorlamaktır (negatif veya sonlu
+    olmayan değer Türkçe ``ValueError`` ile reddedilir — sessiz
+    maskeleme yoktur). Alan yoksa / boşsa dönüş 0,0'dır ve çağrı
+    bugünkü davranışla bayt-bayt aynıdır (arka-uyum).
+    """
+    payload = scenario.get("payload")
+    if not isinstance(payload, dict) or "margin_kg" not in payload:
+        return 0.0
+    margin = float(payload["margin_kg"])
+    if not math.isfinite(margin) or margin < 0.0:
+        raise ValueError(
+            f"payload.margin_kg negatif olamaz ve sonlu olmalı: "
+            f"{payload['margin_kg']!r}"
+        )
+    return margin
+
+
 def _setup_fdm(
     jsbsim: Any, scenario: dict[str, Any]
 ) -> tuple[Any, float, float, float, float, float]:
     """FDM'yi kurar: model + IC + yakıt enjeksiyonu + başlangıç durumları.
 
     Kütle enjeksiyonu yakıt tanklarıyla yapılır (load_ic SONRASI, run_ic
-    ÖNCESİ); dönen değerler: fdm, psi0, lat0, lon0, gerçek kütle (kg),
-    kütle kesri [0,1].
+    ÖNCESİ); ``mass_kg`` toplam kütledir ve şema v1.1.0'ın opsiyonel
+    ``payload.margin_kg`` alanı bu kütlenİN İÇİNDEDİR (üretici marjı
+    ``mass_kg − MTOW`` olarak TÜRETİR — eklenmez, eklenirse çifte sayım;
+    bkz. ``_payload_margin_kg``). Buradaki tüketim alanın
+    DOĞRULAMASIDIR (negatif/NaN → ValueError); kütle hattı her koşulda
+    ``mass_kg`` ile aynıdır — alan yokken de varken de hat birebir
+    eskisidir (arka-uyum: marjsız v1.0.0 kayıtları bayt-uyumlu uçar).
+    Yakıt tavanı (iç+dış 12.954 lb) aşılırsa yakıt kırpılır: 12.000 kg
+    MTOW'un %20 üstü (14.400 kg) bu tavanın (yakıtsız boş kütle +
+    tavan ≈ 13.873 kg) üzerindedir ve kırpım v1.0.0'dan beri mevcut
+    şeffaf davranıştır — marjın bu kuyruğu değiştirmez.
+    Dönen değerler: fdm, psi0, lat0, lon0, gerçek kütle (kg), kütle kesri
+    [0,1].
     """
     fdm = jsbsim.FGFDMExec(None)  # None = tekerleğin paket-içi veri kökü
     fdm.set_debug_level(0)  # model yükleyici dökümünü susturur
     fdm.load_model("f16")
     fdm.load_ic("reset00", True)  # 2. arg zorunlu; True = stored path
-    target_lbs = float(scenario["mass_kg"]) * 2.20462
+    _ = _payload_margin_kg(scenario)  # şema 1.1.0: varsa doğrula (nötr tüketim)
+    mass_kg = float(scenario["mass_kg"])
+    target_lbs = mass_kg * 2.20462
     fuel = _clamp(target_lbs - DRY_LBS, MIN_FUEL_LBS, TANK_INT_LBS + TANK_EXT_LBS)
     int_fuel = min(fuel, TANK_INT_LBS)
     ext_fuel = max(0.0, fuel - TANK_INT_LBS)
@@ -1012,6 +1170,16 @@ def run_flight(
       kalıcı olarak kilide alınır ve kalan uçuş taban otopilotla sürer —
       ``twin_stub`` / ``twin_fault`` bayrakları kayda geçer. Motor
       çalıştırma, iniş takımı ve fren ev sahipliği her iki modda tabandadır.
+      Flare yetki devri (v1.1 flare): flare penceresinde (AGl-birincil
+      latch açık, temastan önce) taban batış-servosunun filtreli elevator
+      komutu VE taban yasasının rölanti gaz komutu ikiz komutlarından
+      SONRA ilgili kanallara yeniden yazılır — ikiz pitch/gaz yasalarının
+      batış-hedefli flare hattı yoktur; devri olmadan gerçek modda her
+      iniş ~2,0 m/s temasa oturup hard_landing üretir (ölçüm: gen1_run
+      m44 üçlüsü), yalnız elevator devriyle ise takım yüksekliğinde
+      güçlü süzülmede kalıp temasa geçemez (ölçüm: m44-000000/2). Yatay
+      kanal ve süruptör ikizde kalır (sapma koruması kesilmez);
+      go-around penceresinde devir YOKTUR ve flare kapısı GA'da açılmaz.
 
     Args:
         scenario: scenario sözleşmesi kaydı (wind/mass_kg/failure alanlı).
@@ -1173,6 +1341,26 @@ def run_flight(
                 # go-around penceresinde taban otopilot yetkiyi DEVRALIR
                 # (güvenlik önceliği; ikiz-GA el sıkışması Faz 4'te rafine).
                 _apply_twin_commands(fdm, ap, twin_cmds)
+                if ap.flare_servo_cmd is not None:
+                    # Flare penceresi (AGl-birincil latch açık, temastan
+                    # önce): batış-servosu elevator yetkisini DEVRALIR.
+                    # Ölçülen kopukluk: ikiz pitch yasasının batış-hedefli
+                    # flare hattı yoktur; gerçek modda her iniş ~2,0 m/s
+                    # temasa oturup hard_landing üretiyordu (gen1_run/gen4_
+                    # run üçlüleri).
+                    ap._write(fdm, "fcs/elevator-cmd-norm", ap.flare_servo_cmd)
+                if ap.flare_thr_cmd is not None:
+                    # Gaz devri: flare enerji yönetimi rölanti gaz ister;
+                    # ikiz gaz yasasının flare/rölanti hattı yoktur — yalnız
+                    # elevator devriyle uçak takım yüksekliğinde güçlü
+                    # süzülmede kaldı (sıfır batış, temas yok; ölçüm:
+                    # m44-000000/2). Taban gazı fallback'in energia
+                    # yönetiminin birebir aynısıdır (0.10/0.20). Yatay
+                    # kanal ve süruptör ikizde kalır (sapma koruması
+                    # kesilmez); go-around penceresinde her iki devir de
+                    # devre dışıdır (yukarıdaki koşul) ve flare kapısı
+                    # GA'da açılmaz.
+                    ap._write(fdm, "fcs/throttle-cmd-norm", ap.flare_thr_cmd)
 
             if not fdm.run():  # False: çözücü durdu (çözemsizlik vb.)
                 m["crashed"] = True
