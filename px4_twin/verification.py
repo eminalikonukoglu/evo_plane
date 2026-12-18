@@ -11,6 +11,11 @@ işaret düzeniyle aynen geçerlidir.
 kanal sınır ihlali sayısı. Tüm sayılar tablo halinde yazdırılır; eşik
 aşımı varsa süreç 1 ile çıkar (CI dostu).
 
+Lateral vaka ailesi (2026-12-18, runway_exit RCA'sı): M rota-PI kalıcı yaw
+sapmasını nil'ler; N enine-iz PD (``cross_m`` beslemeli) L1-benzeri kapama
+kanıtı; O yedek-hat (girdi yokken bilinçli sınır) dokümantasyonu; P bozuk
+``cross_m`` sessiz düşüşü; Q yerde merkez-hat (``steer_kcross``).
+
 Koşum: ``python -m px4_twin.verification`` (repo kökünden; yalnız stdlib).
 
 Sahiplik: A5 (plan.md §14.2) — yazma hakkı yalnızca ``px4_twin/``.
@@ -170,6 +175,59 @@ def _ground_plant(state: dict[str, float], commands: dict[str, float], dt: float
     state["psi"] -= 0.8 * commands["fcs/rudder-cmd-norm"] * dt
 
 
+def _heading_bias_plant_factory(turn_gain: float, bias: float) -> PlantFn:
+    """Kalıcı yaw momenti bitkisi: psi_dot = turn*phi + bias (trim dengesizliği).
+
+    Motor arızası / aileron trim sapmasının havada ürettiği SÜREKLİ rota
+    sürüklenmesinin sentetik karşılığıdır: P-only dış döngü bu sapmayı
+    kalıcı rota hatası olarak taşır (P-only leaves bias); PI integrali
+    nil'ler.
+    """
+
+    def plant(state: dict[str, float], commands: dict[str, float], dt: float) -> None:
+        state["phi"] += 3.0 * commands["fcs/aileron-cmd-norm"] * dt
+        state["psi"] += turn_gain * state["phi"] * dt + bias * dt
+
+    return plant
+
+
+def _cross_track_plant_factory(
+    drift: float, track_rate_per_rad: float, cross_key: str = "cross_m"
+) -> PlantFn:
+    """Enine-iz bitkisi: ``cross_key``_dot = drift + track_rate*(psi - psi0).
+
+    ``psi0`` ilk adımdaki rota (pist uzantısı) olarak yakalanır; bitki,
+    rota ofsetinin iz açısına ve sabit yanal sürüklenmeye (rüzgâr/trim)
+    dönüştüğü 1. mertebeli kinematiktir. ``cross_key`` varsayılanı
+    ``cross_m``'dir (A4 tarafı beslediğinde devreye giren L1-benzeri PD'nin
+    kanıtı); yedek-hat vakası ikizin OKUMADIĞI bir anahtarla koşar.
+    """
+
+    def plant(state: dict[str, float], commands: dict[str, float], dt: float) -> None:
+        if "_psi0" not in state:
+            state["_psi0"] = state["psi"]
+        state["phi"] += 3.0 * commands["fcs/aileron-cmd-norm"] * dt
+        state["psi"] += 1.2 * state["phi"] * dt
+        state[cross_key] += (
+            drift * dt + track_rate_per_rad * (state["psi"] - state["_psi0"]) * dt
+        )
+
+    return plant
+
+
+def _ground_cross_plant(state: dict[str, float], commands: dict[str, float], dt: float) -> None:
+    """Yerde merkez-hat bitkisi: iz açısı burnu izler, rüzgâr iteler.
+
+    psi_dot = 2.0*steer (steer + = sağa); cross_dot = 0.15 + 8.0*(psi-psi0):
+    taksi hızındaki iz kinematiği (iz açısı rota yönünü izler) + sabit yanal
+    itki. ``cross_m`` durumdadır (``steer_kcross`` kanıtının girdisi).
+    """
+    if "_psi0" not in state:
+        state["_psi0"] = state["psi"]
+    state["psi"] += 2.0 * commands["fcs/steer-cmd-norm"] * dt
+    state["cross_m"] += (0.15 + 8.0 * (state["psi"] - state["_psi0"])) * dt
+
+
 def _speed_plant(state: dict[str, float], commands: dict[str, float], dt: float) -> None:
     """1. derece hız bitkisi: vt_dot = 28*throttle - 3.0 - 0.05*(vt-400)."""
     drag = 3.0 + 0.05 * (state["vt"] - 400.0)
@@ -254,6 +312,55 @@ def _run_dynamic_cases() -> list[tuple[str, str, float, float, bool, str]]:
     trace = _simulate(twin, 2000, ground, _ground_plant, audit, "psi")
     rows.append(("F-steer", "kalici hata", abs(trace["final"] - 0.4), 0.005, "rad"))
 
+    # M) ROTA PI + KALICI YAW SAPMASI: P-only dengede hata birakir; integral
+    # nil'ler (runway_exit RCA'sinin havadaki kok nedeni — P-only leaves bias).
+    twin = _new_twin()
+    twin.set_targets(heading_rad=0.6)
+    plant = _heading_bias_plant_factory(turn_gain=1.2, bias=0.010)
+    trace = _simulate(twin, 6000, _base_state(psi=0.3), plant, audit, "psi")
+    rows.append(("M-rota-bias", "kalici hata", abs(trace["final"] - 0.6), 0.005, "rad"))
+    rows.append(("M-rota-bias", "asim", max(0.0, trace["max"] - 0.6), 0.050, "rad"))
+
+    # N) ENINE-IZ PD (cross_m beslemeli): +30 m ofset + 0.5 m/s surunklenme;
+    # L1-benzeri PD ofseti kapali-crab ile tasir, cross nil'lenir.
+    twin = _new_twin()
+    start = _base_state(psi=0.3, cross_m=30.0)
+    plant = _cross_track_plant_factory(drift=0.5, track_rate_per_rad=51.8)
+    trace = _simulate(twin, 18000, start, plant, audit, "cross_m")
+    rows.append(("N-enine-iz", "cross kalinti", abs(trace["final"]), 2.0, "m"))
+
+    # O) YEDEK HAT (cross_m YOK): ayni bitki ikizin OKUMADIGI bir anahtar
+    # ("cross_shadow") uzerinde kosar — girdi gelmezse yasa rota-hattina
+    # duser ve kalici suruklenme devam eder (bilinen sinir, dokumante; A4
+    # cross_m'yi _twin_state'e eklediginde N vakasi devreye girer).
+    twin = _new_twin()
+    start = _base_state(psi=0.3, cross_shadow=0.0)
+    plant = _cross_track_plant_factory(
+        drift=0.5, track_rate_per_rad=51.8, cross_key="cross_shadow"
+    )
+    trace = _simulate(twin, 12000, start, plant, audit, "cross_shadow")
+    # Metrik yönü: sürüklenme ≥ 20 m BEKLENİR (bilinçli sınırla kanıtı) —
+    # beklenildiği gibi büyüdüyse 0.0 (geçti), büyümediyse 1.0 (kaldı).
+    unmarked = 0.0 if abs(trace["final"]) >= 20.0 else 1.0
+    rows.append(
+        (
+            "O-yedek",
+            "suruklenme bekleniyor (>=20m)",
+            unmarked,
+            0.5,
+            "bool",
+        )
+    )
+
+    # Q) YERDE MERKEZ-HAT (steer_kcross): +10 m ofset + 0.15 m/s itki; burun
+    # tekeri PI + merkez-hat duzeltmesi cross'u tasir.
+    twin = _new_twin()
+    start = _base_state(
+        agl=2.0, vt=200.0, vc=180.0, psi=0.3, phase=0.0, alt=100.0, cross_m=10.0
+    )
+    trace = _simulate(twin, 6000, start, _ground_cross_plant, audit, "cross_m")
+    rows.append(("Q-yerde-merkez", "cross kalinti", abs(trace["final"]), 1.5, "m"))
+
     # Denetim ölçütleri (tüm vakaların ortak kaydı).
     rows.append(("I-denetime", "slew ihlali", float(audit.slew_violations), 0.0, "adet"))
     rows.append(("I-denetime", "NaN/inf", float(audit.nan_count), 0.0, "adet"))
@@ -318,6 +425,37 @@ def _run_contract_cases() -> list[tuple[str, str, float, float, bool, str]]:
             0.0 if ok_alias else 1.0,
             0.0,
             ok_alias,
+            "bool",
+        )
+    )
+
+    # P) OPSIYONEL cross_m SAVUNMASI: bozuk tipler (dizge/bool/NaN/1e9)
+    # step'i ASLA patlatmaz ve temiz koşumla birebir aynı komutu üretir —
+    # kötü isteğe bağlı alan twin koşumunu twin_fault kilidine itmez
+    # (A4 ValueError kilidi sözleşmesi; sessiz düşüş tasarım kararı).
+    sequence = [_base_state(psi=0.3 + 0.001 * i) for i in range(40)]
+    clean = _new_twin()
+    clean_out = [dict(clean.step(state, _DT)) for state in sequence]
+    ok_defense = True
+    for bad in ("patates", True, float("nan"), 1e9, float("inf"), False):
+        guarded = _new_twin()
+        try:
+            guarded_out = [
+                dict(guarded.step({**state, "cross_m": bad}, _DT)) for state in sequence
+            ]
+        except (TypeError, ValueError):
+            ok_defense = False
+            break
+        if guarded_out != clean_out:
+            ok_defense = False
+            break
+    rows.append(
+        (
+            "P-savunma",
+            "bozuk cross_m sessiz dusus",
+            0.0 if ok_defense else 1.0,
+            0.0,
+            ok_defense,
             "bool",
         )
     )

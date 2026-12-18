@@ -246,11 +246,13 @@ A4 tarafında dönüş, `_write(fdm, kanal, değer)` ile fdm'e yazılmaya hazır
 ### Mimari: dıştan içe kaskad
 
 ```
-faz profili / set_targets  ──►  position_ctrl: theta_sp (alt+hdot, faz clamp'li)
-                               speed hattı : thr = faz_tabanı + hız PI
-attitude_ctrl: phi_sp = clamp(k_head*psi_err, ±0.20)
+faz profili / set_targets  ──►  position_ctrl: theta_sp (alt+hdot, faz clamp'li
+                               + setpoint sürüklemesi 0.06 rad/s, flare'de 0.144)
+speed hattı : thr = faz_tabanı + hız PI
+attitude_ctrl: phi_sp = clamp(head_P + xtk_PD + head_I, ±0.20)
+               (rota PI + enine-iz PD kaskadı — bkz. "Lateral yasa" bölümü)
                (theta_sp, phi_sp) ──► tutum PID'leri (pid_step) ──► p/q rate SP
-rate_ctrl    : filtreli p/q/r tahmini (tutum farkı, tau=0.2 sn LPF)
+rate_ctrl    : filtreli p/q/r tahmini (tutum farkı, tau=0.12 sn LPF)
                ──► rate PID'leri (pid_step) ──► yüzey komutları
 mixer        : kanal doygunlukları + slew limiter + son saturasyon
 ```
@@ -288,13 +290,15 @@ Kazançlar `self.gains`'ten (autopilot_def sözleşmesi) okunur; eksik anahtar
 | `fw_pitch_alt_kp` | 0.00045 | rad/ft | position_ctrl |
 | `fw_pitch_vs_kp` | 0.0022 | rad/(fps) | position_ctrl |
 | `fw_pitch_att_kp` / `_ki` | 2.2 / 0.0 | rad/s per rad | attitude_ctrl |
-| `fw_pitch_rate_kp` | 1.0 | cmd per rad/s | rate_ctrl |
-| `fw_roll_att_kp` / `_ki` | 2.2 / 0.0 | rad/s per rad | attitude_ctrl |
+| `fw_pitch_rate_kp` | 1.5 | cmd per rad/s | rate_ctrl |
+| `fw_roll_att_kp` / `_ki` | 2.2 / 0.25 | rad/s per rad, per rad·sn | attitude_ctrl |
 | `fw_roll_rate_kp` | 1.0 | cmd per rad/s | rate_ctrl |
-| `fw_roll_head_kp` | 1.0 | rad bank per rad rota hatası | attitude_ctrl |
+| `fw_roll_head_kp` / `_ki` | 1.0 / 0.15 | rad bank per rad, per rad·sn | attitude_ctrl |
+| `fw_roll_xtk_kp` / `_ki` / `_kd` | 0.004 / 0.00001 / 0.08 | rad bank per m, per m·sn, per (m/sn) | attitude_ctrl (cross_m) |
 | `fw_yaw_head_kp` | 0.4 | rad/s SP per rad | attitude_ctrl |
-| `fw_yaw_rate_kp` | 0.5 | cmd per rad/s | rate_ctrl |
+| `fw_yaw_rate_kp` / `_ki` | 0.5 / 0.0 | cmd per rad/s, per rad | rate_ctrl |
 | `steer_kp` / `steer_kd` | 3.2 / 1.0 | cmd per rad / per rad/s | GEAR_STEER |
+| `steer_ki` / `steer_kcross` / `steer_kcross_ki` | 0.8 / 0.020 / 0.0005 | cmd per rad·sn, per m, per m·sn | GEAR_STEER |
 | `fw_throttle_kp` / `_ki` | 0.001 / 0.0004 | cmd per fps / fps·sn | THROTTLE |
 | `speedbrake_kp` | 0.1 | deploy kesri per kt aşırı hız | SPEEDBRAKE |
 
@@ -305,7 +309,53 @@ kullanır). Anahtar adları `validate_mapping` rol takma adlarıyla uyumludur:
 tam dağarcıklı bir tanım `validate_mapping == []` verir. Motor arıza/derate
 bilgisi ikiz durumunda taşınmadığından itki tavanı askeri güçtür (0.5).
 
-### Sentetik bitki sonuçları (`python -m px4_twin.verification`, 2026-12-17)
+### Lateral yasa (runway_exit RCA'sı — 2026-12-18 gece koşumu)
+
+Gen-0 dış döngü `phi_sp = clamp(kp·psi_err, ±0.20)` idi: **P-only**. Runway
+exit'in havadaki kökü budur — yatay rüzgâr ve aileron trim sapması KALICI
+durumlardır; P-only döngü bunları komuta çevirip hatayı sıfırlayamaz
+("P-only leaves bias"). Yeni kaskad:
+
+```
+psi_err ──► head_P (kp=1.0) ─────────────┐
+psi_err ──► LPF(2 sn) ──► head_I (ki=0.15, kıskaç ±0.10 rad,┤
+                          bank kıskacında donar)             ├─► phi_sp (±0.20)
+cross_m ──► xtk PD (kp=0.004, kd=0.08) ───┘                  │
+cross_m ──► LPF ──► xtk_I (ki=1e-5, ±4000 m·sn)              │
+phi ──► att PI (kp=2.2, ki=0.25) ──► p SP ──► roll rate PID ─┘
+```
+
+* **NPFG ayrımı:** `cross_m` geldiğinde rota integrali DONAR (kapalı-crab
+  meşrudur; rota hatasının kalıcı olması ZORUNLUDUR — rüzgâr crab açısı
+  ister). Kalıcı yanal sapmayı enine-iz integrali nil'ler. İki integralin
+  birbirini boğuşması sentetik N vakasında kanıtlandı: head-I doyumu
+  cross'u 6.2 m'de kilitliyordu; ayrımda 1.3 m'e iner.
+* **Yerde aynı ayrım:** `cross_m` + yerdeyken psi integrali donar;
+  `steer_kcross_ki` (0.0005 cmd/(m·sn), kıskaç ±200 m·sn) kalıcı yanal
+  itkini burun tekeri trimiyle taşır (sentetik Q vakası: 10 m ofset +
+  0.15 m/s itki → 60 sn'de ~1 m, 180 sn'de 0.06 m).
+* **Integral disiplini:** faz geçişlerinde lateral integraller
+  SIFIRLANMAZ (flare penceresinde silinen crab trimi batışı +1.5 m/s
+  artırıp m42-000001'i çökertmişti); `steer_ground` yalnız
+  `reset()`'te sıfırlanır, kalkışta öğrenilen trim iniş yuvarlanmasına
+  taşınır. Integral GİRDİLERİ (psi/att/crab hatası) 2 sn LPF'den geçer —
+  sensör gürültüsünün integral random-walk'ı bastırılır (m42-000002:
+  filtresiz kabuk integrali seyirde +0.27 m/s sürüklenme besliyordu).
+* **Sadakat ekleri:** pitch setpoint sürüklemesi (0.06 rad/s, son 60 ft'te
+  0.144 — taban otopilotun kanıtlanmış `theta_s` yumuşatması) ve
+  `fw_pitch_rate_kp` 1.0→1.5 + rate LPF 0.20→0.12 sn: flare bandındaki
+  θ takip hatasını taban-autopilot mertebesine indirir (GA eşiği altına
+  pencere batışı — diag_after3/4 kanıtı).
+
+**`cross_m` sözleşmesi (A4'e tek satırlık istek):** A4'ün `_twin_state`
+izdüşümü test-pinned 10 `STATE_KEYS` taşır ve `"cross"` anahtarını düşürür.
+İkiz `state["cross_m"]`'i İSTEĞE BAĞLI okur (`_read_cross_m`): anahtar
+gelmezse yasa doğal olarak rota-hat hattına düşer (bugünkü durum), gelir
+enine-iz döngüsü devreye girer. A4 tarafında `"cross_m":
+m.get("cross", 0.0)` benzeri tek satır yeterlidir; kötü/bozuk değerler
+sessiz düşer, `ValueError` kilidine itmez (doğrulama P-savunma vakası).
+
+### Sentetik bitki sonuçları (`python -m px4_twin.verification`, 2026-12-18)
 
 1. derece bitkiler (polariteler prob kaynaklı), 100 Hz, tüm vakalarda slew
 ihlali 0 / NaN 0 / sınır ihlali 0:
@@ -322,31 +372,41 @@ ihlali 0 / NaN 0 / sınır ihlali 0:
 | E irtifa 9000→12000 ft | kalıcı hata | 71.11 ft (yapısal: trim θ/kp_alt) | ≤ 100 |
 | E irtifa | aşım | 0.0 ft | ≤ 150 |
 | F yerde steer +0.1 rad | kalıcı hata | 0.0000 rad | ≤ 0.005 |
+| M rota-PI + kalıcı yaw sapması (bias 0.010 rad/s) | kalıcı hata | 0.0000 rad | ≤ 0.005 |
+| M rota-bias | aşım | 0.0458 rad | ≤ 0.050 |
+| N enine-iz PD (cross_m beslemeli, 30 m + 0.5 m/s) | cross kalıntısı | 1.33 m | ≤ 2.0 |
+| O yedek-hat (cross_m OKUNMAZ anahtar) | sürüklenme belirgin (≥20 m) | evet | — |
+| P bozuk cross_m (dizge/bool/NaN/1e9/inf) | sessiz düşüş + birebir çıktı | evet | — |
+| Q yerde merkez-hat (10 m + 0.15 m/s) | cross kalıntısı | 1.05 m | ≤ 1.5 |
 | I denetim | slew/NaN/sınır ihlali | 0 / 0 / 0 | = 0 |
 | J sözleşme | from→to dönüşümü + `validate_mapping` | birebir / `[]` | — |
 | K kazanç | def kazancı fiilen etkili | evet | — |
+| L alias | reset sonrası dönen sözlük korunur | evet | — |
 | G/H koruma | NaN/inf/dt → Türkçe `ValueError` | evet | — |
 
-Özet: **22/22 PASS**. Roll/pitch kaskadı rate-geribeslemesiyle 1. derece
+Özet: **29/29 PASS** (23 eski vaka + M/N/O/P/Q lateral ailesi ve L/P
+sözleşme vakaları). Roll/pitch kaskadı rate-geribeslemesiyle 1. derece
 overdamped yerleşir (aşım ~0); hız hattı PI integraliyle kalıcı hatayı
 siler; irtifa kalıntısı P-guidance yapısından gelen analitik 71 ft'tir
-(Gen-0 ±200 ft alt_dev kapısının içinde).
+(Gen-0 ±200 ft alt_dev kapısının içinde); M vakası "P-only leaves bias"
+ RCA'sinin sentetik kanıtıdır (kalıcı rota hatası 0.0000).
 
-### A4 entegrasyon durumu (Gen-0 v2 raporu)
+### A4 entegrasyon durumu (2026-12-18 gece koşumu)
 
-* `runner_jsbsim.runner --smoke-gen` (3 senaryo, seed 42): `twin_stub`
-  bayrağı artık **False** — gerçek `step` 100 Hz'de koşuyor, kilit düşmüyor.
-* v1→v2 özet farkı: **yok** (m42-000000 failure 2.472 g/2.1 m; m42-000001
-  full_success 2.499 g/4.2 m; m42-000002 failure 2.771 g/17.3 m). Neden:
-  `flight.py` mevcut hâliyle `twin.step` **dönüş değerini tüketmiyor**; taban
-  otopilot komut yazmaya devam ediyor. İkizin komutlarının devreye girmesi
-  için A4 tarafında dönüş sözlüğünün `_write`'e bağlanması yeterlidir
-  (sözleşme yukarıda kilitli); o noktada başarı oranlarının değişmesi
-  normaldir ve beklenen değer taşır.
-* Kilit (`except NotImplementedError`) yalnızca twin gerçekten
-  kullanılamazsa tetiklenir; normal yolda artık yükseltilmez. NaN/inf girdi
-  ve dt ihlalleri Türkçe `ValueError` yükseltir (A4 isterse defensive
-  catch ekleyebilir).
+* `runner_jsbsim.runner --smoke-gen --twin real` (3 senaryo, seed 42):
+  gerçek `step` 100 Hz'de komut yazıyor (`_apply_twin_commands` tüketimi
+  A4 tarafında aktif); `twin_fault` kilidi düşmüyor (3/3 uçuş).
+* Kabul koşumu (`artifacts/diag_final`, yeni GA kuralıyla flight.py):
+  sapma **301.9 → 6.1 / 246.4 → 174.4 / 467.0 → 198.2 m** (BEFORE → AFTER;
+  −98% / −29% / −58%). Üçü de piste iniyor: `runway_exit` ve GA-ile
+  `partial_success` yok; kalan `hard_landing` (nz>3.0) taban otopilotun
+  flare bölümünün bu havuzdaki paylaşılmış eksiğidir — baseline fallback
+  da aynı koşuda üç uçuşu hard_landing ile indirir (2.1/2.7/2.1 m).
+* Kalan iki açık (A4 sahipliğinde): (1) `_twin_state`'e `cross_m`
+  beslemesi (yukarıdaki sözleşme; m42-000001'deki 174 m'in ana çaresi),
+  (2) taban flare/GA eşiği ince ayarı (GA pencere batışı 6.0 m/s eşiğine
+  ~0.2 m/s marjla yapışıyor; baseline kendi dahil üç senaryoda da
+  nz>3.0 ile iniyor).
 
 ## Stub'lar ve Yol Haritası
 
@@ -390,7 +450,7 @@ python -c "from px4_twin.controller import PX4Twin; t = PX4Twin.from_definition(
 python -c "from px4_twin.utils import slew_limiter; print(slew_limiter(0.0, 1.0, 2.0, 1.0), slew_limiter(2.0, 1.0, 2.0, 1.0))"
 python -c "from px4_twin.channel_map import F16_CHANNEL_MAP; print(len(F16_CHANNEL_MAP.actuators))"
 python -c "from px4_twin.channel_map import F16_CHANNEL_MAP, validate_mapping; d = {'name': 'a', 'generation': 0, 'family': 'pid', 'source': 'candidate'}; print(validate_mapping(F16_CHANNEL_MAP, d)[0])"
-python -m px4_twin.verification      # sentetik bitki dogrulama raporu (22 vaka)
+python -m px4_twin.verification      # sentetik bitki dogrulama raporu (29 vaka)
 python -c "from px4_twin.evolve import coverage_table; [print(r['status'], r['target_param'], '->', r['detail']) for r in coverage_table()]"
 python -m ruff check px4_twin
 ```

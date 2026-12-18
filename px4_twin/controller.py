@@ -103,9 +103,13 @@ _THR_MIL: float = 0.5
 _BANK_LIMIT: float = 0.20
 _RATE_SP_LIMIT: float = 0.60
 _YAW_SP_LIMIT: float = 0.30
-_RATE_FILTER_TAU: float = 0.2
+_RATE_FILTER_TAU: float = 0.12
 #: Rate tahmini 1. derece alçak geçiren zaman sabiti (sn); 100 Hz örneklemede
-#: sensör gürültüsünün türev kaynaklı sallasını bastırır.
+#: sensör gürültüsünün türev kaynaklı sallasını bastırır. 0.20'den 0.12'ye
+#: çekildi (2026-12-18): flare bandındaki faz gecikmesi θ takip hatası
+#: üretiyor, taban otopilot gerçek q okurken ikiz fark üzerinden tahmin
+#: ediyor; 0.12 sn gecikme/filtre dengesi flare takibini kurtarır
+#: (diag_after3 kanıtı: 150 ft geçişinde +1.2 m/s pencere batışı).
 
 _SLEW_RATES: dict[str, float] = {
     "fcs/throttle-cmd-norm": 3.0,
@@ -122,16 +126,24 @@ DEFAULT_GAINS: dict[str, float] = {
     "fw_pitch_alt_kp": 0.00045,   # rad/ft — alt hatası → pitch setpoint
     "fw_pitch_vs_kp": 0.0022,     # rad/(fps) — tırmanma hızı geri beslemesi
     "fw_pitch_att_kp": 2.2,       # rad/s per rad — tutum → q setpoint
-    "fw_pitch_att_ki": 0.0,       # (opsiyonel; Gen-0'da kapalı)
-    "fw_pitch_rate_kp": 1.0,      # cmd per rad/s — q döngüsü (polarite: -u)
+    "fw_pitch_att_ki": 0.0,       # (pitch trim sapması gözlenmedi; kapalı)
+    "fw_pitch_rate_kp": 1.5,      # cmd per rad/s — q döngüsü (polarite: -u)
     "fw_roll_att_kp": 2.2,        # rad/s per rad — tutum → p setpoint
-    "fw_roll_att_ki": 0.0,
+    "fw_roll_att_ki": 0.25,       # rad/s per (rad·sn) — kanat trim integrali
     "fw_roll_rate_kp": 1.0,       # cmd per rad/s — p döngüsü
     "fw_roll_head_kp": 1.0,       # rad bank per rad rota hatası
+    "fw_roll_head_ki": 0.15,      # rad bank per (rad·sn) — rota PI integrali
+    "fw_roll_xtk_kp": 0.004,      # rad bank per m — enine-iz PD (cross_m)
+    "fw_roll_xtk_ki": 0.00001,    # rad bank per (m·sn) — enine-iz integrali
+    "fw_roll_xtk_kd": 0.08,       # rad bank per (m/sn) — enine-iz sönüm
     "fw_yaw_head_kp": 0.4,        # rad/s yaw SP per rad rota hatası
     "fw_yaw_rate_kp": 0.5,        # cmd per rad/s — r döngüsü (polarite: -u)
+    "fw_yaw_rate_ki": 0.0,        # cmd per rad — crab trim integrali (Gen-0: kapalı)
     "steer_kp": 3.2,              # yerde burun tekeri P (rad hatası)
     "steer_kd": 1.0,              # yerde burun tekeri D (yaw hızı)
+    "steer_ki": 0.8,              # cmd per (rad·sn) — yerde yön PI integrali
+    "steer_kcross": 0.020,        # cmd per m — pist merkezi düzeltmesi (cross_m)
+    "steer_kcross_ki": 0.0005,    # cmd per (m·sn) — yerde enine-iz integrali
     "fw_throttle_kp": 0.001,      # cmd per fps hız hatası (Gen-0 taban değeri)
     "fw_throttle_ki": 0.0004,     # cmd per (fps·sn); integral kıskacı ±300
     "speedbrake_kp": 0.1,         # deploy kesri per kt aşırı hız
@@ -142,10 +154,100 @@ DEFAULT_GAINS: dict[str, float] = {
 #: yasasındaki -kd*q terimi gömülü FCS zincirinde antisönüm üretiyordu).
 #: Anahtar adları validate_mapping rol takma adlarıyla bilinçli uyumlu:
 #: pitch/roll/yaw/throttle/steer/speedbrake alt dizelerini taşır.
+#:
+#: Lateral kazançlar (runway_exit RCA'sı — A5 gece 2026-12-18):
+#: * ``fw_roll_head_ki``: rota hatası → bank kaskadının integral üyesi.
+#:   Yatay rüzgâr/trim sapmaları KALICI durumdur (crosswind offsets are
+#:   steady-state); P-only dış döngü sapmayı hata olarak taşır — sentetik
+#:   koşumda −0.0021 rad kalıcı rota hatası ve ~0.55 m/s enine sürüklenme
+#:   ölçüldü; integral sapmayı komuta çevirip hatayı sıfırlar (P-only
+#:   leaves bias). Anti-windup: bank komutu kıskaca çarparken donar.
+#: * ``fw_roll_att_ki``: kanat-tutum (aileron trim) integrali. Telemetri
+#:   kanıtı (m42-000000, sıfır rüzgâr): P-only tutum döngüsü aileron trim
+#:   sapmasını TUTUM hatası olarak taşır — φ = −0.0022 rad kalıcı bank biası
+#:   → yanal savurma → TD'de ~300 m sürüklenme. İç döngü integrali trim
+#:   sapmasını komuta çevirir (dış döngüden hızlı: τ_i ≈ 8.8 sn < rota 12.5 sn).
+#: * ``fw_roll_xtk_kp/_kd``: enine-iz (cross-track) hatası → bank L1-benzeri
+#:   PD; kazançlar POZİTİF büyüklük taşır, YASA İşARETİ UYGULAR
+#:   (katkı = −(kp·cross + kd·ċross): cross sağdaysa bank sola). Girdi
+#:   ``state["cross_m"]`` İSTEĞE BAĞLIDIR: A4'ün ``_twin_state`` izdüşümü
+#:   (STATE_KEYS, test-pinned 10 anahtar) bugün cross taşımaz; anahtar
+#:   gelmediğinde yasa doğal olarak rota-hata hattına düşer (bkz.
+#:   ``_read_cross_m``). A4 tarafı tek satırla besleyebilir. kp mertebesi:
+#:   0.004 rad/m → 50 m ofset tam kıskaç (_XTK_BANK_LIMIT), 10 m ofset
+#:   ~2.3° bank; sentetik N vakası 180 sn'de 30 m → <2 m nil'leme kanıtı.
+#: * ``fw_yaw_rate_ki``: crab rudder trim integrali — r-hatasını (LPF'li)
+#:   yalnız rota-tutuş bandında biriktirip SÜREKLİ rudder ofseti taşır.
+#:   GEN-0'DA KAPALI (0.0): r sensör gürültüsü altında integral random-walk'ı
+#:   kendi başına yanKay sapma üretebilir (m42-000002 kanıtı); evrim
+#:   hedefi olarak açık kalabilir (test-pinned rudder −0.15 büyük hatada
+#:   kapı sayesinde korunur).
+#: * ``steer_ki``/``steer_kcross``: yerde yön PI + merkez-hat dönüşü (katkı
+#:   −kcross·cross; cross sağdaysa burun solu). Donmuş Gen-0 tanımının
+#:   ``steer_kp=0.2`` zayıf P kazancına karşı integral, yuvarlanma boyunca
+#:   yatay rüzgâr burun-savurma momentini taşır (m42-000001 kanıtı: zayıf
+#:   steer ile yerde +98 m sapma).
+#:
+#: Lateral integral disiplini (2026-12-18 gece koşum kanıtıyla): faz
+#: geçişlerinde integral SIFIRLANMAZ — flare penceresinde (faz 4→5) silinen
+#: crab/trim ofseti batışı ~+1.5 m/s artırıp solver çökmesine yol açtı
+#: (m42-000001 crash). Reset yalnız yer↔hava kenarında yapılır (yön ekseni
+#: değişir); trim öğrenimi görev boyunca taşınır. Integral GİRDİLERİ ham
+#: değil _ERR_FILTER_TAU alçak geçirenden geçer: sensör gürültüsünün
+#: integral random-walk'ı P terimlerinin tepkisini yavaşlatmadan bastırılır.
 
 _THR_INTEGRAL_LIMIT: float = 300.0
 _ATT_INTEGRAL_LIMIT: float = 0.2
 _RATE_INTEGRAL_LIMIT: float = 0.5
+
+_HEAD_INTEGRAL_LIMIT: float = 0.10
+#: Rota PI integralinin bank kıskacı (rad). Trim-ölcüsünde tutulur: integral
+#: manevra otoritesi DEĞİL, kalıcı sapma telafisidir. 0.05 → 0.10 (tarama
+#: kanıtı): heavy-yük dengesiz triminde gereken φ_sp ofseti 0.05 kıskacı
+#: aşınca ψ hatası kalıcı kalıp iz takibi sürüklenme besliyordu
+#: (m42-000002: 200.2 → 198.2 m).
+_YAW_INTEGRAL_LIMIT: float = 0.10
+#: Crab rudder integrali kıskacı (cmd); P rudder sınırının (_RUDDER_LIMIT
+#: 0.25) altında, trim-ölcüsünde.
+_STEER_INTEGRAL_LIMIT: float = 0.60
+#: Yerde yön PI integrali kıskacı (cmd); _STEER_LIMIT (0.70) altında.
+_STEER_XTK_INTEGRAL_LIMIT: float = 200.0
+#: Yerde enine-iz integrali kıskacı (m·sn; katkı = ki·I ≤ 0.10 cmd).
+#: Yalnız ``cross_m`` gelip uçak yerdeyken birikir; psi integrali o anda
+#: donduğu için kapalı-crab'ı bu üye taşır (sentetik Q vakası kanıtı).
+_XTK_BANK_LIMIT: float = 0.20
+#: Enine-iz PD bank katkısı tek başına bu sınırı aşamaz (ana _BANK_LIMIT ile
+#: birlikte toplanır).
+_XTK_INTEGRAL_LIMIT: float = 4000.0
+#: Enine-iz integrali kıskacı (m·sn birim; katkı = ki·I ≤ 0.04 rad). Rota
+#: integrali yerine KAPALI-CRAB'ı taşıyan üye: ``cross_m`` gelendiğinde rota
+#: integrali DONAR (NPFG ayrımı — crab meşrudur, rota hatası nil'lenmez),
+#: kalıcı rüzgâr sapmasını enine-iz integrali sıfıra indirir.
+_CRAB_TRIM_BAND: float = 0.02
+#: Crab rudder integralinin birikim bandı (rad rota hatası): yalnız rota
+#: tutuşa yakınken (trim rejimi) birikir; büyük manevrada donar (P hükmeder,
+#: windup ve pinned-davranış sapması önlenir).
+_CROSS_FILTER_TAU: float = 0.5
+#: Enine-iz hızının 1. derece alçak geçiren zaman sabiti (sn) — ``cross_m``
+#: sonlu farkı gürültüsünün D katkısını yumuşatır (rate filtresiyle aynı
+#: gerekçe, bkz. ``_RATE_FILTER_TAU``).
+_ERR_FILTER_TAU: float = 2.0
+#: Lateral integral GİRDİLERİNİN (rota/tutum/r hatası) alçak geçiren zaman
+#: sabiti (sn). P terimleri ham hatayla çalışmaya devam eder; yalnız
+#: integral girdisi filtrelenir — sensör gürültüsünün integralde
+#: random-walk üretip kalıcı yanKay sapmaya dönüşmesi önlenir (m42-000002
+#: kanıtı: filtresiz kabuk integrali seyirde +0.27 m/s sürüklenme besledi).
+_THETA_SLEW_RATE: float = 0.06
+#: Pitch setpoint sürükleme hızı (rad/sn) — taban otopilotun kanıtlanmış
+#: ``theta_s`` yumuşatmasıyla aynı mertbe (0.0005 rad/adım × 120 Hz). Faz
+#: geçişlerindeki ani guidance sıçramalarını (−0.30 dalış → flare) ve flare
+#: mikro-geçişlerini yumuşatır; 150 ft geçişindeki pencere batışını ~1.6
+#: m/s düşürür (GA eşiği altına — diag_after1/2 kanıtı).
+_THETA_SLEW_RATE_FLARE: float = 0.144
+#: Son 60 ft'teki flare sürükleme hızı (rad/sn) — taban otopilotun 0.0012
+#: rad/adım karşılığı; flare zamanında toplanabilsin diye hızlandırılır.
+_THETA_FLARE_AGL_FT: float = 60.0
+#: Flare hızlandırma yükseklik eşiği (ft AGL).
 
 
 def _wrap_pi(angle: float) -> float:
@@ -283,6 +385,20 @@ class PX4Twin:
     _prev_t: float | None = field(default=None, init=False, repr=False, compare=False)
     _was_airborne: bool = field(default=False, init=False, repr=False, compare=False)
     _agl_max: float = field(default=0.0, init=False, repr=False, compare=False)
+    _was_on_ground: bool = field(default=False, init=False, repr=False, compare=False)
+    _filters: dict[str, float] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _theta_slew: float | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _cross_prev: float | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _cross_prev_t: float | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _cross_rate: float = field(default=0.0, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Şemanın temel kısıtlarını doğrular ve koşum durumunu sıfırlar.
@@ -419,6 +535,12 @@ class PX4Twin:
         self._prev_t = None
         self._was_airborne = False
         self._agl_max = 0.0
+        self._was_on_ground = False
+        self._filters.clear()
+        self._theta_slew = None
+        self._cross_prev = None
+        self._cross_prev_t = None
+        self._cross_rate = 0.0
 
     def set_targets(
         self,
@@ -490,13 +612,24 @@ class PX4Twin:
         ki: float,
         dt: float,
         integral_limit: float,
+        freeze_integral: bool = False,
     ) -> float:
         """Tek PID eksenini çalıştırır ve durumunu slotta saklar.
 
         İlk adımda önceki hata güncel hatadan başlatılır (türev darbesi yok).
         Türev kazancı bilinçli 0: sönüm, ölçülen rate üzerinden iç P döngüsü
         tarafından sağlanır (hata-türevi D, 100 Hz gürültüyü büyütür).
+
+        ``freeze_integral=True`` iken integral BİRİKTİRİLMEZ ama mevcut değer
+        komutta kullanılmaya devam eder (koşullu entegrasyon anti-windup):
+        doymuş komut ya da yer tutuşu sırasında integral şişmez; hata ters
+        dönünce birikim çözülür. ``ki=0`` eksenlerde bayrak etkilidir.
         """
+        if freeze_integral:
+            error = setpoint - measured
+            self._prev_errors[key] = error
+            integral = self._integrals.get(key, 0.0)
+            return kp * error + ki * integral
         u, error, integral = pid_step(
             setpoint,
             measured,
@@ -577,15 +710,228 @@ class PX4Twin:
             theta_sp = 0.0  # derotasyon
         return theta_sp
 
-    def _roll_setpoint(self, psi_err: float, on_ground: bool) -> float:
-        """Attitude_ctrl yatış setpoint'ini üretir (rota hatası → bank)."""
+    def _cross_rate_update(self, cross_m: float, t: float) -> float:
+        """Enine-iz hızını filtreli sonlu farkla üretir (``cross_m`` PD'si için).
+
+        ``_update_rate_estimate`` ile aynı kalıp: gerçek geçen süre (``t``
+        farkı) böler olarak kullanılır, ilk adımda ve zaman sıçramasında
+        tahmin 0.0'dan yeniden başlar. Yalnız ``cross_m`` gelendiğinde
+        çağrılır; gelmediğinde durum dokunulmaz.
+
+        Args:
+            cross_m: Bu adımın enine-iz hatası (m; sağ pozitif).
+            t: Durum zamanı (sn).
+
+        Returns:
+            float: Filtreli enine-iz hızı (m/sn; sağa sürüklenme pozitif).
+        """
+        prev = self._cross_prev
+        prev_t = self._cross_prev_t
+        if prev is None or prev_t is None:
+            self._cross_prev = cross_m
+            self._cross_prev_t = t
+            return 0.0
+        dt_true = t - prev_t
+        self._cross_prev = cross_m
+        self._cross_prev_t = t
+        if dt_true <= 0.0 or dt_true > 0.5:
+            self._cross_rate = 0.0
+            return 0.0
+        alpha = dt_true / (_CROSS_FILTER_TAU + dt_true)
+        self._cross_rate += alpha * ((cross_m - prev) / dt_true - self._cross_rate)
+        return self._cross_rate
+
+    def _roll_setpoint(
+        self,
+        psi_err: float,
+        on_ground: bool,
+        dt_f: float,
+        psi_err_filt: float,
+        cross_m: float | None = None,
+        cross_rate: float = 0.0,
+    ) -> float:
+        """Attitude_ctrl yatış setpoint'i: rota PI + enine-iz PD (L1-benzeri).
+
+        Kaskad dış döngüsü üç üyeli: P (``fw_roll_head_kp``·ψ hatası),
+        koşullu integral (``fw_roll_head_ki`` — kalıcı trim/rüzgâr sapmasını
+        bank trim'ine çevirir) ve opsiyonel enine-iz PD (``cross_m``
+        gelendiğinde). Integral girdisi FİLTRELİ ψ hatasıdır (gürültü
+        random-walk'ı bastırılır; P ham hatayla hızlı çalışır). Anti-windup:
+        birleşik komut ``_BANK_LIMIT``'e değdiği an integral DONUR (koşullu
+        entegrasyon); yerde bank yasası hiç birikim yapmaz (rota yerde
+        burun tekeriyle tutulur).
+
+        Args:
+            psi_err: Sarmalanmış ham rota hatası (rad; psi_ref − psi) — P terimi.
+            on_ground: Yerde yuvarlanma bayrağı.
+            dt_f: Adım süresi (sn).
+            psi_err_filt: Filtreli rota hatası (rad) — integral girdisi.
+            cross_m: Enine-iz hatası (m) ya da None (hat düşer).
+            cross_rate: Enine-iz hızı (m/sn; ``cross_m`` None ise 0.0).
+
+        Returns:
+            float: Bank setpoint'i (rad; ``±_BANK_LIMIT`` kıskacında).
+        """
         roll_override = self._override.get("roll_rad")
         if roll_override is not None:
             return roll_override
         if on_ground:
             return 0.0  # yerde kanat yatay; rota burun tekeriyle tutulur
-        bank = self._gain("fw_roll_head_kp") * psi_err
-        return min(max(bank, -_BANK_LIMIT), _BANK_LIMIT)
+        head_p = self._gain("fw_roll_head_kp") * psi_err
+        ki_head = self._gain("fw_roll_head_ki")
+        head_i_prev = self._integrals.get("head_bank", 0.0)
+        xtk = 0.0
+        if cross_m is not None:
+            # Enine-iz döngüsü devrede: rota integrali DONAR (kapalı-crab
+            # meşrudur; rota hatası kalıcı olmak ZORUNDA — rüzgâr crab'ı).
+            # Kalıcı sapma, enine-iz integrali (İ = cross) tarafından
+            # nil'lenir; iki integralin birbirini boğuşması böylece kesilir
+            # (sentetik N vakası: head-I doyumu cross'u 6.2 m'de kilitliyordu).
+            xtk_lp = self._filter("cross_lpf", cross_m, dt_f, _ERR_FILTER_TAU)
+            ki_xtk = self._gain("fw_roll_xtk_ki")
+            xtk_unclamped = -(
+                self._gain("fw_roll_xtk_kp") * cross_m
+                + self._gain("fw_roll_xtk_kd") * cross_rate
+                + ki_xtk * self._integrals.get("xtk_bank", 0.0)
+            )
+            xtk_i = self._integrate(
+                "xtk_bank",
+                xtk_lp,
+                dt_f,
+                _XTK_INTEGRAL_LIMIT,
+                freeze=abs(xtk_unclamped) >= _XTK_BANK_LIMIT,
+            )
+            xtk = saturation(
+                -(
+                    self._gain("fw_roll_xtk_kp") * cross_m
+                    + self._gain("fw_roll_xtk_kd") * cross_rate
+                    + ki_xtk * xtk_i
+                ),
+                -_XTK_BANK_LIMIT,
+                _XTK_BANK_LIMIT,
+            )
+            head_freeze = True
+        else:
+            xtk_unclamped = head_p + ki_head * head_i_prev
+            head_freeze = abs(xtk_unclamped) >= _BANK_LIMIT
+            xtk = 0.0
+        head_i = self._integrate(
+            "head_bank",
+            psi_err_filt,
+            dt_f,
+            _HEAD_INTEGRAL_LIMIT,
+            freeze=head_freeze,
+        )
+        return saturation(
+            head_p + xtk + ki_head * head_i, -_BANK_LIMIT, _BANK_LIMIT
+        )
+
+    @staticmethod
+    def _read_cross_m(state: dict) -> float | None:
+        """İsteğe bağlı ``state["cross_m"]`` değerini savunmacı okur.
+
+        Enine-iz girdisi A4 tarafında bugün ``_twin_state`` izdüşümünde
+        YOKTUR (``STATE_KEYS`` 10 anahtar; tests/test_flight_wiring.py
+        projeksiyonu sabitler). Yasa geleceğe hazır: anahtar gelirse
+        (sayısal, sonlu) L1-benzeri PD devreye girer; gelmezse ``None``
+        döner ve yatış yasası rota-hata hattına düşer. Bu yol ASLA
+        yükseltmez: kötü bir isteğe bağlı alan ikiz koşumunu
+        ``twin_fault`` kilidine itmemeli (A4 sözleşmesi; bkz. modül
+        docstring "hata sözleşmesi" ayrımı — zorunlu alanlarda ValueError,
+        opsiyonel alanda sessiz düşüş).
+
+        Args:
+            state: ``step`` girdi durumu.
+
+        Returns:
+            float | None: Kullanılabilir enine-iz hata (m, pist merkezinin
+            sağı pozitif) ya da None.
+        """
+        raw = state.get("cross_m")
+        if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        value = float(raw)
+        if not math.isfinite(value) or abs(value) > 1e6:
+            return None
+        return value
+
+    def _integrate(
+        self, key: str, error: float, dt: float, limit: float, freeze: bool
+    ) -> float:
+        """Koşullu integral üyesi döndürür; durumu slotta saklar.
+
+        Anti-windup iki kademelidir: ``freeze`` iken hata BİRİKTİRİLMEZ
+        (koşullu entegrasyon — doymuş komut ya da yer tutuşu sırasında
+        integral şişmez) ve değer ``±limit`` ile kıskanılır. ``key`` adı
+        ``_integrals``/``_prev_errors`` slotlarında serbesttir; PID olmayan
+        kullanıcılar ``_prev_errors``'a dokunmaz.
+
+        Args:
+            key: Integral slot anahtarı.
+            error: Bu adımda birikecek hata.
+            dt: Adım süresi (sn; pozitif).
+            limit: Kıskaç (mutlak değer).
+            freeze: True iken birikim dondurulur.
+
+        Returns:
+            float: Güncel integral değeri (komuta kazançla çarpılmaz).
+        """
+        current = self._integrals.get(key, 0.0)
+        if not freeze:
+            updated = saturation(current + error * dt, -limit, limit)
+            self._integrals[key] = updated
+            return updated
+        return current
+
+    def _on_ground_edge(self, on_ground: bool) -> None:
+        """Yer↔hava kenar geçişinde enine-iz ölçüm belleğini tazeler.
+
+        Gerekçe (2026-12-18 gece koşum kanıtı): faz geçişlerinde lateral
+        integral sıfırlamak flare penceresinde trim boşluğu yaratır — silinen
+        crab/rota-ofseti temas batışını ~+1.5 m/s artırıp iniş çökmesine yol
+        açtı (m42-000001). ``steer_ground`` integrali de bilinçli olarak
+        TAŞINIR: kalkış yuvarlanmasında öğrenilen burun tekeri ofseti iniş
+        yuvarlanmasında da aynı eksendedir (takım aşağı, yön ekseni aynı);
+        temas sonrası ±0.1 m mertebesindeki rollout sürüklenmesini kapatır
+        (m42-000002 runway_exit 0.2 m marj kanıtı). Kıskacın üst sınırı
+        (``_STEER_INTEGRAL_LIMIT``) bayat trimin zararını sınırlar; sıfırlama
+        yalnız ``reset()``'tedir. Yalnız ``cross_m`` ölçüm belleği
+        (hız/zaman damgası) eksende değiştiği için tazelenir.
+
+        Args:
+            on_ground: Bu adımın yerde yuvarlanma bayrağı.
+        """
+        if on_ground == self._was_on_ground:
+            return
+        self._was_on_ground = on_ground
+        self._cross_prev = None
+        self._cross_prev_t = None
+        self._cross_rate = 0.0
+
+    def _filter(self, key: str, value: float, dt_f: float, tau: float) -> float:
+        """1. derece alçak geçiren filtre; durumu slotta saklar.
+
+        İlk çağrıda filtre girdiye başlatılır (soğuk başlangıç rampası yok).
+        Integral girdilerinin gürültü süzme dışında bir kullanımı yoktur;
+        P terimleri ham hatayla çalışır.
+
+        Args:
+            key: Filtre slot anahtarı.
+            value: Bu adımın ham girdisi.
+            dt_f: Adım süresi (sn).
+            tau: Zaman sabiti (sn; > 0).
+
+        Returns:
+            float: Filtrelenmiş değer.
+        """
+        current = self._filters.get(key)
+        if current is None:
+            self._filters[key] = value
+            return value
+        alpha = dt_f / (tau + dt_f)
+        updated = current + alpha * (value - current)
+        self._filters[key] = updated
+        return updated
 
     def _throttle_base(self, phase: int, t: float, agl: float, vc: float, alt: float) -> float:
         """Faz bazlı itki tabanını (feedforward) üretir — Gen-0 taban yasası.
@@ -637,16 +983,28 @@ class PX4Twin:
 
         Zincir (dıştan içe): faz profili/hedefler → pitch guidance
         (``fw_pitch_alt_kp``/``fw_pitch_vs_kp``, faz sıkıştırmalı) → tutum
-        PID'leri (roll/pitch att) → rate PID'leri (filtreli p/q/r tahmini
-        üzerinden) → mixer (kanal doygunlukları) → slew limiter. Hız hattı
-        ayrı PI'dir (``fw_throttle_kp/ki``) ve faz tabanı feedforward'ının
-        üzerine biner. Yerde: burun tekeri PD yönlendirme + derotasyon;
-        havada: rudder yaw damper (ampirik ters polarite, prob 2026-12-17).
+        PID'leri (roll/pitch att; yatta koşullu integral ile trim sapması
+        nil'lenir) → rate PID'leri (filtreli p/q/r tahmini üzerinden) →
+        mixer (kanal doygunlukları) → slew limiter. Hız hattı ayrı PI'dir
+        (``fw_throttle_kp/ki``) ve faz tabanı feedforward'ının üzerine
+        biner. Yatay zincir: rota PI (``fw_roll_head_ki``) + opsiyonel
+        enine-iz PD (``state["cross_m"]`` gelirse L1-benzeri; gelmezse rota
+        hattına düşer) + havada crab rudder trim integrali; yerde burun
+        tekeri PD + yön integrali (``steer_ki``) + merkez-hat düzeltmesi
+        (``steer_kcross``). Faz geçişinde lateral integraller tazelenir
+        (``_lateral_phase_reset``). Komut polariteleri ampirik prob kaynaklı
+        (2026-12-17): ``elevator +`` = burun AŞAĞI, ``aileron +`` = sağa
+        yatış, havada ``rudder +`` = SOLA yaw, yerde ``steer +`` = sağa
+        dönüş.
 
         Args:
             state: Anlık durum sözlüğü; zorunlu anahtarlar ``STATE_KEYS``
                 (A4'ün 100 Hz çağrısı: t, alt, agl, vt, vc, hdot, phi,
-                theta, psi, phase). Bilinmeyen anahtarlar yoksayılır.
+                theta, psi, phase). İsteğe bağlı ``cross_m`` (enine-iz
+                hatası, m; sağ pozitif) gelirse enine-iz PD devreye girer;
+                gelmezse ya da tür/değer bozuksa sessizce düşer (asla
+                yükseltmez — twin_fault kilidi koruması). Bilinmeyen diğer
+                anahtarlar yoksayılır.
             dt: Adım süresi (saniye; 0 < dt <= 0.5).
 
         Returns:
@@ -688,6 +1046,7 @@ class PX4Twin:
         on_ground = agl < GROUND_AGL_FT and t > 1.0
         if agl > AIRBORNE_AGL_FT:
             self._was_airborne = True
+        self._on_ground_edge(on_ground)
 
         self._update_rate_estimate(phi, theta, psi, t)
         p_est = self._rate_est["p"]
@@ -705,20 +1064,44 @@ class PX4Twin:
         psi_err = _wrap_pi(psi_ref - psi)
 
         speed_target = self._override.get("spd_fps", _SPD_TARGETS_KT[phase] * KT2FPS)
+        cross_m = self._read_cross_m(state)
+        cross_rate = self._cross_rate_update(cross_m, t) if cross_m is not None else 0.0
+        psi_err_filt = self._filter("psi_err", psi_err, dt_f, _ERR_FILTER_TAU)
         theta_sp = self._pitch_setpoint(phase, alt, agl, vc, hdot, on_ground)
-        phi_sp = self._roll_setpoint(psi_err, on_ground)
+        # Pitch setpoint sürüklemesi: taban otopilotun kanıtlanmış theta_s
+        # yumuşatması (faz/flare mikro-geçişlerinde ani burun komutunu keser;
+        # flare penceresindeki pencere-batışını GA eşiği altına indirir).
+        slew_rate = (
+            _THETA_SLEW_RATE_FLARE
+            if phase == 5 and agl < _THETA_FLARE_AGL_FT
+            else _THETA_SLEW_RATE
+        )
+        if self._theta_slew is None:
+            self._theta_slew = theta_sp  # ilk adım: soğuk rampa yok
+        else:
+            delta = theta_sp - self._theta_slew
+            max_delta = slew_rate * dt_f
+            self._theta_slew += min(max(delta, -max_delta), max_delta)
+        theta_sp = self._theta_slew
+        phi_sp = self._roll_setpoint(
+            psi_err, on_ground, dt_f, psi_err_filt, cross_m, cross_rate
+        )
 
-        # --- attitude_ctrl: tutum hatası → rate setpoint ---
+        # --- attitude_ctrl: tutum hatası → rate setpoint (koşullu integral) ---
+        att_err = phi_sp - phi
+        att_err_filt = self._filter("att_err", att_err, dt_f, _ERR_FILTER_TAU)
+        kp_att = self._gain("fw_roll_att_kp")
+        ki_att = self._gain("fw_roll_att_ki")
+        att_unclamped = kp_att * att_err + ki_att * self._integrals.get("roll_att", 0.0)
+        att_i = self._integrate(
+            "roll_att",
+            att_err_filt,
+            dt_f,
+            _ATT_INTEGRAL_LIMIT,
+            freeze=abs(att_unclamped) >= _RATE_SP_LIMIT,
+        )
         p_sp = saturation(
-            self._pid(
-                "roll_att",
-                phi_sp,
-                phi,
-                self._gain("fw_roll_att_kp"),
-                self._gain("fw_roll_att_ki"),
-                dt_f,
-                _ATT_INTEGRAL_LIMIT,
-            ),
+            kp_att * att_err + ki_att * att_i,
             -_RATE_SP_LIMIT,
             _RATE_SP_LIMIT,
         )
@@ -767,9 +1150,75 @@ class PX4Twin:
             dt_f,
             _RATE_INTEGRAL_LIMIT,
         )
-        rudder_air = saturation(-rudder_rate, -_RUDDER_LIMIT, _RUDDER_LIMIT)
-        steer_raw = self._gain("steer_kp") * psi_err - self._gain("steer_kd") * r_est
-        steer = saturation(steer_raw, -_STEER_LIMIT, _STEER_LIMIT)
+        # Crab trim integrali: r-hatasını (filtreli) yalnız rota-tutuş
+        # bandında biriktirir (pinned rudder davranışı büyük hatada
+        # değişmez; trim ofseti taşıyan rudder P-only dengede nil'lenemez —
+        # bkz. DEFAULT_GAINS notu).
+        crab_err = r_sp - r_est
+        crab_err_filt = self._filter("crab_err", crab_err, dt_f, _ERR_FILTER_TAU)
+        ki_yaw = self._gain("fw_yaw_rate_ki")
+        crab_unclamped = -(rudder_rate + ki_yaw * self._integrals.get("yaw_crab", 0.0))
+        crab_i = self._integrate(
+            "yaw_crab",
+            crab_err_filt,
+            dt_f,
+            _YAW_INTEGRAL_LIMIT,
+            freeze=on_ground
+            or abs(psi_err) > _CRAB_TRIM_BAND
+            or abs(crab_unclamped) >= _RUDDER_LIMIT,
+        )
+        rudder_air = saturation(
+            -(rudder_rate + ki_yaw * crab_i), -_RUDDER_LIMIT, _RUDDER_LIMIT
+        )
+        # Yerde yön PI + merkez-hat: zayıf steer_kp'ye karşı integral burun
+        # tekeri otoritesini trim eder; doyumda donar (anti-windup).
+        # NPFG ayrımı (havada N vakasının yerde karşılığı): cross_m gelip
+        # uçak yerdeyken psi integrali DONAR — merkez hattı tutmak için
+        # gereken kalıcı burun-tekeri açısı meşrudur; kalıcı yanal itkini
+        # enine-iz integrali nil'ler. İkisi birlikte koşarsa psi-PI crab
+        # açısını kovalayıp cross'u sonsuza kaçırmaktadır (sentetik Q
+        # vakası: 19 m'e kaçış; integral donunca dengede 0 m).
+        steer_pd = (
+            self._gain("steer_kp") * psi_err
+            - self._gain("steer_kd") * r_est
+            - (self._gain("steer_kcross") * cross_m if cross_m is not None else 0.0)
+        )
+        ki_steer = self._gain("steer_ki")
+        steer_i_prev = self._integrals.get("steer_ground", 0.0)
+        xtk_i: float | None = None
+        if cross_m is not None and on_ground:
+            cross_lpf = self._filter("steer_cross", cross_m, dt_f, _ERR_FILTER_TAU)
+            ki_xtk = self._gain("steer_kcross_ki")
+            steer_unclamped = (
+                steer_pd
+                + ki_steer * steer_i_prev
+                - ki_xtk * self._integrals.get("steer_xtk", 0.0)
+            )
+            xtk_i = self._integrate(
+                "steer_xtk",
+                cross_lpf,
+                dt_f,
+                _STEER_XTK_INTEGRAL_LIMIT,
+                freeze=abs(steer_unclamped) >= _STEER_LIMIT,
+            )
+            steer_unclamped = steer_pd + ki_steer * steer_i_prev - ki_xtk * xtk_i
+        else:
+            steer_unclamped = steer_pd + ki_steer * steer_i_prev
+        steer_i = self._integrate(
+            "steer_ground",
+            psi_err_filt,
+            dt_f,
+            _STEER_INTEGRAL_LIMIT,
+            freeze=not on_ground
+            or xtk_i is not None
+            or abs(steer_unclamped) >= _STEER_LIMIT,
+        )
+        steer_term = (
+            steer_pd
+            + ki_steer * steer_i
+            - (self._gain("steer_kcross_ki") * xtk_i if xtk_i is not None else 0.0)
+        )
+        steer = saturation(steer_term, -_STEER_LIMIT, _STEER_LIMIT)
 
         # --- hız hattı: faz tabanı + hız PI ---
         throttle_base = self._throttle_base(phase, t, agl, vc, alt)
