@@ -146,6 +146,9 @@ DEFAULT_GAINS: dict[str, float] = {
     "steer_kcross_ki": 0.0005,    # cmd per (m·sn) — yerde enine-iz integrali
     "fw_throttle_kp": 0.001,      # cmd per fps hız hatası (Gen-0 taban değeri)
     "fw_throttle_ki": 0.0004,     # cmd per (fps·sn); integral kıskacı ±300
+    # Yaklaşma-hız referansı tabanı (kt) — plan §2b "150 kt taban"; A7
+    # flare_speed_law satırının fw.approach_speed_kt hedefinin canlı taşıyıcısı.
+    "fw_approach_speed_kt": 150.0,
     "speedbrake_kp": 0.1,         # deploy kesri per kt aşırı hız
 }
 #: Gen-0 varsayılan kazanç seti (autopilot_def ``gains`` anahtarı yoksa).
@@ -248,6 +251,51 @@ _THETA_SLEW_RATE_FLARE: float = 0.144
 #: rad/adım karşılığı; flare zamanında toplanabilsin diye hızlandırılır.
 _THETA_FLARE_AGL_FT: float = 60.0
 #: Flare hızlandırma yükseklik eşiği (ft AGL).
+#:
+#: Yaklaşma-hız yasası sabitleri (plan §2b Değişiklik 1; W3-C kanıtı):
+#: flare penceresinde ikiz 204–216 kt ile gelip 5,6 ft eşiğinde takımı
+#: sıkıştırıyor, batış sıfıra çöküyor ve görev süresi temassız bitiyordu
+#: (m44-000001 havada min AGL 5,607 ft; m47-000002 5,71 ft). Yasa üç
+#: parçadır: (1) rampalı yaklaşma-hız referansı (taban = ``DEFAULT_GAINS
+#: ["fw_approach_speed_kt"]`` = 150 kt — A7 ``fw.approach_speed_kt``
+#: hedefinin canlı uygulama yolu); (2) referansın pitch kaskadına sınırlı
+#: burun-yukarı hız boşaltma (``_VC_BLEED_*``); (3) gaz PI'ı ve speedbrake
+#: kıskacının eski faz hedefiyle bayt-bayt aynı kalması (GA penceresinde
+#: hız devri yok: fazlar 0-3 etkilenmez, yetersiz hızda boşaltma 0'dır —
+#: yasa asla hız kazanmak için dalış istemez); (4) boşaltmanın AGL taban
+#: kapısı (``_VC_BLEED_FLOOR_AGL_FT``): kapı altında pitch taban yasaya
+#: döner, son çöküş hızı ve temas penceresi korunur.
+_VC_REF_SLEW_KTPS: float = 5.0
+#: Yaklaşma-hız referansının rampa hızı (kt/sn). Faz 3→4 sınırında referans
+#: ölçülen hızdan başlar ve bu hızla tabana iner — adım sıçraması değil
+#: sürüklenmiş rampadır (doğrulama R vakası: monoton, sıçramasız).
+_VC_BLEED_KP: float = 0.0006
+#: Hız boşaltma kazancı (rad burun-yukarı per fps hız taşması). Ölçü:
+#: flare girişinde ~60 kt taşma → +0.061 rad tavana oturur (~3,5° burun
+#: yukarı pay); deep-dive kıskacına (-0.30) karşı dengeleyici değil,
+#: yalnızca hafifletici etki eder.
+_VC_BLEED_MAX_RAD: float = 0.06
+#: Hız boşaltma katkısının burun-yukarı tavanı (rad ~3,4°). Balloon
+#: üretmemek için sınırlandırılmıştır; tavan aşıldığında katkı sabit kalır.
+_VC_BLEED_FLOOR_AGL_FT: float = 150.0
+#: Hız boşaltmanın AGL taban kapısı (ft). Kapının altında burun-yukarı
+#: boşaltma KAPALIDIR; yerine hız-uyumlu glide düzeltmesi geçer (bkz.
+#: ``_VC_GLIDE_KP``): faz-4 çekiliş + üst yaklaşmada enerji kesilir, kapı
+#: altı bandında ([45, kapı]) zaman çizelgesi korunur. Kanıt: süresiz
+#: boşaltma son yaklaşmada çöküşü ~%25 yavaşlatıp 760 sn görev duvarına
+#: karşı kapıyı ~12 sn kaydırıyor (m44-000001 kapı-AGL taraması); kapı
+#: ≥200 ft ise faz-4 çekiliş bozulup GA penceresi tetikleniyor.
+_VC_GLIDE_KP: float = 0.0003
+#: Kapı-altı hız-uyumlu glide düzeltme kazancı (rad burun-aşağı per fps hız
+#: taşması). Kapı ile kapı-arası bantta (45 ft - ``_VC_BLEED_FLOOR_AGL_FT``)
+#: hız taşması varken glide açısı taşmayla orantılı keskinleştirilir: yavaş
+#: gelen uçak (m44-000001 kapıda ~205 kt) taban yasasının ~8 fps'lik
+#: glide'ıyla 760 sn duvarına takılmadan planına döner; hızlı gelen uçakta
+#: (m47-000002 kapıda ~226-243 kt) temas batışı derinleşir. ``vc < 160 kt``
+#: stall-dalış koruması bu terimi doğal tabanında kıskar (temas güvenliği).
+_VC_GLIDE_MAX_RAD: float = 0.04
+#: Kapı-altı glide düzeltmesinin burun-aşağı tavanı (rad ~2,3°); faz-5
+#: kıskacı (lo5) ayrıca sınırlar.
 
 
 def _wrap_pi(angle: float) -> float:
@@ -399,6 +447,10 @@ class PX4Twin:
         default=None, init=False, repr=False, compare=False
     )
     _cross_rate: float = field(default=0.0, init=False, repr=False, compare=False)
+    _vc_ref: float | None = field(default=None, init=False, repr=False, compare=False)
+    #: Yaklaşma-hız referansının sürüklenmiş değeri (fps); yalnız faz 4-5'te
+    #: doludur (bkz. ``_approach_speed_ref``). Soğuk başlangıçta ölçülen
+    #: hızdan başlar — faz sınırında adım sıçraması üretmez.
 
     def __post_init__(self) -> None:
         """Şemanın temel kısıtlarını doğrular ve koşum durumunu sıfırlar.
@@ -541,6 +593,7 @@ class PX4Twin:
         self._cross_prev = None
         self._cross_prev_t = None
         self._cross_rate = 0.0
+        self._vc_ref = None
 
     def set_targets(
         self,
@@ -597,6 +650,15 @@ class PX4Twin:
     def last_commands(self) -> dict[str, float]:
         """Son ``step`` çağrısının ürettiği komutların kopyasını döndürür."""
         return dict(self._last_cmds)
+
+    @property
+    def approach_speed_ref_kt(self) -> float | None:
+        """Son yaklaşma-hız referansı (kt); yaklaşma/flare dışında ``None``.
+
+        Doğrulama R/S vakalarının rampa/bant kanıtı için okunur; koşum
+        durumunu değiştirmez (salt-okunur gözlem penceresi).
+        """
+        return None if self._vc_ref is None else self._vc_ref / KT2FPS
 
     def _gain(self, key: str) -> float:
         """Kazanç okur: ``self.gains`` öncelikli, yoksa Gen-0 varsayılanı."""
@@ -678,15 +740,61 @@ class PX4Twin:
         self._prev_att = {"phi": phi, "theta": theta, "psi": psi}
         self._prev_t = t
 
+    def _approach_speed_ref(self, vc: float, dt_f: float) -> float:
+        """Yaklaşma/flare hız boşaltma referansını rampalı üretir (plan §2b).
+
+        Ham referans ``fw_approach_speed_kt`` kazancıdır (kt; A7'nin
+        ``fw.approach_speed_kt`` hedefinin canlı uygulama yolu): sözleşmede
+        yoksa Gen-0 varsayılanı 150.0 kullanılır; fiziksel kıskaca
+        [90, 200] kt alınır (bozuk/sıfır kazanç yasayı kilitlemesin).
+        Referans belleği boşsa (faz 4'e ilk giriş) ölçülen hızdan başlar:
+        faz sınırında sıfır hata, adım sıçraması yok; sonrasında
+        ``_VC_REF_SLEW_KTPS`` hızına kıskanılır. Referans yalnız pitch
+        boşaltmasının girdisidir — gaz PI'ı ve speedbrake eski faz
+        hedefiyle çalışır.
+
+        Args:
+            vc: Ölçülen kalibre hız (fps).
+            dt_f: Adım süresi (sn).
+
+        Returns:
+            float: Sürüklenmiş hız referansı (fps); ``_vc_ref`` slotuna yazılır.
+        """
+        raw_kt = saturation(self._gain("fw_approach_speed_kt"), 90.0, 200.0)
+        raw = raw_kt * KT2FPS
+        ref = self._vc_ref
+        if ref is None:
+            ref = vc  # soğuk başlangıç: rampa ölçülen hızdan iner (sıçrama yok)
+        max_step = _VC_REF_SLEW_KTPS * KT2FPS * dt_f
+        if ref > raw:
+            ref = max(raw, ref - max_step)
+        else:
+            ref = min(raw, ref + max_step)
+        self._vc_ref = ref
+        return ref
+
     def _pitch_setpoint(
-        self, phase: int, alt: float, agl: float, vc: float, hdot: float, on_ground: bool
+        self,
+        phase: int,
+        alt: float,
+        agl: float,
+        vc: float,
+        hdot: float,
+        on_ground: bool,
+        speed_ref: float | None = None,
     ) -> float:
         """Position_ctrl pitch setpoint'ini üretir (faz profili + korumalar).
 
         ``set_targets(pitch_rad=...)`` verilmişse doğrudan o kullanılır
         (guidance bypass). Faz 0 kalkış: rotaasyon/tırmanış yasası; fazlar
         1-5: alt hatası + tırmanma hızı geri beslemesi, faz-bazlı sıkıştırma
-        ve mush/stall korumaları Gen-0 taban yasasıyla aynıdır.
+        ve mush/stall korumaları Gen-0 taban yasasıyla aynıdır. Faz 4-5'te
+        ``speed_ref`` (yaklaşma-hız boşaltma referansı) geldiyse hız taşması
+        sınırlı burun-yukarı boşaltma katkısı üretir (TECS-benzeri hız-irtifa
+        ayrımı): taşma yoksa katkı 0'dır — yetersiz hızda dalış istemez
+        (GA penceresinde hız devri yok koruması). Katkı yalnız
+        ``_VC_BLEED_FLOOR_AGL_FT`` üstünde etkindir: kapı altında yasa taban
+        davranışa döner ve son çöküş hızı korunur (temas penceresi).
         """
         pitch_override = self._override.get("pitch_rad")
         if pitch_override is not None:
@@ -700,6 +808,28 @@ class PX4Twin:
         alt_target = self._override.get("alt_ft", _ALT_TARGETS_FT[phase])
         raw = self._gain("fw_pitch_alt_kp") * (alt_target - alt)
         raw -= self._gain("fw_pitch_vs_kp") * hdot
+        if (
+            phase >= 4
+            and speed_ref is not None
+            and not on_ground
+            and agl > _VC_BLEED_FLOOR_AGL_FT
+        ):
+            # Kapı üstü: fazla hız -> sınırlı burun-yukarı boşaltma (decel).
+            excess_fps = vc - speed_ref
+            if excess_fps > 0.0:
+                raw += min(_VC_BLEED_KP * excess_fps, _VC_BLEED_MAX_RAD)
+        elif (
+            phase >= 4
+            and speed_ref is not None
+            and not on_ground
+            and agl > 0.0
+        ):
+            # Kapı altı: fazla hız -> hız-uyumlu glide düzeltmesi (burun
+            # aşağı, kıskaca kadar). Zaman çizelgesi koruması: yavaş varışta
+            # plan süresine döner; yetersiz hızda (excess <= 0) terim 0'dır.
+            excess_fps = vc - speed_ref
+            if excess_fps > 0.0:
+                raw -= min(_VC_GLIDE_KP * excess_fps, _VC_GLIDE_MAX_RAD)
         lo, hi = _THETA_CLAMP[phase]
         theta_sp = min(max(raw, lo), hi)
         if phase == 2 and vc < 240.0 * KT2FPS:  # mush koruması
@@ -1063,11 +1193,25 @@ class PX4Twin:
             psi_ref = self._psi_ref
         psi_err = _wrap_pi(psi_ref - psi)
 
-        speed_target = self._override.get("spd_fps", _SPD_TARGETS_KT[phase] * KT2FPS)
+        override_spd = self._override.get("spd_fps")
+        speed_target = override_spd if override_spd is not None else (
+            _SPD_TARGETS_KT[phase] * KT2FPS
+        )
+        # Yaklaşma-hız referansı (plan §2b): YALNIZ pitch kaskadına hız
+        # boşaltma olarak girer; gaz PI'ı ve speedbrake kıskacı eski faz
+        # hedefiyle bayt-bayt aynı kalır (GA penceresi / yatay kanal /
+        # rölanti-gaz devri korumaları — bkz. modül docstring).
+        vc_ref: float | None = None
+        if phase >= 4 and override_spd is None:
+            vc_ref = self._approach_speed_ref(vc, dt_f)
+        else:
+            self._vc_ref = None
         cross_m = self._read_cross_m(state)
         cross_rate = self._cross_rate_update(cross_m, t) if cross_m is not None else 0.0
         psi_err_filt = self._filter("psi_err", psi_err, dt_f, _ERR_FILTER_TAU)
-        theta_sp = self._pitch_setpoint(phase, alt, agl, vc, hdot, on_ground)
+        theta_sp = self._pitch_setpoint(
+            phase, alt, agl, vc, hdot, on_ground, vc_ref
+        )
         # Pitch setpoint sürüklemesi: taban otopilotun kanıtlanmış theta_s
         # yumuşatması (faz/flare mikro-geçişlerinde ani burun komutunu keser;
         # flare penceresindeki pencere-batışını GA eşiği altına indirir).
@@ -1233,6 +1377,9 @@ class PX4Twin:
         )
         throttle = saturation(throttle_base + throttle_pi, 0.0, _THR_MIL)
 
+        # Speedbrake kıskacı eski faz hedefiyle sabit kalır: yaklaşma-hız
+        # referansı fren programını KAYDIRMAZ (W3-C kanıt penceresinde fren
+        # programı davranış değişmez; yalnız hız boşaltma yenidir).
         sb_target = self._speedbrake_target(phase, vc, on_ground, speed_target)
         rudder = 0.0 if on_ground else rudder_air
         steer_out = steer if on_ground else 0.0
