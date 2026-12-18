@@ -2,9 +2,9 @@
 
 ``px4_twin/evolve.py`` jsbsim'siz sınanır (uygulayıcı sözleşme işleyicidir):
 
-* ``GAIN_TARGET_MAP``: A7 otopilot/görev hedeflerinin tam kapsamı (9 kayıt);
-  5 kazanç hedefi GERÇEK ``DEFAULT_GAINS`` anahtarlarına eşlenir, 2 yapı
-  hedefi blok adıdır, 2 görev hedefi A3/A1 skip'idir
+* ``GAIN_TARGET_MAP``: A7 otopilot/görev hedeflerinin tam kapsamı (12 kayıt);
+  6 kazanç hedefi GERÇEK ``DEFAULT_GAINS`` anahtarlarına eşlenir, 3 yapı
+  hedefi blok adıdır, 3 görev hedefi A3/A1 skip'idir
 * ``apply_gain_actions``: kazanç adımı ±%10·ağırlık (0.90 → ±%9), eksik
   anahtar ``DEFAULT_GAINS``'ten malzelenir (``from_default=True``); 0/negatif
   kazanç skip, sonlu olmayan kazanç ``ValueError``, pozitiflik değişmezi
@@ -33,8 +33,9 @@ from px4_twin.evolve import (
 )
 from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
 
-#: A7 tablosundaki otopilot kazanç/yapı + görev profili hedeflerinin sayısı.
-_MAP_TARGETS: int = 9
+#: A7 tablosundaki otopilot kazanç/yapı + görev profili hedeflerinin sayısı
+#: (W4-A5: fw.approach_speed_kt, flare.speed_law_block, profile.approach_speed).
+_MAP_TARGETS: int = 12
 
 #: Kazanç hedefi → DEFAULT_GAINS gerçek anahtarı eşlemesi (modül docstring'i).
 _GAIN_KEY_MAP: dict[str, str] = {
@@ -43,6 +44,7 @@ _GAIN_KEY_MAP: dict[str, str] = {
     "yaw_pid.kp": "fw_yaw_rate_kp",
     "throttle_pid.kp": "fw_throttle_kp",
     "flare_pid.kp": "fw_pitch_vs_kp",
+    "fw.approach_speed_kt": "fw_approach_speed_kt",
 }
 
 
@@ -78,7 +80,7 @@ def _base() -> dict:
 
 
 def test_gain_target_map_covers_scope_with_real_default_gain_keys() -> None:
-    """9 kayıt; kazanç anahtarları DEFAULT_GAINS dağarcından; bloklar adlandırılmış."""
+    """12 kayıt; kazanç anahtarları DEFAULT_GAINS dağarcından; bloklar adlandırılmış."""
     assert len(GAIN_TARGET_MAP) == _MAP_TARGETS
     assert GAIN_STEP_FRACTION == pytest.approx(0.10)
 
@@ -94,7 +96,14 @@ def test_gain_target_map_covers_scope_with_real_default_gain_keys() -> None:
     assert GAIN_TARGET_MAP["flare.trigger_altitude_m"].structural_block == (
         "flare_trigger_phase_gate"
     )
-    for target in ("engine_out.glide_profile", "approach.speed_margin_kt"):
+    assert GAIN_TARGET_MAP["flare.speed_law_block"].structural_block == (
+        "flare_speed_law_guidance"
+    )
+    for target in (
+        "engine_out.glide_profile",
+        "approach.speed_margin_kt",
+        "profile.approach_speed",
+    ):
         assert GAIN_TARGET_MAP[target].owner == "a3-mission"
         assert GAIN_TARGET_MAP[target].gain_key is None
 
@@ -245,18 +254,18 @@ def test_roundtrip_def_smoke_passes_on_evolved_definition() -> None:
 
 
 def test_coverage_table_reports_autopilot_scope() -> None:
-    """16 satır (tüm tablo): 8 apply (6 kazanç + 2 blok) / 8 foreign (A2+görev)."""
+    """28 satır (tüm tablo): 15 apply (12 kazanç + 3 blok) / 13 foreign (A2+görev)."""
     rows = coverage_table()
 
-    assert len(rows) == 16
-    assert Counter(row["status"] for row in rows) == {"apply": 8, "foreign": 8}
+    assert len(rows) == 28
+    assert Counter(row["status"] for row in rows) == {"apply": 15, "foreign": 13}
 
     apply_rows = [row for row in rows if row["status"] == "apply"]
     assert all(row["owner"] == "a5-autopilot" for row in apply_rows)
     gain_rows = [row for row in apply_rows if "gains." in str(row["detail"])]
     block_rows = [row for row in apply_rows if "structure.blocks" in str(row["detail"])]
-    assert len(gain_rows) == 6  # roll, heading, yaw ×2, throttle, flare
-    assert len(block_rows) == 2  # engine_out_recovery_guidance + flare_trigger
+    assert len(gain_rows) == 12  # W4: roll..flare_pid + fw.approach_speed_kt satırları
+    assert len(block_rows) == 3  # recovery_guidance + flare_trigger + flare_speed_law
 
     foreign = [row for row in rows if row["status"] == "foreign"]
     mission = [row for row in foreign if row["owner"] == "a3-mission"]
@@ -264,6 +273,7 @@ def test_coverage_table_reports_autopilot_scope() -> None:
     assert {row["target_param"] for row in mission} == {
         "engine_out.glide_profile",
         "approach.speed_margin_kt",
+        "profile.approach_speed",
     }
     assert {row["target_param"] for row in airframe} == {
         "wing.area",
@@ -271,4 +281,5 @@ def test_coverage_table_reports_autopilot_scope() -> None:
         "tail.volume_ratio",
         "rudder.area",
         "payload.margin_kg",
+        "wing.structural_margin",
     }

@@ -2,15 +2,15 @@
 
 ``airframe/evolve.py`` jsbsim'siz sınanır (uygulayıcı saf veri işleyicidir):
 
-* ``ACTION_TARGET_MAP``: A7 ``ACTION_TABLE``'ındaki 16 aksiyonun tam kapsamı
-  (14 ayrık hedef); uygulanan 4 gövde hedefinin alan yolları/adım boyları
+* ``ACTION_TARGET_MAP``: A7 ``ACTION_TABLE``'ındaki 28 aksiyonun tam kapsamı
+  (18 ayrık hedef); uygulanan 4 gövde hedefinin alan yolları/adım boyları
 * ``apply_actions`` apply/clamp/skip üçlüsü — tailstrike kanıt senaryosu:
   gear +%4.5 limit kutusuna çarpmadan uygulanır; aşırı adım kutu sınırına
   kırpılır (istenen/uygulanan/sınır üçlüsü raporlanır)
 * girdi tanımı MUTASYONA UĞRAMAZ (frozen koruması: sonuç yeni nesne)
 * ``AUTOPILOT_*``/görev hedefleri sahiplik gerekçesiyle skip; bilinmeyen
   hedef sessiz kayıp olmadan skip; ağırlık/tip denetimleri
-* ``coverage_table``: 16 satır, apply/pending/foreign dağılımı
+* ``coverage_table``: 28 satır, apply/pending/foreign dağılımı (5/3/20)
 """
 
 from __future__ import annotations
@@ -31,9 +31,9 @@ from metrics.actions import (
     recommend,
 )
 
-#: Tablodaki 16 aksiyon satırının ayrık hedef sayısı (wing.area ve yaw_pid.kp
-#: iki kök neden tarafından paylaşılır; ``recommend`` birleştirir).
-_DISTINCT_TARGETS: int = 14
+#: Tablodaki 28 aksiyon satırının ayrık hedef sayısı (bazı hedefler iki kök
+#: neden tarafından paylaşılır; ``recommend`` birleştirir).
+_DISTINCT_TARGETS: int = 18
 
 
 def _action(
@@ -69,15 +69,15 @@ def _snapshot(definition: AircraftDefinition) -> dict[str, object]:
 # ------------------------------------------------------------- ACTION_TARGET_MAP
 
 
-def test_action_target_map_covers_all_16_action_rows() -> None:
-    """A7 tablosundaki 16 aksiyonun HER hedefi haritada kayıtlı (eksiksiz)."""
+def test_action_target_map_covers_all_28_action_rows() -> None:
+    """A7 tablosundaki 28 aksiyonun HER hedefi haritada kayıtlı (eksiksiz)."""
     table_targets = {
         action.target_param for row in ACTION_TABLE.values() for action in row
     }
 
     assert set(ACTION_TARGET_MAP) == table_targets
     assert len(ACTION_TARGET_MAP) == _DISTINCT_TARGETS
-    assert len([a for row in ACTION_TABLE.values() for a in row]) == 16
+    assert len([a for row in ACTION_TABLE.values() for a in row]) == 28
 
 
 def test_action_target_map_apply_specs_and_owners() -> None:
@@ -244,14 +244,14 @@ def test_apply_actions_accepts_dict_input_and_keeps_identity() -> None:
 
 
 def test_coverage_table_lists_full_scope_with_statuses() -> None:
-    """16 satır; 5 apply / 1 pending / 10 foreign; owner etiketleri doğru."""
+    """28 satır; 5 apply / 3 pending / 20 foreign; owner etiketleri doğru."""
     rows = coverage_table()
 
-    assert len(rows) == 16
+    assert len(rows) == 28
     assert Counter(row["status"] for row in rows) == {
         "apply": 5,
-        "pending": 1,
-        "foreign": 10,
+        "pending": 3,
+        "foreign": 20,
     }
 
     apply_rows = [row for row in rows if row["status"] == "apply"]
@@ -264,9 +264,14 @@ def test_coverage_table_lists_full_scope_with_statuses() -> None:
         "rudder.area",
     }
 
-    (pending,) = [row for row in rows if row["status"] == "pending"]
-    assert pending["target_param"] == "payload.margin_kg"
-    assert pending["owner"] == "a2-a1-budget"
+    pending = [row for row in rows if row["status"] == "pending"]
+    assert {row["target_param"] for row in pending} == {
+        "payload.margin_kg",
+        "wing.structural_margin",
+    }
+    pending_owner = {row["target_param"]: row["owner"] for row in pending}
+    assert pending_owner["payload.margin_kg"] == "a2-a1-budget"
+    assert pending_owner["wing.structural_margin"] == "a2-airframe"
 
     foreign = [row for row in rows if row["status"] == "foreign"]
     assert {row["owner"] for row in foreign} == {"a5-autopilot", "a3-mission"}
