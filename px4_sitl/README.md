@@ -19,6 +19,7 @@ A7'ye (Metrik & Kök Neden) yayınlanır. Go-around `partial_success` sayılır
 | `detect.py` | `detect_wsl()` — WSL2 varlık algılama; `wsl_distro_list()` — kurulu dağıtımlar | **Gerçek** |
 | `sitl.py` | `Tier2Runner` — yapılandırma (`from_config`), kurulum denetimi (`check_px4_install` — gerçek dosya kontrolleri), toplu koşum (`run`) | `run` **stub** (Faz 1) |
 | `readiness.py` | `full_report()` — derin hazırlık taraması (dağıtım tablosu, PX4 kaynak/ikili, araç zinciri, RAM/çekirdek, port ön taraması); `ReadinessLevel` merdiveni; `setup_plan()` — SIRALI kurulum planı | **Gerçek** (salt-okunur tarama) |
+| `container.py` | `container_report()` — Docker B planı taraması (CLI/daemon, PX4 dev imajı, VM RAM, port ön taraması); `ContainerLevel` merdiveni; `container_setup_plan()` — SIRALI konteyner kurulum planı | **Gerçek** (salt-okunur tarama) |
 | `bridge_config.py` | `BridgeConfig` — frozen köprü yapılandırması (14560 HIL / 14550 GCS, 120 Hz + lockstep gerekçesi); `launch_command()` — gerçek PX4 başlatma komut dizesi üretimi (çalıştırmaz) | **Gerçek** |
 
 ## WSL2 stratejisi (plan.md §10 risk 1)
@@ -87,6 +88,40 @@ cd ~/PX4-Autopilot && make px4_sitl_default
 > oturumunda yapılır. Ajanın yapabildiği tek şey: taramak (`full_report`),
 > plan üretmek (`setup_plan`) ve komut dizesi hazırlamak (`launch_command`).
 
+## Docker B planı — `container.py` (admin'siz Tier-2 yolu)
+
+WSL yolu gerçek bir dağıtım kurulumu (`wsl --install -d Ubuntu-24.04`) ister;
+`container.py` bunu **atlamatanın** ikinci kolunu açar: Docker Desktop zaten
+kuruluysa PX4 SITL tamamen konteynerde derlenir/koşulur — **Windows yöneticisi
+gerekmez**. Kaynak ağaç host'ta user-space'e (`%USERPROFILE%\PX4-Autopilot`)
+klonlanır, derleme ve koşum `px4io/px4-dev-simulation` imajıyla mount edilen
+konteynerde çalışır.
+
+Hazırlık merdiveni (`ContainerLevel`): `NO_DOCKER` → `DAEMON_DOWN` →
+`IMAGE_NONE` → `IMAGE_READY`. Tarama yine **salt-okunurdur** (hiçbir şey
+çekmez/derlemez/koşturmaz); kurulum planı metin üretir:
+
+```python
+from px4_sitl.container import ContainerLevel, container_setup_plan, container_report
+rapor = container_report()          # docker CLI/daemon/imaj/RAM/port taraması
+print(rapor["level"])               # örn. "IMAGE_NONE"
+for cmd, desc in container_setup_plan(rapor["level"]):
+    print(cmd)                      # docker pull … / git clone … / docker run …
+```
+
+Doğrulanmış örnek tarama (bu makine): docker CLI VAR, daemon CANLI (v29.7.2),
+PX4 dev imajı YOK → seviye `IMAGE_NONE`; Docker VM RAM 5 GiB (`.wslconfig`
+bütçesi readiness notuyla paylaşımlı — tek SITL koşumu yeterli olabilir,
+2–3 eşzamanlılık için gözden geçirme önerilir).
+
+### Kurulum disiplini (Docker B planı)
+
+> **Kurulum SABAH, kullanıcı onayıyla.** Bu modülün planladığı adımların
+> hiçbiri otomatik koşulmaz; yönetici/sudo gerektirebilecek adımlar (ör.
+> ilk WSL dağıtım kurulumu) yükseltilmiş izinle yalnızca kullanıcı
+> oturumunda yapılır. Ajanın yapabildiği tek şey: taramak (`full_report`),
+> plan üretmek (`setup_plan`) ve komut dizesi hazırlamak (`launch_command`).
+
 Köprü parametre kararları (`bridge_config.py`): HIL state **14560** (JSBSim
 köprüsü), GCS **14550** (QGroundControl); 14540 offboard/API için bilinçli
 dışı. JSBSim **120 Hz** + `lockstep=True`: 8,33 ms adım jet sınıfı gövde için
@@ -125,7 +160,8 @@ zamanaşan koşumu `failure` olarak kaydeder.
 ## Kullanım
 
 ```python
-from px4_sitl import (BridgeConfig, ReadinessLevel, Tier2Runner, detect_wsl,
+from px4_sitl import (BridgeConfig, ContainerLevel, ReadinessLevel, Tier2Runner,
+                      container_report, container_setup_plan, detect_wsl,
                       full_report, launch_command, setup_plan, wsl_distro_list)
 
 runner = Tier2Runner.from_config({"tier2_max_concurrent": 2, "use_wsl": True,
@@ -139,6 +175,10 @@ report = full_report()        # derin tarama: seviye + kaynak + port planı
 print(report["level"], report["resources"])
 for cmd, desc in setup_plan(report["level"]):
     print(cmd)                # SIRALI kurulum adımları (koşulmaz — SABAH, onaylı)
+
+creport = container_report()  # Docker B planı: admin'siz konteyner yolu
+for cmd, desc in container_setup_plan(creport["level"]):
+    print(cmd)                # docker pull/clone/run adımları (koşulmaz — onaylı)
 
 cfg = BridgeConfig()          # 14560 HIL / 14550 GCS, 120 Hz, lockstep=True
 print(launch_command(cfg))    # gerçek komut dizesi (çalıştırmaz)

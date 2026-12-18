@@ -59,6 +59,7 @@ Havacılık mühendisliğinde *Control Co-Design (CCD)* adı verilen bu yaklaş�
 | 28 | İlk çıktı | **Faz 0+1:** iskelet + Gen 0 taban çizgisi |
 | 29 | Gövde hattı | **F-16 → F-16U dönüşümü:** Gen 0 = insanlı F-16 referans taban çizgisi; evrim hedefi **insansız varyant** (pilot+koltuk+kanopi kaldırılır ~136 kg, otonomi/datalink + sensör paketi eklenir, CG ileri→geri kayar, payload bölmesi 0–200 kg parametrik) — QF-16 sınıfı meşru dönüşüm hattı |
 | 31 | Tier-1 hız | **Seyir sıkıştırma `cruise_speedup=4.0`** gece Tier-1 koşularında açıkça seçilir (gerçek ölçüm: %29 duvar kazancı, outcomes korunur; 8× reddedildi — G>3 fizik ihlali; `speedup=1` yayın taban çizgisi bayt-determinizmli kalır). Kod varsayılanı 1.0; orkestratör yapılandırmasında 4.0 |
+| 32 | Tier-2 Docker B planı | **`px4_sitl/container.py`** — PX4 SITL derleme/koşum Docker konteynerinde (`px4io/px4-dev-simulation`); kaynak host'ta user-space klonlanır. Windows yöneticisi VE `wsl --install` gerektirmez; Docker Desktop daemon'ı yeterli (doğrulanmış: v29.7.2 canlı, seviye `IMAGE_NONE` → plan: pull → clone → konteyner derleme → koşum). WSL yolu (karar 11) alternatif olarak kalır; tarama salt-okunur, kurulum kullanıcı onayıyla |
 
 ## 3. Mimari Kural: Hesap ve İzleme Ayrık
 

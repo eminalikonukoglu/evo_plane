@@ -18,6 +18,9 @@ Alt modüller:
 * ``px4_sitl.readiness`` — ``full_report`` / ``setup_plan`` /
   ``ReadinessLevel``: Faz 1 derin hazırlık taraması ve SIRALI kurulum planı
   (salt-okunur; hiçbir şey kurmaz — kurulum SABAH, kullanıcı onayıyla).
+* ``px4_sitl.container`` — ``container_report`` / ``container_setup_plan`` /
+  ``ContainerLevel``: Tier-2 için Docker B planı (admin'siz konteyner yolu;
+  salt-okunur tarama + plan metni — hiçbir şey çekmez/derlemez/koşturmaz).
 * ``px4_sitl.bridge_config`` — ``BridgeConfig`` / ``launch_command``:
   JSBSim↔PX4 MAVLink port (14560 HIL / 14550 GCS), 120 Hz + lockstep kararı
   ve gerçek başlatma komut dizesi üretimi (yalnızca üretir, çalıştırmaz).
@@ -26,14 +29,24 @@ Alt modüller:
 from __future__ import annotations
 
 from px4_sitl.bridge_config import BridgeConfig, launch_command
+from px4_sitl.container import (
+    PX4_DEV_IMAGE,
+    ContainerLevel,
+    container_report,
+    container_setup_plan,
+)
 from px4_sitl.detect import detect_wsl, wsl_distro_list
 from px4_sitl.readiness import ReadinessLevel, full_report, setup_plan
 from px4_sitl.sitl import Tier2Runner
 
 __all__ = [
+    "PX4_DEV_IMAGE",
     "BridgeConfig",
+    "ContainerLevel",
     "ReadinessLevel",
     "Tier2Runner",
+    "container_report",
+    "container_setup_plan",
     "detect_wsl",
     "full_report",
     "launch_command",
