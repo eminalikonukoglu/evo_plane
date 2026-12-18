@@ -89,6 +89,66 @@ yakıt tanklarıyla enjekte edilir (taban 3.000 lb; yakıt=0 → itki=0
   süreleri. Sonuç eşleme: kaza → `failure(crash)`; temas yok →
   `partial_success`; iniş G > 3.0 → `hard_landing`; temas sonrası sapma
   > 200 m → `runway_exit`.
+
+## Go-around = yarı başarı politikası (plan.md §2 karar 9, 2026-12-18)
+
+INIS fazında her fizik adımında KABA go-around kararı değerlendirilir
+(KABA kural; Faz 4'te rafine). Tetik (hepsi aynı anda değil, VEYA):
+
+| Koşul | Eşik (sabit) | Gerekçe |
+|---|---|---|
+| Enine-iz sapma | `abs(cross) > GA_DEVIATION_M` (200 m) | pist yarısı genişlik sınırı: iniş sürülürse `runway_exit` kaçınılmaz |
+| Kararsız batış | flare penceresinde (100-150 ft) pencere batışı `> GA_SINK_MS` (6,0 m/s) | kaza-eşdeğeri batış; flare kurtaramaz |
+| Enerji kaybı | `vc < GA_MIN_SPEED_KT` (130 kt) | INIS konfigürasyonunda stall-marjı altı |
+
+Koruyucular: karar tabanı `GA_MIN_AGL_FT` (100 ft) altında go-around
+DENENMEZ (inişe karar verilmiştir; normal iniş/kaza yolu sürer) ve kalan
+gaz kapasitesi `GA_MIN_THRUST_CAP` (0,20; motor severity ≳ 0,6) altındaysa
+DENENMEZ (tırmanış sürdürülemez). Tetiklenince otopilot
+`GO_AROUND_DURATION_S` (60 sn) boyunca güvenli tırmanışa döner (kalan itki
+kapasitesi + sınırlı burun yukarı `GA_THETA_RAD`/`GA_THETA_LOW_RAD`, takım
+geri — kilitli takım hariç — süruptör toplanır) ve görev o pencerenin
+sonunda kapanır: **tırmanış→devre→yeniden yaklaşma YOKTUR**; karar 9'un
+"nihai hâlâ iniş zorunlu" şartı Faz 4'te rafine edilir. Go-around
+penceresinde taban otopilot yetkiyi devralır (`real` modda ikiz komutları
+tüketilmez — güvenlik önceliği). Sonuç eşleme: go-around uçuşu
+`partial_success` (yarı başarı; tam başarı sayılmaz), tırmanışta yere
+temas = kaza (takım geride), itki yoksa tırmanış gerçekleşmez → normal
+failure yolu. Kayıt: koşum dönüşünde `go_around` (bool) ve `ga_reason`
+(`deviation`/`sink_rate`/`low_speed`) izleme alanları.
+
+## Arıza enjeksiyonları — derinleştirme (plan.md §2 karar 4, 2026-12-18)
+
+| Arıza | Eski (kaba) | Yeni (derinleştirilmiş) |
+|---|---|---|
+| `engine` | anlık `%0 → thr_cap = THR_MIL·(1−sev)` | **spool-down**: itki kapasitesi `ENGINE_SPOOL_TAU_S` (1,8 sn) zaman sabitiyle ~3-6 sn'de kalıntıya (1−sev, taban %5) söner — F100 sınıfı turbofan rotor ataleti; restart yok |
+| `flap_gear` | `sev > 0.3` → takım INIS'te hiç inmez | mekanik süreç: `sev ≥ 0.5` kol arıza anındaki konumda **donar** (davranış eskisiyle aynı: yukarıda kalır); `0.3 < sev < 0.5` takım uzaması **2-4 sn rampa** (`FLAP_GEAR_DELAY_*`, şiddet arttıkça yavaş); `sev ≤ 0.3` normal |
+| `cg_shift` | anlık `e_cmd += 0.08·sev` sıçrama | **üstel rampa** (`CG_SHIFT_TAU_S` = 1,5 sn): yük kayması darbeler arasında sıralı yayılır; büyüklük yine senaryodan (0,08·sev) |
+| `sensor_noise` | yalnız inner-loop kanallarda sabit-ölçekli gürültü | gürültü `severity` ile ölçekli (mevcut tablo korunur) + **baro irtifa (15 ft) ve hız (2 kt) kanalları eklendi**; konum gerçeği (agl/enlem/boylam) temiz kalır — temas algılaması kirletilmez. Yeni kanal çizimleri RNG akışının SONUNA alınır: eski senaryolarda mevcut gürültü dizisi birebir korunur |
+
+Flap notu: f16 modelinde TEF/LEF harici komutsuzdur (`drivable=False`,
+gear-wow ile otomatik planlanır) — flap kilitlenmesi mekanik kol
+(`gear/gear-cmd-norm`) üzerinden modellenir; kanal-bazlı flap modeli Faz 4
+işidir. Şema uyumu: `flight_summary`/`flight_result` şemaları DONMUŞTUR;
+tüm yeni davranış iç süreç + mevcut alan değerleriyledir.
+
+### Doğrulama kanıtı (2026-12-18, `--smoke-gen` seed=42, fallback)
+
+- `m42-000000` (temiz): **bayt-bayt ÖZDEŞ** (eski artefaktla `diff` 1/1
+  IDENTICAL) — temiz uçuşa yeni kod yolu dokunmaz.
+- `m42-000001` (engine sev 0,80): **bayt-bayt ÖZDEŞ** — spool-down'ın
+  kalkış fazındaki farkı seyir/alçalma uzunluğunda silinir; outcome aynı.
+- `m42-000002` (sensor_noise sev 0,29): outcome aynı sınıf
+  (`failure/hard_landing`); baro/hız gürültüsü flare'i hafif kaydırır
+  (batış 4,38 → 2,28 m/s) — "RNG akışı yeniden hizalanması" etkisi
+  beklenen ve belgelenmiş davranıştır (bkz. seyir sıkıştırma notu).
+- jsonschema: 3/3 `flight_summary` + 3/3 `flight_result` VALID; ruff
+  temiz; pytest 206/206 (görev metnindeki 198 sayısı güncel değil).
+- Go-around tetiklenme (seed=7, 12 senaryo grid): fallback 4/12
+  (3'ü `partial_success`, 1'i tırmanamayıp yine `failure/crash` —
+  GA kaza ikamesi değildir); `real` modda rüzgârlı senaryolarda sapma
+  tetiklemeli 10/12 (2'si motor itki şartıyla GA'sız, eski outcome'unu
+  korur). Detay tablo görev raporundadır.
 - **Batış tanımı (`sink_rate_ms`):** temas anı dikey hızı — temas
   etmeden hemen önceki ~0,2 sn (24 fizik adımı) penceresinin ortalama
   dikey hızı, m/s, **aşağı pozitif** (flight_summary şeması: "yaklaşma/

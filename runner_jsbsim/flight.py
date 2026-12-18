@@ -22,6 +22,20 @@ değişmez; otopilotun süre-bağımlı bileşenleri adım süresiyle ölçeklen
 Politika: Tier-1 hız, Tier-2 doğruluk — sıkıştırmanın uyarlama etkisi
 Tier-2 (gerçek PX4 SITL) doğrulamasında silinir.
 
+Go-around politikası (plan.md §2 karar 9): INIS fazında sapma eşiği aşılır
+ya da glide yolu kararsızsa (kaza-eşdeğeri batış / enerji kaybı hızı)
+otopilot güvenli tırmanışa döner ve uçuş ``partial_success`` ile kapanır.
+Bu, kaza/sert iniş yollarının İKAMESİ DEĞİLDİR: karar tabanının (100 ft)
+altında go-around denenmez ve itki yoksa tırmanış gerçekleşmez — normal
+failure yolu sürer. KABA kuraldır; tırmanış→devre→yeniden yaklaşma ve
+karar 9'un "nihai hâlâ iniş zorunlu" şartı Faz 4'te rafine edilir.
+
+Arıza derinleştirme (plan.md §2 karar 4): motor çıkışı ani %0 kesme değil
+F100 sınıfı spool-down sönümüdür (~3-6 sn); flap/iniş takımı mekanik
+süreçtir (kilitlenme anı, 2-4 sn rampalı takım uzaması, tam arıza = donmuş
+konum); ``cg_shift`` ani sıçrama değil üstel rampa; ``sensor_noise``
+gürültü büyüklüğü ``severity`` ile ölçeklenir.
+
 Kontrol zinciri (kanal haritası A5/``F16_CHANNEL_MAP``):
 * ``PX4Twin.step`` iki modda çağrılır (``use_twin_commands`` kolonu):
   * ``fallback`` (varsayılan, Gen-0 v1 taban çizgisi): ikiz yalnızca
@@ -102,6 +116,68 @@ HARD_NZ: float = 3.0
 CRASH_SINK_MS: float = 6.0
 RUNWAY_HALF_WIDTH_M: float = 200.0
 TAILSTRIKE_THETA_DEG: float = 12.0
+
+GO_AROUND_DURATION_S: float = 60.0
+#: Go-around güvenli tırmanış penceresi (sn). KABA kural: tırmanış→devre→
+#: yeniden yaklaşma YOKTUR — yalnız güvenli tırmanış ve görev bitişi
+#: (+60 sn); karar 9'un "nihai hâlâ iniş zorunlu" şartı Faz 4'te rafine.
+
+GA_DEVIATION_M: float = RUNWAY_HALF_WIDTH_M
+#: Go-around sapma eşiği (m): pist yarısı genişlik sınırıyla aynı — iniş
+#: sürülürse ``runway_exit`` kaçınılmaz olan sapmada go-around verilir.
+
+GA_MIN_AGL_FT: float = 100.0
+#: Go-around karar tabanı (ft AGL): bunun altında "inişe karar verilmiş"
+#: sayılır; go-around DENENMEZ, normal iniş/kaza yolu sürer (karar 9,
+#: go-around kaza ikamesi değildir).
+
+GA_FINAL_AGL_FT: float = 150.0
+#: Batış tabanlı go-around penceresinin üst sınırı (ft AGL): flare
+#: penceresi — bu yüksekliğin üstündeki dik dalış flare ile kurtarılabilir.
+
+GA_SINK_MS: float = CRASH_SINK_MS
+#: Kararsız glide yolu batış eşiği (m/s, temas penceresi ortalaması):
+#: kaza-eşdeğeri batış — temas anında bu değer kaza sayılır; flare
+#: penceresinde hâlâ bu batıştaysa glide yolu kararsızdır (go-around).
+
+GA_MIN_SPEED_KT: float = 130.0
+#: Kararsız glide yolu hız eşiği (kt): INIS konfigürasyonunda bu hızın
+#: altı enerji kaybı işaretidir (ör. motor çıkışı; stall marjı).
+
+GA_THETA_RAD: float = 0.09
+#: Go-around tırmanış burnu (rad ≈ 5.2°) — mil güçte sürdürülebilir.
+
+GA_THETA_LOW_RAD: float = 0.04
+#: Düşük hızda (150 kt altı) go-around burnu: kalkışma/paydal koruması.
+
+GA_MIN_THRUST_CAP: float = 0.20
+#: Go-around itki şartı: karar anında kalan gaz kapasitesi (THR_MIL
+#: kesri) bunun altındaysa tırmanış sürdürülemez sayılır — go-around
+#: DENENMEZ, normal failure yolu sürer (ör. yüksek şiddetli motor
+#: çıkışı; motor severity ≥ ~0.6 → kapasite yetersiz).
+
+ENGINE_SPOOL_TAU_S: float = 1.8
+#: Motor spool-down zaman sabiti (sn, birinci derece sönüm): kalıntıya
+#: ulaşmanın ~%86'sı 3 sn'de, ~%96'sı 6 sn'de tamamlanır → "3-6 sn'de
+#: decay". Gerekçe: F100 sınıfı turbofan spool-down literatürü — tam
+#: güçten rölanti/windmill'e dönüş tipik 3-6 sn sürer; ani %0 kesme
+#: fiziksel değildir (rotor ataleti). Restart modellenmez.
+
+CG_SHIFT_TAU_S: float = 1.5
+#: ``cg_shift`` rampa zaman sabiti (sn): ani sıçrama yerine yük/kütle
+#: kaymasının üstel yayılması (darbeler arası sıralı kaymanın KABA modeli;
+#: rüzgâr-darbeye senkron adımlama Faz 4'te rafine).
+
+FLAP_GEAR_DELAY_MIN_SEV: float = 0.3
+#: ``flap_gear`` etkilenme alt sınırı (davranış korunur: ≤ 0.3 normal).
+
+FLAP_GEAR_JAM_SEV: float = 0.5
+#: Tam mekanik kilitlenme eşiği: kol arıza anındaki konumda donar.
+
+FLAP_GEAR_DELAY_MIN_S: float = 2.0
+FLAP_GEAR_DELAY_MAX_S: float = 4.0
+#: Gecikmeli takım uzaması rampa aralığı (sn): severity 0.3→2.0 sn,
+#: 0.5→4.0 sn doğrusal (plan kararı: "gear uzama gecikmesi 2-4 sn rampa").
 DECISION_HZ: float = 100.0
 TELEMETRY_HZ: int = 100
 TD_WINDOW_S: float = 0.2
@@ -116,6 +192,12 @@ DRIVABLE_FCS_CHANNELS: tuple[str, ...] = tuple(
     channel.name for channel in F16_CHANNEL_MAP if channel.drivable
 )
 #: Yalnızca sürülebilir fcs kanalları (A5 haritası); komut yazımı buna kilitli.
+
+NOISE_SCALE_BARO_FT: float = 15.0
+#: Baro irtifa gürültü ölçeği (ft, sigma = ölçek × severity) — derinleştirme.
+
+NOISE_SCALE_AIRSPEED_KT: float = 2.0
+#: Hız (pitot-statik) gürültü ölçeği (kt, sigma = ölçek × severity).
 
 _DRIVABLE_SET: frozenset[str] = frozenset(DRIVABLE_FCS_CHANNELS)
 
@@ -219,6 +301,41 @@ class _BaselineAutopilot:
         self.cross_prev = 0.0
         self._phase_last = -1
         self.last_cmds: dict[str, float] = {}
+        self.go_around = False
+        #: Go-around modu: ``run_flight`` karar verince True'ya çeker;
+        #: otopilot mil güç + sınırlı burun yukarı ile tırmanışı sürer.
+        self.thr_cap = THR_MIL
+        #: En son hesaplanan gaz kapasitesi (go-around itki şartı için).
+        self._gear_ramp_t0: float | None = None
+        #: ``flap_gear`` gecikmeli uzama rampasının başlangıç sim-süresi.
+        self._gear_frozen_cmd: float | None = None
+        #: ``flap_gear`` tam kilitlenmede kolun donduğu konum (0..1).
+
+    def _gear_frozen(self) -> float:
+        """Tam kilitlenmede kol konumunu arıza anında dondurur (tek sefer)."""
+        if self._gear_frozen_cmd is None:
+            self._gear_frozen_cmd = self.gear_state
+        return self._gear_frozen_cmd
+
+    def _gear_ramp(self, t: float, sev: float) -> float:
+        """``flap_gear`` mekanik uzama kolunu döndürür (KABA süreç modeli).
+
+        severity ≤ 0.3 → normal (1.0); 0.3 < severity < 0.5 → INIS'te
+        verilen takım aşağı komutu ``[2, 4]`` sn rampayla yayar (şiddet
+        arttıkça yavaş); ≥ 0.5 → ``_gear_frozen`` donmuş konumdur. Ramp
+        saati komutun İLK verildiği adımda başlar (INIS girişi).
+        """
+        if sev <= FLAP_GEAR_DELAY_MIN_SEV:
+            return 1.0
+        if self._gear_ramp_t0 is None:
+            self._gear_ramp_t0 = t
+        frac = (sev - FLAP_GEAR_DELAY_MIN_SEV) / (
+            FLAP_GEAR_JAM_SEV - FLAP_GEAR_DELAY_MIN_SEV
+        )
+        dur = FLAP_GEAR_DELAY_MIN_S + frac * (
+            FLAP_GEAR_DELAY_MAX_S - FLAP_GEAR_DELAY_MIN_S
+        )
+        return _clamp((t - self._gear_ramp_t0) / dur, 0.0, 1.0)
 
     def _write(self, fdm: Any, channel: str, value: float) -> None:
         """Sürülebilir kanal komutu yazar; harita dışı kanal ``KeyError`` verir.
@@ -253,6 +370,8 @@ class _BaselineAutopilot:
         """
         ftype = str(self.failure.get("type", "none"))
         sev = float(self.failure.get("severity", 0.0))
+        ft = float(s.get("failure_t", 1e9))
+        #: Arıza başlangıç sim-süresi (yoksa 1e9): spool-down/rampa saati.
         phase = int(s["phase"])
         psi_err = _wrap_pi(self.psi0 - s["psi"])
         alt, agl = s["alt"], s["agl"]
@@ -272,7 +391,18 @@ class _BaselineAutopilot:
 
         thr_cap = THR_MIL
         if ftype == "engine" and phase >= int(s.get("failure_phase", 99)):
-            thr_cap = THR_MIL * max(0.05, 1.0 - sev)
+            # Spool-down: ani %0 kesme DEĞİL — F100 sınıfı turbofan rotor
+            # ataleti nedeniyle itki, arıza anından itibaren ~3-6 sn içinde
+            # birinci derece sönümle kalıntı seviyeye iner (ENGINE_SPOOL_TAU_S
+            # gerekçesi sabit tanımındadır). Kalıntı oran = 1 - severity
+            # (taban %5); restart modellenmez.
+            residual = max(0.05, 1.0 - sev)
+            decay = residual + (1.0 - residual) * math.exp(
+                -max(0.0, t - ft) / ENGINE_SPOOL_TAU_S
+            )
+            thr_cap = THR_MIL * decay
+        self.thr_cap = thr_cap
+        #: Karar anındaki gaz kapasitesi (go-around itki şartı bunu okur).
         thr, e_cmd, a_cmd, r_cmd, steer = 0.2, 0.0, 0.0, 0.0, 0.0
         kp, kd = 2.4, 1.3  # faz 0 değerleri; fazlar 1-5 kendi değerini kurar
 
@@ -338,16 +468,30 @@ class _BaselineAutopilot:
             a_cmd = _clamp(2.2 * (bank_t - phi) - 1.2 * p, -a_lim, a_lim)
             r_cmd = _clamp(-0.5 * r, -0.2, 0.2)
 
+            gear_jam = ftype == "flap_gear" and sev >= FLAP_GEAR_JAM_SEV
             if phase < 5:  # takım yalnızca INIS'te iner (dalış sürati için)
                 gear_cmd = 0.0
-            elif ftype == "flap_gear" and sev > 0.3:
-                gear_cmd = 0.0  # arıza: takım INIS'te de inmez
+            elif gear_jam:  # tam arıza: kol arıza anındaki konumda donar
+                gear_cmd = self._gear_frozen()
+            elif self.go_around:  # go-around: takım geri (basit kural)
+                gear_cmd = 0.0
+            elif ftype == "flap_gear":  # mekanik süreç: rampalı/gecikmeli uzama
+                gear_cmd = self._gear_ramp(t, sev)
             else:
                 gear_cmd = 1.0
             fdm.set_property_value("gear/gear-cmd-norm", gear_cmd)
             fast = vc > (SPD_TARGETS[phase] + 15.0) * KT2FPS
             sb = 1.0 if (fast and phase >= 4) else 0.0
             self._write(fdm, "fcs/speedbrake-cmd-norm", sb)
+
+        if self.go_around and phase == 5:
+            # Go-around modu (KABA): INIS faz yazılarını ezer — gaz mil
+            # kapasitesine (motor arızasında kalan itkiye) çıkarılır, burun
+            # sınırlı tırmanış açısına çekilir, süruptör toplanır. Takım
+            # geri kuralı yukarıdaki zincirde uygulanır (kilitli kol hariç).
+            thr = thr_cap
+            theta_t = GA_THETA_RAD if vc > 150.0 * KT2FPS else GA_THETA_LOW_RAD
+            self._write(fdm, "fcs/speedbrake-cmd-norm", 0.0)
 
         # --- ortak kuyruk: INIS yerde tutuş, pitch sürek, yüzey komutları ---
         if phase == 5 and on_ground:
@@ -358,7 +502,12 @@ class _BaselineAutopilot:
         e_cmd = -kp * (self.theta_s - theta) - kd * q
 
         if ftype == "cg_shift" and phase >= int(s.get("failure_phase", 99)):
-            e_cmd += 0.08 * sev
+            # Ani sıçrama değil: kütle/yük kayması üstel rampayla yayılır
+            # (darbeler arası sıralı kaymanın KABA modeli; büyüklüğün tamamı
+            # senaryodan gelir — 0.08 × severity).
+            e_cmd += 0.08 * sev * (
+                1.0 - math.exp(-max(0.0, t - ft) / CG_SHIFT_TAU_S)
+            )
 
         if on_ground:  # yuvarlanmada burun tekeri yön tutuşu (her fazda)
             steer = _clamp(3.2 * psi_err - 1.0 * r - 0.020 * s["cross"], -0.7, 0.7)
@@ -379,20 +528,39 @@ class _BaselineAutopilot:
 
 
 def _read_state(fdm: Any, failure: dict[str, Any], rng: random.Random) -> dict[str, float]:
-    """FDM'den kontrol durumunu okur; sensor_noise arızasına gürültü ekler."""
+    """FDM'den kontrol durumunu okur; sensor_noise arızasına gürültü ekler.
+
+    Gürültü büyüklüğü ``severity`` ile ölçeklenir (şema: 0 = yok etkisi,
+    1 = tam şiddet): sigma = kanal ölçeği × severity. Kanal ölçek tablosu
+    (KABA sensör modeli; Faz 4'te kanal-bazlı hassasiyetle rafine):
+
+    * hdot 2.0, phi/theta/q 0.01, psi 0.008, beta 0.5, alpha 0.008 —
+      mevcut inner-loop kanalları;
+    * alt 15.0 ft (baro), vc 2.0 kt (hava verisi) — derinleştirmede eklenen
+      outer-loop kanalları: alt_err/hız kararları da bozulur.
+
+    Konum gerçeği (agl, enlem/boylam) bilinçli olarak TEMİZ kalır: temas
+    (touchdown) algılaması ve pist sapması ölçümü sensör hatasıyla
+    kirletilmez — ölçüm sağlığı ile kontrol gürültüsü ayrıdır.
+
+    RNG akış hizası: yeni eklenen kanalların (baro/hız) çizimleri mevcut
+    kanalların çizim sırasını BOZMAMAK için akışın sonuna alınır — böylece
+    eski sensor_noise senaryolarında inner-loop gürültü dizisi birebir
+    korunur, yalnız baro/hız kanalları yeni gürültü taşır.
+    """
 
     def g(prop: str) -> float:
         return float(fdm.get_property_value(prop))
 
     def noisy(v: float, scale: float) -> float:
-        if failure.get("type") != "sensor_noise":
+        if failure.get("type") != "sensor_noise" or scale <= 0.0:
             return v
         return v + rng.gauss(0.0, scale * float(failure.get("severity", 0.0)))
 
-    return {
+    state = {
         "t": g("simulation/sim-time-sec"),
         "alt": g("position/h-sl-ft"),
-        "agl": g("position/h-agl-ft"),
+        "agl": g("position/h-agl-ft"),  # radyo-altimetre: temiz (temas gerçeği)
         "vt": g("velocities/vt-fps"),
         "vc": g("velocities/vc-kts") * KT2FPS,
         "hdot": noisy(g("velocities/h-dot-fps"), 2.0),
@@ -408,6 +576,11 @@ def _read_state(fdm: Any, failure: dict[str, Any], rng: random.Random) -> dict[s
         "beta": noisy(g("aero/beta-deg"), 0.5),
         "alpha": noisy(g("aero/alpha-rad"), 0.008),
     }
+    # Derinleştirme kanalları: baro irtifa + hız gürültüsü (severity ölçekli).
+    # Çizimler bilinçli olarak SONDA: mevcut gürültü akışı hizası korunur.
+    state["alt"] = noisy(g("position/h-sl-ft"), NOISE_SCALE_BARO_FT)
+    state["vc"] = noisy(g("velocities/vc-kts"), NOISE_SCALE_AIRSPEED_KT) * KT2FPS
+    return state
 
 
 def _setup_fdm(
@@ -548,6 +721,40 @@ def run_flight(
     altında karışması, aynı davranışta "batış"ın 10-100× farklı
     raporlanmasının kök nedeniydi.
 
+    Go-around = yarı başarı (plan.md §2 karar 9): INIS fazında enine-iz
+    sapma ``GA_DEVIATION_M``'i aşarsa ya da glide yolu kararsızsa — flare
+    penceresinde (``GA_FINAL_AGL_FT`` altı) pencere batışı ``GA_SINK_MS``'i
+    aşar veya hız ``GA_MIN_SPEED_KT``'nin altına iner; karar tabanı
+    ``GA_MIN_AGL_FT``'in üstünde ve kalan gaz kapasitesi
+    ``GA_MIN_THRUST_CAP``'in üstünde — otopilot ``GO_AROUND_DURATION_S``
+    boyunca güvenli tırmanışa döner (kalan itki kapasitesi + sınırlı burun
+    yukarı, takım/süruptör geri) ve uçuş temas olmadan ``partial_success``
+    ile kapanır. Go-around, kaza/sert iniş yollarının İKAMESİ DEĞİLDİR:
+    karar tabanının altında veya itkisi yetmeyen uçuşta go-around
+    DENENMEZ (normal iniş/kaza yolu), tırmanışta yere temas go-around'u
+    bozar (takım geride: kaza), itki yoksa tırmanış gerçekleşmez — normal
+    failure yolu sürer. Tırmanış→devre→yeniden yaklaşma YOKTUR (KABA
+    kural; karar 9'un "nihai hâlâ iniş zorunlu" şartı Faz 4'te rafine
+    edilir). Go-around penceresinde taban otopilot yetkiyi devralır:
+    ``real`` modda ikiz komutları tüketilmez (güvenlik önceliği; ikiz-GA
+    el sıkışması Faz 4'te).
+
+    Arıza enjeksiyonları (plan.md §2 karar 4 — derinleştirilmiş; hepsi
+    yalnız iç süreç + mevcut alan değerleri, şema donuktur):
+
+    * ``engine``: ani %0 kesme değil F100 sınıfı spool-down — itki
+      ``ENGINE_SPOOL_TAU_S`` zaman sabitiyle arıza anından itibaren ~3-6
+      sn içinde kalıntıya (``1 - severity``, taban %5) söner; restart yok.
+    * ``flap_gear``: mekanik süreç — severity ≥ 0.5'te kol arıza anındaki
+      konumda DONAR (takım yukarıda kalır), 0.3-0.5 bandında takım uzaması
+      2-4 sn rampaya yayar, ≤ 0.3'te normal. Flap (TEF) f16 modelinde
+      harici komutsuzdur (``drivable=False``, gear-wow ile otomatik
+      planlanır) — kilitlenme mekanik kol (gear-cmd) üzerinden modellenir.
+    * ``cg_shift``: ani sıçrama değil ``CG_SHIFT_TAU_S`` zaman sabitli
+      üstel rampa; büyüklüğün tamamı senaryodan gelir (0.08 × severity).
+    * ``sensor_noise``: gürültü büyüklüğü ``severity`` ile ölçeklenir
+      (kanal tablosu ``_read_state``'te); konum gerçeği temiz kalır.
+
     Seyir sıkıştırma (``cruise_speedup``; plan.md §10 revize notu — "seyir
     fazı sim-süre kısaltması" bütçe kolu): 1.0'dan büyük değerlerde SEYIR
     fazının fizik adımı ``DT × cruise_speedup``'a büyütülür (``fdm.set_dt``)
@@ -621,16 +828,24 @@ def run_flight(
         "td_t": -1.0, "land_nz": 0.0, "phase_times": [0.0] * N_PHASES,
         "phase_idx": 0, "t_phase_start": 0.0, "gates": [], "cross_max": 0.0,
         "h_sum": 0.0, "h_n": 0,
+        "go_around": False, "ga_t": -1.0, "ga_reason": None,
     }
     was_airborne = False
     last_s: dict[str, float] | None = None
     td_win: deque[float] = deque(maxlen=TD_WIN_SAMPLES)
     writer: _TelemetryWriter | None = None
     tele_acc = 0.0
+    failure_t: float | None = None
+    #: Arıza başlangıç sim-süresi: spool-down/rampa saatleri bununla işler
+    #: (faz indeksi yalnız eşik; zaman hassasiyeti bu damgadan gelir).
+    ga_end_t = MISSION_END_S
+    #: Go-around güvenli tırmanış penceresinin bitişi (tetiklenmezse görev sonu).
     if telemetry_path is not None:
         writer = _TelemetryWriter(telemetry_path)
 
-    n_steps = int(MISSION_END_S / DT)  # üst sınır; sıkıştırmada erken tamamlanır
+    n_steps = int((MISSION_END_S + GO_AROUND_DURATION_S) / DT) + 1
+    # üst sınır; sıkıştırmada erken tamamlanır, go-around penceresine pay
+    # verilir (normal uçusta zamandan erken break: adım dizisi birebir aynı)
     end_t = MISSION_END_S
     try:
         t = 0.0
@@ -638,21 +853,36 @@ def run_flight(
         cur_dt = DT  # fdm dt'si _setup_fdm içinde DT'ye sabitlenmiştir
         for step_i in range(n_steps):
             t = step_i * DT + cruise_extra
-            if t >= MISSION_END_S - 1e-9:
+            if m["go_around"]:
+                if t >= ga_end_t - 1e-9:
+                    end_t = ga_end_t  # go-around penceresi doldu: güvenli bitiş
+                    break
+            elif t >= MISSION_END_S - 1e-9:
                 break  # sıkıştırma: görev sim süresi doldu — normal bitiş
             s = _read_state(fdm, scenario["failure"], rng)
             dn = (s["lat"] - lat0) * M_PER_DEG_LAT
             de = (s["lon"] - lon0) * M_PER_DEG_LAT * math.cos(math.radians(lat0))
             s["cross"] = de * math.cos(psi0) - dn * math.sin(psi0)
             m["cross_max"] = max(m["cross_max"], abs(s["cross"]))
-            while m["phase_idx"] < N_PHASES and t >= PHASE_START[m["phase_idx"] + 1]:
+            while (
+                m["phase_idx"] < N_PHASES
+                and not m["go_around"]  # go-around: faz ilerlemez (INIS'te kalınır)
+                and t >= PHASE_START[m["phase_idx"] + 1]
+            ):
                 m["gates"].append(_eval_gate(m["phase_idx"], last_s, m))
                 m["phase_times"][m["phase_idx"]] = t - m["t_phase_start"]
                 m["t_phase_start"] = t
                 m["phase_idx"] += 1
                 m["h_sum"], m["h_n"] = 0.0, 0  # yeni faz: ortalama sıfırla
+            if (
+                failure_t is None
+                and failure_phase < N_PHASES
+                and m["phase_idx"] >= failure_phase
+            ):
+                failure_t = t  # arıza saati kaydedildi (tek sefer)
             s["phase"] = float(m["phase_idx"])
             s["failure_phase"] = float(failure_phase)
+            s["failure_t"] = float(failure_t) if failure_t is not None else 1e9
             s["mass_frac"] = mass_frac
             s["was_airborne"] = float(was_airborne)
             s["td_time"] = m["td_t"]
@@ -706,7 +936,10 @@ def run_flight(
 
             ap.step(t, s, fdm, dt_eff)
 
-            if twin_cmds:  # gerçek mod: boş/None değilse sürülebilir kanalları ez
+            if twin_cmds and not m["go_around"]:
+                # gerçek mod: boş/None değilse sürülebilir kanalları ez.
+                # go-around penceresinde taban otopilot yetkiyi DEVRALIR
+                # (güvenlik önceliği; ikiz-GA el sıkışması Faz 4'te rafine).
                 _apply_twin_commands(fdm, ap, twin_cmds)
 
             if not fdm.run():  # False: çözücü durdu (çözemsizlik vb.)
@@ -749,7 +982,11 @@ def run_flight(
                 m["td_theta"] = math.degrees(s2["theta"])
                 m["td_dev"] = abs(cross2)
                 m["land_nz"] = nz
-                if m["phase_idx"] < 5 or m["td_sink"] > CRASH_SINK_MS:
+                if (
+                    m["phase_idx"] < 5
+                    or m["td_sink"] > CRASH_SINK_MS
+                    or m["go_around"]  # takım geride: temas = gövde teması (kaza)
+                ):
                     m["crashed"] = True
                     end_t = t
                     break
@@ -761,6 +998,34 @@ def run_flight(
                     m["crashed"] = True
                     end_t = t
                     break
+            if (
+                m["phase_idx"] == 5
+                and not m["go_around"]
+                and not m["touched"]
+                and not m["crashed"]
+                and agl2 > GA_MIN_AGL_FT
+                and ap.thr_cap >= GA_MIN_THRUST_CAP
+            ):
+                # Go-around kararı (plan.md §2 karar 9; KABA kural — Faz 4
+                # rafine eder): sapma eşiği aşıldı YA DA glide yolu kararsız
+                # (flare penceresinde kaza-eşdeğeri pencere batışı ya da
+                # INIS hız eşiğinin altı enerji kaybı). Karar tabanı
+                # (GA_MIN_AGL_FT) altında VEYA itki kapasitesi yetersizken
+                # (GA_MIN_THRUST_CAP) denenmez: normal iniş/kaza yolu sürer.
+                sink_win = max(0.0, sum(td_win) / len(td_win)) if td_win else 0.0
+                dev_hit = abs(cross2) > GA_DEVIATION_M
+                sink_hit = agl2 <= GA_FINAL_AGL_FT and sink_win > GA_SINK_MS
+                slow_hit = s2["vc"] < GA_MIN_SPEED_KT * KT2FPS
+                if dev_hit or sink_hit or slow_hit:
+                    m["go_around"] = True
+                    m["ga_t"] = t
+                    m["ga_reason"] = (
+                        "deviation" if dev_hit
+                        else "sink_rate" if sink_hit
+                        else "low_speed"
+                    )
+                    ga_end_t = t + GO_AROUND_DURATION_S
+                    ap.go_around = True  # otopilot tırmanışa döner (gaz+burun)
             td_win.append(-s2["hdot"] * FPS2MS)  # aşağı-pozitif dikey hız (m/s)
 
             if writer is not None:  # 100 Hz düşük-örnekleme (sim zamanı)
@@ -785,8 +1050,8 @@ def run_flight(
     outcome = "full_success"
     if m["crashed"]:
         outcome, reasons = "failure", ["crash"]
-    elif not m["touched"]:  # görev sonunda temas yok: go-around eşdeğeri
-        outcome = "partial_success"
+    elif not m["touched"]:  # go-around (karar 9) veya görev sonunda temas yok
+        outcome = "partial_success"  # yarı başarı: go-around tam başarı sayılmaz
     else:
         if m["land_nz"] > HARD_NZ:  # plan.md: sert iniş = G > 3.0
             reasons.append("hard_landing")
@@ -812,6 +1077,8 @@ def run_flight(
         "gates": m["gates"],
         "touched": bool(m["touched"]),
         "crashed": bool(m["crashed"]),
+        "go_around": bool(m["go_around"]),
+        "ga_reason": m["ga_reason"],  # None | deviation | sink_rate | low_speed
         "twin_mode": twin_mode,
         "twin_stub": twin_stub,
         "twin_fault": twin_fault,
