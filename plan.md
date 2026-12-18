@@ -241,6 +241,10 @@ Tüm nesiller tamamlandığında çalışır; altta **Generation Slider** (Gen 0
 
 5. **İkiz hız yasası kalıntısı (W3-C kanıtı):** flare penceresinde ikiz 204–216 kt ile gelen iki varyantı temassız bırakıyor (partial_success; failure/nz yok) — yaklaşma-fazı enerji/hız devrinin A5 sahasında kalıcı çözümü sonraki dalın hedefi.
 
+## 13.5 W4 Dalı: 5-Ajanlı Uygulama Planı (Analiz Dalgası Çıktısı)
+
+3 analiz ajanının kanıtlı bulgularına hizalı 5-paralel-teslim planı: **A4 dürüst-telemetri + A5 ikiz hız yasası + A7 RCA'yı-gördür + A2 RCA→gövde döngüsü + A6 Tier-2 gerçek koşum spike'ı + A10 şema v1.2.0/test/kanıt-tier**. Tam görev kartları, aşama diyagramı, bilinçli-kırılma listesi ve doğrulama matrisi: [`docs/w4_five_agent_plan.md`](docs/w4_five_agent_plan.md). Hedef: zincir 5'te tam başarı ≥%80, aksiyon hattı canlı, Tier-2'de ≥1 gerçek koşum.
+
 ## 14. 10-Agent Paralel Yürütme Mimarisi
 
 Hız iki kaynaktan gelir: (1) bağımsız modüllerin paralel geliştirilmesi, (2) uzun hesap koşularının (JSBSim/PX4) geliştirme ajanlarından ayrı akması. Çakışmayı önleyen tek kural ailesi: **tek yazar + donmuş sözleşmeler + QA kapısı**.
