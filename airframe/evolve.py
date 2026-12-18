@@ -203,6 +203,20 @@ ACTION_TARGET_MAP: dict[str, TargetSpec] = {
             "senaryolarında mass_kg ile tüketilir (Faz 2+ kararı bekler)."
         ),
     ),
+    # --- W4 §2c/§3 yeni RCA hedefi (canlı A2 yolu designer.optimize) --------
+    "wing.structural_margin": TargetSpec(
+        target_param="wing.structural_margin",
+        owner="a2-airframe",
+        field_path=None,
+        step_fraction=0.0,
+        note=(
+            "Yapısal marj sözleşme alanı değildir (donmuş sözleşmeye alan "
+            "eklenmez — plan.md §14.3); CANLI A2 yolu AirframeDesigner.optimize: "
+            "RCA etiketi (shear_energy_mgmt/heavy_shear_crash) → ağırlık seti → "
+            "optimizer.optimize_wing(impose_structural=True) → apply_optimized. "
+            "apply_actions aksiyon katmanı için pending."
+        ),
+    ),
     # --- A5 (PX4 ikizi) sahipliğindeki hedefler -----------------------------
     "yaw_pid.kp": TargetSpec(
         target_param="yaw_pid.kp",
@@ -246,6 +260,26 @@ ACTION_TARGET_MAP: dict[str, TargetSpec] = {
         step_fraction=0.0,
         note="PX4 kontrol yapı ağacı (blok ekleme) — A5 sahipliği.",
     ),
+    "fw.approach_speed_kt": TargetSpec(
+        target_param="fw.approach_speed_kt",
+        owner="a5-autopilot",
+        field_path=None,
+        step_fraction=0.0,
+        note=(
+            "İkiz yaklaşma/flare hız referansı (W4 §2b kazanç yolu, 150-165 kt "
+            "hedef bandı) — A5 sahipliği."
+        ),
+    ),
+    "flare.speed_law_block": TargetSpec(
+        target_param="flare.speed_law_block",
+        owner="a5-autopilot",
+        field_path=None,
+        step_fraction=0.0,
+        note=(
+            "Flare penceresine yaklaşma-hız yasası bloğu (PX4 kontrol yapı "
+            "ağacı; karar 12 kazanç+yapı) — A5 sahipliği."
+        ),
+    ),
     "engine_out.recovery_block": TargetSpec(
         target_param="engine_out.recovery_block",
         owner="a5-autopilot",
@@ -267,6 +301,16 @@ ACTION_TARGET_MAP: dict[str, TargetSpec] = {
         field_path=None,
         step_fraction=0.0,
         note="Görev tanımı A3 üretir, A1 onaylar — gövde kapsamı dışı.",
+    ),
+    "profile.approach_speed": TargetSpec(
+        target_param="profile.approach_speed",
+        owner="a3-mission",
+        field_path=None,
+        step_fraction=0.0,
+        note=(
+            "Görev profili yaklaşma hızı (W4 §2c: fazladan enerji kaynakta "
+            "kırpılır) — A3 üretir, A1 onaylar; gövde kapsamı dışı."
+        ),
     ),
 }
 

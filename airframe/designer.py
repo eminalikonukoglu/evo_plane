@@ -20,10 +20,14 @@ objective/kısıtlara gireceğini belirler.
   iki ucun VLM analizini karşılaştırır: evrim döngüsünün "bu adım fiziksel
   olarak neyi ne kadar değiştirir?" kanıtı.
 
-``optimize()`` Faz 3'te etkinleşir (NotImplementedError; docstring'de
-algoritma anahattı). AeroSandbox tembel yüklenir
-(``airframe._lazy.require_aerosandbox``); aerosandbox kurulu olmasa da bu
-modül içe aktarılabilir kalır.
+``optimize()`` (``AirframeDesigner``) RCA→gövde tam döngüsüdür (W4 planı
+§2d): A7 fiziksel kök neden etiketlerinden ağırlık seti kurulur,
+``optimizer.optimize_wing`` (mevcut gradyan motoru; ``impose_structural=
+True`` varsayılan) koşturulur ve ``optimizer.apply_optimized`` sonucu
+döndürülür. RCA gövde-kanıt taşımıyorsa eski stub sinyali
+(``NotImplementedError``) birebir korunur (davranış değişmez). AeroSandbox
+tembel yüklenir (``airframe._lazy.require_aerosandbox``); aerosandbox
+kurulu olmasa da bu modül içe aktarılabilir kalır.
 
 Sahiplik: A2 (plan.md §14.1); yazma hakkı yalnızca ``airframe/`` klasöründe.
 """
@@ -32,15 +36,28 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import replace
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any
 
 from ._lazy import require_aerosandbox
 from .definition import AircraftDefinition
 from .evolve import ACTION_TARGET_MAP
 from .limit_box import DEFAULT_LIMIT_BOX, LimitBox
 
-__all__ = ["AirframeDesigner", "analyze_wing", "apply_limit_box", "sensitivity_check"]
+if TYPE_CHECKING:
+    # Çevrim kırıcı: ``optimizer`` bu modülden ``analyze_wing`` import eder;
+    # modül düzeyinde import döngü kurardı. Çalışma-zamanı importu
+    # ``AirframeDesigner.optimize`` içinde tembel yapılır (aynı zamanda
+    # W4 planı §2d'nin "erken-modül bağımlılığı değil" kuralına uyar).
+    from .optimizer import ApplyOptimizedResult, OptimizeResult
+
+__all__ = [
+    "AirframeDesigner",
+    "RcaOptimizeResult",
+    "analyze_wing",
+    "apply_limit_box",
+    "sensitivity_check",
+]
 
 #: VLM'de kullanılan profil: simetrik NACA0012 — ilk turlar için nötr seçim
 #: (kamber etkisi CL0'ı bozmasın; Faz 3'te gerçek profil verisine geçilir).
@@ -54,6 +71,83 @@ _ALPHA_POINTS_DEG: tuple[float, float] = (2.0, 6.0)
 #: ile birebir aynı sabit — duyarlılık kanıtı, evrimin uyguladığı adımın
 #: aynısını ölçer (birebir sabit kopya değil, tek kaynak: ACTION_TARGET_MAP).
 _WING_AREA_STEP_FRACTION: float = ACTION_TARGET_MAP["wing.area"].step_fraction
+
+#: Eski stub sinyali (W4 planı §2d: boş/etkisiz RCA'da davranış değişmez —
+#: mesaj birebir korunur; kanıt: ``artifacts/a2_w4/stub_signal_before.json``
+#: ↔ ``empty_rca_equivalence.json``).
+_STUB_SIGNAL: str = (
+    "Faz 3'te etkinleşir: AeroSandbox gradyan optimizasyonu (plan.md §11 Faz 3)"
+)
+
+#: RCA ağırlık seti — plan.md §3 pinli fiziksel etiketler (A7 üretir, bu
+#: modül tüketir). Ağırlık ölçeği ``metrics.actions`` öncelik geleneğini
+#: izler: kaza 1.00 (karar 8'in en ağır başarısızlığı), birincil 0.90,
+#: destek 0.80. A7 sabit modülü paralel dalda olduğundan adlar plan §3
+#: tablosundan birebir alınır; eşleşme koordinatörün çapraz-uyum grepiyle
+#: denetlenir (kopya sabit değil, pinli sözleşme adı).
+RCA_PHYSICAL_WEIGHTS: dict[str, float] = {
+    "heavy_shear_crash": 1.00,
+    "approach_energy_excess": 0.90,
+    "shear_energy_mgmt": 0.80,
+}
+
+#: Kontrol etiketleri (plan.md §3 pinli adlar): gövde kapsamı DIŞI — A5
+#: kazanç/yapı yolu (``flare_speed_law`` → flare hız yasası,
+#: ``lateral_energy_mgmt`` → yan kanal enerji yönetimi). Tanınırlar ama
+#: geometri ağırlığı TAŞIMAZLAR; çıktıda ayrı raporlanırlar.
+RCA_CONTROL_LABELS: frozenset[str] = frozenset({"flare_speed_law", "lateral_energy_mgmt"})
+
+#: Taban iterasyon bütçesi — zincir konvansiyonu
+#: (``orchestrator.run0.GRADIENT_BUDGET_ITERS`` ile aynı 20; bağlama A1'de).
+_RCA_BASE_BUDGET_ITERS: int = 20
+
+
+def _rca_labels(
+    rca_report: dict[str, Any] | None,
+) -> tuple[list[str], list[str], list[str]]:
+    """RCA raporundan etiket listelerini çıkarır: ``(physical, control, unknown)``.
+
+    Kabul edilen biçimler (``metrics.actions._collect_causes`` ailesiyle
+    aynı): ``{"physical": [...], "control": [...]}`` (``evaluate`` çıktısı —
+    canonical), ``{"rca": {...}}`` sarmalayıcısı, ``{"root_causes": [...]}``
+    düz listesi ve düz liste. Dizi olmayan alanlar ve dizge olmayan öğeler
+    sessizce yoksayılır (varsayım yok — ``metrics.engine`` geleneği);
+    etiketin tarafı kabından değil AİRLİĞİNDEN okunur: ağırlık
+    tablosunda fiziksel etiketse physical, ``RCA_CONTROL_LABELS``
+    kümesindeyse control, ikisinde de değilse unknown. Tekilleştirme sıra
+    koruyarak yapılır (frekans ağırlıklandırması Faz 3 devamıdır).
+    """
+    payload: Any = rca_report
+    if isinstance(payload, dict) and isinstance(payload.get("rca"), dict):
+        payload = payload["rca"]  # evaluate çıktısı sarmalanmış gelebilir
+
+    raw: list[tuple[str, str]] = []
+    if isinstance(payload, dict):
+        for side in ("physical", "control"):
+            value = payload.get(side)
+            if isinstance(value, (list, tuple)):
+                raw.extend((side, str(item)) for item in value if isinstance(item, str))
+        flat = payload.get("root_causes")
+        if isinstance(flat, (list, tuple)):
+            raw.extend(("root_causes", str(item)) for item in flat if isinstance(item, str))
+    elif isinstance(payload, (list, tuple)):
+        raw.extend(("root_causes", str(item)) for item in payload if isinstance(item, str))
+
+    physical: list[str] = []
+    control: list[str] = []
+    unknown: list[str] = []
+    for _side, label in raw:
+        if label in RCA_PHYSICAL_WEIGHTS:
+            physical.append(label)
+        elif label in RCA_CONTROL_LABELS:
+            control.append(label)
+        else:
+            unknown.append(label)
+    return (
+        list(dict.fromkeys(physical)),
+        list(dict.fromkeys(control)),
+        list(dict.fromkeys(unknown)),
+    )
 
 
 def _as_definition(value: AircraftDefinition | dict[str, Any], arg: str) -> AircraftDefinition:
@@ -356,6 +450,38 @@ def sensitivity_check(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class RcaOptimizeResult:
+    """``AirframeDesigner.optimize`` çıktısı: apply sonucu + optimize kanıtı.
+
+    Attributes:
+        definition: Optimize edilen yeni tanım (``apply.definition`` ile
+            aynı nesne; kolaylık alanı).
+        apply: ``optimizer.apply_optimized`` çıktısı — W4 planı §2d'nin
+            "``ApplyResult``"ı: yazılan alan deltaları (``changes``), kutu
+            kırpma raporu, ``validate_limits`` onayı.
+        optimize: ``optimizer.OptimizeResult`` — J eğrisi, iyileşme %,
+            iterasyon/maliyet verisi (kanıt; run0 bağlaması blok üretirken
+            bunu okur).
+        rca_weights: Fiziksel etiket → ağırlık (plan.md §3 pinli adlar;
+            alfabetik sıralı demet demeti).
+        rca_control: Kontrol etiketleri (A5 yolu; gövde ağırlığı yok).
+        rca_unknown: Tanınmayan etiketler (varsayım yok — yalnız rapor).
+        budget_iters: Etkin iterasyon bütçesi (ağırlık kütlelesiyle ölçekli
+            ya da çağıranın zorladığı değer).
+        rca_mass: Etkin ağırlık kütlelesi ``min(1, Σw)`` — bütçe ölçeği.
+    """
+
+    definition: AircraftDefinition
+    apply: ApplyOptimizedResult
+    optimize: OptimizeResult
+    rca_weights: tuple[tuple[str, float], ...]
+    rca_control: tuple[str, ...]
+    rca_unknown: tuple[str, ...]
+    budget_iters: int
+    rca_mass: float
+
+
 class AirframeDesigner:
     """AeroSandbox tabanlı gövde yeniden-parametreleştirme ve optimizasyon.
 
@@ -364,49 +490,112 @@ class AirframeDesigner:
     Araç bağımlılığı tembel yüklenir (``airframe._lazy.require_aerosandbox``);
     aerosandbox kurulu olmasa da bu sınıf içe aktarılabilir kalır.
 
-    Sınıfın bugünkü işi Faz 3 optimizasyon kabuğudur (``optimize``, stub);
-    gerçek VLM analiz/duyarlılık kanıtı modül düzeyindeki ``analyze_wing``
-    ve ``sensitivity_check`` fonksiyonlarındadır.
+    Sınıfın bugünkü işi RCA→gövde optimizasyon kabuğudur (``optimize``):
+    etiket → ağırlık seti → ``optimize_wing`` (yapısal mod) →
+    ``apply_optimized``. Gerçek VLM analiz/duyarlılık kanıtı modül
+    düzeyindeki ``analyze_wing`` ve ``sensitivity_check`` fonksiyonlarındadır.
     """
 
     def optimize(
-        self, base_definition: dict[str, Any], rca_report: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Baz gövdeyi RCA etiketlerine göre gradyan-tabanlı yeniden-optimize eder.
+        self,
+        base_definition: AircraftDefinition | dict[str, Any],
+        rca_report: dict[str, Any] | None,
+        *,
+        budget_iters: int | None = None,
+        impose_structural: bool = True,
+        limit_box: LimitBox | None = None,
+    ) -> RcaOptimizeResult:
+        """Baz gövdeyi RCA etiketlerinden türeyen ağırlık setiyle optimize eder.
 
-        plan.md §11 Faz 3'te etkinleşir; bugün ``NotImplementedError`` fırlatır.
-        Faz 3 algoritma anahattı:
+        W4 planı §2d (RCA→gövde tam döngü): A7 fiziksel kök neden
+        etiketleri → ağırlık seti → ``optimizer.optimize_wing`` (mevcut
+        gradyan motoru; ``impose_structural=True`` varsayılan — kütle
+        geri-beslemesi + karar 16 max-G cezası) → ``optimizer.apply_optimized``
+        sonucu. Zincir: RCA kanıtı → gradyan kanat bacağı → kutu onaylı
+        tanım; ``evolve.apply_actions`` aksiyon katmanı kullanılmaz
+        (optimizer yolunun mevcut kuralı — ``airframe.optimizer`` docstring).
 
-        1. **Etiket ayrıştırma:** ``rca_report`` (A7, metrics.schema.json)
-           içinden "fiziksel" kök neden etiketleri ve frekansları çıkarılır;
-           "kontrol" etiketleri bu modülün kapsamı dışıdır (A5'e aittir).
-           Etiket → geometri kolu eşlemesi:
-        2. **Problem kurulumu:** ``aerosandbox.OptimizationProblem`` kurulur;
-           tasarım değişkenleri ``LimitBox`` sınırlarıyla bağlanır:
-        3. **Amaç fonksiyonu:** ağırlıklı görev metriklerinin (kaza oranı,
-           max G, sink rate, tailstrike, pist sapması) aero-surrogate tahmini
-           minimize edilir; ağırlıklar etiket frekansından gelir:
-        4. **Kısıtlar:** trim (denge uçuşu), yakıt/kütle tutarlılığı ve
-           ``validate_limits`` kutusu.
-        5. **Çözüm:** gradyan tabanlı çözücü (``optim.optimize``) koşturulur;
-           başarısızlıkta son geçerli aday geri çekilir.
-        6. **Çıkış:** yeni tanım ``apply_limit_box`` ile kutuya son kez
-           sıkıştırılır, ``AircraftDefinition.validate_limits`` ile doğrulanır,
-           ``generation`` bir artırılır ve şema sözlüğü döndürülür.
+        Ağırlık seti (``RCA_PHYSICAL_WEIGHTS``, plan.md §3 pinli adlar):
+        ``heavy_shear_crash`` 1.00, ``approach_energy_excess`` 0.90,
+        ``shear_energy_mgmt`` 0.80; etkin kütle ``min(1, Σw)``. Kanıt
+        kütlesinin tüketimi bu dalda üç dürüst koldadır: (1) **kapı** —
+        kütle 0 (boş/etkisiz/şekil-bozuk RCA) → eski stub sinyali BİREBİR
+        fırlar (``_STUB_SIGNAL``; davranış değişmez kanıtı zorunlu ve
+        mevcut: ``artifacts/a2_w4/empty_rca_equivalence.json``); (2)
+        **mod** — kütle > 0 → yapısal mod (fiziksel etiketler yapısal ve
+        kaldırma-marjı talebidir); (3) **bütçe** — ``budget_iters=None``
+        iken etkin bütçe ``_RCA_BASE_BUDGET_ITERS·(1 + kütle)`` (kanıt
+        ağırlığı arama derinliğini ölçekler; yön kutu + cezayla sabittir).
+        Etiket frekansının çok-amaçlı J'ye ağırlıklandırılması Faz 3
+        devamıdır (eski stub docstring'inin 3. madde anahattı; bu daldaki
+        motor tek amaçlıdır). Kontrol etiketleri (``flare_speed_law``,
+        ``lateral_energy_mgmt``) A5 yolundadır: tanınır, ağırlık taşımaz,
+        ``rca_control``'de raporlanır; bilinmeyen etiketler için varsayım
+        YOKTUR (``rca_unknown``'da raporlanır).
 
         Args:
             base_definition: Şema biçiminde baz gövde sözlüğü (önceki nesil
-                şampiyonu ya da Gen 0 taban çizgisi).
-            rca_report: A7 kök neden raporu (fiziksel/kontrol etiketleri).
+                şampiyonu ya da Gen 0 taban çizgisi); dolu-RCA yolunda
+                **değiştirilmez**.
+            rca_report: A7 kök neden raporu — ``{"physical": [...],
+                "control": [...]}`` (``evaluate`` çıktısı), ``{"rca": {...}}``
+                sarmalayıcısı ya da ``{"root_causes": [...]}`` düz listesi.
+            budget_iters: Sabit bütçe zorlaması; ``None`` (varsayılan)
+                ağırlık kütlelesiyle ölçeklenmiş bütçeyi kullanır.
+            impose_structural: Yapısal/max-G ceza modu; varsayılan ``True``
+                (W4 planı §2d pinli default).
+            limit_box: Onay kutusu; ``None`` → ``DEFAULT_LIMIT_BOX`` (kutu
+                nesiller arası sabittir — karar 15).
 
         Returns:
-            Şema biçiminde yeni gövde sözlüğü (``aircraft_def.json``).
+            ``RcaOptimizeResult``: ``apply`` (``ApplyOptimizedResult`` —
+            plan §2d'nin "ApplyResult"ı), ``optimize`` (``OptimizeResult`` —
+            J eğrisi/iyileşme kanıtı) ve RCA provenance'ı (ağırlıklar,
+            kontrol/bilinmeyen etiketler, kütle, etkin bütçe).
 
         Raises:
-            NotImplementedError: Faz 3'e kadar stub.
+            NotImplementedError: RCA gövde-kanıt taşımıyorsa (ağırlık
+                kütlelesi 0) — eski stub sinyali birebir.
+            TypeError: Dolu RCA yolunda tanım sözlük/tanım değilse ya da
+                kutu ``LimitBox`` değilse (``optimize_wing``/``apply_optimized``).
+            ValueError: ``budget_iters < 1`` zorlanmışsa.
+            ImportError: AeroSandbox/casadi kurulu değilse (tembel import,
+                Türkçe kurulum ipucuyla).
         """
-        raise NotImplementedError(
-            "Faz 3'te etkinleşir: AeroSandbox gradyan optimizasyonu (plan.md §11 Faz 3)"
+        physical, control, unknown = _rca_labels(rca_report)
+        weights = {label: RCA_PHYSICAL_WEIGHTS[label] for label in physical}
+        mass = min(1.0, sum(weights.values()))
+        if mass <= 0.0:
+            # ESKİ SİNYAL (W4 planı §2d: boş RCA → davranış değişmez): tanım
+            # bile doğrulanmaz — eski stub her girdide buradan geçiyordu.
+            raise NotImplementedError(_STUB_SIGNAL)
+
+        defn = _as_definition(base_definition, "base_definition")
+        effective_budget = (
+            budget_iters
+            if budget_iters is not None
+            else _RCA_BASE_BUDGET_ITERS + round(_RCA_BASE_BUDGET_ITERS * mass)
+        )
+        # Tembel import (çevrim kırıcı): optimizer bu modülden analyze_wing
+        # import eder; modül düzeyinde import döngü kurardı (bkz. TYPE_CHECKING).
+        from .optimizer import apply_optimized, optimize_wing
+
+        result = optimize_wing(
+            defn,
+            effective_budget,
+            limit_box=limit_box,
+            impose_structural=impose_structural,
+        )
+        applied = apply_optimized(result, defn, limit_box=limit_box)
+        return RcaOptimizeResult(
+            definition=applied.definition,
+            apply=applied,
+            optimize=result,
+            rca_weights=tuple(sorted(weights.items())),
+            rca_control=tuple(sorted(control)),
+            rca_unknown=tuple(sorted(unknown)),
+            budget_iters=effective_budget,
+            rca_mass=mass,
         )
 
 

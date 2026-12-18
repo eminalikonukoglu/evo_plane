@@ -13,8 +13,9 @@ Modüller:
 - ``designer``: AeroSandbox köprüsü — ``analyze_wing`` (gerçek VLM analizi,
   iki AoA noktası: CL_α/CL0/CD0/indüklenmiş direnç) + ``sensitivity_check``
   (kanat alanı ±%2 evrim adımının VLM duyarlılık kanıtı) + ``apply_limit_box``;
-  ``AirframeDesigner.optimize()`` RCA-ağırlıklı çok-amaçlı sürüm için stub
-  (NotImplementedError).
+  ``AirframeDesigner.optimize()`` RCA→gövde tam döngüsü (etiket → ağırlık →
+  ``optimize_wing`` → ``apply_optimized``; boş/etkisiz RCA'da eski stub
+  sinyali birebir korunur — W4 planı §2d).
 - ``optimizer``: Faz 3 gradyan kanat optimizasyonu (plan.md §7 adım 1) —
   ``objective``/``objective_report`` (seyir verimliliği: J = CDi(CL_cruise) +
   ε·CD0), ``optimize_wing`` (VLM-in-the-loop projeksiyonlu gradyan döngüsü,
@@ -49,7 +50,13 @@ from __future__ import annotations
 
 from .conversion import ConversionSpec, compare, convert
 from .definition import AircraftDefinition, Engine, Geometry, Mass
-from .designer import AirframeDesigner, analyze_wing, apply_limit_box, sensitivity_check
+from .designer import (
+    AirframeDesigner,
+    RcaOptimizeResult,
+    analyze_wing,
+    apply_limit_box,
+    sensitivity_check,
+)
 from .evolve import (
     ACTION_TARGET_MAP,
     ENGINE_TARGET_MAP,
@@ -106,6 +113,7 @@ __all__ = [
     "Mass",
     "MeshExport",
     "OptimizeResult",
+    "RcaOptimizeResult",
     "SkippedAction",
     "TargetSpec",
     "analyze_wing",

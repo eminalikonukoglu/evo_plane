@@ -133,7 +133,35 @@ _WING_MASS_FRACTION: float = 0.13
 
 #: Karar 16 (plan.md §2): görev başarı hedefi **max G ≤ 3.0**. max-G cezası
 #: bu limiti korur; ``q_limit`` darbesinde ``n_limit = q·S·CL_max/W``.
-_G_LIMIT: float = 3.0
+#: K2 (W4 planı §6): sabitin TEK kaynağı ``metrics.strategy.MAX_G_LIMIT``
+#: (A7 sabit modülü) — 3 kopya → 1. Import **tembeldir** (plan.md §2d:
+#: erken-modül bağımlılığı kurulmaz); ilk kullanımda import edilip
+#: ``_G_LIMIT_CACHE``'e yazılır. Import döngüsü yoktur: ``metrics/`` paketi
+#: ``airframe/``'i import etmez (kanıt: ``artifacts/a2_w4/
+#: import_cycle_probe.json`` — sys.modules sondası + çift-yön import).
+_G_LIMIT_SOURCE: str = "metrics.strategy.MAX_G_LIMIT"
+
+#: Tek-kaynak okuma önbelleği: ``"value"`` → max-G limiti, ``"spec"`` →
+#: yapısal provenance özeti (``_structural_spec``). İlk kullanımda dolar.
+_G_LIMIT_CACHE: dict[str, float] = {}
+
+
+def _g_limit() -> float:
+    """max-G limitini TEK kaynaktan döndürür (tembel import + önbellek).
+
+    Değer ``metrics.strategy.MAX_G_LIMIT``'dir (plan.md §2 karar 16: ≤ 3.0);
+    yerine kaldırılan eski ``_G_LIMIT = 3.0`` sabitiyle sayısal olarak
+    birebir aynıdır (davranış-özdeşlik kanıtı: ``artifacts/a2_w4/
+    k2_golden_objective_report_after.json`` — düzenleme öncesi/sonrası
+    yapısal blok alan alan eşittir).
+    """
+    cached = _G_LIMIT_CACHE.get("value")
+    if cached is None:
+        from metrics.strategy import MAX_G_LIMIT  # tembel import — kasıtlı (K2)
+
+        cached = float(MAX_G_LIMIT)
+        _G_LIMIT_CACHE["value"] = cached
+    return cached
 
 #: max-G cezasının yumuşak eşiği: limitin bu marj altında erken başlar
 #: (kuadratik cezanın eğimi limitte zaten baskın olsun ki optimum eşiğin
@@ -211,19 +239,28 @@ _METHOD: str = (
     "gradyan ileri-fark (feasibl değilse geri-fark), Armijo line search"
 )
 
-#: Yapısal/max-G ceza modunun provenance özeti (``objective_report``'ın
-#: ``structural.spec`` alanına ve ``optimize_wing``'in ``objective_spec``
-#: uzantısına yazılır; sabitler f-string ile gömülür — kayma yapmaz).
-_STRUCTURAL_SPEC: str = (
-    "MTOW_est(S) = MTOW + "
-    f"{_WING_MASS_FRACTION:g}·m_empty·(S/{_STRUCTURAL_REF_AREA_M2:g}−1) "
-    "(kanat kütle kesri; Raymer kanat-grup ~%11-14 bandı; alan çapası "
-    "donmuş Gen 0 sözleşmesi); n_limit = q_limit·S·CL_max/W_est, "
-    f"CL_max = stok f16 tepe ≈ {_CL_MAX_REF:g}; "
-    "ceza = ağırlık·max(0, n_limit−G_limit·(1−marj))², "
-    f"ağırlık {_G_PENALTY_WEIGHT:g}, marj {_G_SOFT_MARGIN:g}, "
-    f"G_limit {_G_LIMIT:g}"
-)
+def _structural_spec() -> str:
+    """Yapısal/max-G ceza modunun provenance özetini üretir (tembel, önbellekli).
+
+    Eski ``_STRUCTURAL_SPEC`` modül-sabitinin işlevini sürdürür; tek fark
+    G_limit değerinin ``_g_limit()``'dan (tek kaynak, K2) okunmasıdır.
+    Çıktı dizgesi eski sabitle bayt-birebir aynıdır (``G_limit 3`` — kanıt:
+    ``artifacts/a2_w4/k2_golden_optimize_wing_after.json``).
+    """
+    cached = _G_LIMIT_CACHE.get("spec")
+    if cached is None:
+        cached = (
+            "MTOW_est(S) = MTOW + "
+            f"{_WING_MASS_FRACTION:g}·m_empty·(S/{_STRUCTURAL_REF_AREA_M2:g}−1) "
+            "(kanat kütle kesri; Raymer kanat-grup ~%11-14 bandı; alan çapası "
+            "donmuş Gen 0 sözleşmesi); n_limit = q_limit·S·CL_max/W_est, "
+            f"CL_max = stok f16 tepe ≈ {_CL_MAX_REF:g}; "
+            "ceza = ağırlık·max(0, n_limit−G_limit·(1−marj))², "
+            f"ağırlık {_G_PENALTY_WEIGHT:g}, marj {_G_SOFT_MARGIN:g}, "
+            f"G_limit {_g_limit():g}"
+        )
+        _G_LIMIT_CACHE["spec"] = cached
+    return cached
 
 #: Yapısal modda yöntem etiketi (``_METHOD`` + ceza katmanı notu).
 _METHOD_STRUCTURAL: str = _METHOD + "; kütle-geribeslemeli MTOW_est + max-G kuadratik ceza"
@@ -401,7 +438,7 @@ def _structural_feedback(
     delta_empty = _WING_MASS_FRACTION * ref_empty * (ratio - 1.0)
     mtow_est = ref_mtow + delta_empty
     return {
-        "spec": _STRUCTURAL_SPEC,
+        "spec": _structural_spec(),
         "ref_source": _STRUCTURAL_REF_SOURCE,
         "ref_area_m2": _STRUCTURAL_REF_AREA_M2,
         "area_ratio": ratio,
@@ -483,7 +520,7 @@ def objective_report(
     }
     if impose_structural and structural is not None:
         n_limit = q * area * _CL_MAX_REF / weight_n
-        soft_threshold = _G_LIMIT * (1.0 - _G_SOFT_MARGIN)
+        soft_threshold = _g_limit() * (1.0 - _G_SOFT_MARGIN)
         n_excess = max(0.0, n_limit - soft_threshold)
         g_penalty = _G_PENALTY_WEIGHT * n_excess * n_excess
         j += g_penalty
@@ -493,7 +530,7 @@ def objective_report(
             "q_limit_pa": q,
             "cl_max_ref": _CL_MAX_REF,
             "n_limit": n_limit,
-            "g_limit": _G_LIMIT,
+            "g_limit": _g_limit(),
             "g_soft_threshold": soft_threshold,
             "n_excess": n_excess,
             "g_penalty_weight": _G_PENALTY_WEIGHT,
@@ -893,7 +930,7 @@ def optimize_wing(
         f"CL_cruise = W_MTOW/(q·S), V={velocity_mps:g} m/s ISA-SL"
     )
     if impose_structural:
-        spec += f"; +yapısal/max-G ({_STRUCTURAL_SPEC})"
+        spec += f"; +yapısal/max-G ({_structural_spec()})"
     return OptimizeResult(
         best_definition=_definition_at(base, best_span, best_area),
         best_objective=best_j,
