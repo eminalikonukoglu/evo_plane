@@ -113,9 +113,12 @@ for cmd, desc in container_setup_plan(rapor["level"]):
 ```
 
 Doğrulanmış örnek tarama (bu makine): docker CLI VAR, daemon CANLI (v29.7.2),
-PX4 dev imajı YOK → seviye `IMAGE_NONE`; Docker VM RAM 5 GiB (`.wslconfig`
+yardımcı imaj `px4io/px4-sitl:latest` VAR (hazir SITL — **duman testi koşuldu:
+PX4 banner + `init.d-posix/rcS` boot kanıtı, `artifacts/a6_container_smoke.txt`**),
+derleme imajı YOK → seviye `IMAGE_NONE`; Docker VM RAM 5 GiB (`.wslconfig`
 bütçesi readiness notuyla paylaşımlı — tek SITL koşumu yeterli olabilir,
-2–3 eşzamanlılık için gözden geçirme önerilir).
+2–3 eşzamanlılık için gözden geçirme önerilir). Seviye kararı yalnızca derleme
+imajını (`px4io/px4-dev:*`) sayar; yardımcı imaj merdiveni yükseltmez.
 
 ### Kurulum disiplini (Docker B planı)
 

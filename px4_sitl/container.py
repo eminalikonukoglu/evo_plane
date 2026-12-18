@@ -52,10 +52,16 @@ __all__ = [
 _DOCKER_TIMEOUT_S = 15.0
 
 #: Planın kullandığı PX4 geliştirme imajı (Docker Hub — PX4 projesinin resmi
-#: birleşik derleme tabanı; SITL derleme araç zinciri içerir. NOT: eski
-#: ``px4io/px4-dev-simulation`` deposu YOK — Docker Hub API doğrulaması
-#: 2026-12: güncel ad ``px4io/px4-dev``, Ubuntu LTS tabanlı).
-PX4_DEV_IMAGE = "px4io/px4-dev"
+#: birleşik derleme tabanı; SITL derleme araç zinciri içerir. Docker Hub API
+#: doğrulaması 2026-12: depo ``px4io/px4-dev`` günceldir ancak ``latest``
+#: etiketi YOK — yayın etiketi sürümlüdür; günceli ``v1.18.0`` (2026-11).
+#: Eski ``px4-dev-simulation`` deposu kaldırıldı).
+PX4_DEV_IMAGE = "px4io/px4-dev:v1.18.0"
+
+#: ``PX4_DEV_IMAGE``'in depo kısmı (seviye kararı yalnız DERLEME imajını arar;
+#: ``px4-sitl`` gibi yardımcı imajlar seviyeyi yükseltmez, yalnız raporda
+#: listelenir).
+PX4_DEV_REPO = "px4io/px4-dev"
 
 #: Hızlı smoke imajı (opsiyonel adım): resmi hazir SITL konteyneri — PX4 + SIH
 #: sim, tek komut, başsız, çok-mimari (764 MB). Köprü kurulumundan ÖNCE
@@ -191,6 +197,9 @@ def _daemon_mem_gib() -> int | None:
 def _decide_level(cli_found: bool, daemon_live: bool, image_tags: list[str]) -> ContainerLevel:
     """Ham işaretlerden Docker B planı hazırlık seviyesini belirler.
 
+    Seviye yalnızca **derleme imajının** (``PX4_DEV_REPO``) varlığına bakar;
+    yardımcı imajlar (``px4-sitl`` duman imajı vb.) seviyeyi yükseltmez.
+
     Args:
         cli_found: ``docker`` CLI yolu bulundu mu?
         daemon_live: ``docker version`` daemon bilgisi döndürdü mü?
@@ -203,7 +212,8 @@ def _decide_level(cli_found: bool, daemon_live: bool, image_tags: list[str]) -> 
         return ContainerLevel.NO_DOCKER
     if not daemon_live:
         return ContainerLevel.DAEMON_DOWN
-    if not image_tags:
+    dev_present = any(tag.startswith(PX4_DEV_REPO + ":") for tag in image_tags)
+    if not dev_present:
         return ContainerLevel.IMAGE_NONE
     return ContainerLevel.IMAGE_READY
 
@@ -334,13 +344,13 @@ def container_setup_plan(level: ContainerLevel | str) -> list[tuple[str, str]]:
         ),
     )
     step_pull = (
-        f"docker pull {PX4_DEV_IMAGE}:latest",
+        f"docker pull {PX4_DEV_IMAGE}",
         (
             "PX4 derleme imajını çek (SITL derleme araç zinciri içerir; ~2–4 GB "
             "disk, bağlantıya göre 5–20 dk). Admin gerektirmez. OPSİYONEL hızlı "
-            f"kanıt: `docker pull {PX4_SITL_IMAGE}:latest` (764 MB) — hazir SITL "
-            "konteyneri, köprü kurulumundan önce 'PX4 konteynerde açılıyor mu?' "
-            "duman testi."
+            f"kanıt: `docker pull {PX4_SITL_IMAGE}` (764 MB) — hazir SITL "
+            "konteyneri; bu makinede koşuldu: PX4 banner + init script boot "
+            "kanıtı (konteynerde PX4 açılıyor — B planı işliyor)."
         ),
     )
     step_clone = (
@@ -353,7 +363,7 @@ def container_setup_plan(level: ContainerLevel | str) -> list[tuple[str, str]]:
     step_build = (
         (
             f"docker run --rm {mount_arg} -w {_CONTAINER_PX4_DIR} "
-            f'{PX4_DEV_IMAGE}:latest bash -lc "make px4_sitl_default -j$(nproc)"'
+            f'{PX4_DEV_IMAGE} bash -lc "make px4_sitl_default -j$(nproc)"'
         ),
         (
             "İlk SITL derlemesi KONTEYNERDE (20–40 dk; kaynak host'ta kalır, derleme "
@@ -364,7 +374,7 @@ def container_setup_plan(level: ContainerLevel | str) -> list[tuple[str, str]]:
     step_run = (
         (
             f"docker run --rm -p 14540-14560:14540-14560/udp {mount_arg} "
-            f"-w {_CONTAINER_PX4_DIR} {PX4_DEV_IMAGE}:latest "
+            f"-w {_CONTAINER_PX4_DIR} {PX4_DEV_IMAGE} "
             f'bash -lc "make px4_sitl jsbsim_f16u_jet HEADLESS=1"'
         ),
         (

@@ -40,8 +40,13 @@ def test_decide_level_merdiveni_sirali_cikar() -> None:
     assert _decide_level(False, False, []) is ContainerLevel.NO_DOCKER
     assert _decide_level(True, False, []) is ContainerLevel.DAEMON_DOWN
     assert _decide_level(True, True, []) is ContainerLevel.IMAGE_NONE
-    assert _decide_level(True, True, ["px4io/px4-dev-simulation:latest"]) is (
+    # Yalnızca DERLEME imajı (px4io/px4-dev:*) seviyeyi yükseltir:
+    assert _decide_level(True, True, ["px4io/px4-dev:v1.18.0"]) is (
         ContainerLevel.IMAGE_READY
+    )
+    # Yardımcı imaj (px4-sitl duman imajı) yükseltmez:
+    assert _decide_level(True, True, ["px4io/px4-sitl:latest"]) is (
+        ContainerLevel.IMAGE_NONE
     )
 
 
