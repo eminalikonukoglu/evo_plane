@@ -234,7 +234,7 @@ Tüm nesiller tamamlandığında çalışır; altta **Generation Slider** (Gen 0
 
 1. ~~**Jet modeli seçimi:**~~ ✅ **F-16 seçildi** — tarama raporu: `docs/jet_model_scan.md` (2026-12-17).
 2. ~~**PX4 sürümü:**~~ ✅ **v1.18.0** (2026-11 yayın; `px4io/px4-dev:v1.18.0` derleme konteyneriyle eşleşir — Docker B planı, karar 32). **JSBSim SITL v1.18'de yerleşik:** `sitl_targets_jsbsim.cmake` model listesinden `<sys>_jsbsim_<model>` hedefleri üretir (mevcut: rascal/malolo/quadrotor_x/hexarotor_x; jsbsim_bridge submodule). F-16U reçetesi: A2 `aircraft.xml`'i jsbsim uçak dizinine paketle + `1040_jsbsim_f16u` init gövde dosyası → `make px4_sitl jsbsim_f16u` (B2 köprü görevi).
-3. **Tier-2 kalibrasyonu:** Faz 1 ölçümleriyle 30–50k hedefinin kesinleştirilmesi. *(Docker B planı canlı: daemon v29.7.2, derleme imajı + PX4 v1.18.0 sığ klon host'ta user-space; konteyner derleme sıradaki adım — admin/onay gerekmez.)*
+3. ~~**Tier-2 kalibrasyonu:**~~ 🔄 **Altyapı TAMAM** (2026-12-18): PX4 v1.18.0 konteynerde derlendi (1160/1160 hedef, `bin/px4` 50.6 MB, host mount kanıtlı — Docker B planı karar 32 sıfır admin); kanıt `artifacts/a6_container_build.txt`. Kalan: F-16U köprü paketi (W2-B reçetesi) → `make px4_sitl jsbsim_f16u` → ilk gerçek JSBSim↔PX4 smoke → hız kalibrasyonuyla 30–50k hedefinin kesinleştirilmesi.
 4. ~~**Tier-1 hız kalibrasyonu:**~~ ✅ **Ölçüldü** — 0,019–0,020 ms/adım; 1M/5 işçi ≈ 65 saat üst sınır; dengeleyici kollar §10'da (2026-12-18 gece).
 
 ---
