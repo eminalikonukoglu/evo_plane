@@ -20,6 +20,7 @@ A7'ye (Metrik & Kök Neden) yayınlanır. Go-around `partial_success` sayılır
 | `sitl.py` | `Tier2Runner` — yapılandırma (`from_config`), kurulum denetimi (`check_px4_install` — gerçek dosya kontrolleri), toplu koşum (`run`) | `run` **stub** (Faz 1) |
 | `readiness.py` | `full_report()` — derin hazırlık taraması (dağıtım tablosu, PX4 kaynak/ikili, araç zinciri, RAM/çekirdek, port ön taraması); `ReadinessLevel` merdiveni; `setup_plan()` — SIRALI kurulum planı | **Gerçek** (salt-okunur tarama) |
 | `container.py` | `container_report()` — Docker B planı taraması (CLI/daemon, PX4 dev imajı, VM RAM, port ön taraması); `ContainerLevel` merdiveni; `container_setup_plan()` — SIRALI konteyner kurulum planı | **Gerçek** (salt-okunur tarama) |
+| `bridge_recipe.py` | `build_recipe()` — F-16U köprü paketi reçetesi (PX4 v1.18 kaynağından okunmuş: model dizini, `22000_jsbsim_f16u` init gövdesi, 3 yama noktası); `render_init_airframe` / `render_bridge_config_xml` / `render_install_commands` / `verify_recipe` — kurulum komutlarını ÜRETİR, koşturmaz | **Gerçek** (salt-okunur üretim + çakışma denetimi) |
 | `bridge_config.py` | `BridgeConfig` — frozen köprü yapılandırması (14560 HIL / 14550 GCS, 120 Hz + lockstep gerekçesi); `launch_command()` — gerçek PX4 başlatma komut dizesi üretimi (çalıştırmaz) | **Gerçek** |
 
 ## WSL2 stratejisi (plan.md §10 risk 1)
