@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "evo_plane: A Self-Evolving UAV Closed-Loop Co-Design Engine"
+abstract: >-
+  Closed-loop co-design engine that evolves a simulated jet airframe and its
+  autopilot together, generation by generation, using AeroSandbox, JSBSim and PX4.
+authors:
+  - alias: eminalikonukoglu
+repository-code: "https://github.com/eminalikonukoglu/evo_plane"
+license: MIT
+version: 0.9.1
+date-released: "2026-12-18"
+keywords:
+  - uav
+  - control co-design
+  - evolutionary optimization
+  - flight simulation
+  - px4
+  - jsbsim
