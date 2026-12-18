@@ -31,9 +31,14 @@ __all__ = [
     "OUTCOMES",
     "PLATEAU_THRESHOLD_PCT",
     "PLATEAU_WINDOW",
+    "RCA_APPROACH_ENERGY_EXCESS",
     "RCA_ENGINE_OUT_RECOVERY_INSUFFICIENT",
+    "RCA_FLARE_SPEED_LAW",
+    "RCA_HEAVY_SHEAR_CRASH",
+    "RCA_LATERAL_ENERGY_MGMT",
     "RCA_LATE_FLARE",
     "RCA_RUDDER_SATURATION_CROSSWIND",
+    "RCA_SHEAR_ENERGY_MGMT",
     "RCA_TAILSTRIKE_HIGH_WEIGHT",
     "RCA_TRAJECTORY_TRACKING_WEAKNESS",
     "RCA_WIND_SHEAR_ENERGY_MGMT",
@@ -71,6 +76,17 @@ RCA_WIND_SHEAR_ENERGY_MGMT: str = "wind_shear_energy_mgmt"
 RCA_LATE_FLARE: str = "late_flare"
 RCA_TRAJECTORY_TRACKING_WEAKNESS: str = "trajectory_tracking_weakness"
 RCA_ENGINE_OUT_RECOVERY_INSUFFICIENT: str = "engine_out_recovery_insufficient"
+
+# W4 genişlemesi (plan.md w4_five_agent_plan.md §2c/§3): kalıntı outcome
+# reason'ları için yeni RCA etiketleri. a4'ün canonical ``NEW_FAILURE_REASONS``
+# üçlüsü (``runner_jsbsim/flight.py``; şema v1.2.0 enum'u) burada LITERAL
+# kullanılır — import kurulmaz, birebir eşlik koordinatör grep'iyle denetlenir
+# (tek-kaynak ilkesi: a10 şema sabiti, a4 üretimi, a7 kural anahtarı).
+RCA_FLARE_SPEED_LAW: str = "flare_speed_law"
+RCA_APPROACH_ENERGY_EXCESS: str = "approach_energy_excess"
+RCA_LATERAL_ENERGY_MGMT: str = "lateral_energy_mgmt"
+RCA_SHEAR_ENERGY_MGMT: str = "shear_energy_mgmt"
+RCA_HEAVY_SHEAR_CRASH: str = "heavy_shear_crash"
 
 
 def _as_reasons(summary: dict[str, Any]) -> list[str]:
@@ -247,6 +263,31 @@ def classify_root_cause(
             and failure.get("type") == "engine"
         ):
             control.add(RCA_ENGINE_OUT_RECOVERY_INSUFFICIENT)
+
+        # Kural 6 — W4: temassız-bitmiş uçuş (float) → çift etiket: flare
+        # hız yasası zayıflığı (kontrol) + fazladan yaklaşma enerjisi
+        # (fiziksel). Reason a4 üretimidir (şema v1.2.0 enum'u; LITERAL).
+        if "no_touchdown_float" in reasons:
+            control.add(RCA_FLARE_SPEED_LAW)
+            physical.add(RCA_APPROACH_ENERGY_EXCESS)
+
+        # Kural 7 — W4: GA'ya kaçış (sapma > 200 m / enerji) → yanal kanalın
+        # GA-enerji yönetimi zayıflığı (kontrol).
+        if "goaround_abort" in reasons:
+            control.add(RCA_LATERAL_ENERGY_MGMT)
+
+        # Kural 8 — W4: shear-enerji yönetimsizliği (600+ kt dalış) → shear
+        # enerji yönetimi (fiziksel); eski kural 3 etiketinden bağımsızdır
+        # (``hard_landing`` şartı yoktur, a4 üretimi ayrı reason'dur).
+        if "shear_energy_unmanaged" in reasons:
+            physical.add(RCA_SHEAR_ENERGY_MGMT)
+
+        # Kural 9 — W4: kaza → ağır shear çakışması (fiziksel). Kayasız
+        # eşleme: reason arşivde a4 üretimine geçene kadar eski zincir
+        # kazaları da aynı etiketi alır (varsayım yok — yalnız reason'a
+        # bakılır; ayrım Faz 2 rafinasyonunun işidir).
+        if "crash" in reasons:
+            physical.add(RCA_HEAVY_SHEAR_CRASH)
 
     return {"physical": sorted(physical), "control": sorted(control)}
 

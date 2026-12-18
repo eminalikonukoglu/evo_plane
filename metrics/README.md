@@ -87,6 +87,16 @@ YOKTUR.
 | 3′ | control | `late_flare` | `hard_landing` var ve kural 3 ateşlemedi (arama yok / shear bilgisi yok / shear kapalı) |
 | 4 | control | `trajectory_tracking_weakness` | `failure_reasons` içinde `mission_target_missed` (arama gerekmez) |
 | 5 | control | `engine_out_recovery_insufficient` | `outcome == "failure"` ve arama VERİLMİŞ ve `failure.type == "engine"` (arama yoksa kural atlanır) |
+| 6a | control | `flare_speed_law` | `failure_reasons` içinde `no_touchdown_float` (arama gerekmez). Reason a4 üretimidir (`runner_jsbsim/flight.py` `NEW_FAILURE_REASONS`; şema v1.2.0 enum'u — LITERAL kullanılır, import kurulmaz). |
+| 6b | physical | `approach_energy_excess` | Aynı kural 6 tetiklemesi: `no_touchdown_float` → çift etiket (kontrol + fiziksel). |
+| 7 | control | `lateral_energy_mgmt` | `failure_reasons` içinde `goaround_abort` (GA'ya kaçış: sapma > 200 m / enerji). |
+| 8 | physical | `shear_energy_mgmt` | `failure_reasons` içinde `shear_energy_unmanaged` (600+ kt shear dalışı; kural 3'ten bağımsız — `hard_landing` şartı yoktur). |
+| 9 | physical | `heavy_shear_crash` | `failure_reasons` içinde `crash`. Kayasız eşleme: a4 üretimine geçene kadar eski zincir kazaları da aynı etiketi alır; ayrım Faz 2 rafinasyonunun işidir. |
+
+W4 genişlemesi (kurallar 6-9) plan `docs/w4_five_agent_plan.md` §2c/§3
+tablosuyla pinlidir; mevcut kurallar (1-5) bayt-bayt korunmuştur (regresyon
+kanıtı: `artifacts/a7_w4/regression_before.json` ↔ `regression_after.json`,
+eski enum kalıplarında çıktı birebir).
 
 Fiziksel etiketler AeroSandbox gövde optimizasyonuna (A2), kontrol
 etiketleri PX4 kazanç/yapı güncellemesine (A5) yönlendirilir (plan.md §4
@@ -131,6 +141,24 @@ işaret eder.
 | `wind_shear_energy_mgmt` | mission_profile | `approach.speed_margin_kt` | artır | 0.90 | Yaklaşma hızına shear payı eklenir (enerji tamponu) |
 | | autopilot_gain | `throttle_pid.kp` | artır | 0.60 | Gaz kanalı tepkisi hızlanır (F100 29k lbf yetki bandı) |
 | | airframe_geometry | `wing.area` | artır | 0.40 | Kaldırma marjı (`tailstrike_high_weight` ile aynı hedefi paylaşır) |
+| `flare_speed_law` | autopilot_gain | `fw.approach_speed_kt` | azalt | 0.90 | İkiz yaklaşma/flare hız referansı 204-216 kt → 150-165 kt hedef bandına iner (a5 kazanç yolu; kural 6) |
+| | autopilot_structure | `flare.speed_law_block` | artır | 0.60 | Flare penceresine yaklaşma-hız yasası bloğu eklenir (karar 12) |
+| `approach_energy_excess` | mission_profile | `profile.approach_speed` | azalt | 0.90 | Profil yaklaşma hızı düşürülür; fazladan enerji kaynakta kırpılır (a3 yolu; kural 6b) |
+| | autopilot_gain | `throttle_pid.kp` | artır | 0.40 | Fazladan enerjide gaz tepkisi hızlanır (`wind_shear_energy_mgmt` ile birleşir) |
+| `lateral_energy_mgmt` | autopilot_gain | `heading_pid.kp` | artır | 0.90 | GA kaçışının yanal izi dış döngü rota kazancı ile kapatılır (kural 7) |
+| | autopilot_gain | `roll_pid.kp` | artır | 0.60 | İç döngü yanal kanal (`trajectory_tracking_weakness` ile birleşir) |
+| `shear_energy_mgmt` | airframe_geometry | `wing.structural_margin` | artır | 0.90 | Shear dalışında kanat yapısal marjı `optimize_wing` impose_structural yoluyla artırılır (a2 yolu; kural 8) |
+| | mission_profile | `profile.approach_speed` | azalt | 0.60 | Shear girişte profil hızı kırpılır (`approach_energy_excess` ile birleşir) |
+| | autopilot_gain | `throttle_pid.kp` | artır | 0.40 | Aşırı hızda gaz kesme tepkisi hızlanır |
+| `heavy_shear_crash` | airframe_geometry | `wing.structural_margin` | artır | 0.90 | Kazanın yapısal okuması: ağır shear yükünde kanat marjı artırılır (a2 yolu; kural 9) |
+| | mission_profile | `profile.approach_speed` | azalt | 0.60 | Dalışa beslenen yaklaşma enerjisi profil sınırıyla kırpılır |
+| | autopilot_gain | `throttle_pid.kp` | artır | 0.40 | Aşırı hızda gaz kesme tepkisi hızlanır |
+
+W4 notu (plan §3 "Önem"): yeni hedeflerden `wing.structural_margin` (a2)
+bu dalda canlı apply'a girer; `fw.approach_speed_kt` (a5) ve
+`profile.approach_speed` (a3) uğramayan modüllerde `skipped`/`pending`
+düşer — mevcut davranış, dürüst raporlanır. Zincir 5'te aksiyon sayısı ≥3
+beklenir, apply edilen sayı bilinçli düşük olabilir.
 
 **Birleştirme kuralı:** iki kök neden aynı (tür, hedef) çiftini işaret
 ederse tek aksiyonda birleşir — ağırlıklar toplanır (tavan 1.0), gerekçeler

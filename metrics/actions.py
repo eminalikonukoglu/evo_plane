@@ -38,9 +38,14 @@ from enum import StrEnum
 from typing import Any
 
 from .engine import (
+    RCA_APPROACH_ENERGY_EXCESS,
     RCA_ENGINE_OUT_RECOVERY_INSUFFICIENT,
+    RCA_FLARE_SPEED_LAW,
+    RCA_HEAVY_SHEAR_CRASH,
     RCA_LATE_FLARE,
+    RCA_LATERAL_ENERGY_MGMT,
     RCA_RUDDER_SATURATION_CROSSWIND,
+    RCA_SHEAR_ENERGY_MGMT,
     RCA_TAILSTRIKE_HIGH_WEIGHT,
     RCA_TRAJECTORY_TRACKING_WEAKNESS,
     RCA_WIND_SHEAR_ENERGY_MGMT,
@@ -311,6 +316,168 @@ ACTION_TABLE: dict[str, tuple[EvolutionAction, ...]] = {
             source_cause=RCA_WIND_SHEAR_ENERGY_MGMT,
         ),
     ),
+    # --- W4 genişlemesi (plan.md w4_five_agent_plan.md §2c/§3) ---------------
+    # Kalıntı outcome reason'ları (a4 üretimi: no_touchdown_float /
+    # goaround_abort / shear_energy_unmanaged / crash) için yeni etiket
+    # satırları. Yeni hedef dizgileri plan §3 tablosuyla birebir pinli:
+    # ``fw.approach_speed_kt`` (a5 kazanç yolu), ``wing.structural_margin``
+    # (a2 yolu), ``profile.approach_speed`` (a3 yolu). Bu dalda yalnız a2
+    # apply'ı canlıdır; uğramayan modüllerde aksiyon ``skipped``/
+    # ``pending`` düşer — mevcut davranış, değiştirilmez.
+    RCA_FLARE_SPEED_LAW: (
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="fw.approach_speed_kt",
+            direction=Direction.DECREASE,
+            weight=0.90,
+            rationale=(
+                "Temassız float'ın kontrol kaynağı yüksek yaklaşma hızıdır: ikiz "
+                "yaklaşma/flare hız referansı 204-216 kt bandından görev yaklaşma "
+                "hızına (150-165 kt hedef bandı, W4 §2b) çekilir (a5 kazanç yolu)."
+            ),
+            source_cause=RCA_FLARE_SPEED_LAW,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_STRUCTURE,
+            target_param="flare.speed_law_block",
+            direction=Direction.INCREASE,
+            weight=0.60,
+            rationale=(
+                "Yapı değişikliği: flare penceresine yaklaşma-hız yasası bloğu "
+                "eklenir; kazanç tek başına hız referansını taşımazsa yasa kontrol "
+                "ağacına yazılır (karar 12: kazanç + yapı)."
+            ),
+            source_cause=RCA_FLARE_SPEED_LAW,
+        ),
+    ),
+    RCA_APPROACH_ENERGY_EXCESS: (
+        EvolutionAction(
+            action_type=ActionType.MISSION_PROFILE,
+            target_param="profile.approach_speed",
+            direction=Direction.DECREASE,
+            weight=0.90,
+            rationale=(
+                "Fazladan yaklaşma enerjisi kaynakta kırpılır: görev profilinin "
+                "yaklaşma hızı düşürülerek ikiz ve özet hatlara tek kaynaklı hız "
+                "referansı sağlanır (a3 profil yolu)."
+            ),
+            source_cause=RCA_APPROACH_ENERGY_EXCESS,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="throttle_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Yardımcı: fazladan enerjide gaz kanalı tepkisi hızlanır; "
+                "wind_shear_energy_mgmt kök nedeni aynı hedefi paylaşır ve "
+                "birleşir."
+            ),
+            source_cause=RCA_APPROACH_ENERGY_EXCESS,
+        ),
+    ),
+    RCA_LATERAL_ENERGY_MGMT: (
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="heading_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.90,
+            rationale=(
+                "GA'ya kaçışın yanal izi dış döngü rota kazancı ile erken "
+                "kapatılır; sapma > 200 m bandında yanal enerji birikimi "
+                "birincil kontrol imzasıdır (kural 7)."
+            ),
+            source_cause=RCA_LATERAL_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="roll_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.60,
+            rationale=(
+                "Destekleyici: iç döngü yanal kanal kazancı artırılarak GA "
+                "geçişinde yuvarlanma salınımı bastırılır; "
+                "trajectory_tracking_weakness kök nedeni aynı hedefi paylaşır ve "
+                "birleşir."
+            ),
+            source_cause=RCA_LATERAL_ENERGY_MGMT,
+        ),
+    ),
+    RCA_SHEAR_ENERGY_MGMT: (
+        EvolutionAction(
+            action_type=ActionType.AIRFRAME_GEOMETRY,
+            target_param="wing.structural_margin",
+            direction=Direction.INCREASE,
+            weight=0.90,
+            rationale=(
+                "Shear dalışında dinamik basınç yükü kanat yapısal marjını "
+                "eritir: marj optimize_wing impose_structural yoluyla artırılır "
+                "(a2 yolu; limit kutusu kanat bandında kalır)."
+            ),
+            source_cause=RCA_SHEAR_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.MISSION_PROFILE,
+            target_param="profile.approach_speed",
+            direction=Direction.DECREASE,
+            weight=0.60,
+            rationale=(
+                "Destekleyici: shear katmanına girişte profil yaklaşma hızı "
+                "düşürülerek dalışa beslenen enerji kaynakta kırpılır; "
+                "approach_energy_excess kök nedeni aynı hedefi paylaşır ve "
+                "birleşir."
+            ),
+            source_cause=RCA_SHEAR_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="throttle_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Yardımcı: aşırı hızda gaz kesme tepkisi hızlanır; "
+                "wind_shear_energy_mgmt / approach_energy_excess aynı hedefi "
+                "paylaşır ve birleşir."
+            ),
+            source_cause=RCA_SHEAR_ENERGY_MGMT,
+        ),
+    ),
+    RCA_HEAVY_SHEAR_CRASH: (
+        EvolutionAction(
+            action_type=ActionType.AIRFRAME_GEOMETRY,
+            target_param="wing.structural_margin",
+            direction=Direction.INCREASE,
+            weight=0.90,
+            rationale=(
+                "Kazanın yapısal okuması: ağır shear yükü altında kanat marjı "
+                "optimize_wing impose_structural yoluyla artırılır (a2 yolu; "
+                "shear_energy_mgmt kök nedeni aynı hedefi paylaşır ve birleşir)."
+            ),
+            source_cause=RCA_HEAVY_SHEAR_CRASH,
+        ),
+        EvolutionAction(
+            action_type=ActionType.MISSION_PROFILE,
+            target_param="profile.approach_speed",
+            direction=Direction.DECREASE,
+            weight=0.60,
+            rationale=(
+                "Destekleyici: dalışa beslenen yaklaşma enerjisi profil hız "
+                "sınırıyla kırpılır; aynı hedefi paylaşan etiketlerle birleşir."
+            ),
+            source_cause=RCA_HEAVY_SHEAR_CRASH,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="throttle_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Yardımcı: aşırı hızda gaz kesme tepkisi hızlanır; aynı hedefi "
+                "paylaşan etiketlerle birleşir (F100 29k lbf yetki bandı)."
+            ),
+            source_cause=RCA_HEAVY_SHEAR_CRASH,
+        ),
+    ),
 }
 
 
@@ -345,9 +512,14 @@ def _validate_table() -> None:
     import anında yakalanır).
     """
     expected = {
+        RCA_APPROACH_ENERGY_EXCESS,
         RCA_ENGINE_OUT_RECOVERY_INSUFFICIENT,
+        RCA_FLARE_SPEED_LAW,
+        RCA_HEAVY_SHEAR_CRASH,
+        RCA_LATERAL_ENERGY_MGMT,
         RCA_LATE_FLARE,
         RCA_RUDDER_SATURATION_CROSSWIND,
+        RCA_SHEAR_ENERGY_MGMT,
         RCA_TAILSTRIKE_HIGH_WEIGHT,
         RCA_TRAJECTORY_TRACKING_WEAKNESS,
         RCA_WIND_SHEAR_ENERGY_MGMT,
