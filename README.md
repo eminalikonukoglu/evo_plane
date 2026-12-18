@@ -5,9 +5,9 @@
 **Kapalı Döngü Eş-Tasarım (Closed-Loop Co-Design) Motoru**
 *Hem uçağı hem otopilotu, milyonlarca ekstrem senaryoyla birlikte evrimleştirir.*
 
-<img src="assets/evolution_generations.jpeg" alt="evo_plane — nesil evrimi konsepti: trainer'dan F-16 sınıfına, oradan flying-wing'e" width="1000">
+<img src="assets/cover.jpeg" alt="evo_plane — nesil evrimi konsepti: trainer'dan F-15 ve F-35 sınıfına, oradan flying-wing İHA'ya" width="1000">
 
-*Üç nesil, tek tünel: trainer'dan F-16 sınıfına, oradan geleceğin flying-wing'ine — evo_plane'in vaadi tam olarak bu yolculuk (kavramsal görsel, Gemini).*
+*Dört nesil, tek tünel: trainer'dan F-15 ve F-35 sınıfına, oradan geleceğin flying-wing İHA'sına — sinir ağları eşliğinde evrim (kavramsal görsel, Gemini).*
 
 [![CI](https://github.com/eminalikonukoglu/evo_plane/actions/workflows/ci.yml/badge.svg)](https://github.com/eminalikonukoglu/evo_plane/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
