@@ -4,8 +4,12 @@ Grid + Monte Carlo hibrit senaryo havuzları; rüzgâr/gust/shear modeli,
 kütle/CG aralıkları ve 4 arıza türü. ``mission`` modülü tam görev profilini
 (kalkış → tırmanış → seyir → alçalma → yaklaşma → iniş) tanımlar ve A7'nin
 ``mission_profile`` aksiyonlarını bu profil üzerinde uygular (profil
-evrimi). Havuz bellek içi ``list[Scenario]`` döner; parquet
-serileştirme tüketici agent'ın (A4) işidir.
+evrimi). ``failure_profile`` modülü arıza profil dağılımını taşır: tür
+başına kritik-faz öncelikli başlangıç ağırlıkları, tür başına şiddet
+bantları ve tek-arıza eşlik sınırı (``FailureDistribution``); MC üretimi
+ve ``gen_failure_stratified`` tür-faz dengeli set bunu kullanır. Havuz
+bellek içi ``list[Scenario]`` döner; parquet serileştirme tüketici
+agent'ın (A4) işidir.
 
 Dışa açılan isimler tembel yüklenir (PEP 562); böylece
 ``python -m scenarios.generator`` çalışırken modül çift-import uyarısı
@@ -19,6 +23,8 @@ from __future__ import annotations
 from typing import Any
 
 __all__ = [
+    "DEFAULT_FAILURE_DISTRIBUTION",
+    "FAILURE_KINDS",
     "FAILURE_TYPES",
     "FULL_MISSION",
     "ONSET_PHASES",
@@ -27,6 +33,7 @@ __all__ = [
     "PROFILE_VALUES",
     "WIND_MAX_KT",
     "Failure",
+    "FailureDistribution",
     "MissionPhase",
     "ProfileActionResult",
     "ProfileAppliedAction",
@@ -36,11 +43,17 @@ __all__ = [
     "Wind",
     "apply_profile_actions",
     "apply_wind_scale",
+    "count_failure_cells",
+    "format_failure_matrix",
+    "gen_failure_stratified",
     "gen_mission_scenarios",
     "inject_phase",
+    "sample_failure",
 ]
 
 _EXPORT_MODULES: dict[str, str] = {
+    "DEFAULT_FAILURE_DISTRIBUTION": ".failure_profile",
+    "FAILURE_KINDS": ".failure_profile",
     "FAILURE_TYPES": ".models",
     "FULL_MISSION": ".mission",
     "ONSET_PHASES": ".models",
@@ -49,6 +62,7 @@ _EXPORT_MODULES: dict[str, str] = {
     "PROFILE_VALUES": ".mission",
     "WIND_MAX_KT": ".mission",
     "Failure": ".models",
+    "FailureDistribution": ".failure_profile",
     "MissionPhase": ".mission",
     "ProfileAppliedAction": ".mission",
     "ProfileActionResult": ".mission",
@@ -58,8 +72,12 @@ _EXPORT_MODULES: dict[str, str] = {
     "ScenarioGenerator": ".generator",
     "apply_profile_actions": ".mission",
     "apply_wind_scale": ".mission",
+    "count_failure_cells": ".failure_profile",
+    "format_failure_matrix": ".failure_profile",
+    "gen_failure_stratified": ".failure_profile",
     "gen_mission_scenarios": ".mission",
     "inject_phase": ".mission",
+    "sample_failure": ".failure_profile",
 }
 
 

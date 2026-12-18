@@ -3,6 +3,14 @@
 Grid + Monte Carlo hibrit üretim (plan.md §2 karar 7). Grid, kritik köşeleri
 kararlı ve tekrarlanabilir biçimde kapsar; Monte Carlo, köşeler arası boşlukları
 tekdüze örnekler (plan.md §6: "Kritik köşeler grid + boşluklar Monte Carlo").
+Arıza çizimi (tür/faz/şiddet) ``failure_profile.FailureDistribution``'dan
+gelir: faz ağırlıkları kritik-faz öncelikli, şiddet tür-bantlıdır (plan
+karar 4 senaryo tarafı derinliği; gerekçe ``failure_profile`` docstring'inde).
+**Determinizm kırılması (kabul):** eski MC arıza zinciri (ağırlıklı tür
+40/20/15/15/10 + izinli-faz uniform seçimi + şiddet uniform 0.1-1.0)
+arşivlenmiştir; aynı seed eski havuzu birebir üretemez. Yeni taban
+stratified/bantlıdır ve Tier-1 filtresinin arıza kapsamasını gerçek olarak
+iyileştirir — kabul, koordinatöre raporlanmıştır.
 Yalnızca Python standart kütüphanesi kullanılır; havuz bellek içi
 ``list[Scenario]`` olarak döner, parquet serileştirme tüketici agent'ın
 (A4) işidir.
@@ -13,32 +21,16 @@ Sahiplik: A3 (plan.md §14.1); yazma hakkı yalnızca ``scenarios/`` klasöründ
 from __future__ import annotations
 
 import argparse
-import bisect
 import math
 import random
 from collections import Counter
 
-from .models import FAILURE_TYPES, ONSET_PHASES, Failure, Scenario, Wind
-
-# Arıza türü ağırlıkları (MC): none %40, engine %20, flap_gear %15,
-# cg_shift %15, sensor_noise %10 — FAILURE_TYPES sırasıyla birebir hizalı.
-_FAILURE_WEIGHTS: tuple[float, ...] = (0.40, 0.20, 0.15, 0.15, 0.10)
-_FAILURE_CUM_WEIGHTS: tuple[float, ...] = (0.40, 0.60, 0.75, 0.90, 1.00)
+from .failure_profile import DEFAULT_FAILURE_DISTRIBUTION, FailureDistribution
+from .models import FAILURE_TYPES, Failure, Scenario, Wind
 
 _GRID_DIRECTIONS_DEG: tuple[float, ...] = (0.0, 45.0, 90.0, 135.0, 180.0)
 _GRID_MASS_FRACTIONS: tuple[float, ...] = (0.0, 0.5, 1.0, 1.2)
 _GRID_CG_OFFSETS_M: tuple[float, ...] = (-0.05, 0.0, 0.05)
-
-# Arıza türüne göre izinli başlangıç fazları (task spec: engine → approach
-# veya cruise; flap_gear → approach; cg_shift → takeoff veya landing;
-# sensor_noise → rastgele faz). "none" için nötr varsayılan: cruise.
-_ONSET_PHASES_BY_FAILURE: dict[str, tuple[str, ...]] = {
-    "none": ("cruise",),
-    "engine": ("approach", "cruise"),
-    "flap_gear": ("approach",),
-    "cg_shift": ("takeoff", "landing"),
-    "sensor_noise": ONSET_PHASES,
-}
 
 _SHEAR_MIN_SPEED_KT: float = 15.0
 _SHEAR_TOP_ALT_M: float = 600.0
@@ -71,6 +63,7 @@ class ScenarioGenerator:
         mtow_kg: float = 12000.0,
         wind_max_kt: int = 40,
         seed: int = 42,
+        failure_distribution: FailureDistribution | None = None,
     ) -> None:
         """Üreticiyi gövde kütle sınırları ve rüzgâr üst sınırıyla kurar.
 
@@ -79,6 +72,9 @@ class ScenarioGenerator:
             mtow_kg: Azami kalkış ağırlığı (kg); 1.2 katı aşırı yük üst ucudur.
             wind_max_kt: Rüzgâr üst sınırı (kt); plan.md §2 karar 5'te 40.
             seed: Grid köşelerinin ve varsayılan MC alt havuzunun tohumu.
+            failure_distribution: Arıza profil dağılımı; ``None`` →
+                ``DEFAULT_FAILURE_DISTRIBUTION`` (faz ağırlıkları kritik-
+                faz öncelikli, şiddet tür-bantlı; bkz. ``failure_profile``).
         """
         if base_empty_kg <= 0.0:
             raise ValueError(f"base_empty_kg pozitif olmalı: {base_empty_kg}")
@@ -88,10 +84,22 @@ class ScenarioGenerator:
             )
         if wind_max_kt < 0:
             raise ValueError(f"wind_max_kt negatif olamaz: {wind_max_kt}")
+        if failure_distribution is not None and not isinstance(
+            failure_distribution, FailureDistribution
+        ):
+            raise TypeError(
+                "failure_distribution FailureDistribution olmalı; gelen: "
+                f"{type(failure_distribution).__name__}"
+            )
         self.base_empty_kg = base_empty_kg
         self.mtow_kg = mtow_kg
         self.wind_max_kt = wind_max_kt
         self.seed = seed
+        self.failure_distribution = (
+            DEFAULT_FAILURE_DISTRIBUTION
+            if failure_distribution is None
+            else failure_distribution
+        )
 
     @property
     def grid_size(self) -> int:
@@ -165,8 +173,12 @@ class ScenarioGenerator:
         90 yan, 135, 180 kuyruk} derece; kütle kesri {0.0 boş, 0.5, 1.0 MTOW,
         1.2 MTOW+%20}; CG ofseti {-0.05, 0.0, +0.05} m; beş arıza türü
         (plan.md §6 üretim yöntemi). Köşelerde arıza şiddeti tamdır (1.0;
-        ``none`` için 0.0); başlangıç fazı, üretici tohumuyla izinli fazlar
-        arasından seçilir — aynı seed aynı grid'i verir.
+        ``none`` için 0.0 — bantlar MC örnekleme içindir, köşeler uç nokta
+        taşır); başlangıç fazı, türün ``FailureDistribution`` faz
+        ağırlıklarına göre tohumlu çizimle seçilir — aynı seed aynı
+        grid'i verir (**not:** eski izinli-faz uniform seçiminden geçişte
+        grid fazları değişti; determinizm kırılması modül docstring'inde
+        kabul edilmiştir).
         """
         rng = random.Random(self.seed)
         scenarios: list[Scenario] = []
@@ -178,7 +190,11 @@ class ScenarioGenerator:
                     for cg_offset_m in _GRID_CG_OFFSETS_M:
                         for failure_type in FAILURE_TYPES:
                             severity = 0.0 if failure_type == "none" else 1.0
-                            onset_phase = rng.choice(_ONSET_PHASES_BY_FAILURE[failure_type])
+                            onset_phase = (
+                                self.failure_distribution.sample_phase(rng, failure_type)
+                                if failure_type != "none"
+                                else "cruise"
+                            )
                             scenarios.append(
                                 self._make_scenario(
                                     seed=self.seed,
@@ -198,12 +214,22 @@ class ScenarioGenerator:
     def build_monte_carlo(self, count: int, seed: int | None = None) -> list[Scenario]:
         """Tekdüze Monte Carlo örneklemesi; grid köşeleri arasını doldurur.
 
-        Çizim sırası sabittir (tekrarlanabilirlik): hız → yön → kütle → CG →
-        şiddet → arıza türü → başlangıç fazı. Aralıklar: hız 0..wind_max kt,
-        yön 0..360°, kütle boş ağırlık..MTOW×1.2, CG ±0.05 m, şiddet 0.1..1.0
-        (``none`` için 0.0'a sabitlenir; çizim akışını sabit tutmak adına
-        şiddet yine de çizilir). Arıza türü ağırlıklıdır: none %40, engine
-        %20, flap_gear %15, cg_shift %15, sensor_noise %10.
+        Çizim sırası sabittir (tekrarlanabilirlik): hız → yön → kütle → CG
+        → arıza (tür → faz → şiddet, tek ``sample_failure`` çağrısında).
+        Aralıklar: hız 0..wind_max kt, yön 0..360°, kütle boş ağırlık..
+        MTOW×1.2, CG ±0.05 m. Arıza çizimi ``FailureDistribution``'dan
+        gelir (plan karar 4 senaryo tarafı): ``none`` payı %40, kalan 4
+        tür eşit paylaşır; başlangıç fazı türün KRİTİK-FAZ ÖNCELİKLİ
+        ağırlıklarıyla, şiddet türün bantından (engine 0.60-1.00, sensor
+        0.25-1.00 ...) tekdüze çizilir ve 3 ondalığa yuvarlanır — şema
+        ``failure`` alan seti {type, onset_phase, severity} aynen
+        kullanılır. ``none`` için severity 0.0'a sabitlenir (nötr faz
+        cruise; şiddet çizimi atlanır).
+
+        **Determinizm kırılması (kabul):** eski zincir (şiddet uniform
+        0.1-1.0 → tür ağırlıklı kümülatif çizim → faz uniform seçimi)
+        arşivlenmiştir; aynı seed artık ESKİ havuzu birebir üretmez.
+        Yeni tabanın gerekçesi ``failure_profile`` modül docstring'indedir.
 
         Args:
             count: Üretilecek senaryo sayısı.
@@ -224,12 +250,7 @@ class ScenarioGenerator:
             direction_deg = rng.uniform(0.0, 360.0)
             mass_kg = rng.uniform(self.base_empty_kg, mass_max_kg)
             cg_offset_m = rng.uniform(-0.05, 0.05)
-            severity = rng.uniform(0.1, 1.0)
-            pick = bisect.bisect_right(_FAILURE_CUM_WEIGHTS, rng.random())
-            failure_type = FAILURE_TYPES[min(pick, len(FAILURE_TYPES) - 1)]
-            if failure_type == "none":
-                severity = 0.0
-            onset_phase = rng.choice(_ONSET_PHASES_BY_FAILURE[failure_type])
+            failure = self.failure_distribution.sample_failure(rng)
             scenarios.append(
                 self._make_scenario(
                     seed=effective_seed,
@@ -238,9 +259,9 @@ class ScenarioGenerator:
                     direction_deg=direction_deg,
                     mass_kg=mass_kg,
                     cg_offset_m=cg_offset_m,
-                    failure_type=failure_type,
-                    severity=severity,
-                    onset_phase=onset_phase,
+                    failure_type=failure["type"],
+                    severity=failure["severity"],
+                    onset_phase=failure["onset_phase"],
                 )
             )
         return scenarios

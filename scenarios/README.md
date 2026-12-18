@@ -16,6 +16,9 @@ mc = gen.build_monte_carlo(500)    # 500 tekdüze MC senaryosu
 pool = gen.build_pool(2000)        # 1500 grid + 500 MC
 ```
 
+Arıza profili (tür-faz ağırlıkları + şiddet bantları) için aşağıdaki
+"Arıza Profili (`scenarios.failure_profile`)" bölümüne bakın.
+
 CLI: `python -m scenarios.generator N` → N senaryoluk havuz üretip özet
 yazar (grid/MC sayıları, arıza dağılımı, aralık denetimi).
 
@@ -34,8 +37,9 @@ yazar (grid/MC sayıları, arıza dağılımı, aralık denetimi).
 | Rüzgâr yönü (°) | {0 baş, 45, 90 yan, 135, 180 kuyruk} | uniform 0–360 |
 | Kütle (kg) | kesir {0.0, 0.5, 1.0, 1.2} | uniform 6400–14400 |
 | CG ofseti (m) | {−0.05, 0.0, +0.05} | uniform ±0.05 |
-| Arıza türü | {none, engine, flap_gear, cg_shift, sensor_noise} | ağırlıklı: 40/20/15/15/10 % |
-| Arıza şiddeti | 1.0 (none → 0.0) | uniform 0.1–1.0 (none → 0.0) |
+| Arıza türü | {none, engine, flap_gear, cg_shift, sensor_noise} | `FailureDistribution`: none %40, kalan 4 tür eşit |
+| Arıza şiddeti | 1.0 (none → 0.0) | tür bantı: engine 0.60–1.00, flap_gear 0.20–1.00, cg_shift 0.15–1.00, sensor_noise 0.25–1.00 (none → 0.0) |
+| Başlangıç fazı | türün faz ağırlıklarından tohumlu çizim (none → cruise) | türün kritik-faz öncelikli ağırlıkları (aşağıda) |
 
 Kütle kesri dönüşümü: `0.0 → boş ağırlık`, `1.0 → MTOW`, `>1.0 → MTOW × kesir`
 (böylece `1.2 → MTOW+%20 aşırı yük`, plan.md §2 karar 6).
@@ -44,16 +48,98 @@ Kütle kesri dönüşümü: `0.0 → boş ağırlık`, `1.0 → MTOW`, `>1.0 →
 
 - **Gust:** `min(wind_max_kt × 0.5, 0.15 × hız)` kt, tek ondalık.
 - **Shear:** hız ≥ 15 kt → etkin; tepe irtifa **600 m** (plan.md §2 karar 5).
-- **Başlangıç fazı:** `engine → approach|cruise`, `flap_gear → approach`,
-  `cg_shift → takeoff|landing`, `sensor_noise → rastgele faz`; `none → cruise`
-  (nötr varsayılan). Faz seçimi tohumlu `random` ile yapılır.
+- **Başlangıç fazı:** türün `FailureDistribution` faz ağırlıklarına göre
+  tohumlu çizim (aşağıdaki "Arıza Profili" bölümü); `none → cruise`
+  (nötr varsayılan). Eski izinli-faz uniform seçimi arşivlenmiştir.
 - **Kimlik:** `s{seed}-{index:06d}`; grid `seed`, MC `seed+1` kullanır —
   havuz içinde kimlikler hep tektir.
 - **Determinizm:** aynı seed → birebir aynı havuz; MC çizim sırası sabittir
-  (hız → yön → kütle → CG → şiddet → tür → faz).
+  (hız → yön → kütle → CG → arıza türü → faz → şiddet). **Kırılma notu:**
+  arıza çizimi `FailureDistribution`'a taşındığı için aynı seed artık
+  ESKİ havuzu birebir üretmez — kabul edilmiş değişiklik (aşağıda).
 - **Sözleşme:** `Scenario.to_dict()` alanları `contracts/scenario.schema.json`
   (A10, plan.md §14.3-2) ile birebir eşleşir; şema hazır olduğunda A10 testleri
   bunu doğrular.
+
+## Arıza Profili (`scenarios.failure_profile`)
+
+plan karar 4'ün senaryo tarafı derinliği: arıza enjeksiyonunun **hangi
+fazda** başlayacağı ve **hangi şiddette** örnekleneceği tek bir donmuş
+dağılım nesnesinde (`FailureDistribution`) yaşar; `ScenarioGenerator`
+(grid + MC) ve stratified üretim bu dağılımı kullanır. Şema alan seti
+(``failure.{type, onset_phase, severity}``) aynen korunur — dağılım
+yalnızca ÖRNEKLEME davranışını belirler.
+
+### Başlangıç-faz ağırlıkları (kritik fazlar riskli)
+
+| Tür | takeoff | climb | cruise | approach | landing | Gerekçe |
+|---|---|---|---|---|---|---|
+| engine | %15 | %30 | %25 | %20 | %10 | Motor kaybında tırmanışta enerji (irtifa+hız) marjı en dar; yaklaşmada glideslope + itki marjı; inişte flare kısa |
+| flap_gear | %10 | %5 | %5 | %55 | %25 | Takım/flap konfigürasyon değişimi yaklaşma/iniştedir; kalkışta geri çekilememe sürükleme cezası |
+| cg_shift | %25 | %20 | %10 | %25 | %20 | Düşük hız + yüksek hücum açısında trim yetkisi dar; seyirde yüksek hız kompanize eder |
+| sensor_noise | %10 | %15 | %20 | %35 | %20 | Kapı hassasiyeti + hız marjı yaklaşmada en dar; seyirde uzun süre/birikim |
+
+Not: şemada `onset_phase` enum'u 5 fazlıdır (`descent` yok);
+`mission.PHASE_NAME_TO_ONSET_PHASE` ALCALMA'yı `cruise`a eşler ve alçalma
+payı seyir/yaklaşma ağırlıklarına yansıtılmıştır.
+
+### Şiddet bantları (A4 enjeksiyon semantiğine göre)
+
+| Tür | Bant | Gerekçe (A4 `flight.py` davranışı) |
+|---|---|---|
+| engine | 0.60–1.00 | İtki tavanı `max(0.05, 1−sev)`; %60 altı kayıp otopilot itki marjıyla kompanize eder (profil bilgisi yok); 1.00 = tam kayıp |
+| flap_gear | 0.20–1.00 | 0.3 eşiği altında takım normal iner; bant eşiğin hemen altına iner ki sınır davranışı da örneklensin |
+| cg_shift | 0.15–1.00 | Elevator bias `0.08 × sev`; 0.15 altı bias komut payında kaybolur |
+| sensor_noise | 0.25–1.00 | "Sigma bandı": gürültü = sabit sigma × severity; 0.25 altı kalibrasyon toleransı içinde etkisiz |
+
+Eşlik sınırlaması: `max_concurrent_failures = 1` — **iki arıza aynı anda
+olmaz** (tek arıza/senaryo, mevcut desen); şema `failure` nesnesi tek arıza
+üçlüsü taşıdığından veri biçimi de bunu zorlar. Tür dağılımında `none` payı
+%40 korunur; kalan olasılık 4 tür arasında eşit bölünür.
+
+### API
+
+```python
+import random
+from scenarios.failure_profile import (
+    FailureDistribution,
+    count_failure_cells,
+    format_failure_matrix,
+    gen_failure_stratified,
+    sample_failure,
+)
+
+failure = sample_failure(random.Random(7))
+# {'type': 'engine', 'onset_phase': 'climb', 'severity': 0.912}
+
+records = gen_failure_stratified(40, seed=42)   # şema sözlükleri
+print(format_failure_matrix(records))           # tür-faz matrisi (rapor)
+matrix = count_failure_cells(records)           # {'engine': {'climb': 2, ...}}
+```
+
+- `sample_failure(rng)`: sözleşmeye-uygun failure sözlüğü çizer (tür → faz
+  → şiddet sırasıyla; `none` → severity 0.0, faz cruise).
+- `gen_failure_stratified(count, seed)`: tür-faz (4×5 = 20 hücre) dağılımını
+  **EŞİT** dağıtmış senaryo seti — Tier-1 filtresinin arıza kapsaması için.
+  Hücre seçimi diyagonal (Latin benzeri) dolaşımdır (`tür = index % 4`,
+  `faz = (index // 4 + index % 4) % 5`): `count ≥ 20`'de tüm hücreler
+  bire bir dolar, kısmi sayılarda her tür ve olabildiğince çok faz
+  temsil edilir, `count > 20`'de hücre başına ±1 dengesi korunur.
+  Gövde (rüzgâr/kütle/CG) MC zincirinden gelir; şiddet tür bandından ayrı
+  tohum akışıyla çizilir. Kimlikler `f{seed}-{index:06d}`. Set arıza
+  odaklıdır, `none` üretmez (temiz köşeler grid'in `none` hücreleridir).
+
+### Determinizm kırılması (kabul edilmiş değişiklik)
+
+Arıza çizimi eskiden üreticinin içindeydi (tür ağırlıklı 40/20/15/15/10,
+izinli-faz uniform seçimi, şiddet uniform 0.1–1.0); artık
+`FailureDistribution`'dan gelir. Eski zincir **arşivlenmiştir** ve aynı
+seed eski havuzu birebir üretemez — bu bilinçli bir kabuldür: eski dağılım
+faz-şiddet eksenlerinde bilgi yoksunu (uniform) idi; bantlı/stratified yeni
+taban Tier-1 filtresinin arıza kapsamasını gerçek olarak iyileştirir.
+Gerekçe `failure_profile` modül docstring'indedir; karar koordinatöre
+raporlanmıştır. Özel bir dağılım gerektiren çağrılar için:
+`ScenarioGenerator(..., failure_distribution=FailureDistribution(...))`.
 
 ## Tam Görev Profili (`scenarios.mission`)
 
@@ -170,6 +256,8 @@ kademiyi aşmamalı, ağırlık (0-1) ise RCA önceliğini payın büyüklüğü
 python -m scenarios.generator 200
 python -m scenarios.mission --demo
 python -m scenarios.mission 50 --seed 7
+python -c "from scenarios.failure_profile import gen_failure_stratified, format_failure_matrix; \
+r = gen_failure_stratified(12); print(format_failure_matrix(r))"
 python -c "from scenarios.generator import ScenarioGenerator; \
 p = ScenarioGenerator().build_pool(1600); print(len(p)); print(p[0].to_dict())"
 python -c "from metrics.actions import recommend; \
