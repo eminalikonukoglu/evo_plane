@@ -18,12 +18,19 @@ Tablolar:
               (``aircraft_def`` + ``autopilot_def`` + ``options``) ve ``def_hash``.
 ``jobs``    — senaryo başına bir satır: senaryo JSON'u, durum, öncelik, deneme
               sayacı, lease, sonuç alanları (``outcome``, ``max_g``,
-              ``failure_reasons_json``, ``summary_json``, ``wall_s``, ``run_dir``).
+              ``failure_reasons_json``, ``summary_json``, ``wall_s``, ``run_dir``),
+              kooperatif iptal işareti (``cancel_requested``) ve altyapı hatası
+              bayrağı (``infra_failure``).
 ``workers`` — engine kayıtları: pid, durum, kalp atışı, parça/iş sayaçları.
 
 Durumlar: ``pending → running → done | failed``; ``pending → canceled``;
+``running → canceled`` (kooperatif iptal: ``request_cancel`` + ``cancel_running``);
 ``failed | canceled → pending`` (``retry_job``). ``done`` + ``reused=1``:
 aynı fiziksel senaryo + aynı tanım paketiyle daha önce koşulmuş iş.
+
+Şema sürümü ``w6_queue/2``: ``w6_queue/1`` dosyaları açılışta otomatik olarak
+``ALTER TABLE jobs ADD COLUMN`` ile yükseltilir (``cancel_requested`` +
+``infra_failure``, varsayılan 0).
 """
 
 from __future__ import annotations
@@ -41,7 +48,20 @@ from typing import Any, Self
 from scenarios.batch import scenario_hash
 
 #: Kuyruk şeması sürümü (``meta.schema_version``).
-QUEUE_SCHEMA_VERSION: str = "w6_queue/1"
+QUEUE_SCHEMA_VERSION: str = "w6_queue/2"
+#: Otomatik yükseltilebilen önceki şema sürümü.
+QUEUE_SCHEMA_VERSION_V1: str = "w6_queue/1"
+#: ``w6_queue/2`` ile eklenen ``jobs`` kolonları (ad, SQL tanımı).
+_MIGRATION_JOB_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
+    ("infra_failure", "INTEGER NOT NULL DEFAULT 0"),
+)
+#: Kooperatif iptal gerekçesi (``cancel_running`` varsayılanı).
+CANCEL_REASON_DEFAULT: str = "kullanıcı isteğiyle iptal edildi"
+#: Lease'i dolmuş ``cancel_requested`` işler için iptal gerekçesi.
+CANCEL_EXPIRED_REASON: str = "kullanıcı isteğiyle iptal edildi (lease doldu)"
+#: ``complete(infra_failure=True)`` işlerine yazılan hata metni.
+INFRA_FAILURE_ERROR: str = "altyapı hatası (watchdog/istisna düşmesi?)"
 #: Geçerli iş durumları.
 JOB_STATUSES: tuple[str, ...] = ("pending", "running", "done", "failed", "canceled")
 #: Geçerli uçuş sonuçları (``flight_summary.outcome``).
@@ -96,6 +116,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     available_at REAL NOT NULL DEFAULT 0,
     error TEXT,
     reused INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    infra_failure INTEGER NOT NULL DEFAULT 0,
     outcome TEXT,
     max_g REAL,
     failure_reasons_json TEXT,
@@ -256,9 +278,23 @@ class QueueStore:
                     "INSERT OR IGNORE INTO meta(key, value) VALUES ('created_at', ?)",
                     (repr(time.time()),),
                 )
+        elif existing == QUEUE_SCHEMA_VERSION_V1:
+            self._migrate_v1_to_v2()
         elif existing != QUEUE_SCHEMA_VERSION:
             raise ValueError(
                 f"kuyruk şeması uyumsuz: dosyada {existing!r}, bu kod {QUEUE_SCHEMA_VERSION!r} bekliyor ({self.path})"
+            )
+
+    def _migrate_v1_to_v2(self) -> None:
+        """``w6_queue/1`` dosyasını yerinde ``w6_queue/2``'ye yükseltir (eksik kolonlar)."""
+        with self._tx() as conn:
+            columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(jobs)")}
+            for name, definition in _MIGRATION_JOB_COLUMNS:
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
+            conn.execute(
+                "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                (QUEUE_SCHEMA_VERSION,),
             )
 
     # ------------------------------------------------------------ meta
@@ -408,9 +444,10 @@ class QueueStore:
                 reuse_row = None
                 if reuse:
                     reuse_row = conn.execute(
-                        "SELECT outcome, max_g, failure_reasons_json, summary_json, wall_s, run_dir "
-                        "FROM jobs WHERE scenario_hash = ? AND def_hash = ? AND status = 'done' "
-                        "AND summary_json IS NOT NULL ORDER BY id DESC LIMIT 1",
+                        "SELECT outcome, max_g, failure_reasons_json, summary_json, wall_s, "
+                        "run_dir, infra_failure, error FROM jobs WHERE scenario_hash = ? "
+                        "AND def_hash = ? AND status = 'done' AND summary_json IS NOT NULL "
+                        "ORDER BY id DESC LIMIT 1",
                         (item["scenario_hash"], def_hash),
                     ).fetchone()
                 if reuse_row is not None:
@@ -419,8 +456,10 @@ class QueueStore:
                         "INSERT INTO jobs(batch_id, scenario_id, scenario_hash, def_hash, "
                         "scenario_json, label, notes, probability, priority, status, attempts, "
                         "max_attempts, reused, outcome, max_g, failure_reasons_json, summary_json, "
-                        "wall_s, run_dir, created_at, finished_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'done', 0, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "wall_s, run_dir, infra_failure, error, created_at, finished_at, "
+                        "updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'done', 0, ?, 1, ?, ?, ?, ?, ?, ?, "
+                        "?, ?, ?, ?, ?)",
                         (
                             batch_id,
                             item["scenario_id"],
@@ -438,6 +477,8 @@ class QueueStore:
                             reuse_row["summary_json"],
                             reuse_row["wall_s"],
                             reuse_row["run_dir"],
+                            reuse_row["infra_failure"],
+                            reuse_row["error"],
                             ts,
                             ts,
                             ts,
@@ -591,20 +632,27 @@ class QueueStore:
 
     # ------------------------------------------------------------ işler: engine tarafı
     def _reclaim_expired(self, conn: sqlite3.Connection, ts: float) -> None:
-        """Lease süresi dolmuş ``running`` işleri kurtarır (pending ya da failed)."""
+        """Lease süresi dolmuş ``running`` işleri kurtarır (canceled/pending/failed)."""
+        conn.execute(
+            "UPDATE jobs SET status = 'canceled', lease_token = NULL, lease_expires_at = NULL, "
+            "cancel_requested = 0, error = ?, finished_at = ?, updated_at = ? "
+            "WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? "
+            "AND cancel_requested = 1",
+            (CANCEL_EXPIRED_REASON, ts, ts, ts),
+        )
         conn.execute(
             "UPDATE jobs SET status = 'pending', lease_token = NULL, lease_expires_at = NULL, "
             "worker_id = NULL, available_at = ?, updated_at = ?, "
             "error = COALESCE(error, 'lease süresi doldu — işçi yanıt vermedi') "
             "WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? "
-            "AND attempts < max_attempts",
+            "AND attempts < max_attempts AND cancel_requested = 0",
             (ts, ts, ts),
         )
         conn.execute(
             "UPDATE jobs SET status = 'failed', lease_token = NULL, lease_expires_at = NULL, "
             "error = COALESCE(error, 'lease süresi doldu — deneme hakkı bitti'), finished_at = ?, "
             "updated_at = ? WHERE status = 'running' AND lease_expires_at IS NOT NULL "
-            "AND lease_expires_at < ? AND attempts >= max_attempts",
+            "AND lease_expires_at < ? AND attempts >= max_attempts AND cancel_requested = 0",
             (ts, ts, ts),
         )
 
@@ -635,8 +683,8 @@ class QueueStore:
         with self._tx() as conn:
             self._reclaim_expired(conn, ts)
             picked = conn.execute(
-                "SELECT id FROM jobs WHERE status = 'pending' AND available_at <= ? "
-                "ORDER BY priority DESC, id ASC LIMIT ?",
+                "SELECT id FROM jobs WHERE status = 'pending' AND cancel_requested = 0 "
+                "AND available_at <= ? ORDER BY priority DESC, id ASC LIMIT ?",
                 (ts, int(limit)),
             ).fetchall()
             ids = [int(r["id"]) for r in picked]
@@ -646,7 +694,8 @@ class QueueStore:
             conn.execute(
                 f"UPDATE jobs SET status = 'running', attempts = attempts + 1, lease_token = ?, "
                 f"lease_expires_at = ?, worker_id = ?, started_at = COALESCE(started_at, ?), "
-                f"updated_at = ?, error = NULL WHERE id IN ({placeholders}) AND status = 'pending'",
+                f"updated_at = ?, error = NULL WHERE id IN ({placeholders}) AND status = 'pending' "
+                f"AND cancel_requested = 0",
                 [lease_token, ts + float(lease_s), worker_id, ts, ts, *ids],
             )
             rows = conn.execute(
@@ -704,8 +753,14 @@ class QueueStore:
         run_dir: str | None = None,
         wall_s: float | None = None,
         now: float | None = None,
+        infra_failure: bool = False,
     ) -> bool:
         """İşi ``done`` yapar ve ``flight_summary`` sonucunu yazar.
+
+        Args:
+            infra_failure: ``True`` → sonuç ``done`` kalır ama ``infra_failure=1``
+                ve ``error`` altyapı hatası metniyle işaretlenir (watchdog/istisna
+                düşmesi); özet olduğu gibi saklanır.
 
         Returns:
             Güncelleme uygulandıysa ``True`` (iş hâlâ bu lease ile ``running``
@@ -723,11 +778,13 @@ class QueueStore:
         reasons = summary.get("failure_reasons")
         if not isinstance(reasons, list):
             reasons = []
+        infra_flag = 1 if infra_failure else 0
         with self._tx() as conn:
             cur = conn.execute(
                 "UPDATE jobs SET status = 'done', outcome = ?, max_g = ?, failure_reasons_json = ?, "
                 "summary_json = ?, wall_s = ?, run_dir = ?, finished_at = ?, updated_at = ?, "
-                "lease_token = NULL, lease_expires_at = NULL, error = NULL "
+                "lease_token = NULL, lease_expires_at = NULL, cancel_requested = 0, "
+                "infra_failure = ?, error = ? "
                 "WHERE id = ? AND status = 'running' AND lease_token = ?",
                 (
                     outcome,
@@ -738,6 +795,8 @@ class QueueStore:
                     run_dir,
                     ts,
                     ts,
+                    infra_flag,
+                    INFRA_FAILURE_ERROR if infra_failure else None,
                     int(job_id),
                     lease_token,
                 ),
@@ -780,7 +839,7 @@ class QueueStore:
                 return "pending"
             conn.execute(
                 "UPDATE jobs SET status = 'failed', lease_token = NULL, lease_expires_at = NULL, "
-                "error = ?, finished_at = ?, updated_at = ? WHERE id = ?",
+                "cancel_requested = 0, error = ?, finished_at = ?, updated_at = ? WHERE id = ?",
                 (str(error), ts, ts, int(job_id)),
             )
             return "failed"
@@ -793,7 +852,8 @@ class QueueStore:
             cur = conn.execute(
                 "UPDATE jobs SET status = 'pending', attempts = 0, error = NULL, available_at = ?, "
                 "lease_token = NULL, lease_expires_at = NULL, worker_id = NULL, started_at = NULL, "
-                "finished_at = NULL, updated_at = ? WHERE id = ? AND status IN ('failed', 'canceled')",
+                "finished_at = NULL, cancel_requested = 0, infra_failure = 0, updated_at = ? "
+                "WHERE id = ? AND status IN ('failed', 'canceled')",
                 (ts, ts, int(job_id)),
             )
         return cur.rowcount == 1
@@ -803,11 +863,68 @@ class QueueStore:
         ts = time.time() if now is None else float(now)
         with self._tx() as conn:
             cur = conn.execute(
-                "UPDATE jobs SET status = 'canceled', finished_at = ?, updated_at = ? "
-                "WHERE id = ? AND status = 'pending'",
+                "UPDATE jobs SET status = 'canceled', cancel_requested = 0, finished_at = ?, "
+                "updated_at = ? WHERE id = ? AND status = 'pending'",
                 (ts, ts, int(job_id)),
             )
         return cur.rowcount == 1
+
+    def request_cancel(self, job_id: int, *, now: float | None = None) -> str | None:
+        """Kooperatif iptal isteği: bekleyeni hemen iptal eder, çalışana işaret koyar.
+
+        Returns:
+            ``"canceled"`` (iş ``pending`` idi, doğrudan iptal edildi),
+            ``"cancel_requested"`` (iş ``running``; işçi koşuyu bitirince
+            ``cancel_running`` ile iptal eder), ``None`` (iş yok ya da
+            ``done``/``failed``/``canceled``).
+        """
+        ts = time.time() if now is None else float(now)
+        with self._tx() as conn:
+            row = conn.execute("SELECT status FROM jobs WHERE id = ?", (int(job_id),)).fetchone()
+            if row is None:
+                return None
+            status = str(row["status"])
+            if status == "pending":
+                conn.execute(
+                    "UPDATE jobs SET status = 'canceled', cancel_requested = 0, finished_at = ?, "
+                    "updated_at = ? WHERE id = ? AND status = 'pending'",
+                    (ts, ts, int(job_id)),
+                )
+                return "canceled"
+            if status == "running":
+                conn.execute(
+                    "UPDATE jobs SET cancel_requested = 1, updated_at = ? "
+                    "WHERE id = ? AND status = 'running'",
+                    (ts, int(job_id)),
+                )
+                return "cancel_requested"
+            return None
+
+    def cancel_running(
+        self,
+        job_id: int,
+        *,
+        lease_token: str,
+        now: float | None = None,
+        reason: str = "kullanıcı isteğiyle iptal edildi",
+    ) -> bool:
+        """Çalışan işi doğru lease token'ıyla iptal eder; lease ve iptal işareti temizlenir."""
+        ts = time.time() if now is None else float(now)
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET status = 'canceled', finished_at = ?, updated_at = ?, error = ?, "
+                "lease_token = NULL, lease_expires_at = NULL, cancel_requested = 0 "
+                "WHERE id = ? AND status = 'running' AND lease_token = ?",
+                (ts, ts, str(reason), int(job_id), lease_token),
+            )
+        return cur.rowcount == 1
+
+    def is_cancel_requested(self, job_id: int) -> bool:
+        """İş için kooperatif iptal istenmiş mi?"""
+        row = self._conn.execute(
+            "SELECT cancel_requested FROM jobs WHERE id = ?", (int(job_id),)
+        ).fetchone()
+        return bool(row is not None and int(row["cancel_requested"]))
 
     def retry_failed(self, *, batch_id: str | None = None, now: float | None = None) -> int:
         """``failed``/``canceled`` işleri (varsa partide) yeniden kuyruğa alır."""
@@ -815,7 +932,8 @@ class QueueStore:
         sql = (
             "UPDATE jobs SET status = 'pending', attempts = 0, error = NULL, available_at = ?, "
             "lease_token = NULL, lease_expires_at = NULL, worker_id = NULL, started_at = NULL, "
-            "finished_at = NULL, updated_at = ? WHERE status IN ('failed', 'canceled')"
+            "finished_at = NULL, cancel_requested = 0, infra_failure = 0, updated_at = ? "
+            "WHERE status IN ('failed', 'canceled')"
         )
         params: list[Any] = [ts, ts]
         if batch_id is not None:
@@ -830,8 +948,8 @@ class QueueStore:
         ts = time.time() if now is None else float(now)
         with self._tx() as conn:
             cur = conn.execute(
-                "UPDATE jobs SET status = 'canceled', finished_at = ?, updated_at = ? "
-                "WHERE batch_id = ? AND status = 'pending'",
+                "UPDATE jobs SET status = 'canceled', cancel_requested = 0, finished_at = ?, "
+                "updated_at = ? WHERE batch_id = ? AND status = 'pending'",
                 (ts, ts, batch_id),
             )
         return int(cur.rowcount)
@@ -884,6 +1002,27 @@ class QueueStore:
                 "UPDATE workers SET heartbeat_at = ?, status = ?, current_job = ?, chunks_done = ?, "
                 "jobs_done = ?, jobs_failed = ? WHERE worker_id = ?",
                 (ts, status, current_job, int(chunks_done), int(jobs_done), int(jobs_failed), worker_id),
+            )
+
+    def touch_worker(
+        self,
+        worker_id: str,
+        *,
+        status: str = "running",
+        current_job: str | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Yalnız kalp atışı + durum + güncel işi günceller; sayaçlara dokunmaz.
+
+        Uzun parça koşumunda kalp atışı thread'i tarafından çağrılır
+        (``chunks_done/jobs_done/jobs_failed`` korunur).
+        """
+        ts = time.time() if now is None else float(now)
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE workers SET heartbeat_at = ?, status = ?, current_job = ? "
+                "WHERE worker_id = ?",
+                (ts, status, current_job, worker_id),
             )
 
     def stop_worker(self, worker_id: str, *, now: float | None = None) -> None:
@@ -944,6 +1083,8 @@ class QueueStore:
             "max_attempts": int(row["max_attempts"]),
             "worker_id": row["worker_id"],
             "reused": bool(row["reused"]),
+            "cancel_requested": bool(row["cancel_requested"]),
+            "infra_failure": bool(row["infra_failure"]),
             "outcome": row["outcome"],
             "max_g": row["max_g"],
             "failure_reasons": reasons if isinstance(reasons, list) else [],
@@ -1074,11 +1215,15 @@ class QueueStore:
         oldest = self._conn.execute(
             "SELECT MIN(created_at) AS c FROM jobs WHERE status = 'pending'"
         ).fetchone()["c"]
+        infra_failures = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM jobs WHERE status = 'done' AND infra_failure = 1"
+        ).fetchone()["n"]
         return {
             "schema_version": self.get_meta("schema_version", QUEUE_SCHEMA_VERSION),
             "path": str(self.path),
             "counts": {**counts, "total": sum(counts.values())},
             "reused": reused,
+            "infra_failures": int(infra_failures),
             "outcomes": outcomes,
             "full_success_rate": (outcomes["full_success"] / done) if done else None,
             "partial_success_rate": (outcomes["partial_success"] / done) if done else None,

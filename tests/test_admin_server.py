@@ -12,6 +12,7 @@ girdi doğrulama hataları.
 from __future__ import annotations
 
 import copy
+import gzip
 import json
 import threading
 import urllib.error
@@ -559,3 +560,680 @@ def test_unknown_routes_and_bad_bodies(admin: dict[str, Any]) -> None:
     # (Test hızlı kalsın diye göndermiyoruz; estimate varsayılanı sınar.)
     status, est_default, _, _ = _req(base, "POST", "/api/batches/estimate", {"mode": "factorial"})
     assert status == 200 and est_default["estimate"]["total"] == 1500
+
+
+# ------------------------------------------- W6.1: tanım presetleri / def_key / override
+
+
+def _write_fake_defs(defs_root: Path) -> None:
+    """Geçici ``defs_root`` altında sahte paketler: gen2_run, gen3_run + filtre dışı adaylar."""
+    gen2 = defs_root / "chain" / "artifacts" / "gen2_run"
+    gen2.mkdir(parents=True, exist_ok=True)
+    (gen2 / "aircraft_def.json").write_text(
+        json.dumps({"aircraft_id": "jet_sahte_g2"}), encoding="utf-8"
+    )
+    (gen2 / "autopilot_def.json").write_text(
+        json.dumps(
+            {
+                "name": "sahte-gen2-ap",
+                "generation": 2,
+                "family": "pid",
+                "gains": {"kp": 1.0},
+                "structure": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    gen3 = defs_root / "chain" / "artifacts" / "gen3_run"
+    gen3.mkdir(parents=True, exist_ok=True)
+    (gen3 / "autopilot_def.json").write_text(
+        json.dumps({"name": "sahte-gen3-ap", "generation": 3, "gains": {"kp": 2.0}}),
+        encoding="utf-8",
+    )
+    # Ebeveyn adı ``_run`` ile bitmiyor ve kardeş aircraft_def.json yok → listelenmez.
+    ignored = defs_root / "chain" / "artifacts" / "ignored_defs"
+    ignored.mkdir(parents=True, exist_ok=True)
+    (ignored / "autopilot_def.json").write_text(
+        json.dumps({"name": "yok-sayilmali", "gains": {}}), encoding="utf-8"
+    )
+    # Bozuk JSON → sessizce atlanır.
+    broken = defs_root / "chain" / "artifacts" / "broken_run"
+    broken.mkdir(parents=True, exist_ok=True)
+    (broken / "autopilot_def.json").write_text("{bozuk json", encoding="utf-8")
+
+
+@pytest.fixture()
+def admin_defs(tmp_path: Path) -> Iterator[dict[str, Any]]:
+    """Sahte ``defs_root`` ile geçici kuyruk + panel sunucusu."""
+    defs_root = tmp_path / "defs"
+    _write_fake_defs(defs_root)
+    queue_path = tmp_path / "queue.sqlite3"
+    runs_root = tmp_path / "runs"
+    app = AdminApp(queue_path, runs_root=runs_root, defs_root=defs_root)
+    server, thread, base = _serve(app)
+    try:
+        yield {
+            "base": base,
+            "app": app,
+            "queue": queue_path,
+            "runs": runs_root,
+            "defs_root": defs_root,
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_def_presets_and_defs_root(admin_defs: dict[str, Any]) -> None:
+    """``/api/defaults.def_presets``: ilk eleman __default__, sahte gen2/gen3, bundle yok."""
+    base = admin_defs["base"]
+    defs_root = admin_defs["defs_root"]
+    status, defaults, _, _ = _req(base, "GET", "/api/defaults")
+    assert status == 200
+    assert defaults["defs_root"] == str(defs_root)
+    presets = defaults["def_presets"]
+    assert isinstance(presets, list)
+    assert [p["def_key"] for p in presets] == ["__default__", "gen2_run", "gen3_run"]
+    required = {
+        "def_key", "label", "def_hash", "options", "autopilot_name", "generation",
+        "aircraft_id", "source",
+    }
+    for preset in presets:
+        assert set(preset) == required
+        assert "bundle" not in preset
+        digest = preset["def_hash"]
+        assert len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest)
+        assert preset["options"] == {"use_twin_commands": True, "cruise_speedup": 1.0}
+    d0, g2, g3 = presets
+    assert d0["def_hash"] == defaults["def_hash"]
+    assert d0["source"] == "default"
+    assert d0["label"] == "Varsayılan (AircraftDefinition.example + DEFAULT_AUTOPILOT_DEF)"
+    assert d0["options"] == defaults["bundle"]["options"]
+    assert d0["autopilot_name"] == defaults["bundle"]["autopilot_def"]["name"]
+    assert d0["generation"] == defaults["bundle"]["autopilot_def"].get("generation")
+    assert d0["aircraft_id"] == defaults["bundle"]["aircraft_def"]["aircraft_id"]
+    assert g2["label"] == "gen2_run: sahte-gen2-ap (gen 2)"
+    assert g2["autopilot_name"] == "sahte-gen2-ap" and g2["generation"] == 2
+    assert g2["aircraft_id"] == "jet_sahte_g2"
+    assert g2["source"] == "chain/artifacts/gen2_run"
+    assert g3["label"] == "gen3_run: sahte-gen3-ap (gen 3)"
+    assert g3["autopilot_name"] == "sahte-gen3-ap" and g3["generation"] == 3
+    # Kardeş aircraft_def.json yok → varsayılan aircraft_def kullanılır.
+    assert g3["aircraft_id"] == defaults["bundle"]["aircraft_def"]["aircraft_id"]
+    assert g3["source"] == "chain/artifacts/gen3_run"
+    assert len({d0["def_hash"], g2["def_hash"], g3["def_hash"]}) == 3
+    # Mevcut alanlar korunur; filtre dışı/bozuk adaylar listeye girmez.
+    assert defaults["bundle"]["aircraft_def"] and defaults["bundle"]["autopilot_def"]
+    assert defaults["presets"][0]["label"].startswith("Tam grid")
+    assert all(p["def_key"] not in ("ignored_defs", "broken_run") for p in presets)
+
+
+def test_def_presets_without_defs_root(tmp_path: Path) -> None:
+    """``defs_root=None`` → yalnız __default__; varsayılan ``defs_root`` "artifacts" kalır."""
+    app = AdminApp(tmp_path / "q.sqlite3", defs_root=None)
+    assert app.defs_root is None
+    status, raw, _, _ = app.handle("GET", "/api/defaults")
+    assert status == 200
+    data = json.loads(raw.decode("utf-8"))
+    assert data["defs_root"] is None
+    assert [p["def_key"] for p in data["def_presets"]] == ["__default__"]
+    assert "bundle" not in data["def_presets"][0]
+    assert AdminApp(tmp_path / "q2.sqlite3").defs_root == Path("artifacts")
+
+
+def test_discover_def_bundles_conflict_uses_relative_posix_key(tmp_path: Path) -> None:
+    """Aynı ebeveyn adlı iki aday çakışınca def_key root'a göre göreli posix yol olur."""
+    defs_root = tmp_path / "defs"
+    for sub in ("a", "b"):
+        folder = defs_root / sub / "genX_run"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "autopilot_def.json").write_text(
+            json.dumps({"name": f"ap-{sub}", "generation": 1, "gains": {}}), encoding="utf-8"
+        )
+    app = AdminApp(tmp_path / "q.sqlite3", defs_root=defs_root)
+    presets = app.discover_def_bundles()
+    assert [p["def_key"] for p in presets] == ["__default__", "a/genX_run", "b/genX_run"]
+    assert presets[1]["label"] == "genX_run: ap-a (gen 1)"
+    assert presets[1]["source"] == "a/genX_run"
+    assert presets[2]["source"] == "b/genX_run"
+
+
+def test_generate_with_def_key_and_options_override(admin_defs: dict[str, Any]) -> None:
+    """``def_key`` preset seçer; ``options_override`` kopyada uygulanır; geçersizler 400."""
+    base = admin_defs["base"]
+    status, defaults, _, _ = _req(base, "GET", "/api/defaults")
+    assert status == 200
+    default_hash = defaults["def_hash"]
+    default_options = {"use_twin_commands": True, "cruise_speedup": 1.0}
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "g2", "axes": _TINY, "seed": 5, "def_key": "gen2_run"},
+    )
+    assert status == 200 and created["def_hash"] != default_hash
+    with QueueStore(admin_defs["queue"]) as store:
+        batch = store.get_batch(created["batch_id"])
+        stored_default = store.get_default_def()
+    assert batch["def_bundle"]["autopilot_def"]["name"] == "sahte-gen2-ap"
+    assert batch["def_bundle"]["aircraft_def"]["aircraft_id"] == "jet_sahte_g2"
+    assert batch["def_hash"] == created["def_hash"]
+    assert batch["options"] == default_options
+    assert batch["meta"]["def_key"] == "gen2_run"
+    assert defaults["bundle"]["options"] == default_options
+    # Bilinmeyen def_key → 400 + mevcut anahtarlar.
+    status, err, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "yok", "axes": _TINY, "seed": 5, "def_key": "boyle_bir_paket_yok"},
+    )
+    assert status == 400 and "bilinmeyen def_key" in err["error"]
+    assert "boyle_bir_paket_yok" in err["error"] and "__default__" in err["error"]
+    # options_override: kopya üzerinde uygulanır, saklı preset/varsayılan değişmez.
+    status, created2, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {
+            "label": "g2-opt",
+            "axes": _TINY,
+            "seed": 6,
+            "def_key": "gen2_run",
+            "options_override": {"use_twin_commands": False, "cruise_speedup": 2.0},
+        },
+    )
+    assert status == 200
+    with QueueStore(admin_defs["queue"]) as store:
+        batch2 = store.get_batch(created2["batch_id"])
+        stored_default_after = store.get_default_def()
+    assert batch2["def_bundle"]["autopilot_def"]["name"] == "sahte-gen2-ap"
+    assert batch2["options"] == {"use_twin_commands": False, "cruise_speedup": 2.0}
+    assert batch2["def_bundle"]["options"] == {
+        "use_twin_commands": False, "cruise_speedup": 2.0,
+    }
+    assert batch2["meta"]["def_key"] == "gen2_run"
+    assert batch2["def_hash"] != batch["def_hash"]
+    assert stored_default["options"] == default_options
+    assert stored_default_after["options"] == default_options
+    status, defaults2, _, _ = _req(base, "GET", "/api/defaults")
+    assert status == 200 and defaults2["bundle"]["options"] == default_options
+    g2_preset = next(p for p in defaults2["def_presets"] if p["def_key"] == "gen2_run")
+    assert g2_preset["options"] == default_options
+    assert g2_preset["def_hash"] == created["def_hash"]
+    # Geçersiz override'lar → 400.
+    for override in (
+        {"x": 1},
+        {"use_twin_commands": "evet"},
+        {"use_twin_commands": 1},
+        {"cruise_speedup": -1.0},
+        {"cruise_speedup": 0},
+        {"cruise_speedup": True},
+        {"cruise_speedup": "2"},
+    ):
+        status, err, _, _ = _req(
+            base, "POST", "/api/batches/generate",
+            {"label": "kotu", "axes": _TINY, "seed": 5, "options_override": override},
+        )
+        assert status == 400, override
+    status, err, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "kotu", "axes": _TINY, "seed": 5, "options_override": [1]},
+    )
+    assert status == 400
+    # Mevcut "def" (tam paket) alanı çalışır; def_key verilmediyse meta'ya yazılmaz.
+    status, created3, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "tamdef", "axes": _TINY, "seed": 7, "def": defaults["bundle"]},
+    )
+    assert status == 200 and created3["def_hash"] == default_hash
+    with QueueStore(admin_defs["queue"]) as store:
+        batch3 = store.get_batch(created3["batch_id"])
+    assert "def_key" not in batch3["meta"]
+    # def_key="__default__" verilirse meta'ya yazılır; override options'a uygulanır.
+    status, created4, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {
+            "label": "varsayilan-opt",
+            "axes": _TINY,
+            "seed": 8,
+            "def_key": "__default__",
+            "options_override": {"cruise_speedup": 1.5},
+        },
+    )
+    assert status == 200 and created4["def_hash"] != default_hash
+    with QueueStore(admin_defs["queue"]) as store:
+        batch4 = store.get_batch(created4["batch_id"])
+    assert batch4["meta"]["def_key"] == "__default__"
+    assert batch4["options"] == {"use_twin_commands": True, "cruise_speedup": 1.5}
+
+
+def test_import_with_def_key_and_options_override(admin_defs: dict[str, Any]) -> None:
+    """``/api/batches/import`` gövdesinde ``def_key`` + ``options_override`` birlikte çalışır."""
+    from scenarios.batch import rows_to_csv
+
+    base = admin_defs["base"]
+    csv_text = rows_to_csv(generate_batch(_TINY, seed=5))
+    status, res, _, _ = _req(
+        base, "POST", "/api/batches/import",
+        {
+            "label": "csv-g2",
+            "csv": csv_text,
+            "seed": 5,
+            "def_key": "gen2_run",
+            "options_override": {"use_twin_commands": False, "cruise_speedup": 3.0},
+        },
+    )
+    assert status == 200 and res["count"] == 4
+    with QueueStore(admin_defs["queue"]) as store:
+        batch = store.get_batch(res["batch_id"])
+    assert batch["def_bundle"]["autopilot_def"]["name"] == "sahte-gen2-ap"
+    assert batch["options"] == {"use_twin_commands": False, "cruise_speedup": 3.0}
+    assert batch["meta"]["def_key"] == "gen2_run"
+    assert batch["meta"]["total_rows"] == 4 and batch["meta"]["import_errors"] == 0
+    status, err, _, _ = _req(
+        base, "POST", "/api/batches/import",
+        {"csv": csv_text, "seed": 5, "def_key": "yok_boyle_paket"},
+    )
+    assert status == 400 and "bilinmeyen def_key" in err["error"]
+    status, err, _, _ = _req(
+        base, "POST", "/api/batches/import",
+        {"csv": csv_text, "seed": 5, "def_key": "gen2_run", "options_override": {"x": 1}},
+    )
+    assert status == 400
+    status, err, _, _ = _req(
+        base, "POST", "/api/batches/import",
+        {
+            "csv": csv_text,
+            "seed": 5,
+            "def_key": "gen2_run",
+            "options_override": {"use_twin_commands": "evet"},
+        },
+    )
+    assert status == 400
+
+
+# ------------------------------------------- W6.1: kooperatif iptal / telemetri gz / değerlendirme
+
+
+def test_cancel_running_job_cooperative_and_states(admin: dict[str, Any]) -> None:
+    """Running iş → 200 cancel_requested (bayrak kalır), done → 409, pending → canceled."""
+    base = admin["base"]
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "kosan-iptal", "axes": _TINY, "seed": 21},
+    )
+    bid = created["batch_id"]
+    with QueueStore(admin["queue"]) as store:
+        claimed = store.claim(limit=1, worker_id="w-cancel", lease_s=60.0)
+    assert len(claimed) == 1
+    running_id = claimed[0]["id"]
+    lease = claimed[0]["lease_token"]
+    status, res, _, _ = _req(base, "POST", f"/api/jobs/{running_id}/cancel", {})
+    assert status == 200
+    assert res == {"ok": True, "job_id": running_id, "status": "cancel_requested"}
+    with QueueStore(admin["queue"]) as store:
+        job = store.get_job(running_id)
+    assert job["status"] == "running" and job["cancel_requested"] is True
+    # İkinci istek de 200 "cancel_requested" döner (kooperatif iptal idempotent).
+    status, res, _, _ = _req(base, "POST", f"/api/jobs/{running_id}/cancel", {})
+    assert status == 200 and res["status"] == "cancel_requested"
+    status, detail, _, _ = _req(base, "GET", f"/api/jobs/{running_id}")
+    assert status == 200
+    assert detail["job"]["status"] == "running" and detail["job"]["cancel_requested"] is True
+    # Çalışan iş tamamlanınca bayrak temizlenir; done iş iptal edilemez → 409.
+    with QueueStore(admin["queue"]) as store:
+        ok = store.complete(
+            running_id,
+            lease_token=lease,
+            summary={
+                "scenario_id": claimed[0]["scenario_id"],
+                "tier": 1,
+                "outcome": "full_success",
+                "max_g": 2.0,
+                "failure_reasons": [],
+                "tailstrike": False,
+            },
+        )
+    assert ok is True
+    status, _, _, _ = _req(base, "POST", f"/api/jobs/{running_id}/cancel", {})
+    assert status == 409
+    # Pending iş doğrudan iptal edilir (mevcut davranış korunur).
+    status, jr, _, _ = _req(base, "GET", f"/api/jobs?batch_id={bid}&status=pending")
+    pending_id = jr["jobs"][0]["id"]
+    status, res, _, _ = _req(base, "POST", f"/api/jobs/{pending_id}/cancel", {})
+    assert status == 200 and res == {"ok": True, "job_id": pending_id, "status": "canceled"}
+    # Bilinmeyen iş → 404.
+    status, _, _, _ = _req(base, "POST", "/api/jobs/999999/cancel", {})
+    assert status == 404
+
+
+def test_telemetry_gzip_file(admin: dict[str, Any]) -> None:
+    """``telemetry/<safe>.csv.gz`` gzip ile açılır; aynı JSON şekli ve satır sayımı döner."""
+    base = admin["base"]
+    status, _, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "gz", "axes": _TINY, "seed": 12},
+    )
+    assert status == 200
+    with QueueStore(admin["queue"]) as store:
+        jobs = store.claim(limit=100, worker_id="w-gz", lease_s=60.0)
+    run_dir = admin["runs"] / "custom_run"
+    tel_dir = run_dir / "telemetry"
+    tel_dir.mkdir(parents=True, exist_ok=True)
+    sid = jobs[0]["scenario_id"]
+    lines = ["t_s,phase,alt_ft,nz"]
+    for i in range(6):
+        lines.append(f"{i * 0.5:.1f},cruise,{1000 + i * 10},{(1.0 + i * 0.25):.2f}")
+    gz_path = tel_dir / f"{safe_name(sid)}.csv.gz"
+    with gzip.open(gz_path, "wt", encoding="utf-8", newline="") as handle:
+        handle.write("\n".join(lines) + "\n")
+    with QueueStore(admin["queue"]) as store:
+        for job in jobs:
+            store.complete(
+                job["id"],
+                lease_token=job["lease_token"],
+                summary={
+                    "scenario_id": job["scenario_id"],
+                    "tier": 1,
+                    "outcome": "full_success",
+                    "max_g": 2.0,
+                    "failure_reasons": [],
+                    "tailstrike": False,
+                },
+                run_dir=str(run_dir),
+            )
+    status, tel, _, _ = _req(base, "GET", f"/api/jobs/{jobs[0]['id']}/telemetry")
+    assert status == 200
+    assert tel["columns"] == ["t_s", "phase", "alt_ft", "nz"]
+    assert tel["total"] == 6 and tel["stride"] == 1 and len(tel["rows"]) == 6
+    assert tel["rows"][0][0] == pytest.approx(0.0) and tel["rows"][0][1] == "cruise"
+    assert tel["rows"][5][2] == pytest.approx(1050.0)
+    assert tel["rows"][5][3] == pytest.approx(2.25)
+    assert tel["scenario_id"] == sid and tel["job_id"] == jobs[0]["id"]
+    assert tel["compressed"] is True
+    # Telemetrisi olmayan iş → 404.
+    status, _, _, _ = _req(base, "GET", f"/api/jobs/{jobs[1]['id']}/telemetry")
+    assert status == 404
+
+
+def test_evaluation_infra_failures_and_weighted(admin: dict[str, Any]) -> None:
+    """``evaluation``: ``infra_failures`` sayımı + olasılık ağırlıklı ``weighted`` özeti."""
+    base = admin["base"]
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "agirlikli", "axes": _TINY, "seed": 31},
+    )
+    bid = created["batch_id"]
+    status, ev0, _, _ = _req(base, "GET", f"/api/batches/{bid}/evaluation")
+    assert status == 200
+    assert ev0["infra_failures"] == 0
+    w0 = ev0["weighted"]
+    assert w0["evaluated"] == 0 and w0["probability_mass"] == pytest.approx(0.0)
+    assert w0["full_success_rate"] is None and w0["avg_max_g"] is None
+    assert w0["unweighted_full_success_rate"] is None
+    with QueueStore(admin["queue"]) as store:
+        jobs = store.claim(limit=100, worker_id="w-eval", lease_s=60.0)
+    assert len(jobs) == 4
+    probs = {job["scenario_id"]: float(job["probability"]) for job in jobs}
+    assert sum(probs.values()) == pytest.approx(1.0)
+    expected_full = 0.0
+    expected_g_num = 0.0
+    expected_g_den = 0.0
+    infra_id: int | None = None
+    with QueueStore(admin["queue"]) as store:
+        for job in jobs:
+            sid = job["scenario_id"]
+            ftype = job["scenario"]["failure"]["type"]
+            p = probs[sid]
+            if ftype == "none":
+                summary = {
+                    "scenario_id": sid, "tier": 1, "outcome": "full_success",
+                    "max_g": 2.0, "failure_reasons": [], "tailstrike": False,
+                }
+                assert store.complete(
+                    job["id"], lease_token=job["lease_token"], summary=summary,
+                    run_dir=str(admin["runs"] / safe_name(bid)),
+                )
+            elif infra_id is None:
+                summary = {
+                    "scenario_id": sid, "tier": 1, "outcome": "failure",
+                    "max_g": 0.0, "failure_reasons": [], "tailstrike": False,
+                }
+                assert store.complete(
+                    job["id"], lease_token=job["lease_token"], summary=summary,
+                    infra_failure=True, run_dir=str(admin["runs"] / safe_name(bid)),
+                )
+                infra_id = job["id"]
+            else:
+                summary = {
+                    "scenario_id": sid, "tier": 1, "outcome": "failure",
+                    "max_g": 7.0, "failure_reasons": ["crash"], "tailstrike": False,
+                }
+                assert store.complete(
+                    job["id"], lease_token=job["lease_token"], summary=summary,
+                    run_dir=str(admin["runs"] / safe_name(bid)),
+                )
+            if summary["outcome"] == "full_success":
+                expected_full += p
+            if summary["max_g"] is not None:
+                expected_g_num += p * float(summary["max_g"])
+                expected_g_den += p
+    assert infra_id is not None
+    status, ev, _, _ = _req(base, "GET", f"/api/batches/{bid}/evaluation")
+    assert status == 200
+    assert ev["evaluated"] == 4 and ev["counts"]["done"] == 4
+    assert ev["infra_failures"] == 1
+    infra_rows = [r for r in ev["rows"] if r["infra_failure"]]
+    assert len(infra_rows) == 1 and infra_rows[0]["id"] == infra_id
+    assert infra_rows[0]["failure_reasons"] == []
+    assert infra_rows[0]["max_g"] == pytest.approx(0.0)
+    assert all(r["infra_failure"] is False for r in ev["rows"] if r["id"] != infra_id)
+    assert ev["outcomes"] == {"full_success": 2, "partial_success": 0, "failure": 2}
+    w = ev["weighted"]
+    assert set(w) == {
+        "evaluated", "probability_mass", "full_success_rate", "partial_success_rate",
+        "failure_rate", "avg_max_g", "unweighted_full_success_rate",
+    }
+    assert w["evaluated"] == 4
+    assert w["probability_mass"] == pytest.approx(sum(probs.values()))
+    assert w["full_success_rate"] == pytest.approx(expected_full / w["probability_mass"])
+    assert w["failure_rate"] == pytest.approx(1.0 - w["full_success_rate"])
+    assert w["partial_success_rate"] == pytest.approx(0.0)
+    assert w["avg_max_g"] == pytest.approx(expected_g_num / expected_g_den)
+    assert w["unweighted_full_success_rate"] == pytest.approx(0.5)
+
+
+def test_breakdown_endpoint(admin: dict[str, Any]) -> None:
+    """``/api/batches/<id>/breakdown``: boyutlar, kova sınırları ve ``counts.total`` tutarlılığı."""
+    base = admin["base"]
+    axes = {
+        "speeds_kt": [0.0, 10.0, 40.0],
+        "directions_deg": [0.0, 90.0, 180.0],
+        "mass_fractions": [1.0, 1.2],
+        "cg_offsets_m": [0.0],
+        "failure_types": ["none", "engine"],
+        "severities": [1.0],
+        "onset_phases": ["cruise"],
+    }
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "kirilim", "mode": "factorial", "axes": axes, "seed": 4},
+    )
+    assert status == 200 and created["count"] == 36
+    bid = created["batch_id"]
+    dim_names = [
+        "wind_speed_kt", "wind_direction_deg", "mass_kg", "failure_type",
+        "failure_onset_phase",
+    ]
+    # Bekleyen parti: n tüm işler, evaluated 0, oranlar/avg_max_g/ağırlıklı None.
+    status, bd0, _, _ = _req(base, "GET", f"/api/batches/{bid}/breakdown")
+    assert status == 200 and bd0["batch_id"] == bid
+    dims0 = bd0["dimensions"]
+    assert [d["dimension"] for d in dims0] == dim_names
+    for dim in dims0:
+        assert sum(b["n"] for b in dim["buckets"]) == 36
+        for bucket in dim["buckets"]:
+            assert bucket["evaluated"] == 0
+            assert bucket["full_success_rate"] is None
+            assert bucket["avg_max_g"] is None
+            assert bucket["weighted_full_success_rate"] is None
+    speed0 = dims0[0]["buckets"]
+    assert [b["key"] for b in speed0] == ["0–10", "10–20", "40+"]
+    assert [b["n"] for b in speed0] == [12, 12, 12]
+    # Tamamla: none → full_success (max_g 2.0), engine → failure (max_g 5.0).
+    with QueueStore(admin["queue"]) as store:
+        jobs = store.claim(limit=100, worker_id="w-bd", lease_s=60.0)
+    assert len(jobs) == 36
+    with QueueStore(admin["queue"]) as store:
+        for job in jobs:
+            ok = job["scenario"]["failure"]["type"] == "none"
+            summary = {
+                "scenario_id": job["scenario_id"],
+                "tier": 1,
+                "outcome": "full_success" if ok else "failure",
+                "max_g": 2.0 if ok else 5.0,
+                "failure_reasons": [] if ok else ["crash"],
+                "tailstrike": False,
+            }
+            assert store.complete(
+                job["id"], lease_token=job["lease_token"], summary=summary,
+                run_dir=str(admin["runs"] / safe_name(bid)),
+            )
+    status, ev, _, _ = _req(base, "GET", f"/api/batches/{bid}/evaluation")
+    assert status == 200 and ev["counts"]["total"] == 36
+    total = ev["counts"]["total"]
+    status, bd, _, _ = _req(base, "GET", f"/api/batches/{bid}/breakdown")
+    assert status == 200 and bd["batch_id"] == bid
+    dims = bd["dimensions"]
+    assert [d["dimension"] for d in dims] == dim_names
+    for dim in dims:
+        assert sum(b["n"] for b in dim["buckets"]) == total
+        assert sum(b["evaluated"] for b in dim["buckets"]) == total
+        assert sum(
+            b["full_success"] + b["partial_success"] + b["failure"] for b in dim["buckets"]
+        ) == total
+    speed = dims[0]["buckets"]
+    assert [b["key"] for b in speed] == ["0–10", "10–20", "40+"]
+    assert [b["n"] for b in speed] == [12, 12, 12]
+    assert all(b["full_success_rate"] == pytest.approx(0.5) for b in speed)
+    assert all(b["weighted_full_success_rate"] is not None for b in speed)
+    assert all(b["probability_sum"] > 0 for b in speed)
+    direction = dims[1]["buckets"]
+    assert [b["key"] for b in direction] == [
+        "baş (0–45 veya 315–360)",
+        "yan (45–135 veya 225–315)",
+        "kuyruk (135–225)",
+    ]
+    assert [b["n"] for b in direction] == [12, 12, 12]
+    mass = dims[2]["buckets"]
+    assert [b["key"] for b in mass] == ["≤ MTOW", "> MTOW (aşırı yük)"]
+    assert [b["n"] for b in mass] == [18, 18]
+    assert mass[0]["full_success_rate"] == pytest.approx(0.5)
+    ftype = {b["key"]: b for b in dims[3]["buckets"]}
+    assert set(ftype) == {"none", "engine"}
+    assert ftype["none"]["n"] == 18
+    assert ftype["none"]["full_success_rate"] == pytest.approx(1.0)
+    assert ftype["none"]["weighted_full_success_rate"] == pytest.approx(1.0)
+    assert ftype["engine"]["n"] == 18 and ftype["engine"]["failure"] == 18
+    assert ftype["engine"]["avg_max_g"] == pytest.approx(5.0)
+    assert ftype["engine"]["weighted_full_success_rate"] == pytest.approx(0.0)
+    phase = {b["key"]: b for b in dims[4]["buckets"]}
+    assert set(phase) == {"cruise"} and phase["cruise"]["n"] == 36
+    # Bilinmeyen parti → 404.
+    status, err, _, _ = _req(base, "GET", "/api/batches/yok_boyle/breakdown")
+    assert status == 404 and "bulunamadı" in err["error"]
+
+
+def test_compare_endpoint(admin: dict[str, Any]) -> None:
+    """``/api/compare?a=&b=``: delta hesabı, None yayılımı, eksik parametre 400 / 404."""
+    base = admin["base"]
+    status, a_created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "A parti", "axes": _TINY, "seed": 41, "reuse": False},
+    )
+    bid_a = a_created["batch_id"]
+    with QueueStore(admin["queue"]) as store:
+        jobs_a = store.claim(limit=100, worker_id="w-a", lease_s=60.0)
+    assert len(jobs_a) == 4 and all(job["batch_id"] == bid_a for job in jobs_a)
+    with QueueStore(admin["queue"]) as store:
+        for job in jobs_a:
+            ok = job["scenario"]["failure"]["type"] == "none"
+            assert store.complete(
+                job["id"],
+                lease_token=job["lease_token"],
+                summary={
+                    "scenario_id": job["scenario_id"],
+                    "tier": 1,
+                    "outcome": "full_success" if ok else "failure",
+                    "max_g": 2.5 if ok else 7.0,
+                    "failure_reasons": [] if ok else ["crash"],
+                    "tailstrike": False,
+                },
+                run_dir=str(admin["runs"] / safe_name(bid_a)),
+            )
+    status, b_created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "B parti", "axes": _TINY, "seed": 42, "reuse": False},
+    )
+    bid_b = b_created["batch_id"]
+    # B henüz değerlendirilmedi → oran deltaları None (None yayılımı).
+    status, cmp0, _, _ = _req(base, "GET", f"/api/compare?a={bid_a}&b={bid_b}")
+    assert status == 200
+    assert set(cmp0) == {"a", "b", "deltas"}
+    assert cmp0["a"]["batch_id"] == bid_a and cmp0["a"]["label"] == "A parti"
+    assert cmp0["b"]["batch_id"] == bid_b and cmp0["b"]["label"] == "B parti"
+    assert cmp0["a"]["evaluated"] == 4 and cmp0["b"]["evaluated"] == 0
+    assert cmp0["a"]["full_success_rate"] == pytest.approx(0.5)
+    assert cmp0["b"]["full_success_rate"] is None
+    assert cmp0["deltas"]["evaluated"] == -4
+    assert cmp0["deltas"]["full_success_rate"] is None
+    # B: tümü full_success (max_g 2.0).
+    with QueueStore(admin["queue"]) as store:
+        jobs_b = store.claim(limit=100, worker_id="w-b", lease_s=60.0)
+    assert len(jobs_b) == 4 and all(job["batch_id"] == bid_b for job in jobs_b)
+    with QueueStore(admin["queue"]) as store:
+        for job in jobs_b:
+            assert store.complete(
+                job["id"],
+                lease_token=job["lease_token"],
+                summary={
+                    "scenario_id": job["scenario_id"],
+                    "tier": 1,
+                    "outcome": "full_success",
+                    "max_g": 2.0,
+                    "failure_reasons": [],
+                    "tailstrike": False,
+                },
+                run_dir=str(admin["runs"] / safe_name(bid_b)),
+            )
+    status, cmp1, _, _ = _req(base, "GET", f"/api/compare?a={bid_a}&b={bid_b}")
+    assert status == 200
+    assert set(cmp1["a"]) == {
+        "batch_id", "label", "evaluated", "full_success_rate", "partial_success_rate",
+        "crash_rate", "max_g_p99", "avg_max_g",
+    }
+    assert cmp1["a"]["partial_success_rate"] == pytest.approx(0.0)
+    assert cmp1["a"]["crash_rate"] == pytest.approx(0.5)
+    assert cmp1["a"]["max_g_p99"] == pytest.approx(7.0)
+    assert cmp1["a"]["avg_max_g"] == pytest.approx(4.75)
+    assert cmp1["b"]["full_success_rate"] == pytest.approx(1.0)
+    assert cmp1["b"]["partial_success_rate"] == pytest.approx(0.0)
+    assert cmp1["b"]["crash_rate"] == pytest.approx(0.0)
+    assert cmp1["b"]["max_g_p99"] == pytest.approx(2.0)
+    assert cmp1["b"]["avg_max_g"] == pytest.approx(2.0)
+    deltas = cmp1["deltas"]
+    assert set(deltas) == {
+        "evaluated", "full_success_rate", "partial_success_rate", "crash_rate",
+        "max_g_p99", "avg_max_g",
+    }
+    assert deltas["evaluated"] == 0
+    assert deltas["full_success_rate"] == pytest.approx(0.5)
+    assert deltas["partial_success_rate"] == pytest.approx(0.0)
+    assert deltas["crash_rate"] == pytest.approx(-0.5)
+    assert deltas["max_g_p99"] == pytest.approx(-5.0)
+    assert deltas["avg_max_g"] == pytest.approx(-2.75)
+    # Eksik parametre → 400 (Türkçe hata).
+    for query in ("", f"?a={bid_a}", f"?b={bid_b}", "?a=&b="):
+        status, err, _, _ = _req(base, "GET", "/api/compare" + query)
+        assert status == 400 and err["error"] == "a ve b parti kimlikleri gerekli"
+    # Bilinmeyen parti → 404.
+    status, err, _, _ = _req(base, "GET", f"/api/compare?a={bid_a}&b=yok_boyle")
+    assert status == 404
+    status, err, _, _ = _req(base, "GET", f"/api/compare?a=yok_boyle&b={bid_b}")
+    assert status == 404

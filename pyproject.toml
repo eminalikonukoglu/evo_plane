@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evo-plane"
-version = "0.12.0"
+version = "0.13.0"
 description = "Closed-loop co-design engine: evolves airframe and PX4 autopilot together, generation by generation."
 readme = "README.md"
 requires-python = ">=3.11"

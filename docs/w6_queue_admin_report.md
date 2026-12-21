@@ -325,3 +325,81 @@ Toplam: **338 test yeşil** (297 + 41). `ruff check .` temiz.
   `CHANGELOG.md`, `README.md`, `plan.md`, `scenarios/README.md`.
 - **Gitignored çıktılar:** `artifacts/w6_queue/`, `artifacts/w6_runs/`,
   `artifacts/w6_demo/`, `artifacts/w6_engine_A/B.log`, `artifacts/w6_admin.log`.
+
+## 11. W6.1 (v0.13.0) — sertleştirme dalgası (5 ajan, 2 dalga)
+
+W6 kapanışındaki yüksek etkili eksikler kapatıldı. Dalga 1 (paralel): **A1** engine, **A3** panel arayüzü, **A4** `engine/tools.py`, **A5** e2e test + demo betiği; dalga 2: **A2** admin API + `admin/evaluation.py`. Sözleşme şemaları değişmedi; `engine/`, `admin/` A1 sahipliğinde kaldı.
+
+### 11.1 Kuyruk şeması `w6_queue/2` + otomatik migration (`engine/store.py`)
+
+- `jobs` yeni kolonları: `cancel_requested INTEGER NOT NULL DEFAULT 0`, `infra_failure INTEGER NOT NULL DEFAULT 0`.
+- Açılışta `meta.schema_version == "w6_queue/1"` olan dosya otomatik yükseltilir (`PRAGMA table_info(jobs)` → eksik `ALTER TABLE … ADD COLUMN`, `schema_version → w6_queue/2`); bilinmeyen sürüm yine `ValueError`. Gerçek dosya `artifacts/w6_queue/queue.sqlite3` (v1) açılışta `w6_queue/2` oldu; 10 done iş ve sayaçlar korundu.
+- Yeni/değişen metotlar: `request_cancel(job_id)` → `"canceled"` (pending) | `"cancel_requested"` (running) | `None`; `cancel_running(job_id, lease_token=…)`; `is_cancel_requested(job_id)`; `touch_worker(worker_id, status=…, current_job=…)` (yalnız kalp atışı/durum/güncel iş; sayaçlara dokunmaz); `complete(…, infra_failure=False)` (True → `infra_failure=1`, `error="altyapı hatası (watchdog/istisna düşmesi?)"`); `claim` yalnız `cancel_requested=0` işleri alır; `_reclaim_expired` iptal istenmiş `running` işleri `canceled`a düşürür; `retry_job`/`retry_failed` bayrakları sıfırlar; `list_jobs`/`get_job` çıktılarına `cancel_requested`, `infra_failure`; `stats["infra_failures"]`.
+
+### 11.2 Motor işçisi (`engine/worker.py`)
+
+- **Heartbeat thread'i:** runner çağrısı sürerken daemon thread her `heartbeat_interval_s` (varsayılan 10 sn, `--heartbeat-interval`, ≤0 kapalı) kendi bağlantısıyla (`QueueStore(path, timeout_s=2.0)`) `touch_worker` çağırır → 30 sn'yi aşan chunk'ta motor panelde canlı kalır. `:memory:` kuyrukta thread başlamaz; thread hataları yutulur.
+- **Kooperatif iptal:** runner'dan önce ve sonra `is_cancel_requested` kontrolü; iptal istenmiş iş `cancel_running` ile `canceled` yapılır, özeti yazılmaz, `jobs_canceled` sayılır (runner istisna yolunda da). İptal, parça sınırında (runner çağrısı bitince) etkili olur.
+- **Telemetri politikası:** `--telemetry-mode {all,failed,first,none}` (varsayılan `none`; eski `--telemetry` = `all`), `--telemetry-first N` (varsayılan 1), `--telemetry-gzip`. `failed` → yalnız `outcome != "full_success"` (veya `infra_failure`) işlerin dosyası kalır; `first` → parti telemetri dizinindeki mevcut dosyalar korunarak ilk N (restart dayanıklı); `gzip` → kalan `.csv` → `.csv.gz` (orijinal silinir).
+- **Altyapı hatası:** `outcome == "failure"` + `failure_reasons` boş + `max_g == 0.0` → `infra_failure=True` ile `complete` (özet değiştirilmez; `error` notu düşülür).
+
+### 11.3 Yönetim paneli API (`admin/server.py`) + `admin/evaluation.py`
+
+- `AdminApp(defs_root="artifacts")` + CLI `--defs-root`: `discover_def_bundles` → `__default__` + `artifacts` altındaki `*_run/autopilot_def.json` (+ kardeş `aircraft_def.json`) paketleri (`def_key` = dizin adı, çakışırsa göreli yol; `label`, `def_hash`, `options`, `autopilot_name`, `generation`, `aircraft_id`, `source`). `/api/defaults.def_presets` (`bundle` alanı olmadan) + `defs_root`. Gerçek depoda `gen0_run … gen4_run` (W5 zinciri) keşfedildi; `gen0_run` `def_hash`'i varsayılanla aynı (taban), `gen1_run … gen4_run` farklı.
+- `generate`/`import`: `def_key` (bilinmiyorsa 400) + `options_override {use_twin_commands?, cruise_speedup?}` (kopyada uygulanır, doğrulanır); `batch_meta["def_key"]`.
+- `POST /api/jobs/<id>/cancel`: pending → `canceled`, running → `cancel_requested` (200), done/failed/canceled → 409, yoksa 404.
+- Telemetri ucu: `telemetry/<safe>.csv` ya da `.csv.gz` (gzip ile okunur, `compressed` alanı); seyreltme/`total`/`stride` aynı.
+- `/api/batches/<id>/evaluation`: `infra_failures`, `weighted` (`weighted_metrics`: `evaluated`, `probability_mass`, ağırlıklı `full_success_rate`/`partial_success_rate`/`failure_rate`/`avg_max_g`, `unweighted_full_success_rate`; olasılık kütlesi 0 ise `None`).
+- Yeni uçlar: `GET /api/batches/<id>/breakdown` — boyutlar: `wind_speed_kt` (0–10, 10–20, 20–30, 30–40, 40+), `wind_direction_deg` (baş / yan / kuyruk), `mass_kg` (≤ MTOW / > MTOW aşırı yük), `failure_type`, `failure_onset_phase`; kova: `n, evaluated, full_success, partial_success, failure, full_success_rate, avg_max_g, probability_sum, weighted_full_success_rate`. `GET /api/compare?a=&b=` — `a`/`b` özetleri + `deltas` (B − A); eksik parametre 400, bilinmeyen parti 404.
+
+### 11.4 Panel arayüzü (`admin/assets.py`)
+
+- Senaryo Listesi: **Tanım paketi** seçici (`__default__` + keşfedilen paketler; seçenek metni `label · def_key · def_hash`), `twin komutları (use_twin_commands)` onay kutusu, `cruise_speedup` alanı, seçili paketin bilgisi (`autopilot · nesil · kaynak · twin · speedup`); seçim `generate` ve `import` gövdesine `def_key` + `options_override` olarak gider.
+- Değerlendirme: **Ağırlıklı tam başarı** kartı (olasılık kütlesi, ağırlıksız oran, ort. ağırlıklı max G); **Altyapı şüpheli** kartı; **Kırılım** kartı (boyut başına Kova | n | Değ. | Tam başarı | Ort. max G | Ağırlıklı); **Karşılaştır** seçici + `⇄ Karşılaştır` → A/B/Fark (B−A) tablosu (iyi/kötü renkli, oranlarda `pp`, max G'de sayı farkı).
+- Kuyruk + Değerlendirme: `running` işler için **iptal iste** (yanıt `cancel_requested` → "İptal istendi — motor parçayı bitirince uygular"), `iptal istendi` ve `altyapı?` rozetleri, iş detayında `altyapı`/`iptal` satırları.
+
+### 11.5 Panelsiz araçlar (`engine/tools.py`)
+
+`python -m engine.tools stats --queue Q [--json]` · `enqueue-csv --queue Q --csv FILE --label L [--enqueue|--no-enqueue] [--reuse|--no-reuse] [--priority N] [--max-attempts N] [--seed N] [--autopilot-def FILE] [--aircraft-def FILE] [--use-twin-commands|--no-twin-commands] [--cruise-speedup X]` · `enqueue-generate … [--preset full|small] [--speeds …] … [--mode factorial|weighted] [--count N]` · `purge --queue Q [--older-than-days N] [--statuses done,failed,canceled] [--runs-root DIR] (--dry-run | --yes)`. `purge` yalnız `pending`/`running` işi olmayan ve tüm işleri terminal durumda olan, `created_at` eşiğinden eski partileri siler; `runs-root` yalnız kök altındaki `safe_name(batch_id)` dizinini kaldırır. Varsayılan tanım kuyrukta yoksa `--autopilot-def` ister (net Türkçe hata, çıkış 2).
+
+### 11.6 Testler ve kanıtlar
+
+| Dosya | W6 | W6.1 | Kapsam (yeni) |
+|-------|----|------|----------------|
+| `tests/test_queue_store.py` | 11 | **18** | `request_cancel`/`cancel_running`, claim'in iptal-istenmiş işi almaması, lease + cancel, `complete(infra_failure=True)`, `touch_worker`, v1→v2 migration |
+| `tests/test_engine_worker.py` | 10 | **20** | heartbeat thread'i, kooperatif iptal, telemetri `all/failed/first/none/gzip`, `infra_failure` tespiti ve normal failure ayrımı |
+| `tests/test_admin_server.py` | 9 | **19** | `def_presets` + `defs_root=None` + çakışma anahtarı, `def_key`/`options_override` (generate/import, hatalar), running/done/pending iptal, `.csv.gz` telemetri, `infra_failures`+`weighted`, `breakdown`, `compare` |
+| `tests/test_admin_evaluation.py` | — | **15** | `weighted_metrics`, `breakdown` (kova sınırları, pending hariç, ağırlıklı), `compare_evaluations` (delta, None yayılımı) |
+| `tests/test_engine_tools.py` | — | **10** | `enqueue_csv`/`enqueue_generated`/`resolve_def_bundle`/`purge_batches` + CLI çıkış kodları |
+| `tests/test_w6_e2e.py` | — | **3** | İki worker thread'i aynı kuyruktan (tekil koşum), CSV yeniden içe aktarımda 9/9 reuse + değerlendirme, durum/iş/telemetri |
+| **Toplam** | **338** | **393** | `ruff check .` temiz |
+
+**Gerçek uçuşlu W6.1 demosu** (`python scripts/w6_demo.py --flights 4 --engines 2 --telemetry-mode all`; `artifacts/w6_demo_run/`):
+
+```
+Parti      : b20261221-150746-6966 · 4 senaryo · bekleyen 4 · reuse 0 · hızlar [0.0, 20.0]
+Motorlar   : 2 süreç · chunk=2 · workers/motor=1 · telemetri=all  → çıkış kodları [0, 0]
+Kuyruk     : toplam 4 · done 4 · failed 0 · pending 0 · running 0 · canceled 0 · reused 0
+İşçiler    : demo-1 (stopped, 2 iş, 0 hata) · demo-2 (stopped, 2 iş, 0 hata)
+Sonuçlar   : full_success=4 · partial_success=0 · failure=0 · full_success_rate=1.000 · crash_rate=0.000
+max G      : p99 4.443 · ortalama 4.236 · en yüksek 4.443
+Telemetri  : iş 1 (g42-000000) → 76001 satır · 12 kolon · stride 153 · dönen 497 satır
+Sonuç      : BAŞARILI (çıkış 0)
+```
+
+**Ek entegrasyon kontrolleri** (geçici betikler, `%TEMP%\ivmex`):
+
+- Worker `telemetry_gzip=True` + `telemetry_mode="all"` → `runs/<batch>/telemetry/*.csv.gz` (4 dosya); `AdminApp.handle("GET", "/api/jobs/1/telemetry")` → 200, `compressed: true`, `total 20`, 20 satır, kolonlar `['t_s','alt_ft','nz']`.
+- `telemetry_mode="failed"` (temiz kuyruk, 2 başarılı + 2 başarısız) → yalnız `g4-000001.csv`, `g4-000003.csv` kalır; `first` (`first_n=1`) → tek dosya.
+- Gerçek v1 kuyruk artefaktı (`artifacts/w6_queue/queue.sqlite3`) açılışta `w6_queue/2` oldu: 10 done, 0 failed; yeni alanlar `False`; `batches` 2 kayıt. Panel bu kuyrukla başlatıldı: `/api/defaults.def_presets` → `__default__` + `gen0_run … gen4_run` (gen0 varsayılanla aynı `def_hash`, gen1–4 farklı); `/evaluation` → `weighted {probability_mass: 1.0, full_success_rate: 1.0, …}`, `infra_failures: 0`; `/breakdown` → 5 boyut, kovalar (`0–10`, `20–30`, `40+`; `yan`; `≤ MTOW`; `engine`/`none`; `cruise`/`climb`/`takeoff`); `/api/compare` → `deltas {evaluated: −2, full_success_rate: 0.0, max_g_p99: +0.158, avg_max_g: +0.264}`; telemetri 497/76.001.
+- Headless Edge ekran görüntüleri: Senaryo Listesi (tanım seçici + bilgi satırı), Değerlendirme (ağırlıklı metrik kartı, altyapı kartı, kırılım tabloları, karşılaştırma seçici), Karşılaştırma sonucu (A/B/Fark tablosu), iş detayı + telemetri grafiği.
+
+### 11.7 W6.1'den sonra kalan açıklar (dürüst)
+
+1. Motor parçası başına yeni `multiprocessing.Pool` (kalıcı işçi havuzu yok) — küçük chunk'ta süreç açma maliyeti sürüyor.
+2. Kooperatif iptal parça sınırında etkili (runner çağrısı içinde kesme yok); iptal edilen işin telemetri dosyası `--telemetry-mode all` ise diskte kalabilir.
+3. Telemetri hâlâ ham CSV (gzip opsiyonel); otomatik yaş bazlı temizlik `engine.tools purge` ile elle yapılır (parti bazlı).
+4. Panel güvenliği: tek paylaşılan token, kullanıcı/rol/audit yok, TLS yok; kuyruk tek makine (yerel SQLite); ileri şema migration aracı yok (yalnız v1→v2 otomatik).
+5. Çok büyük partide (>10k iş) `/evaluation` tüm satırları tek JSON'da döner (sunucu tarafı sayfalama yok); kuyruk kuyruğu için adalet/yaşlanma, backoff ve chunk-içi bisect retry yok.
+6. CSV/kuyruk biçimleri donmuş JSON şeması değil (kod + rapor sözleşmesi); `scenarios.batch` otomatik faz çiziminde `probability` faz dağılımını içermiyor.
+7. W6 dışı: morfoloji geri beslemesi, A5 hız yasası, max G ≤ 3,0 hedefi, Tier-2 toplu doğrulama, LQR/MPC — `plan.md` "KALAN" listesiyle aynı.

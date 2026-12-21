@@ -8,11 +8,14 @@ işçi kayıtları, istatistik ve şema sürümü denetimi.
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import engine
 from engine.store import (
     JOB_STATUSES,
     QUEUE_SCHEMA_VERSION,
@@ -364,8 +367,6 @@ def test_list_jobs_filters_search_and_order(tmp_path: Path) -> None:
 
 def test_schema_version_mismatch_is_rejected(tmp_path: Path) -> None:
     """Farklı şema sürümüyle yazılmış kuyruk dosyası açık hatayla reddedilir."""
-    import sqlite3
-
     path = tmp_path / "eski.sqlite3"
     conn = sqlite3.connect(str(path))
     conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -374,3 +375,381 @@ def test_schema_version_mismatch_is_rejected(tmp_path: Path) -> None:
     conn.close()
     with pytest.raises(ValueError, match="şeması uyumsuz"):
         QueueStore(path)
+
+
+# --------------------------------------------- W6.1: kooperatif iptal / altyapı / migration
+
+
+def _raw_job(path: Path, job_id: int) -> dict[str, Any]:
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return dict(row) if row is not None else {}
+    finally:
+        conn.close()
+
+
+def test_request_cancel_pending_running_done_missing(tmp_path: Path) -> None:
+    """request_cancel: pending → canceled; running → cancel_requested; done/failed/yok → None."""
+    path = tmp_path / "queue.sqlite3"
+    with QueueStore(path) as store:
+        store.create_batch(_rows(4), def_bundle=_bundle(), batch_id="C", now=100.0)
+        running0, running1 = store.claim(limit=2, worker_id="w1", lease_s=60.0, now=100.0)
+        pending = store.list_jobs(batch_id="C", status="pending", order="asc")
+        p0, p1 = pending[0], pending[1]
+
+        # pending → doğrudan canceled
+        assert store.request_cancel(p0["id"], now=101.0) == "canceled"
+        p0_job = store.get_job(p0["id"])
+        assert p0_job is not None and p0_job["status"] == "canceled"
+        assert p0_job["finished_at"] == pytest.approx(101.0)
+        assert p0_job["updated_at"] == pytest.approx(101.0)
+        assert p0_job["cancel_requested"] is False
+        assert store.request_cancel(p0["id"], now=102.0) is None  # zaten canceled
+
+        # running → yalnız işaret; durum running kalır
+        assert store.request_cancel(running0["id"], now=103.0) == "cancel_requested"
+        assert store.is_cancel_requested(running0["id"]) is True
+        assert store.is_cancel_requested(running1["id"]) is False
+        assert store.is_cancel_requested(99999) is False
+        r0_job = store.get_job(running0["id"])
+        assert r0_job is not None and r0_job["status"] == "running"
+        assert r0_job["cancel_requested"] is True
+        assert r0_job["updated_at"] == pytest.approx(103.0)
+        assert store.request_cancel(running0["id"], now=104.0) == "cancel_requested"
+
+        # olmayan iş
+        assert store.request_cancel(99999, now=105.0) is None
+
+        # done iş → None
+        assert store.complete(running1["id"], lease_token=running1["lease_token"],
+                              summary=_summary(running1["scenario_id"]), now=110.0) is True
+        assert store.request_cancel(running1["id"], now=111.0) is None
+
+        # failed iş → None (kalan pending p1'yi w2 sahiplenir, retry'sız fail edilir)
+        w2 = store.claim(limit=5, worker_id="w2", lease_s=60.0, now=112.0)
+        assert [j["id"] for j in w2] == [p1["id"]]
+        assert store.fail(p1["id"], lease_token=w2[0]["lease_token"], error="boom", retry=False,
+                          now=113.0) == "failed"
+        assert store.request_cancel(p1["id"], now=114.0) is None
+
+
+def test_cancel_running_requires_running_and_token(tmp_path: Path) -> None:
+    """cancel_running yalnız running + doğru token ile iptal eder; lease/flag temizlenir."""
+    path = tmp_path / "queue.sqlite3"
+    with QueueStore(path) as store:
+        store.create_batch(_rows(3), def_bundle=_bundle(), batch_id="R", now=100.0)
+        j0, j1 = store.claim(limit=2, worker_id="w1", lease_s=60.0, now=100.0)
+        assert store.request_cancel(j0["id"], now=101.0) == "cancel_requested"
+        # yanlış token → False, iş dokunulmaz
+        assert store.cancel_running(j0["id"], lease_token="yanlis", now=102.0) is False
+        r_job = store.get_job(j0["id"])
+        assert r_job is not None and r_job["status"] == "running"
+        assert store.is_cancel_requested(j0["id"]) is True
+        # doğru token → canceled; lease alanları NULL, cancel_requested=0
+        assert store.cancel_running(j0["id"], lease_token=j0["lease_token"], now=103.0) is True
+        done = store.get_job(j0["id"])
+        assert done is not None and done["status"] == "canceled"
+        assert done["finished_at"] == pytest.approx(103.0)
+        assert done["updated_at"] == pytest.approx(103.0)
+        assert done["error"] == "kullanıcı isteğiyle iptal edildi"
+        assert done["cancel_requested"] is False
+        assert done["outcome"] is None and done["summary"] is None
+        raw = _raw_job(path, j0["id"])
+        assert raw["lease_token"] is None and raw["lease_expires_at"] is None
+        assert raw["cancel_requested"] == 0
+        # ikinci çağrı / pending iş / olmayan iş → False
+        assert store.cancel_running(j0["id"], lease_token=j0["lease_token"], now=104.0) is False
+        pending = store.list_jobs(batch_id="R", status="pending")[0]
+        assert store.cancel_running(pending["id"], lease_token=j1["lease_token"],
+                                    now=104.0) is False
+        assert store.cancel_running(99999, lease_token="x", now=104.0) is False
+        # özel gerekçe
+        assert store.cancel_running(j1["id"], lease_token=j1["lease_token"], now=105.0,
+                                    reason="özel gerekçe") is True
+        j1_done = store.get_job(j1["id"])
+        assert j1_done is not None and j1_done["status"] == "canceled"
+        assert j1_done["error"] == "özel gerekçe"
+        # iptal edilen işler yeniden claim edilmez; yalnız kalan bekleyen iş alınır
+        remaining = store.claim(limit=5, worker_id="w2", lease_s=30.0, now=106.0)
+        assert [j["id"] for j in remaining] == [pending["id"]]
+
+
+def test_claim_skips_cancel_requested_and_expired_reclaim_cancels(tmp_path: Path) -> None:
+    """claim cancel_requested=1 işi almaz; lease dolunca böyle iş pending değil canceled olur."""
+    path = tmp_path / "queue.sqlite3"
+    with QueueStore(path) as store:
+        store.create_batch(_rows(2), def_bundle=_bundle(), batch_id="K", now=100.0)
+        j0, j1 = store.claim(limit=2, worker_id="w1", lease_s=10.0, now=100.0)
+        assert store.request_cancel(j0["id"], now=101.0) == "cancel_requested"
+        # fail(retry=True) pending'e döndürür ama cancel_requested=1 kalır → claim almaz
+        assert store.fail(j0["id"], lease_token=j0["lease_token"], error="geçici", retry=True,
+                          now=102.0) == "pending"
+        assert store.get_job(j0["id"])["cancel_requested"] is True
+        assert store.claim(limit=5, worker_id="w2", lease_s=30.0, now=103.0) == []
+        # j1 running (lease 110'da dolar); iptal iste + lease dolsun → canceled
+        assert store.request_cancel(j1["id"], now=104.0) == "cancel_requested"
+        assert store.claim(limit=5, worker_id="w3", lease_s=30.0, now=111.0) == []
+        j1_after = store.get_job(j1["id"])
+        assert j1_after is not None and j1_after["status"] == "canceled"
+        assert j1_after["error"] == "kullanıcı isteğiyle iptal edildi (lease doldu)"
+        assert j1_after["finished_at"] == pytest.approx(111.0)
+        assert j1_after["cancel_requested"] is False
+        raw1 = _raw_job(path, j1["id"])
+        assert raw1["lease_token"] is None and raw1["lease_expires_at"] is None
+        # j0 hâlâ pending + cancel_requested=1 (claim edilmedi, pending'e geri dönmedi)
+        j0_after = store.get_job(j0["id"])
+        assert j0_after is not None and j0_after["status"] == "pending"
+        assert j0_after["cancel_requested"] is True
+        # j1 retry_job ile yeniden kuyruğa alınabilir
+        assert store.retry_job(j1["id"], now=120.0) is True
+        claimed = store.claim(limit=5, worker_id="w4", lease_s=30.0, now=121.0)
+        assert [j["id"] for j in claimed] == [j1["id"]]
+
+
+def test_retry_clears_cancel_requested_and_infra_failure(tmp_path: Path) -> None:
+    """retry_job ve retry_failed cancel_requested/infra_failure bayraklarını sıfırlar."""
+    path = tmp_path / "queue.sqlite3"
+    with QueueStore(path) as store:
+        bid = store.create_batch(_rows(3), def_bundle=_bundle(), batch_id="F",
+                                 now=100.0)["batch_id"]
+        j0, j1, j2 = store.claim(limit=3, worker_id="w", lease_s=60.0, now=100.0)
+        assert store.fail(j0["id"], lease_token=j0["lease_token"], error="x", retry=False,
+                          now=101.0) == "failed"
+        assert store.fail(j1["id"], lease_token=j1["lease_token"], error="y", retry=False,
+                          now=102.0) == "failed"
+        assert store.cancel_running(j2["id"], lease_token=j2["lease_token"], now=103.0) is True
+        with sqlite3.connect(str(path)) as raw:
+            raw.execute("UPDATE jobs SET cancel_requested = 1, infra_failure = 1")
+            raw.commit()
+        assert store.retry_job(j0["id"], now=110.0) is True
+        j0_after = store.get_job(j0["id"])
+        assert j0_after is not None and j0_after["status"] == "pending"
+        assert j0_after["cancel_requested"] is False and j0_after["infra_failure"] is False
+        assert store.retry_failed(batch_id=bid, now=111.0) == 2
+        for jid in (j1["id"], j2["id"]):
+            job = store.get_job(jid)
+            assert job is not None and job["status"] == "pending"
+            assert job["cancel_requested"] is False and job["infra_failure"] is False
+        claimed = store.claim(limit=5, worker_id="w2", lease_s=30.0, now=112.0)
+        assert sorted(j["id"] for j in claimed) == sorted([j0["id"], j1["id"], j2["id"]])
+
+
+def test_complete_infra_failure_marks_job_and_stats(tmp_path: Path) -> None:
+    """complete(infra_failure=True): done + infra_failure + hata metni; özet korunur."""
+    with _store(tmp_path) as store:
+        store.create_batch(_rows(3), def_bundle=_bundle(), batch_id="I", now=100.0)
+        j0, j1, j2 = store.claim(limit=3, worker_id="w1", lease_s=60.0, now=100.0)
+        assert store.stats(now=100.0)["infra_failures"] == 0
+        infra_summary = {
+            "scenario_id": j0["scenario_id"],
+            "tier": 1,
+            "outcome": "failure",
+            "max_g": 0.0,
+            "failure_reasons": [],
+            "tailstrike": False,
+        }
+        assert store.complete(j0["id"], lease_token=j0["lease_token"], summary=infra_summary,
+                              run_dir="runs/I", wall_s=1.0, now=110.0,
+                              infra_failure=True) is True
+        full = store.get_job(j0["id"])
+        assert full is not None and full["status"] == "done" and full["outcome"] == "failure"
+        assert full["infra_failure"] is True and full["cancel_requested"] is False
+        assert full["error"] == "altyapı hatası (watchdog/istisna düşmesi?)"
+        assert full["summary"] == infra_summary  # özet değiştirilmez
+        assert full["failure_reasons"] == [] and full["max_g"] == pytest.approx(0.0)
+        assert store.complete(j1["id"], lease_token=j1["lease_token"],
+                              summary=_summary(j1["scenario_id"], "full_success", 3.0),
+                              now=111.0) is True
+        assert store.complete(j2["id"], lease_token=j2["lease_token"],
+                              summary=_summary(j2["scenario_id"], "failure", 5.0),
+                              now=112.0) is True
+        j1_full = store.get_job(j1["id"])
+        j2_full = store.get_job(j2["id"])
+        assert j1_full is not None and j1_full["infra_failure"] is False
+        assert j1_full["error"] is None
+        assert j2_full is not None and j2_full["infra_failure"] is False
+        assert j2_full["error"] is None
+        briefs = store.list_jobs(batch_id="I", order="asc")
+        assert [b["infra_failure"] for b in briefs] == [True, False, False]
+        assert all(b["cancel_requested"] is False for b in briefs)
+        st = store.stats(now=120.0)
+        assert st["infra_failures"] == 1
+        assert st["counts"]["done"] == 3 and st["outcomes"]["failure"] == 2
+        assert st["schema_version"] == "w6_queue/2"
+
+
+def test_touch_worker_updates_heartbeat_only(tmp_path: Path) -> None:
+    """touch_worker yalnız heartbeat_at/status/current_job günceller; sayaçlar korunur."""
+    with _store(tmp_path) as store:
+        store.register_worker("w1", pid=1, host="h", now=100.0)
+        store.heartbeat_worker("w1", status="running", current_job="A:1", chunks_done=3,
+                               jobs_done=7, jobs_failed=2, now=110.0)
+        store.touch_worker("w1", status="running", current_job="B:4 iş", now=140.0)
+        worker = store.list_workers(now=145.0, stale_s=30.0)[0]
+        assert worker["heartbeat_at"] == pytest.approx(140.0)
+        assert worker["heartbeat_age_s"] == pytest.approx(5.0)
+        assert worker["alive"] is True and worker["status"] == "running"
+        assert worker["current_job"] == "B:4 iş"
+        assert worker["chunks_done"] == 3 and worker["jobs_done"] == 7
+        assert worker["jobs_failed"] == 2
+        # varsayılanlar: status="running", current_job=None
+        store.touch_worker("w1", now=150.0)
+        worker2 = store.list_workers(now=150.0)[0]
+        assert worker2["heartbeat_at"] == pytest.approx(150.0)
+        assert worker2["status"] == "running" and worker2["current_job"] is None
+        assert worker2["chunks_done"] == 3 and worker2["jobs_done"] == 7
+        assert worker2["jobs_failed"] == 2
+        # olmayan işçi sessizce yok sayılır
+        store.touch_worker("yok", now=160.0)
+        assert len(store.list_workers(now=160.0)) == 1
+
+
+_V1_SCHEMA = """
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE batches (
+    batch_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'generated',
+    created_at REAL NOT NULL,
+    seed INTEGER,
+    mode TEXT,
+    axes_json TEXT,
+    scenario_count INTEGER NOT NULL,
+    def_hash TEXT NOT NULL,
+    def_json TEXT NOT NULL,
+    options_json TEXT NOT NULL DEFAULT '{}',
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id TEXT NOT NULL REFERENCES batches(batch_id) ON DELETE CASCADE,
+    scenario_id TEXT NOT NULL,
+    scenario_hash TEXT NOT NULL,
+    def_hash TEXT NOT NULL,
+    scenario_json TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    probability REAL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'running', 'done', 'failed', 'canceled')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 2,
+    lease_token TEXT,
+    lease_expires_at REAL,
+    worker_id TEXT,
+    available_at REAL NOT NULL DEFAULT 0,
+    error TEXT,
+    reused INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT,
+    max_g REAL,
+    failure_reasons_json TEXT,
+    summary_json TEXT,
+    wall_s REAL,
+    run_dir TEXT,
+    created_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX idx_jobs_claim ON jobs(status, priority DESC, id);
+CREATE INDEX idx_jobs_batch ON jobs(batch_id, id);
+CREATE INDEX idx_jobs_dedupe ON jobs(scenario_hash, def_hash, status);
+CREATE TABLE workers (
+    worker_id TEXT PRIMARY KEY,
+    pid INTEGER,
+    host TEXT,
+    started_at REAL,
+    heartbeat_at REAL,
+    status TEXT NOT NULL DEFAULT 'idle',
+    current_job TEXT,
+    chunks_done INTEGER NOT NULL DEFAULT 0,
+    jobs_done INTEGER NOT NULL DEFAULT 0,
+    jobs_failed INTEGER NOT NULL DEFAULT 0,
+    info TEXT
+);
+"""
+
+
+def _make_v1_db(path: Path) -> None:
+    """Elle eski (``w6_queue/1``) şemayla kuyruk dosyası + örnek satırlar oluşturur."""
+    scenario = {"scenario_id": "eski-1", "wind": {"speed_kt": 5.0, "direction_deg": 0.0},
+                "failure": {"type": "none"}}
+    summary = {"scenario_id": "eski-1", "tier": 1, "outcome": "full_success", "max_g": 3.0,
+               "failure_reasons": [], "tailstrike": False}
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.executescript(_V1_SCHEMA)
+        conn.execute("INSERT INTO meta VALUES ('schema_version', 'w6_queue/1')")
+        conn.execute("INSERT INTO meta VALUES ('created_at', '100.0')")
+        conn.execute(
+            "INSERT INTO batches(batch_id, label, source, created_at, scenario_count, def_hash, "
+            "def_json, options_json, meta_json) VALUES ('B1', 'eski parti', 'generated', 100.0, 2, "
+            "'dh', '{}', '{}', '{}')"
+        )
+        conn.execute(
+            "INSERT INTO jobs(batch_id, scenario_id, scenario_hash, def_hash, scenario_json, "
+            "status, attempts, max_attempts, outcome, max_g, failure_reasons_json, summary_json, "
+            "wall_s, run_dir, reused, created_at, started_at, finished_at, updated_at) VALUES "
+            "('B1', 'eski-1', 'sh1', 'dh', ?, 'done', 1, 2, 'full_success', 3.0, '[]', ?, 4.0, "
+            "'runs/B1', 0, 100.0, 101.0, 104.0, 104.0)",
+            (json.dumps(scenario), json.dumps(summary)),
+        )
+        conn.execute(
+            "INSERT INTO jobs(batch_id, scenario_id, scenario_hash, def_hash, scenario_json, "
+            "status, attempts, max_attempts, created_at, updated_at) VALUES "
+            "('B1', 'eski-2', 'sh2', 'dh', ?, 'pending', 0, 2, 100.0, 100.0)",
+            (json.dumps({**scenario, "scenario_id": "eski-2"}),),
+        )
+        conn.execute(
+            "INSERT INTO workers(worker_id, pid, host, started_at, heartbeat_at, status, info) "
+            "VALUES ('eski-w', 1, 'h', 100.0, 110.0, 'stopped', '{}')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_migrate_v1_schema_to_v2(tmp_path: Path) -> None:
+    """w6_queue/1 dosyası açılışta otomatik w6_queue/2'ye yükseltilir; eski satırlar okunur."""
+    path = tmp_path / "v1.sqlite3"
+    _make_v1_db(path)
+    assert engine.QUEUE_SCHEMA_VERSION == QUEUE_SCHEMA_VERSION == "w6_queue/2"
+    with QueueStore(path) as store:
+        assert store.get_meta("schema_version") == "w6_queue/2"
+        conn = sqlite3.connect(str(path))
+        try:
+            cols = {row[1]: row for row in conn.execute("PRAGMA table_info(jobs)")}
+        finally:
+            conn.close()
+        for name in ("cancel_requested", "infra_failure"):
+            assert name in cols
+            assert cols[name][2] == "INTEGER" and cols[name][3] == 1 and cols[name][4] == "0"
+        # Eski satırlar default 0 bayraklarla okunur.
+        old_done = store.get_job(1)
+        assert old_done is not None and old_done["status"] == "done"
+        assert old_done["outcome"] == "full_success" and old_done["max_g"] == pytest.approx(3.0)
+        assert old_done["summary"]["outcome"] == "full_success"
+        assert old_done["cancel_requested"] is False and old_done["infra_failure"] is False
+        jobs = store.list_jobs(batch_id="B1", order="asc")
+        assert [j["id"] for j in jobs] == [1, 2]
+        assert all(j["cancel_requested"] is False and j["infra_failure"] is False for j in jobs)
+        st = store.stats(now=120.0)
+        assert st["schema_version"] == "w6_queue/2"
+        assert st["counts"]["done"] == 1 and st["counts"]["pending"] == 1
+        assert st["infra_failures"] == 0
+        # Yeni kolonlar/methods migrate edilmiş dosyada çalışır.
+        claimed = store.claim(limit=5, worker_id="w", lease_s=60.0, now=120.0)
+        assert [j["id"] for j in claimed] == [2]
+        assert store.request_cancel(2, now=121.0) == "cancel_requested"
+        assert store.is_cancel_requested(2) is True
+        assert store.cancel_running(2, lease_token=claimed[0]["lease_token"], now=122.0) is True
+        assert store.get_job(2)["status"] == "canceled"
+    # Yeniden açılış idempotent (artık w6_queue/2).
+    with QueueStore(path) as store:
+        assert store.get_meta("schema_version") == "w6_queue/2"
+        assert store.get_job(1)["cancel_requested"] is False
+        assert store.get_job(2)["status"] == "canceled"

@@ -4,6 +4,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-21 (W6.1 — sertleştirme: heartbeat, kooperatif iptal, telemetri politikası, altyapı hatası, panelden tanım seçimi + kırılım/karşılaştırma + CLI araçları)
+
+### Added
+- **Kuyruk şeması `w6_queue/2` + otomatik migration (`engine/store.py`):** `jobs.cancel_requested`, `jobs.infra_failure`; `w6_queue/1` dosyaları açılışta `ALTER TABLE` ile yükseltilir (bilinmeyen sürüm açık hata). Yeni metotlar: `request_cancel` (pending → `canceled`; running → `cancel_requested`), `cancel_running`, `is_cancel_requested`, `touch_worker` (yalnız kalp atışı/durum/güncel iş), `complete(..., infra_failure=)`; `claim` iptal istenmiş işleri almaz, süresi dolan lease'li iptal istekleri `canceled`a düşer; `stats["infra_failures"]`; `list_jobs`/`get_job` yeni alanlar. Testler 11 → 18.
+- **Motor işçisi (`engine/worker.py`):** chunk koşumu sırasında daemon **heartbeat** thread'i (`--heartbeat-interval`, varsayılan 10 sn; 30 sn'yi aşan koşuda motor artık "ölü" görünmez), **kooperatif iptal** (runner öncesi/sonrası kontrol; `jobs_canceled`), **telemetri politikası** `--telemetry-mode {all,failed,first,none}` + `--telemetry-first N` + `--telemetry-gzip` (eski `--telemetry` = all), **altyapı hatası tespiti** (outcome failure + failure_reasons boş + max_g 0 → `infra_failure` bayrağı + `error` notu). Testler 10 → 20.
+- **Yönetim paneli API (`admin/server.py`, yeni `admin/evaluation.py`):** `--defs-root` (varsayılan `artifacts`) ile **tanım paketi keşfi** (`*_run/autopilot_def.json` + `aircraft_def.json`; `/api/defaults.def_presets`, ilk eleman `__default__`); `generate`/`import` gövdesinde `def_key` ve `options_override` (`use_twin_commands`, `cruise_speedup`); `POST /api/jobs/<id>/cancel` running işte `cancel_requested` döner; telemetri ucu `.csv` + `.csv.gz` okur; `/evaluation` yanıtına `infra_failures` ve `weighted` (olasılık ağırlıklı oranlar) eklendi; yeni `GET /api/batches/<id>/breakdown` (rüzgâr hızı/yön, kütle, arıza türü, başlangıç fazı kovalarında başarı + ağırlıklı oran) ve `GET /api/compare?a=&b=` (A/B + `deltas`). Testler 9 → 19 (+ yeni `tests/test_admin_evaluation.py` 15).
+- **Panel arayüzü (`admin/assets.py`):** Senaryo Listesi'nde tanım paketi seçici + `options` alanları; Değerlendirme'de ağırlıklı metrik kartı, "Altyapı şüpheli" kartı, kırılım tabloları, parti karşılaştırma; Kuyruk/Değerlendirme'de çalışan iş için "iptal iste", `iptal istendi`/`altyapı?` rozetleri.
+- **Panelsiz kuyruk araçları (`engine/tools.py`):** `python -m engine.tools stats|enqueue-csv|enqueue-generate|purge` (`--dry-run`/`--yes`, `runs_root` güvenliği, `--autopilot-def/--aircraft-def/--use-twin-commands/--cruise-speedup`). 10 test.
+- **Uçtan uca test + demo betiği:** `tests/test_w6_e2e.py` (3 test: iki worker aynı kuyruktan, CSV yeniden içe aktarımda 9/9 reuse, durum/iş/telemetri) ve `scripts/w6_demo.py` (gerçek uçuşlu duman demosu: panel thread + paralel motor süreçleri; `--flights/--engines/--telemetry-mode`).
+
+### Changed
+- **Gerçek uçuşlu W6.1 demosu (`scripts/w6_demo.py --flights 4 --engines 2 --telemetry-mode all`):** 2 motor süreci aynı kuyruktan 4 senaryoyu koştu (çıkış kodları 0/0), 4/4 done, 0 hata, tam başarı %100, max G p99 4.443 (ort. 4.236), telemetri 76.001 satır → panelde 497 satır (stride 153). Önceki 10 işlik demo kuyruğu (`artifacts/w6_queue`, v1) `w6_queue/2`ye otomatik migrate edildi (10 done korunur). Ek entegrasyon kontrolü: `--telemetry-mode failed` yalnız başarısız işlerin, `first` yalnız ilk N işin dosyasını tutar; `.csv.gz` panelce okunur (200, `compressed: true`).
+- Test paketi **338 → 393** (admin_server +10, admin_evaluation 15, queue_store +7, engine_worker +10, engine_tools 10, w6_e2e 3); `ruff check .` temiz. Sözleşme şemaları değişmedi. Sürüm 0.13.0 (`pyproject.toml`, `CITATION.cff`); `plan.md` §16 W6.1; README W6 bölümü güncel; `admin/README.md`, `engine/README.md` güncel; `docs/w6_queue_admin_report.md` §11 eklendi.
+- Panel ekran görüntüleri (headless Edge, gerçek kuyruk): tanım seçici (w5_chain gen0–gen4 paketleri keşfedildi), değerlendirme (ağırlıklı metrik, kırılım tabloları), karşılaştırma (A/B fark tablosu), iş detayı + telemetri grafiği doğrulandı.
+
 ## [0.12.0] - 2026-12-21 (W6 dalgası — tek kuyruk + motor işçisi + yönetim paneli + senaryo CSV motoru)
 
 ### Added

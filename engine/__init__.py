@@ -23,7 +23,7 @@ from __future__ import annotations
 __all__ = ["QUEUE_SCHEMA_VERSION", "QueueStore"]
 
 #: Kuyruk şeması sürümü (``meta.schema_version``).
-QUEUE_SCHEMA_VERSION: str = "w6_queue/1"
+QUEUE_SCHEMA_VERSION: str = "w6_queue/2"
 
 
 def __getattr__(name: str):  # pragma: no cover — tembel dışa aktarım

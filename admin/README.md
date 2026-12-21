@@ -15,6 +15,7 @@ python -m admin.server --queue artifacts\w6_queue\queue.sqlite3 --runs-root arti
 | `--token SIR` | Verilirse tüm uçlar `X-Admin-Token` başlığı ya da `?token=` ister |
 | `--runs-root DIR` | Telemetri yedeği için koşum çıktı kökü |
 | `--stale-s S` / `--open` / `--verbose` | İşçi kalp atışı bayat eşiği / tarayıcıyı aç / HTTP günlüğü |
+| `--defs-root DIR` | Tanım paketi keşfi kökü (varsayılan `artifacts`; `*_run/autopilot_def.json` + `aircraft_def.json` → `def_presets`) |
 
 ## Dosyalar
 
@@ -22,34 +23,64 @@ python -m admin.server --queue artifacts\w6_queue\queue.sqlite3 --runs-root arti
 |-------|--------|
 | `server.py` | `AdminApp` (HTTP'den bağımsız yönlendirme + uçlar), `_AdminHandler` (`BaseHTTPRequestHandler`), `create_server(...)`, `default_def_bundle()`, `main()`. `ThreadingHTTPServer`, gövde sınırı 32 MB, `safe_name` ile telemetri yolu kısıtı. |
 | `assets.py` | `ADMIN_HTML`: tek sayfa HTML + gömülü CSS/JS (vanilla, harici bağımlılık yok; `__TOKEN__` yer tutucusu sunucuda doldurulur). |
+| `evaluation.py` | Saf fonksiyonlar: `weighted_metrics` (olasılık ağırlıklı oranlar), `breakdown` (boyut kovası kırılımı: rüzgâr hızı/yönü, kütle, arıza türü, başlangıç fazı), `compare_evaluations` (A/B + `deltas` = B − A). |
 
 ## Sekmeler
 
 1. **Panel** — sayaç kartları (toplam, bekleyen, koşan, biten, hatalı/iptal,
    tam başarı, ort. max G, son 60 sn hız), engine tablosu (kalp atışı / canlı),
-   partiler (ilerleme çubuğu, tam başarı, Değerlendir / CSV).
-2. **Senaryo Listesi** — eksen formu (hız, yön, kütle kesri, CG, arıza türleri,
-   şiddet, başlangıç fazı), mod (tam çarpım / ağırlıklı örneklem), tohum,
-   hazır seçimler; canlı kombinasyon + süre tahmini (≈0,44 uçuş/sn, 5 işçi);
-   CSV indir; üret + kuyruğa ekle (ya da `enqueue=false` ile hazır parti);
-   CSV yükle (satır hataları raporu).
-3. **Değerlendirme** — `metrics.evaluate` kartları, RCA etiketleri, başarısızlık
-   sebepleri, outcome dağılımı, filtrelenebilir tablo; satıra tıkla → iş detayı
-   (senaryo alanları, `flight_summary` JSON'u, telemetri grafiği: İrtifa / AGL /
-   Hız / Yük faktörü nz). Parti aksiyonları: CSV, yeniden dene, bekleyenleri
+   partiler (ilerleme çubuğu, tam başarı, Değerlendir / CSV). Header pill'lerinde
+   `queue.infra_failures > 0` ise **altyapı şüpheli N** uyarısı.
+2. **Senaryo Listesi** — **tanım paketi seçimi** (`#b-def-key`; `/api/defaults`
+   `def_presets` + `defs_root`, ilk seçim `__default__`; seçenek metni
+   `etiket · def_key · def_hash kısası`, seçim değişince `#b-def-info` autopilot /
+   nesil / kaynak / options özetini gösterir ve `use_twin_commands` /
+   `cruise_speedup` alanlarını preset options'ına çeker; kullanıcı bunları
+   ezebilir → `options_override`). Eksen formu (hız, yön, kütle kesri, CG, arıza
+   türleri, şiddet, başlangıç fazı), mod (tam çarpım / ağırlıklı örneklem),
+   tohum, hazır seçimler; canlı kombinasyon + süre tahmini (≈0,44 uçuş/sn, 5 işçi);
+   CSV indir; üret + kuyruğa ekle (ya da `enqueue=false` ile hazır parti; gövdede
+   `def_key` + `options_override`, sonuç kutusunda seçilen tanımın etiketi /
+   def_key'i ve `def_hash` kısası); CSV yükle (aynı `def_key` +
+   `options_override` alanlarıyla; satır hataları raporu).
+3. **Değerlendirme** — `metrics.evaluate` kartları + **Ağırlıklı tam başarı**
+   (`weighted.full_success_rate`; olasılık kütlesi, ağırlıksız oran, ort ağırlıklı
+   max G) + **Altyapı şüpheli** kartı (`infra_failures`; failure_reasons boş +
+   max_g 0 → watchdog/istisna olabilir), RCA etiketleri, başarısızlık sebepleri,
+   outcome dağılımı, **Kırılım** kartı (`/api/batches/<id>/breakdown`; boyut başına
+   kova tablosu: n, Değ., Tam başarı, Ort. max G, ağırlıklı değer varsa
+   Ağırlıklı), filtrelenebilir tablo (satır durumunda `iptal istendi` ve
+   `altyapı?` rozetleri; `pending` → iptal, `running` → iptal iste butonu);
+   satıra tıkla → iş detayı (senaryo alanları + `altyapı` satırı, başlıkta
+   altyapı rozeti, `flight_summary` JSON'u, telemetri grafiği: İrtifa / AGL /
+   Hız / Yük faktörü nz). **Parti karşılaştırma**: `Karşılaştır` select'i (aktif
+   parti dışındakiler) + `⇄ Karşılaştır` → `/api/compare?a=&b=` tablosu (Satır |
+   A | B | Fark (B−A); tam/yarı başarı ve değerlendirilen artışı yeşil, kaza /
+   max G düşüşü yeşil). Parti aksiyonları: CSV, yeniden dene, bekleyenleri
    iptal et, sil.
-4. **Kuyruk** — iş listesi (filtre/arama), satır başına retry/cancel/detay,
-   toplu "hatalı/iptalleri yeniden dene".
+4. **Kuyruk** — iş listesi (filtre/arama), satır başına retry/cancel/detay
+   (`running` işte **iptal iste**; yanıt `cancel_requested` → "İptal istendi —
+   motor parçayı bitirince uygular", `canceled` → "İptal edildi"), `iptal
+   istendi` / `altyapı?` rozetleri, toplu "hatalı/iptalleri yeniden dene".
+
+Altyapı rozeti (`altyapı?`): `job.infra_failure` doğruysa (failure_reasons boş +
+max_g 0) Değerlendirme tablosu, Kuyruk tablosu ve iş detayı başlığında görünür.
 
 Hash yönlendirme: `#tab=eval&batch=<id>&job=<id>` doğrudan açılır.
 
 ## API (özet)
 
-`GET /`, `/api/health`, `/api/defaults`, `/api/state`, `/api/jobs`,
-`/api/jobs/<id>`, `/api/jobs/<id>/telemetry`, `/api/batches`,
-`/api/batches/<id>/csv`, `/api/batches/<id>/evaluation`;
+`GET /`, `/api/health`, `/api/defaults` (`def_presets`, `defs_root`), `/api/state`
+(`queue.infra_failures`), `/api/jobs`, `/api/jobs/<id>`, `/api/jobs/<id>/telemetry`,
+`/api/batches`, `/api/batches/<id>/csv`, `/api/batches/<id>/evaluation`
+(`infra_failures`, `weighted`; satırlarda `cancel_requested`, `infra_failure`),
+`/api/batches/<id>/breakdown` (boyut/kova kırılımı), `/api/compare?a=<id>&b=<id>`
+(A/B özetleri + `deltas` = B − A);
 `POST /api/batches/estimate`, `/api/csv/export`, `/api/batches/generate`,
-`/api/batches/import`, `/api/batches/<id>/{retry-failed,cancel,delete}`,
-`/api/jobs/<id>/{retry,cancel}`, `/api/queue/retry-failed`.
+`/api/batches/import` (ikisinde isteğe bağlı `def_key`, `options_override`),
+`/api/batches/<id>/{retry-failed,cancel,delete}`,
+`/api/jobs/<id>/{retry,cancel}` (pending → `status: "canceled"`, running →
+`status: "cancel_requested"`; done/failed/canceled → 409),
+`/api/queue/retry-failed`.
 Tam tablo, CSV/kuyruk sözleşmeleri ve sınırlar: `docs/w6_queue_admin_report.md`.
-Testler: `tests/test_admin_server.py` (9 test, gerçek HTTP).
+Testler: `tests/test_admin_server.py` (gerçek HTTP).

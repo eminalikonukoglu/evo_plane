@@ -138,6 +138,9 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   .barrow .bar { flex: 1; }
   .barrow .n { width: 110px; text-align: right; color: var(--text); font-variant-numeric: tabular-nums; }
   .presets { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .delta-good { color: var(--green); font-weight: 600; }
+  .delta-bad { color: var(--red); font-weight: 600; }
+  .delta-zero { color: var(--mut); }
 </style>
 </head>
 <body>
@@ -204,6 +207,12 @@ ADMIN_HTML = r"""<!DOCTYPE html>
           <label>Örnek sayısı (weighted) <input id="b-count" type="number" min="1" value="200" style="width:90px"></label>
           <label>Tohum <input id="b-seed" type="number" value="42" style="width:80px"></label>
         </div>
+        <div class="form-row">
+          <label>Tanım paketi <select id="b-def-key"></select></label>
+          <label class="chk"><input type="checkbox" id="b-opt-twins" checked> twin komutları (use_twin_commands)</label>
+          <label>cruise_speedup <input id="b-opt-speedup" type="number" step="0.1" min="0.1" value="1" style="width:80px"></label>
+          <span class="hint" id="b-def-info"></span>
+        </div>
         <div class="axes-grid">
           <label>Rüzgâr hızı (kt) <input id="ax-speeds" value="0,10,20,30,40"></label>
           <label>Rüzgâr yönü (°) <input id="ax-dirs" value="0,45,90,135,180"></label>
@@ -256,6 +265,8 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <div class="form-row">
         <label>Parti <select id="e-batch" style="min-width:280px"></select></label>
+        <label>Karşılaştır <select id="e-compare-batch" style="min-width:200px"></select></label>
+        <button id="e-compare" class="btn" type="button">&#8644; Karşılaştır</button>
         <button id="e-refresh" class="btn" type="button">&#8635; Yenile</button>
         <button id="e-csv" class="btn" type="button">&#11015; CSV</button>
         <button id="e-retry" class="btn" type="button">&#8635; Hatalı/iptalleri yeniden dene</button>
@@ -271,6 +282,8 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         <div class="card"><h2>Kök neden (RCA) ve başarısızlık sebepleri</h2><div id="e-rca"></div></div>
         <div class="card"><h2>Outcome dağılımı <span class="hint">tamamlanan işler</span></h2><div id="e-outcomes"></div></div>
       </div>
+      <div class="card" id="e-compare-out" hidden></div>
+      <div class="card"><h2>Kırılım <span class="hint">boyut bazında başarı (tamamlanan işler)</span></h2><div id="e-breakdown" class="grid2"></div></div>
       <div class="card">
         <div class="form-row">
           <label>Durum <select id="e-filter-status">
@@ -287,7 +300,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         <div class="tablewrap"><table class="tbl" id="e-table"></table></div>
       </div>
       <div class="card" id="e-detail-card" hidden>
-        <h2>Seçili iş: <span id="d-title" class="mono"></span>
+        <h2>Seçili iş: <span id="d-title" class="mono"></span> <span id="d-infra"></span>
           <button class="btn small" id="d-close" type="button" style="margin-left:8px">kapat</button></h2>
         <div class="grid2">
           <div>
@@ -330,6 +343,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   var TOKEN = "__TOKEN__";
   var STATE = null, META = null, ACTIVE_TAB = "dash";
   var EVAL_BATCH = null, EVAL_DATA = null, EVAL_ROWS = [], SELECTED_JOB = null;
+  var EVAL_BREAKDOWN = null, COMPARE = null;
   var toastTimer = null;
 
   function $(id) { return document.getElementById(id); }
@@ -373,6 +387,17 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     if (!o) return '<span class="muted">—</span>';
     var map = { full_success: "tam başarı", partial_success: "yarı başarı", failure: "başarısız" };
     return '<span class="badge ' + esc(o) + '">' + esc(map[o] || o) + "</span>";
+  }
+  function infraBadge(job) {
+    if (!job || !job.infra_failure) return "";
+    return '<span class="badge warn" title="watchdog/istisna düşmesi olabilir: failure_reasons boş, max_g 0">altyapı?</span>';
+  }
+  function statusCell(job) {
+    var h = badgeStatus(job.status);
+    if (job.cancel_requested && job.status === "running") h += ' <span class="badge warn">iptal istendi</span>';
+    var ib = infraBadge(job);
+    if (ib) h += " " + ib;
+    return h;
   }
 
   async function api(path, body, method) {
@@ -454,6 +479,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     pills.push('<span class="pill ' + (q.counts.running > 0 ? "warn" : "") + '">koşan <b>' + q.counts.running + '</b></span>');
     pills.push('<span class="pill good">bitti <b>' + q.counts.done + '</b></span>');
     if (q.counts.failed > 0) pills.push('<span class="pill bad">hata <b>' + q.counts.failed + '</b></span>');
+    if (q.infra_failures > 0) pills.push('<span class="pill bad">altyapı şüpheli <b>' + esc(q.infra_failures) + '</b></span>');
     pills.push('<span class="pill ' + (alive > 0 ? "good" : "") + '">engine: <b>' + alive + '</b> canlı</span>');
     pills.push('<span class="pill">şema <b>' + esc(q.schema_version) + '</b></span>');
     $("head-pills").innerHTML = pills.join("");
@@ -593,8 +619,72 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       failure_types: checkedFailures()
     };
   }
+  function defChoice() {
+    var sel = $("b-def-key");
+    return {
+      def_key: (sel && sel.value) || "__default__",
+      options_override: {
+        use_twin_commands: $("b-opt-twins").checked,
+        cruise_speedup: Number($("b-opt-speedup").value) || 1.0
+      }
+    };
+  }
+  function defPresetByKey(key) {
+    var list = (META && META.def_presets) || [];
+    for (var i = 0; i < list.length; i++) if (list[i] && list[i].def_key === key) return list[i];
+    return null;
+  }
+  function applyDefOptions(preset) {
+    var o = (preset && preset.options) || {};
+    var twins = $("b-opt-twins"), sp = $("b-opt-speedup");
+    if (twins) twins.checked = (o.use_twin_commands === undefined || o.use_twin_commands === null) ? true : !!o.use_twin_commands;
+    if (sp) {
+      var v = Number(o.cruise_speedup);
+      sp.value = (isNum(v) && v > 0) ? String(v) : "1";
+    }
+  }
+  function renderDefInfo() {
+    var sel = $("b-def-key"), info = $("b-def-info");
+    if (!sel || !info) return;
+    var p = defPresetByKey(sel.value);
+    if (!p) { info.textContent = ""; return; }
+    var o = p.options || {};
+    var parts = [];
+    if (p.autopilot_name) parts.push("autopilot " + p.autopilot_name);
+    parts.push("nesil " + (p.generation === null || p.generation === undefined ? "—" : p.generation));
+    if (p.source) parts.push("kaynak " + p.source);
+    parts.push("twin " + (o.use_twin_commands ? "açık" : "kapalı"));
+    parts.push("cruise_speedup " + fmt(Number(o.cruise_speedup), 2));
+    info.textContent = parts.join(" · ");
+  }
+  function renderDefPresets() {
+    var sel = $("b-def-key");
+    if (!sel) return;
+    var presets = (META && META.def_presets) || [];
+    var html = "";
+    if (!presets.length) {
+      html = '<option value="__default__">varsayılan paket (sunucu listesi yok)</option>';
+    } else {
+      for (var i = 0; i < presets.length; i++) {
+        var p = presets[i] || {};
+        html += '<option value="' + esc(p.def_key) + '">' +
+          esc((p.label || p.def_key) + " · " + p.def_key + " · " + shortHash(p.def_hash)) + "</option>";
+      }
+    }
+    sel.innerHTML = html;
+    sel.title = (META && META.defs_root) ? ("Tanım paketleri kökü: " + META.defs_root) : "";
+    var want = "__default__", hasDefault = false;
+    for (var j = 0; j < presets.length; j++) {
+      if (presets[j] && presets[j].def_key === "__default__") hasDefault = true;
+    }
+    if (!hasDefault && presets.length) want = presets[0].def_key;
+    sel.value = want;
+    applyDefOptions(defPresetByKey(sel.value));
+    renderDefInfo();
+  }
   function collectBuilder() {
     var mode = $("b-mode").value;
+    var defc = defChoice();
     var payload = {
       label: $("b-label").value.trim(),
       notes: "",
@@ -605,7 +695,9 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       enqueue: $("b-enqueue").checked,
       reuse: $("b-reuse").checked,
       priority: Math.trunc(Number($("b-priority").value) || 0),
-      max_attempts: Math.max(1, Math.trunc(Number($("b-attempts").value) || 1))
+      max_attempts: Math.max(1, Math.trunc(Number($("b-attempts").value) || 1)),
+      def_key: defc.def_key,
+      options_override: defc.options_override
     };
     if (mode === "weighted") {
       payload.count = Math.trunc(Number($("b-count").value) || 0);
@@ -653,6 +745,10 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       if (el) el.addEventListener("change", updateEstimateLocal);
     });
   $("ax-failures").addEventListener("change", updateEstimateLocal);
+  $("b-def-key").addEventListener("change", function () {
+    applyDefOptions(defPresetByKey($("b-def-key").value));
+    renderDefInfo();
+  });
 
   function renderBuilderMeta() {
     var fh = "";
@@ -730,14 +826,18 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     var out = $("b-result");
     try {
       var payload = collectBuilder();
+      var chosen = defPresetByKey(payload.def_key);
+      var defLabel = chosen ? (esc(chosen.label || chosen.def_key) + ' <span class="mono">' + esc(chosen.def_key) + "</span>") :
+        '<span class="mono">' + esc(payload.def_key) + "</span>";
       out.innerHTML = "Üretiliyor…";
       var res = await api("/api/batches/generate", payload);
       var extra = "";
       if (!payload.enqueue) extra = " · kuyruğa eklenmedi (parti hazır/iptal durumunda; Değerlendirme sekmesinden &#8635; ile başlatılabilir)";
       out.innerHTML = 'Parti oluşturuldu: <b class="mono">' + esc(res.batch_id) + "</b> · " +
         res.count.toLocaleString("tr-TR") + " senaryo · " + (res.enqueued ? ("kuyruğa eklendi: " + res.pending + " bekleyen") :
-          "kuyruğa eklenmedi") + " · reuse " + res.reused + " · tanım özeti <span class=\"mono\">" +
-        esc(shortHash(res.def_hash)) + "</span>" + extra + '<br><button class="btn small" type="button" id="go-eval">Değerlendirmeye git &rarr;</button>';
+          "kuyruğa eklenmedi") + " · reuse " + res.reused + " · tanım <b>" + defLabel +
+        "</b> · tanım özeti <span class=\"mono\">" + esc(shortHash(res.def_hash)) + "</span>" + extra +
+        '<br><button class="btn small" type="button" id="go-eval">Değerlendirmeye git &rarr;</button>';
       var go = $("go-eval");
       if (go) go.addEventListener("click", function () {
         EVAL_BATCH = res.batch_id; $("e-batch").value = EVAL_BATCH; switchTab("eval");
@@ -756,16 +856,23 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     try {
       var text = await fileEl.files[0].text();
       out.innerHTML = "Yükleniyor ve doğrulanıyor…";
+      var defc = defChoice();
+      var chosen = defPresetByKey(defc.def_key);
+      var defLabel = chosen ? (esc(chosen.label || chosen.def_key) + ' <span class="mono">' + esc(chosen.def_key) + "</span>") :
+        '<span class="mono">' + esc(defc.def_key) + "</span>";
       var res = await api("/api/batches/import", {
         label: $("u-label").value.trim() || fileEl.files[0].name,
         csv: text,
         enqueue: $("u-enqueue").checked,
         reuse: $("u-reuse").checked,
-        seed: Math.trunc(Number($("b-seed").value) || 42)
+        seed: Math.trunc(Number($("b-seed").value) || 42),
+        def_key: defc.def_key,
+        options_override: defc.options_override
       });
       var html = 'Parti <b class="mono">' + esc(res.batch_id) + "</b> · " + res.total_rows +
         " veri satırı · <b>" + res.count + "</b> geçerli · kuyruğa eklenen " + res.pending +
-        " · reuse " + res.reused + " · hatalı satır " + res.invalid;
+        " · reuse " + res.reused + " · hatalı satır " + res.invalid + " · tanım <b>" + defLabel +
+        "</b> · tanım özeti <span class=\"mono\">" + esc(shortHash(res.def_hash)) + "</span>";
       if (res.errors && res.errors.length) {
         html += '<div class="errlist" style="margin-top:6px">Hatalı satırlar (ilk 30):<br>';
         for (var i = 0; i < Math.min(30, res.errors.length); i++) {
@@ -800,18 +907,67 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     if (found) sel.value = cur;
     else if (batches.length) sel.value = batches[batches.length - 1].batch_id;
     if (!EVAL_BATCH && batches.length) EVAL_BATCH = sel.value;
+    fillCompareSelect();
+  }
+  function fillCompareSelect() {
+    var sel = $("e-compare-batch"), btn = $("e-compare");
+    if (!sel) return;
+    var batches = (STATE && STATE.batches) || [];
+    var cur = sel.value || "";
+    var html = "", n = 0, keep = false;
+    for (var i = 0; i < batches.length; i++) {
+      var b = batches[i];
+      if (!b || b.batch_id === EVAL_BATCH) continue;
+      html += '<option value="' + esc(b.batch_id) + '">' + esc(b.label || "(etiket yok)") + " · " +
+        esc(b.batch_id) + " · " + b.counts.total + " iş</option>";
+      n++;
+      if (b.batch_id === cur) keep = true;
+    }
+    if (!n) {
+      sel.innerHTML = '<option value="">(karşılaştırılacak başka parti yok)</option>';
+      sel.setAttribute("data-opts", "");
+      sel.value = "";
+      sel.disabled = true;
+      if (btn) btn.disabled = true;
+      return;
+    }
+    sel.disabled = false;
+    if (btn) btn.disabled = false;
+    if (sel.getAttribute("data-opts") !== html) {
+      sel.innerHTML = html;
+      sel.setAttribute("data-opts", html);
+    }
+    if (keep) sel.value = cur;
   }
   async function loadEval(batchId, keepDetail) {
     EVAL_BATCH = batchId || null;
-    if (!EVAL_BATCH) { EVAL_DATA = null; renderEval(false); return; }
+    if (!EVAL_BATCH) {
+      EVAL_DATA = null; EVAL_BREAKDOWN = null; COMPARE = null;
+      renderEval(false); return;
+    }
+    var bid = EVAL_BATCH;
+    fillCompareSelect();
+    var ev = null;
     try {
-      EVAL_DATA = await api("/api/batches/" + encodeURIComponent(EVAL_BATCH) + "/evaluation");
-      renderEval(!!keepDetail);
+      ev = await api("/api/batches/" + encodeURIComponent(bid) + "/evaluation");
     } catch (err) {
-      EVAL_DATA = null;
+      if (EVAL_BATCH !== bid) return;
+      EVAL_DATA = null; EVAL_BREAKDOWN = null;
       toast("Değerlendirme alınamadı: " + err.message, true);
       renderEval(false);
+      return;
     }
+    var bd = null;
+    try {
+      bd = await api("/api/batches/" + encodeURIComponent(bid) + "/breakdown");
+    } catch (err2) {
+      bd = null; // kırılım ucu yoksa/hata verirse ana değerlendirme yine gösterilir
+    }
+    if (EVAL_BATCH !== bid) return;
+    EVAL_DATA = ev;
+    EVAL_BREAKDOWN = bd;
+    if (COMPARE && COMPARE.a !== bid) COMPARE = null;
+    renderEval(!!keepDetail);
   }
   function eStat(k, v, n, cls) { return statCard(k, v, n, cls); }
   function barRow(label, count, total, color) {
@@ -845,6 +1001,15 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       out.failure + " başarısız (kaza " + (isNum(m.crash_rate) ? pct(m.crash_rate) : "—") + ")", "red"));
     cards.push(eStat("max G p99", fmt(m.max_g_p99, 2), d.max_g ? ("ort " + fmt(d.max_g.mean, 2) + " · en yüksek " + fmt(d.max_g.max, 2)) : "", "blue"));
     cards.push(eStat("Tailstrike", isNum(m.tailstrike_rate) ? pct(m.tailstrike_rate) : "—", "metrics.evaluate çıktısı", ""));
+    var wt = d.weighted;
+    if (wt && wt.full_success_rate !== null && wt.full_success_rate !== undefined) {
+      cards.push(eStat("Ağırlıklı tam başarı", pct(wt.full_success_rate),
+        "olasılık kütlesi " + fmt(wt.probability_mass, 3) + " · ağırlıksız " +
+        pct(wt.unweighted_full_success_rate) + " · ort ağırlıklı max G " + fmt(wt.avg_max_g, 2), "gold"));
+    }
+    var infraN = isNum(d.infra_failures) ? d.infra_failures : null;
+    cards.push(eStat("Altyapı şüpheli", infraN === null ? "—" : String(infraN),
+      "failure_reasons boş + max_g 0 → watchdog/istisna düşmesi olabilir", infraN > 0 ? "red" : ""));
     cards.push(eStat("Bekleyen / koşan", c.pending + " / " + c.running, "engine'ler kuyruktan çeker", ""));
     $("e-cards").innerHTML = cards.join("");
 
@@ -878,9 +1043,105 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       barRow("iptal", c.canceled, c.total, "#475569");
     $("e-outcomes").innerHTML = oh;
 
+    renderBreakdown(EVAL_BREAKDOWN);
+    renderCompare();
+
     EVAL_ROWS = d.rows || [];
     applyEvalFilters();
     if (!keepDetail && SELECTED_JOB !== null) { /* detay kartı açık kalır */ }
+  }
+  function renderBreakdown(data) {
+    var host = $("e-breakdown");
+    if (!host) return;
+    var dims = (data && data.dimensions) || [];
+    if (!dims.length) {
+      host.innerHTML = '<div class="muted">Kırılım verisi yok.</div>';
+      return;
+    }
+    var html = "";
+    for (var i = 0; i < dims.length; i++) {
+      var dim = dims[i] || {};
+      var buckets = dim.buckets || [];
+      var hasW = false;
+      for (var w = 0; w < buckets.length; w++) {
+        var bw = buckets[w] || {};
+        if (bw.weighted_full_success_rate !== null && bw.weighted_full_success_rate !== undefined) hasW = true;
+      }
+      var head = '<tr><th>Kova</th><th class="num">n</th><th class="num">Değ.</th>' +
+        '<th class="num">Tam başarı</th><th class="num">Ort. max G</th>' +
+        (hasW ? '<th class="num">Ağırlıklı</th>' : "") + "</tr>";
+      var rows = "";
+      for (var b = 0; b < buckets.length; b++) {
+        var k = buckets[b] || {};
+        rows += '<tr><td class="mono">' + esc(k.key) + '</td><td class="num">' + esc(k.n) +
+          '</td><td class="num">' + esc(k.evaluated) +
+          '</td><td class="num" title="tam ' + esc(k.full_success) + " · yarı " + esc(k.partial_success) +
+          " · başarısız " + esc(k.failure) + '">' + pct(k.full_success_rate) +
+          '</td><td class="num">' + fmt(k.avg_max_g, 2) + "</td>" +
+          (hasW ? '<td class="num">' + pct(k.weighted_full_success_rate) + "</td>" : "") + "</tr>";
+      }
+      if (!buckets.length) {
+        rows = '<tr><td colspan="' + (hasW ? 6 : 5) + '" class="muted">Kova yok.</td></tr>';
+      }
+      html += '<div class="bd-dim"><h3>' + esc(dim.label || dim.dimension || "boyut") +
+        '</h3><div class="tablewrap"><table class="tbl"><thead>' + head +
+        "</thead><tbody>" + rows + "</tbody></table></div></div>";
+    }
+    host.innerHTML = html;
+  }
+  function fmtDelta(v, d, unit) {
+    if (!isNum(v)) return "—";
+    var x = v;
+    if (Math.abs(x) < Math.pow(10, -(d + 1)) / 2) x = 0;
+    var s = x.toFixed(d);
+    if (x > 0) s = "+" + s;
+    return s + (unit || "");
+  }
+  function deltaClass(v, goodWhenUp) {
+    if (!isNum(v) || Math.abs(v) < 1e-9) return "delta-zero";
+    return ((v > 0) === !!goodWhenUp) ? "delta-good" : "delta-bad";
+  }
+  function intText(v) { return isNum(v) ? String(v) : "—"; }
+  function renderCompare() {
+    var out = $("e-compare-out");
+    if (!out) return;
+    if (!COMPARE || COMPARE.a !== EVAL_BATCH || !COMPARE.data) {
+      out.hidden = true; out.innerHTML = ""; return;
+    }
+    var d = COMPARE.data, a = d.a || {}, b = d.b || {}, dl = d.deltas || {};
+    function delta(key, av, bv) {
+      if (isNum(dl[key])) return dl[key];
+      return (isNum(av) && isNum(bv)) ? bv - av : null;
+    }
+    var dEv = delta("evaluated", a.evaluated, b.evaluated);
+    var dFull = delta("full_success_rate", a.full_success_rate, b.full_success_rate);
+    var dPart = delta("partial_success_rate", a.partial_success_rate, b.partial_success_rate);
+    var dCrash = delta("crash_rate", a.crash_rate, b.crash_rate);
+    var dP99 = delta("max_g_p99", a.max_g_p99, b.max_g_p99);
+    var dAvg = delta("avg_max_g", a.avg_max_g, b.avg_max_g);
+    function row(label, av, bv, dv, cls) {
+      return "<tr><td>" + esc(label) + '</td><td class="num">' + av + '</td><td class="num">' + bv +
+        '</td><td class="num"><span class="' + cls + '">' + dv + "</span></td></tr>";
+    }
+    var html = '<h2>Karşılaştırma <span class="hint">A: ' + esc(a.label || "(etiket yok)") + " (" +
+      esc(a.batch_id || COMPARE.a) + ") · B: " + esc(b.label || "(etiket yok)") + " (" +
+      esc(b.batch_id || COMPARE.b) + ") · fark = B − A</span></h2>" +
+      '<div class="tablewrap"><table class="tbl"><thead><tr><th>Satır</th><th class="num">A</th>' +
+      '<th class="num">B</th><th class="num">Fark (B−A)</th></tr></thead><tbody>';
+    html += row("Değerlendirilen", esc(intText(a.evaluated)), esc(intText(b.evaluated)),
+      fmtDelta(dEv, 0), deltaClass(dEv, true));
+    html += row("Tam başarı %", pct(a.full_success_rate), pct(b.full_success_rate),
+      fmtDelta(isNum(dFull) ? dFull * 100 : null, 1, " pp"), deltaClass(dFull, true));
+    html += row("Yarı başarı %", pct(a.partial_success_rate), pct(b.partial_success_rate),
+      fmtDelta(isNum(dPart) ? dPart * 100 : null, 1, " pp"), deltaClass(dPart, true));
+    html += row("Kaza %", pct(a.crash_rate), pct(b.crash_rate),
+      fmtDelta(isNum(dCrash) ? dCrash * 100 : null, 1, " pp"), deltaClass(dCrash, false));
+    html += row("max G p99", fmt(a.max_g_p99, 2), fmt(b.max_g_p99, 2),
+      fmtDelta(dP99, 2), deltaClass(dP99, false));
+    html += row("Ort. max G", fmt(a.avg_max_g, 2), fmt(b.avg_max_g, 2),
+      fmtDelta(dAvg, 2), deltaClass(dAvg, false));
+    out.innerHTML = html + "</tbody></table></div>";
+    out.hidden = false;
   }
   function applyEvalFilters() {
     var st = $("e-filter-status").value, oc = $("e-filter-outcome").value;
@@ -897,23 +1158,43 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     var maxRows = 500;
     var html = '<thead><tr><th class="num">#</th><th>scenario_id</th><th>etiket</th><th>durum</th>' +
       '<th>outcome</th><th class="num">max G</th><th>sebepler</th><th class="num">öncelik</th>' +
-      '<th class="num">deneme</th><th class="num">duvar sn</th><th>reuse</th></tr></thead><tbody>';
-    if (!shown.length) html += '<tr><td colspan="11" class="muted">Filtreye uyan iş yok.</td></tr>';
+      '<th class="num">deneme</th><th class="num">duvar sn</th><th>reuse</th><th></th></tr></thead><tbody>';
+    if (!shown.length) html += '<tr><td colspan="12" class="muted">Filtreye uyan iş yok.</td></tr>';
     for (var j = 0; j < Math.min(shown.length, maxRows); j++) {
       var x = shown[j];
+      var act = "";
+      if (x.status === "pending") {
+        act = '<button class="btn small" data-eact="cancel" data-id="' + x.id + '" type="button">iptal</button>';
+      } else if (x.status === "running") {
+        act = '<button class="btn small" data-eact="cancel" data-id="' + x.id + '" type="button">iptal iste</button>';
+      }
       html += '<tr class="click' + (SELECTED_JOB === x.id ? " sel" : "") + '" data-job="' + x.id + '"><td class="num">' +
         x.id + '</td><td class="mono">' + esc(x.scenario_id) + '</td><td>' + esc(x.label || "") +
-        "</td><td>" + badgeStatus(x.status) + " " + (x.attempts > 1 ? '<span class="muted">(' + x.attempts +
+        "</td><td>" + statusCell(x) + " " + (x.attempts > 1 ? '<span class="muted">(' + x.attempts +
         ".</span>)" : "") + "</td><td>" + badgeOutcome(x.outcome) + '</td><td class="num">' +
         fmt(x.max_g, 2) + "</td><td>" + esc((x.failure_reasons || []).join(", ") || (x.error ? "hata: " + x.error : "")) +
         '</td><td class="num">' + x.priority + '</td><td class="num">' + x.attempts + " / " + x.max_attempts +
-        '</td><td class="num">' + fmt(x.wall_s, 1) + "</td><td>" + (x.reused ? "&#10003;" : "") + "</td></tr>";
+        '</td><td class="num">' + fmt(x.wall_s, 1) + "</td><td>" + (x.reused ? "&#10003;" : "") +
+        "</td><td>" + act + "</td></tr>";
     }
     $("e-table").innerHTML = html + "</tbody>";
     $("e-rowcount").textContent = shown.length + " / " + rows.length + " iş" +
       (shown.length > maxRows ? " (ilk " + maxRows + " gösteriliyor)" : "");
   }
-  $("e-table").addEventListener("click", function (ev) {
+  $("e-table").addEventListener("click", async function (ev) {
+    var btn = ev.target.closest ? ev.target.closest("button[data-eact]") : null;
+    if (btn) {
+      var cid = Number(btn.getAttribute("data-id"));
+      try {
+        var cres = await api("/api/jobs/" + cid + "/cancel", {});
+        if (cres && cres.status === "cancel_requested") toast("İptal istendi — motor parçayı bitirince uygular");
+        else if (cres && cres.status === "canceled") toast("İptal edildi");
+        else toast("İş #" + cid + " iptal edildi");
+        await loadEval(EVAL_BATCH, true);
+        refreshState();
+      } catch (err) { toast(err.message, true); }
+      return;
+    }
     var tr = ev.target.closest ? ev.target.closest("tr[data-job]") : null;
     if (!tr) return;
     selectJob(Number(tr.getAttribute("data-job")));
@@ -923,10 +1204,29 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   });
   $("e-search").addEventListener("input", applyEvalFilters);
   $("e-batch").addEventListener("change", function () {
-    SELECTED_JOB = null; $("e-detail-card").hidden = true;
+    SELECTED_JOB = null; $("e-detail-card").hidden = true; COMPARE = null;
     loadEval($("e-batch").value, false);
   });
   $("e-refresh").addEventListener("click", function () { if (EVAL_BATCH) loadEval(EVAL_BATCH, true); });
+  $("e-compare").addEventListener("click", async function () {
+    if (!EVAL_BATCH) return;
+    var otherSel = $("e-compare-batch");
+    var other = otherSel ? otherSel.value : "";
+    if (!other) { toast("Karşılaştırılacak başka parti yok", true); return; }
+    var aId = EVAL_BATCH;
+    var out = $("e-compare-out");
+    if (out) { out.hidden = false; out.innerHTML = '<span class="muted">Karşılaştırılıyor…</span>'; }
+    try {
+      var res = await api("/api/compare?a=" + encodeURIComponent(aId) + "&b=" + encodeURIComponent(other));
+      if (EVAL_BATCH !== aId) return;
+      COMPARE = { a: aId, b: other, data: res };
+      renderCompare();
+    } catch (err) {
+      COMPARE = null;
+      if (EVAL_BATCH === aId) renderCompare();
+      toast("Karşılaştırma alınamadı: " + err.message, true);
+    }
+  });
   $("e-csv").addEventListener("click", function () {
     if (EVAL_BATCH) window.open(csvUrl(EVAL_BATCH), "_blank");
   });
@@ -953,7 +1253,8 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     try {
       await api("/api/batches/" + encodeURIComponent(EVAL_BATCH) + "/delete", {});
       toast("Parti silindi");
-      EVAL_BATCH = null; EVAL_DATA = null; SELECTED_JOB = null; $("e-detail-card").hidden = true;
+      EVAL_BATCH = null; EVAL_DATA = null; EVAL_BREAKDOWN = null; COMPARE = null;
+      SELECTED_JOB = null; $("e-detail-card").hidden = true;
       await refreshState(); fillBatchSelect();
       if ($("e-batch").value) await loadEval($("e-batch").value, false); else renderEval(false);
     } catch (err) { toast(err.message, true); }
@@ -980,15 +1281,19 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     applyEvalFilters();
     var card = $("e-detail-card");
     card.hidden = false;
+    if ($("d-infra")) $("d-infra").innerHTML = "";
     try {
       var d = await api("/api/jobs/" + id);
       var job = d.job;
       $("d-title").textContent = "#" + job.id + " · " + job.scenario_id + " · " + job.status +
         (job.outcome ? " / " + job.outcome : "");
+      if ($("d-infra")) $("d-infra").innerHTML = infraBadge(job);
       var flat = flatten(job.scenario, "", []);
       var kv = "";
       for (var i = 0; i < flat.length; i++) kv += kvRow(flat[i][0], flat[i][1]);
       kv += kvRow("durum", job.status + " · deneme " + job.attempts + "/" + job.max_attempts + " · öncelik " + job.priority);
+      kv += kvRow("altyapı", job.infra_failure ? "evet — watchdog/istisna düşmesi olabilir" : "hayır");
+      if (job.cancel_requested && job.status === "running") kv += kvRow("iptal", "istendi — motor parçayı bitirince uygular");
       kv += kvRow("olasılık (probability)", job.probability === null ? "—" : job.probability);
       kv += kvRow("parti", job.batch_id + " · etiket: " + (job.label || "—") + (job.notes ? " · not: " + job.notes : ""));
       kv += kvRow("worker / run_dir", (job.worker_id || "—") + " · " + (job.run_dir || "—"));
@@ -1105,6 +1410,8 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     }
     if (j.status === "pending") {
       h += '<button class="btn small" data-qa="cancel" data-id="' + j.id + '" type="button">&#9209; iptal</button> ';
+    } else if (j.status === "running") {
+      h += '<button class="btn small" data-qa="cancel" data-id="' + j.id + '" type="button">&#9209; iptal iste</button> ';
     }
     h += '<button class="btn small" data-qa="detay" data-id="' + j.id + '" data-batch="' + esc(j.batch_id) + '" type="button">detay</button>';
     return h;
@@ -1125,7 +1432,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       for (var i = 0; i < jobs.length; i++) {
         var j = jobs[i];
         html += '<tr><td class="num">' + j.id + '</td><td class="mono">' + esc(j.batch_id) + '</td><td class="mono">' +
-          esc(j.scenario_id) + "</td><td>" + esc(j.label || "") + "</td><td>" + badgeStatus(j.status) +
+          esc(j.scenario_id) + "</td><td>" + esc(j.label || "") + "</td><td>" + statusCell(j) +
           "</td><td>" + badgeOutcome(j.outcome) + '</td><td class="num">' + fmt(j.max_g, 2) +
           '</td><td class="num">' + j.attempts + " / " + j.max_attempts + '</td><td class="num">' + j.priority +
           "</td><td>" + esc(j.worker_id || "—") + "</td><td>" +
@@ -1147,8 +1454,10 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         await api("/api/jobs/" + id + "/retry", {});
         toast("İş #" + id + " yeniden kuyruğa alındı");
       } else if (act === "cancel") {
-        await api("/api/jobs/" + id + "/cancel", {});
-        toast("İş #" + id + " iptal edildi");
+        var cres = await api("/api/jobs/" + id + "/cancel", {});
+        if (cres && cres.status === "cancel_requested") toast("İptal istendi — motor parçayı bitirince uygular");
+        else if (cres && cres.status === "canceled") toast("İptal edildi");
+        else toast("İş #" + id + " iptal edildi");
       } else if (act === "detay") {
         EVAL_BATCH = btn.getAttribute("data-batch");
         $("e-batch").value = EVAL_BATCH;
@@ -1176,7 +1485,10 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   async function loadDefaults() {
     try {
       META = await api("/api/defaults");
+      if (!Array.isArray(META.def_presets)) META.def_presets = [];
+      if (META.defs_root === undefined || META.defs_root === null) META.defs_root = "";
       renderBuilderMeta();
+      renderDefPresets();
     } catch (err) {
       toast("Varsayılanlar alınamadı: " + err.message, true);
     }

@@ -20,13 +20,18 @@ Uçlar (hepsi JSON; CSV uçları ``text/csv``)::
     POST /api/batches/import                    → CSV metnini doğrula, parti oluştur
     GET  /api/batches/<id>/csv                  → partinin CSV'si (indirme)
     GET  /api/batches/<id>/evaluation           → metrics.evaluate özeti + satırlar + sebepler
+                                                (+ infra_failures, weighted)
+    GET  /api/batches/<id>/breakdown            → boyut/kova kırılımı (rüzgâr, kütle, arıza)
+    GET  /api/compare?a=<id>&b=<id>             → iki parti değerlendirmesi + deltas (B − A)
     POST /api/batches/<id>/retry-failed         → failed/canceled işleri yeniden kuyruğa al
     POST /api/batches/<id>/cancel               → bekleyen işleri iptal et
     POST /api/batches/<id>/delete               → partiyi sil (çalışan iş yoksa)
     GET  /api/jobs?status=&outcome=&search=&batch_id=&limit=&offset=
     GET  /api/jobs/<id>                         → iş detayı (senaryo + flight_summary)
-    GET  /api/jobs/<id>/telemetry               → 100 Hz CSV (seyreltilmiş, en çok 500 satır)
-    POST /api/jobs/<id>/retry | /cancel
+    GET  /api/jobs/<id>/telemetry               → 100 Hz CSV (seyreltilmiş, en çok 500 satır;
+                                                  .csv ya da .csv.gz)
+    POST /api/jobs/<id>/retry | /cancel         → cancel: pending → canceled,
+                                                  running → cancel_requested (kooperatif)
     POST /api/queue/retry-failed                → tüm hatalı/iptalleri yeniden kuyruğa al
 
 Güvenlik: varsayılan bağlantı ``127.0.0.1``; ``--token`` verilirse tüm uçlar
@@ -41,7 +46,9 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import gzip
 import json
+import math
 import re
 import sys
 import time
@@ -53,7 +60,9 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from admin.assets import ADMIN_HTML
+from admin.evaluation import breakdown, compare_evaluations, weighted_metrics
 from engine.store import (
+    DEFAULT_OPTIONS,
     DEFAULT_QUEUE_PATH,
     JOB_OUTCOMES,
     JOB_STATUSES,
@@ -90,6 +99,14 @@ EVALUATION_MAX_ROWS: int = 250_000
 DEFAULT_FLIGHTS_PER_SECOND: float = 0.44
 #: CSV içe aktarımında API yanıtına konacak en çok hata satırı.
 MAX_IMPORT_ERRORS_RETURNED: int = 200
+#: Varsayılan tanım paketi preset etiketi (``__default__``).
+DEFAULT_DEF_LABEL: str = "Varsayılan (AircraftDefinition.example + DEFAULT_AUTOPILOT_DEF)"
+#: Tanım paketi keşfinde incelenecek en çok aday dosya.
+DEF_DISCOVERY_MAX_CANDIDATES: int = 40
+#: ``/api/defaults.def_presets`` içinde dönecek en çok keşfedilmiş paket.
+DEF_DISCOVERY_MAX_PRESETS: int = 20
+#: ``options_override`` için izinli anahtarlar.
+_OPTION_OVERRIDE_KEYS: tuple[str, ...] = ("use_twin_commands", "cruise_speedup")
 
 _PROFILES: tuple[str, ...] = ("takeoff", "climb", "cruise", "approach", "landing", "full_mission")
 
@@ -177,12 +194,233 @@ def _prepare_axes(raw: Any) -> dict[str, Any]:
         raise ApiError(400, str(exc)) from exc
 
 
+def _requested_def_key(payload: dict[str, Any]) -> str | None:
+    """İstek gövdesindeki ``def_key`` değerini metne çevirir (boşsa ``None``)."""
+    raw_key = payload.get("def_key")
+    if raw_key is None:
+        return None
+    key = raw_key.strip() if isinstance(raw_key, str) else str(raw_key).strip()
+    return key or None
+
+
+def _apply_options_override(bundle: dict[str, Any], override: Any) -> dict[str, Any]:
+    """``options_override`` alanını paketin kopyası üzerine uygular ve doğrular.
+
+    İzinli anahtarlar: ``use_twin_commands`` (bool) ve ``cruise_speedup``
+    (pozitif sayı). Orijinal paket mutate edilmez.
+    """
+    if override is None:
+        return bundle
+    if not isinstance(override, dict):
+        raise ApiError(400, "options_override bir nesne (sözlük) olmalı")
+    updated = copy.deepcopy(bundle)
+    options_in = updated.get("options")
+    options: dict[str, Any] = dict(options_in) if isinstance(options_in, dict) else {}
+    for key, value in override.items():
+        if key not in _OPTION_OVERRIDE_KEYS:
+            raise ApiError(
+                400,
+                f"options_override: bilinmeyen seçenek: {key!r} "
+                f"(izinli: {list(_OPTION_OVERRIDE_KEYS)})",
+            )
+        if key == "use_twin_commands":
+            if not isinstance(value, bool):
+                raise ApiError(400, "options_override.use_twin_commands boolean olmalı")
+            options[key] = value
+        else:
+            speedup = (
+                None
+                if isinstance(value, bool) or not isinstance(value, (int, float))
+                else float(value)
+            )
+            if speedup is None or not math.isfinite(speedup) or speedup <= 0.0:
+                raise ApiError(400, "options_override.cruise_speedup pozitif sayı olmalı")
+            options[key] = speedup
+    updated["options"] = options
+    try:
+        return normalize_def_bundle(updated)
+    except (ValueError, TypeError) as exc:
+        raise ApiError(400, f"options_override geçersiz: {exc}") from exc
+
+
+def _bundle_generation(autopilot_def: dict[str, Any]) -> int | None:
+    """``autopilot_def.generation`` değerini ``int`` ya da ``None`` yapar."""
+    generation = autopilot_def.get("generation")
+    if isinstance(generation, bool):
+        return None
+    if isinstance(generation, int):
+        return generation
+    if isinstance(generation, float) and math.isfinite(generation) and generation.is_integer():
+        return int(generation)
+    return None
+
+
+def _bundle_aircraft_id(bundle: dict[str, Any]) -> str:
+    """Paketin ``aircraft_def.aircraft_id`` değerini metin olarak döndürür."""
+    aircraft_def = bundle.get("aircraft_def")
+    if isinstance(aircraft_def, dict):
+        aircraft_id = aircraft_def.get("aircraft_id")
+        if aircraft_id is not None:
+            return str(aircraft_id)
+    return ""
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    """UTF-8 JSON dosyasını sözlük olarak okur (geçersizse ``None``)."""
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _preset_entry(
+    *,
+    def_key: str,
+    label: str,
+    bundle: dict[str, Any],
+    source: str,
+) -> dict[str, Any]:
+    """Keşfedilen bir tanım paketini preset sözlüğüne dönüştürür."""
+    autopilot_def = bundle["autopilot_def"]
+    return {
+        "def_key": def_key,
+        "label": label,
+        "options": dict(bundle["options"]),
+        "autopilot_name": autopilot_def.get("name"),
+        "generation": _bundle_generation(autopilot_def),
+        "aircraft_id": _bundle_aircraft_id(bundle),
+        "source": source,
+        "bundle": bundle,
+        "def_hash": def_bundle_hash(bundle),
+    }
+
+
+def _discover_def_presets(
+    defs_root: Path, default_aircraft_def: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """``defs_root`` altındaki ``autopilot_def.json`` adaylarını presetlere çevirir."""
+    root = Path(defs_root)
+    if not root.is_dir():
+        return []
+    try:
+        ap_files = sorted(root.rglob("autopilot_def.json"))
+    except OSError:  # pragma: no cover — okunamayan dizin
+        return []
+    entries: list[dict[str, Any]] = []
+    examined = 0
+    for ap_path in ap_files:
+        if examined >= DEF_DISCOVERY_MAX_CANDIDATES or len(entries) >= DEF_DISCOVERY_MAX_PRESETS:
+            break
+        if not ap_path.is_file():
+            continue
+        parent = ap_path.parent
+        sibling = parent / "aircraft_def.json"
+        if not (parent.name.endswith("_run") or sibling.is_file()):
+            continue
+        examined += 1
+        autopilot_def = _read_json_object(ap_path)
+        if autopilot_def is None:
+            continue
+        if sibling.is_file():
+            aircraft_def = _read_json_object(sibling)
+            if aircraft_def is None:
+                continue
+        else:
+            aircraft_def = default_aircraft_def
+        try:
+            bundle = normalize_def_bundle(
+                {
+                    "aircraft_def": aircraft_def,
+                    "autopilot_def": autopilot_def,
+                    "options": dict(DEFAULT_OPTIONS),
+                }
+            )
+        except (TypeError, ValueError):
+            continue
+        try:
+            rel_dir = parent.relative_to(root).as_posix()
+            rel_file = ap_path.relative_to(root).as_posix()
+        except ValueError:  # pragma: no cover — rglob altında her zaman göreli
+            rel_dir = parent.name
+            rel_file = f"{parent.name}/{ap_path.name}"
+        if not rel_dir or rel_dir == ".":
+            rel_dir = rel_file
+        entries.append(
+            {
+                "parent_name": parent.name,
+                "rel_dir": rel_dir,
+                "rel_file": rel_file,
+                "bundle": bundle,
+            }
+        )
+    name_counts = Counter(str(entry["parent_name"]) for entry in entries)
+    used_keys: set[str] = {"__default__"}
+    presets: list[dict[str, Any]] = []
+    for entry in entries:
+        parent_name = str(entry["parent_name"])
+        if name_counts[parent_name] == 1 and parent_name not in used_keys:
+            def_key = parent_name
+        elif entry["rel_dir"] not in used_keys:
+            def_key = str(entry["rel_dir"])
+        elif entry["rel_file"] not in used_keys:
+            def_key = str(entry["rel_file"])
+        else:
+            suffix = 2
+            while f"{entry['rel_file']}#{suffix}" in used_keys:
+                suffix += 1
+            def_key = f"{entry['rel_file']}#{suffix}"
+        used_keys.add(def_key)
+        bundle = entry["bundle"]
+        autopilot_def = bundle["autopilot_def"]
+        presets.append(
+            _preset_entry(
+                def_key=def_key,
+                label=(
+                    f"{parent_name}: {autopilot_def.get('name')} "
+                    f"(gen {_bundle_generation(autopilot_def)})"
+                ),
+                bundle=bundle,
+                source=str(entry["rel_dir"]),
+            )
+        )
+    presets.sort(key=lambda item: str(item["def_key"]))
+    return presets[:DEF_DISCOVERY_MAX_PRESETS]
+
+
+def discover_def_bundles(app: AdminApp) -> list[dict[str, Any]]:
+    """Panelin kullanabileceği tanım paketlerini listeler.
+
+    İlk eleman her zaman ``def_key="__default__"`` (kuyruğun varsayılan paketi)
+    olur; ardından ``app.defs_root`` altındaki ``autopilot_def.json`` dosyaları
+    (ebeveyn adı ``*_run`` ile biten ya da yanında ``aircraft_def.json`` olan)
+    ``def_key``'e göre sıralanır.
+    """
+    with app.store() as store:
+        stored_default = store.get_default_def()
+    default_bundle = normalize_def_bundle(stored_default or default_def_bundle())
+    presets: list[dict[str, Any]] = [
+        _preset_entry(
+            def_key="__default__",
+            label=DEFAULT_DEF_LABEL,
+            bundle=default_bundle,
+            source="default",
+        )
+    ]
+    if app.defs_root is not None:
+        default_aircraft = default_def_bundle()["aircraft_def"]
+        presets.extend(_discover_def_presets(Path(app.defs_root), default_aircraft))
+    return presets
+
+
 class AdminApp:
     """Panelin çekirdek mantığı: HTTP'den bağımsız ``handle`` + yardımcı uçlar.
 
     Args:
         queue_path: Kuyruk SQLite dosyası (yoksa oluşturulur, varsayılan tanım yazılır).
         runs_root: Koşum çıktı kökü (telemetri yedeği için; isteğe bağlı).
+        defs_root: Tanım paketleri kökü (``autopilot_def.json`` taraması;
+            varsayılan ``"artifacts"``, ``None`` → yalnız ``__default__``).
         token: İsteğe bağlı paylaşılan sır (X-Admin-Token / ?token=).
         stale_s: İşçi kalp atışı bayat eşiği (saniye).
         flights_per_second: Süre tahmini için ölçülen hız (uçuş/sn).
@@ -193,12 +431,14 @@ class AdminApp:
         queue_path: str | Path,
         *,
         runs_root: str | Path | None = None,
+        defs_root: str | Path | None = "artifacts",
         token: str | None = None,
         stale_s: float = 30.0,
         flights_per_second: float = DEFAULT_FLIGHTS_PER_SECOND,
     ) -> None:
         self.queue_path = Path(queue_path)
         self.runs_root = Path(runs_root) if runs_root else None
+        self.defs_root: Path | None = Path(defs_root) if defs_root not in (None, "") else None
         self.token = token or None
         self.stale_s = float(stale_s)
         self.flights_per_second = float(flights_per_second)
@@ -209,6 +449,10 @@ class AdminApp:
     def store(self) -> QueueStore:
         """Kuyruk deposuna yeni bağlantı açar (istek başına)."""
         return QueueStore(self.queue_path)
+
+    def discover_def_bundles(self) -> list[dict[str, Any]]:
+        """Panelin tanım paketi presetleri (``discover_def_bundles(self)``)."""
+        return discover_def_bundles(self)
 
     # ------------------------------------------------------------ HTTP girişi
     def handle(
@@ -243,6 +487,8 @@ class AdminApp:
             if method == "GET" and path == "/api/batches":
                 with self.store() as store:
                     return self._json(200, {"batches": store.list_batches()})
+            if method == "GET" and path == "/api/compare":
+                return self._api_compare(query)
             if method == "GET" and path == "/api/jobs":
                 return self._api_jobs(query)
             match = re.fullmatch(r"/api/batches/([^/]+)/csv", path)
@@ -251,6 +497,9 @@ class AdminApp:
             match = re.fullmatch(r"/api/batches/([^/]+)/evaluation", path)
             if match and method == "GET":
                 return self._api_evaluation(unquote(match.group(1)))
+            match = re.fullmatch(r"/api/batches/([^/]+)/breakdown", path)
+            if match and method == "GET":
+                return self._api_breakdown(unquote(match.group(1)))
             match = re.fullmatch(r"/api/batches/([^/]+)/(retry-failed|cancel|delete)", path)
             if match and method == "POST":
                 return self._api_batch_action(unquote(match.group(1)), match.group(2))
@@ -342,12 +591,18 @@ class AdminApp:
             },
             {"label": "Ağırlıklı örneklem (200)", "axes": copy.deepcopy(DEFAULT_AXES), "mode": "weighted"},
         ]
+        def_presets = [
+            {key: value for key, value in preset.items() if key != "bundle"}
+            for preset in discover_def_bundles(self)
+        ]
         return self._json(
             200,
             {
                 "schema": ADMIN_SCHEMA,
                 "bundle": bundle,
                 "def_hash": def_bundle_hash(bundle),
+                "def_presets": def_presets,
+                "defs_root": str(self.defs_root) if self.defs_root is not None else None,
                 "axes_default": DEFAULT_AXES,
                 "presets": presets,
                 "failure_types": list(FAILURE_TYPES),
@@ -442,7 +697,19 @@ class AdminApp:
             },
         )
 
-    def _api_evaluation(self, batch_id: str) -> tuple[int, bytes, str, dict[str, str]]:
+    @staticmethod
+    def _done_probabilities(rows: list[dict[str, Any]]) -> dict[str, float]:
+        """Tamamlanan işlerden ``scenario_id → probability`` haritası çıkarır."""
+        return {
+            str(row["scenario_id"]): row["probability"]
+            for row in rows
+            if row["status"] == "done"
+            and isinstance(row.get("probability"), (int, float))
+            and not isinstance(row.get("probability"), bool)
+        }
+
+    def _compute_evaluation(self, batch_id: str) -> dict[str, Any]:
+        """Partinin değerlendirme yanıtını hesaplar (parti yoksa 404)."""
         with self.store() as store:
             batch = store.get_batch(batch_id)
             if batch is None:
@@ -474,25 +741,54 @@ class AdminApp:
         max_g_stats = (
             {"min": min(gs), "mean": sum(gs) / len(gs), "max": max(gs)} if gs else None
         )
+        infra_failures = sum(1 for row in rows if row.get("infra_failure"))
+        weighted = weighted_metrics(summaries, self._done_probabilities(rows))
         batch_public = {k: v for k, v in batch.items() if k != "def_bundle"}
-        return self._json(
-            200,
-            {
-                "schema": ADMIN_SCHEMA,
-                "batch": batch_public,
-                "counts": counts,
-                "evaluated": len(summaries),
-                "ready": bool(summaries),
-                "metrics": metrics_payload,
-                "outcomes": outcomes,
-                "top_failure_reasons": [
-                    {"reason": reason, "count": count} for reason, count in reasons.most_common(20)
-                ],
-                "max_g": max_g_stats,
-                "rows": rows,
-                "rows_truncated": len(rows) < int(counts["total"]),
-            },
-        )
+        return {
+            "schema": ADMIN_SCHEMA,
+            "batch": batch_public,
+            "counts": counts,
+            "evaluated": len(summaries),
+            "ready": bool(summaries),
+            "metrics": metrics_payload,
+            "weighted": weighted,
+            "infra_failures": infra_failures,
+            "outcomes": outcomes,
+            "top_failure_reasons": [
+                {"reason": reason, "count": count} for reason, count in reasons.most_common(20)
+            ],
+            "max_g": max_g_stats,
+            "rows": rows,
+            "rows_truncated": len(rows) < int(counts["total"]),
+        }
+
+    def _api_evaluation(self, batch_id: str) -> tuple[int, bytes, str, dict[str, str]]:
+        return self._json(200, self._compute_evaluation(batch_id))
+
+    def _api_breakdown(self, batch_id: str) -> tuple[int, bytes, str, dict[str, str]]:
+        with self.store() as store:
+            batch = store.get_batch(batch_id)
+            if batch is None:
+                raise ApiError(404, f"parti bulunamadı: {batch_id}")
+            inputs = store.evaluation_inputs(batch_id)
+            rows = store.list_jobs(batch_id=batch_id, limit=EVALUATION_MAX_ROWS, order="asc")
+        probabilities = {
+            str(row["scenario_id"]): row["probability"]
+            for row in rows
+            if isinstance(row.get("probability"), (int, float))
+            and not isinstance(row.get("probability"), bool)
+        }
+        dimensions = breakdown(rows, inputs["scenarios"], probabilities=probabilities)
+        return self._json(200, {"batch_id": batch_id, "dimensions": dimensions})
+
+    def _api_compare(self, query: dict[str, list[str]]) -> tuple[int, bytes, str, dict[str, str]]:
+        a_id = ((query.get("a") or [""])[0] or "").strip()
+        b_id = ((query.get("b") or [""])[0] or "").strip()
+        if not a_id or not b_id:
+            raise ApiError(400, "a ve b parti kimlikleri gerekli")
+        ev_a = self._compute_evaluation(a_id)
+        ev_b = self._compute_evaluation(b_id)
+        return self._json(200, compare_evaluations(ev_a, ev_b))
 
     def _api_telemetry(self, job_id: int) -> tuple[int, bytes, str, dict[str, str]]:
         with self.store() as store:
@@ -500,23 +796,32 @@ class AdminApp:
         if job is None:
             raise ApiError(404, f"iş bulunamadı: {job_id}")
         sid = safe_name(str(job["scenario_id"]))
-        candidates: list[Path] = []
+        bases: list[Path] = []
         if job.get("run_dir"):
-            candidates.append(Path(str(job["run_dir"])) / "telemetry" / f"{sid}.csv")
+            bases.append(Path(str(job["run_dir"])))
         if self.runs_root is not None:
-            candidates.append(
-                self.runs_root / safe_name(str(job["batch_id"])) / "telemetry" / f"{sid}.csv"
-            )
+            bases.append(self.runs_root / safe_name(str(job["batch_id"])))
+        candidates: list[Path] = []
+        for base in bases:
+            candidates.append(base / "telemetry" / f"{sid}.csv")
+            candidates.append(base / "telemetry" / f"{sid}.csv.gz")
         path = next((p for p in candidates if p.is_file()), None)
         if path is None:
             raise ApiError(
                 404,
                 "telemetri dosyası yok (motor --telemetry bayrağıyla koşulmamış olabilir)",
             )
-        with path.open("r", encoding="utf-8", newline="") as handle:
+        compressed = path.name.endswith(".gz")
+
+        def _open_text() -> Any:
+            if compressed:
+                return gzip.open(path, "rt", encoding="utf-8", newline="")
+            return path.open("r", encoding="utf-8", newline="")
+
+        with _open_text() as handle:
             total = max(0, sum(1 for _ in handle) - 1)
         stride = max(1, (total + TELEMETRY_MAX_ROWS - 1) // TELEMETRY_MAX_ROWS)
-        with path.open("r", encoding="utf-8", newline="") as handle:
+        with _open_text() as handle:
             reader = csv.reader(handle)
             header = next(reader, None) or []
             sampled: list[list[Any]] = []
@@ -537,18 +842,29 @@ class AdminApp:
         return self._json(
             200,
             {"columns": header, "rows": sampled, "total": total, "stride": stride,
-             "job_id": job_id, "scenario_id": job["scenario_id"]},
+             "job_id": job_id, "scenario_id": job["scenario_id"], "compressed": compressed},
         )
 
     # ------------------------------------------------------------ uçlar: yazma
     def _resolve_def(self, payload: dict[str, Any], store: QueueStore) -> dict[str, Any]:
         raw_def = payload.get("def")
-        if raw_def is None:
-            return store.get_default_def() or default_def_bundle()
-        try:
-            return normalize_def_bundle(raw_def)
-        except (ValueError, TypeError) as exc:
-            raise ApiError(400, f"def geçersiz: {exc}") from exc
+        if raw_def is not None:
+            try:
+                bundle = normalize_def_bundle(raw_def)
+            except (ValueError, TypeError) as exc:
+                raise ApiError(400, f"def geçersiz: {exc}") from exc
+        else:
+            key = _requested_def_key(payload)
+            if key is not None and key != "__default__":
+                presets = discover_def_bundles(self)
+                preset = next((item for item in presets if item["def_key"] == key), None)
+                if preset is None:
+                    available = [item["def_key"] for item in presets]
+                    raise ApiError(400, f"bilinmeyen def_key: {key!r} (mevcut: {available})")
+                bundle = preset["bundle"]
+            else:
+                bundle = store.get_default_def() or default_def_bundle()
+        return _apply_options_override(bundle, payload.get("options_override"))
 
     def _generate_rows(
         self, payload: dict[str, Any]
@@ -614,6 +930,10 @@ class AdminApp:
         notes = str(payload.get("notes") or "")
         with self.store() as store:
             bundle = self._resolve_def(payload, store)
+            batch_meta: dict[str, Any] = {"row_count": len(rows)}
+            def_key = _requested_def_key(payload)
+            if def_key is not None:
+                batch_meta["def_key"] = def_key
             try:
                 created = store.create_batch(
                     rows,
@@ -627,7 +947,7 @@ class AdminApp:
                     priority=priority,
                     max_attempts=max_attempts,
                     reuse=reuse,
-                    batch_meta={"row_count": len(rows)},
+                    batch_meta=batch_meta,
                 )
             except (ValueError, TypeError) as exc:
                 raise ApiError(400, str(exc)) from exc
@@ -682,6 +1002,13 @@ class AdminApp:
         notes = str(payload.get("notes") or "")
         with self.store() as store:
             bundle = self._resolve_def(payload, store)
+            batch_meta: dict[str, Any] = {
+                "total_rows": result.total_rows,
+                "import_errors": len(result.errors),
+            }
+            def_key = _requested_def_key(payload)
+            if def_key is not None:
+                batch_meta["def_key"] = def_key
             try:
                 created = store.create_batch(
                     result.rows,
@@ -695,10 +1022,7 @@ class AdminApp:
                     priority=priority,
                     max_attempts=max_attempts,
                     reuse=reuse,
-                    batch_meta={
-                        "total_rows": result.total_rows,
-                        "import_errors": len(result.errors),
-                    },
+                    batch_meta=batch_meta,
                 )
             except (ValueError, TypeError) as exc:
                 raise ApiError(400, str(exc)) from exc
@@ -752,9 +1076,10 @@ class AdminApp:
                 if not store.retry_job(job_id):
                     raise ApiError(409, "yalnız failed/canceled işler yeniden denenebilir")
                 return self._json(200, {"ok": True, "job_id": job_id, "status": "pending"})
-            if not store.cancel_job(job_id):
-                raise ApiError(409, "yalnız bekleyen (pending) işler iptal edilebilir")
-            return self._json(200, {"ok": True, "job_id": job_id, "status": "canceled"})
+            result = store.request_cancel(job_id)
+            if result is None:
+                raise ApiError(409, "iş zaten bitmiş ya da iptal edilemez")
+            return self._json(200, {"ok": True, "job_id": job_id, "status": result})
 
     def _api_queue_retry_failed(self) -> tuple[int, bytes, str, dict[str, str]]:
         with self.store() as store:
@@ -835,12 +1160,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8765, help="port (varsayılan 8765)")
     parser.add_argument("--token", default=None, help="isteğe bağlı paylaşılan sır (X-Admin-Token/?token=)")
     parser.add_argument("--runs-root", default=None, help="koşum çıktı kökü (telemetri yedeği)")
+    parser.add_argument(
+        "--defs-root",
+        default="artifacts",
+        help="tanım paketleri kökü (autopilot_def.json taraması; varsayılan artifacts)",
+    )
     parser.add_argument("--stale-s", type=float, default=30.0, help="işçi kalp atışı bayat eşiği (sn)")
     parser.add_argument("--open", action="store_true", help="tarayıcıyı otomatik aç")
     parser.add_argument("--verbose", action="store_true", help="HTTP istek günlüğünü bas")
     args = parser.parse_args(argv)
     app = AdminApp(
-        args.queue, runs_root=args.runs_root, token=args.token, stale_s=float(args.stale_s)
+        args.queue,
+        runs_root=args.runs_root,
+        defs_root=args.defs_root,
+        token=args.token,
+        stale_s=float(args.stale_s),
     )
     server = create_server(app, args.host, int(args.port), verbose=bool(args.verbose))
     host, port = server.server_address[0], server.server_address[1]
