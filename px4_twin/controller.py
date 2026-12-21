@@ -272,9 +272,9 @@ _THETA_FLARE_AGL_FT: float = 60.0
 #: batış 4,0-11,3 m/s) — hızlı varışta kapı-altı pitch-down (``_VC_GLIDE_KP``)
 #: yaklaşmayı dikleştirirken gaz PI'ı eski faz hedefini tuttuğundan yasa
 #: uçağı YAVAŞLATAMIYOR, yalnız batışı derinleştiriyordu. Açık anahtar
-#: W3-C twin davranışını (zincir 4'ün %100 nesli) birebir geri verir;
+#: W3-C twin davranışını birebir geri verir;
 #: hız yasası gaz hedefi uyumu + kapı-altı terim düzeltmesiyle yeniden
-#: açılacak (bkz. CHANGELOG 0.9.2 / plan §13.5).
+#: açılacak (bkz. CHANGELOG 0.10.0 / docs/w4_closing_report.md).
 _VC_LAW_ENABLED: bool = False
 _VC_REF_SLEW_KTPS: float = 5.0
 #: Yaklaşma-hız referansının rampa hızı (kt/sn). Faz 3→4 sınırında referans

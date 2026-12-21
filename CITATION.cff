@@ -9,8 +9,8 @@ authors:
   - alias: eminalikonukoglu
 repository-code: "https://github.com/eminalikonukoglu/evo_plane"
 license: MIT
-version: 0.9.1
-date-released: "2026-12-18"
+version: 0.10.0
+date-released: "2026-12-21"
 keywords:
   - uav
   - control co-design

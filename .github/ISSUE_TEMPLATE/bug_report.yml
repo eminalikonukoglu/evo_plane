@@ -38,7 +38,7 @@ body:
     id: env
     attributes:
       label: Ortam
-      placeholder: Windows 11, Python 3.12, evo_plane 0.9.1
+      placeholder: Windows 11, Python 3.12, evo_plane 0.10.0
     validations:
       required: true
   - type: textarea

@@ -24,7 +24,7 @@
 > ### 🇬🇧 TL;DR
 > **evo_plane** is a closed-loop co-design engine for simulated jet UAVs. Each *generation* evolves **both** the airframe (AeroSandbox, gradient-based, inside a fixed limit box) **and** the autopilot control laws, then flies them through stress scenarios: full mission profile, 0–40 kt wind with gust and shear, MTOW+20%, 4 failure types. The design is a two-tier funnel: **Tier-1** screens on JSBSim with a Python twin of the PX4 control laws, **Tier-2** validates the borderline cases on real PX4 SITL. Target: **≥99% mission success, max G ≤ 3.0**.
 >
-> **Status (v0.9.1):** the Tier-1 loop runs end to end, but improvement across generations has not been demonstrated yet (no design changes were applied in the recorded v0.9.1 chain). Tier-2 has booted JSBSim and PX4 together, but batch validation is not implemented yet. Simulation only, no real hardware.
+> **Status (v0.10.0):** the Tier-1 loop now applies design changes (RCA → actions → airframe/autopilot). With the A5 speed law disabled, chain 6 (`run-gens --n 5 --count 20 --seed 43`) reached **80/85/90/80%** full success in its four evolved generations vs **25–40%** for the un-evolved baseline flown on the same scenario seeds (controls); the chain average including the 35% gen-0 baseline is 74%. The max-G target (≤3.0) is not met yet (p99 5.3–6.1). Tier-2 has booted JSBSim and PX4 together and captured 53,804 real MAVLink frames in a 90 s spike, but batch validation is not implemented yet. Simulation only, no real hardware.
 
 ---
 
@@ -71,13 +71,28 @@ Tablodaki koşu sayıları **tasarım hedefleridir**; bugüne kadar ölçülenle
 | Kanat açıklığı | 9,96 m | 14,00 m (izin verilen üst sınır) |
 | 3 g sınırını aşan inişler (9 senaryo) | 7 | **0** |
 
-> **Nesiller arası gelişim henüz kanıtlanmadı.** v0.9.1 zincirinde (`run-gens --n 5 --seed 43`) tam başarı %33, %33, %33, %100, %67 ölçüldü. Ancak bu koşuda dört evrim turunun hiçbirinde gövde ya da otopilot değişikliği uygulanmadı; her nesil 3 farklı senaryo uçtu. Aradaki fark senaryolardan gelir, evrimden değil.
+**Zincir 6 (v0.10.0, `run-gens --n 5 --count 20 --seed 43`, 412,87 sn, 0 hata):** evrim turunda RCA aksiyonları uygulanıyor; her nesil farklı senaryo tohumu kullanıyor (seed+g). Aynı tohumlarda aksiyonsuz taban ayrıca koşuldu (`run-gen0 --count 20 --seed {44..47}`):
+
+| Nesil (tohum) | Aksiyon (uyg./atla.) | Tam başarı | Aynı tohumda aksiyonsuz taban |
+|---------------|----------------------|-----------|-------------------------------|
+| gen_000 (43) | — (taban) | %35,00 | — (taban) |
+| gen_001 (44) | 9 / 3 | %80,00 | %40,00 |
+| gen_002 (45) | 5 / 2 | %85,00 | %30,00 |
+| gen_003 (46) | 5 / 2 | **%90,00** | %35,00 |
+| gen_004 (47) | 2 / 0 | %80,00 | %25,00 |
+
+Evrilmiş nesil toplamı 67/80 = %83,75, taban toplamı 26/80 = %32,5; fark tohum değişiminden değil, uygulanan aksiyonlardan geliyor (şampiyon gen_003, skor 0,4250). Zincir 5'te twin'li nesiller A5 ikiz hız yasası nedeniyle çökmüştü (66/80 kaza); yasa devre dışı (`_VC_LAW_ENABLED=False`).
+
+> **Sınırlar (dürüst):** tek zincir, nesil başına 20 senaryo; "zincir ortalaması ≥%80" ölçütü taban nesli dahil %74,0 (evrilmiş 4 nesil ort. %83,75, dördü de ≥%80). `evolve_generation` her turu taban tanımdan türetir — kazanç/gövde aksiyonları nesiller arası birikmez, yalnız profil zinciri devralınır. max G p99 5,3–6,1 ile ≤3,0 hedefi henüz karşılanmadı. Ayrıntı: [W4 kapanış raporu](docs/w4_closing_report.md).
+>
+> **v0.9.1 notu:** o zincirde dört evrim turunun hiçbirinde gövde ya da otopilot değişikliği uygulanmadı (0 aksiyon); %33→%100→%67 farkı senaryo tohumlarından gelir, evrim kanıtı değildir.
 
 | Bileşen | Durum |
 |---------|-------|
 | Tier-1 döngüsü (JSBSim + PX4 ikizi), RCA, snapshot, timelapse | ✅ çalışıyor |
 | Gradyan tabanlı kanat optimizasyonu | ✅ çalışıyor |
-| Tier-2: JSBSim ↔ PX4 SITL bağlantısı | 🔄 ilk çift-sim açılışı yapıldı |
+| RCA → aksiyon → gövde/otopilot evrimi | ✅ çalışıyor — zincir 6: 4 turda 2–9 aksiyon, evrilmiş nesiller %80–90 |
+| Tier-2: JSBSim ↔ PX4 SITL bağlantısı | 🔄 ilk çift-sim açılışı + 90 sn MAVLink telemetri yakalama (53.804 çerçeve) |
 | Tier-2: toplu doğrulama koşuları | ⏳ henüz uygulanmadı |
 | LQR / MPC / uyarlamalı otopilot yarışı | ⏳ Faz 4 |
 

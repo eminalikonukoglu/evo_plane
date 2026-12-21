@@ -4,20 +4,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-21 (W4 dalgası — dürüst telemetri + RCA→gövde döngüsü + ikiz hız yasası + Tier-2 spike + zincir 5/6)
+
 ### Added
-- `CITATION.cff`, `CODEOWNERS`, form tabanlı issue şablonları ve sürüm notu kategorileri.
-- CI: Python 3.11, 3.12 ve 3.13 matrisi; salt-okunur token izni; eski koşuların iptali.
-- Paket üst verisi: anahtar kelimeler, sınıflandırıcılar, proje bağlantıları.
+- **A10 — `flight_summary` şema 1.2.0:** `failure_reasons` enum'una üç kanonik etiket (`no_touchdown_float`, `goaround_abort`, `shear_energy_unmanaged`) ve opsiyonel `touchdown{agl_ft,sink_ms,vc_kt,timestamp}` bloğu; 48 yeni test (226→274); CI fresh-clone import dumanı; kanıt-tier `tests/data/proof/`; teslim notu `docs/w4_a10_delivery.md`.
+- **A7 — RCA kuralları 6–9:** `flare_speed_law`, `approach_energy_excess`, `lateral_energy_mgmt`, `shear_energy_mgmt`, `heavy_shear_crash`; ACTION_TABLE 16→28 aksiyon / 11 etiket (`metrics/engine.py`, `metrics/actions.py`).
+- **A2 — RCA→gövde tam döngüsü:** `AirframeDesigner.optimize` gerçek (RCA ağırlığı → `optimizer.optimize_wing`; boş RCA'da uyumluluk yolu); K2: `_G_LIMIT` lazy import (tek kaynak `metrics.strategy.MAX_G_LIMIT`); `airframe/evolve.py` ACTION_TARGET_MAP 18 ayrık hedef.
+- **A6 — Tier-2 gerçek koşum spike'ı:** `px4_sitl/{container_boot,mavlink_capture,_lazy,sitl}.py` (pymavlink lazy, `pyproject` `[sim]` extra); PX4 v1.18.0 + JSBSim konteyner boot 2,94 sn, **53.804 MAVLink çerçevesi / 90,02 sn / 0 parse hatası**, temiz kapanış RC=0 (`artifacts/a6_tier2_spike/`).
+- `px4_twin/channel_map.py`: `_REFERENCE_GAIN_KEYS` istisnası — `fw_approach_speed_kt` kt referansıdır, kanal sürücüsü değildir (FAZLA üretmez).
+- Paket/CI: `CITATION.cff`, `CODEOWNERS`, form tabanlı issue şablonları, sürüm notu kategorileri; CI Python 3.11/3.12/3.13 matrisi, salt-okunur token izni, eski koşuların iptali; paket üst verisi (anahtar kelimeler, sınıflandırıcılar, proje bağlantıları); `docs/engineering/{gradient_evolution,flare_touchdown}.md`.
 
 ### Changed
-- README'ye canlı demo bağlantısı eklendi.
-- README: mermaid akış şeması ve ölçülen sonuçlarla **Mevcut Durum** bölümü; hedefler ile ölçümler ayrıldı, Tier-2 toplu koşumunun henüz uygulanmadığı belirtildi.
-- Gradyan ve flare bölümleri README'den `docs/engineering/` altına taşındı.
+- **A4 — dürüst telemetri:** AGL>100 ft max-G muafiyeti kaldırıldı (dürüst `max_g` 100 Hz CSV kafesinden `g_acc`), `_touchdown_step()` üç koşullu temas algılama, `NEW_FAILURE_REASONS` kanonik + `touchdown` bloğu + iç `dive_vc_kt`. Batarya OVERALL PASS (CSV↔özet G farkı 0, determinizm sha eşit; `artifacts/a4_w4/`).
+- **Zincir 6 (onarım sonrası, `run-gens --n 5 --count 20 --seed 43`, 412,87 sn, 0 hata):** gen_000 %35 → gen_001 %80 → gen_002 %85 → gen_003 **%90** → gen_004 %80; şampiyon gen_003 (skor 0,4250); tur başına uygulanan aksiyon 9/5/5/2; evrilmiş nesillerde crash 0 (zincir 5'te 66/80'di). Aynı-tohum aksiyonsuz taban kontrolü (`run-gen0 --seed {44..47}`): %40/%30/%35/%25 (26/80 = %32,5) → evrim katkısı +40…+55 puan (evrilmiş 67/80 = %83,75). Timelapse: `artifacts/preview_final/index.html` (5 nesil, 4 panel gerçek).
+- README: canlı demo bağlantısı, mermaid akış şeması ve ölçülen sonuçlarla **Mevcut Durum** bölümü (hedefler ile ölçümler ayrıldı); gradyan ve flare bölümleri `docs/engineering/` altına taşındı.
 
 ### Fixed
+- **A5 ikiz hız yasası devre dışı (`_VC_LAW_ENABLED=False`, `9e20afb`):** zincir 5'te twin'li nesillerin 66/80 crash'inin kök nedeni — faz ≥4'te `agl>150 ft` burun-yukarı bleed ve `agl<150 ft` burun-aşağı glide; gaz PI'ı eski faz hız hedefinde kaldığından yasa uçağı yavaşlatamıyor, yalnız süzülmeyi dikleştirip temas batışını derinleştiriyordu (temas 232–266 kt, batış 4,0–11,3 m/s). Anahtar kapalıyken davranış W3-C twin'dir; yasa gaz hedefi uyumu + kapı-altı terim düzeltmesiyle yeniden açılacak.
+- **Zincir 5 (ilk W4 ölçümü, başarısız):** gen_000 %35; gen_001–004 %15/%15/%25/%10, 66/80 crash; şampiyon gen_000 (%35); arşiv `artifacts/arch_chain5/`. W4 ölçüt değerlendirmesi: aksiyon ✓, CSV↔G ✓, Tier-2 telemetri ✓, zincir ortalaması ≥%80 KISMEN (tüm nesiller %74,0; evrilmiş 4 nesil %83,75) — `docs/w4_closing_report.md`.
 - **0.9.1 sonuç yorumu düzeltildi:** zincir 4'te dört evrim turunda da 0 aksiyon uygulandı, gövde ve kazançlar değişmedi. Başarı oranı ve şampiyon skorundaki artış, nesil başına farklı senaryo tohumlarından gelir; evrim kanıtı değildir.
-- README'de bozuk durum rozeti ve GitHub'da oynatılmayan video etiketi.
-- `SECURITY.md` desteklenen sürüm tablosu (0.4.x → 0.9.x).
+- 7 bayat test-pini (11 etiket, 28 satır / 18 hedef, 12 harita, 29 vaka); README'de bozuk durum rozeti ve GitHub'da oynatılmayan video etiketi; `SECURITY.md` desteklenen sürüm tablosu (0.4.x → 0.9.x).
 
 ## [0.9.1] - 2026-12-18 (bağlantı kapanış dalgası — 3 ajan + koordinatör)
 

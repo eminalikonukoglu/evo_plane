@@ -185,3 +185,23 @@ Aşama 5  [koordinatör] kapanış: CHANGELOG 0.10.0, timelapse final,
 ## 8. Başarı ölçütü (dal kapanışının tek cümle tanımı)
 
 **Zincir 5 raporunda: tam başarı ort. ≥%80 VE ≥1 turda ≥3 aksiyon uygulanmış VE özet-CSV G çapraz doğrulaması tam VE Tier-2'de ≥1 senaryo gerçek PX4 telemetrisiyle koşmuş — dördü de aynı gecede, 5 push + 1 zincir kanıtıyla.**
+
+---
+
+## 9. Kapanış sonucu (2026-12-21, sürüm 0.10.0)
+
+Tam rapor: [`docs/w4_closing_report.md`](w4_closing_report.md). Özet:
+
+- **Zincir 5 (ilk ölçüm):** twin'li nesiller (gen_001–004) A5 hız yasası nedeniyle çöktü — 66/80 crash,
+  tam başarı %15/%15/%25/%10; şampiyon taban gen_000 (%35). Arşiv: `artifacts/arch_chain5/`.
+- **Onarım:** A5 hız yasası `_VC_LAW_ENABLED=False` ile devre dışı (W3-C twin davranışı; `9e20afb`).
+- **Zincir 6 (onarım sonrası):** gen_000 %35 → gen_001 %80 → gen_002 %85 → gen_003 **%90** → gen_004 %80;
+  crash yalnız tabanda (3), evrilmiş nesillerde 0; şampiyon gen_003 (skor 0,4250); 412,87 sn, 0 hata.
+  Tur başına uygulanan aksiyon: 9 / 5 / 5 / 2.
+- **Aynı-tohum kontrolü:** aksiyonsuz taban `run-gen0 --seed {44..47}` → %40 / %30 / %35 / %25
+  (toplam 26/80 = %32,5); evrilmiş adaylar aynı tohumlarda +40…+55 puan (toplam 67/80 = %83,75).
+  Fark tohum değişiminden değil, aksiyonlardan geliyor.
+- **Ölçüt tablosu:** aksiyon ≥3 ✓, CSV↔özet G çapraz ✓ (A4 bataryası), Tier-2 gerçek telemetri ✓ (A6 spike);
+  "zincir ort. ≥%80" taban dahil %74,0 ile KISMEN (evrilmiş 4 nesil ort. %83,75, dördü de ≥%80).
+- **Kalan:** A5 hız yasasının doğru tasarımı (gaz hedefi uyumu, kapı-altı pitch-down yok), kazanç/gövde
+  devrinin nesiller arası birikmesi, max G ≤ 3,0, Tier-2 toplu doğrulama.
