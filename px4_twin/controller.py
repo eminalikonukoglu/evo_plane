@@ -265,6 +265,17 @@ _THETA_FLARE_AGL_FT: float = 60.0
 #: yasa asla hız kazanmak için dalış istemez); (4) boşaltmanın AGL taban
 #: kapısı (``_VC_BLEED_FLOOR_AGL_FT``): kapı altında pitch taban yasaya
 #: döner, son çöküş hızı ve temas penceresi korunur.
+#:
+#: W4-rev2 KARARI (zincir 5 kanıtı, 2026-12-21): yasa bu haliyle DEVRE
+#: DIŞI (``False``). Zincir 5'te real-twin nesilleri (gen_001-004) 66/80
+#: crash üretti: tüm çakılmalar aynı imzayla geldi (temas 232-266 kt,
+#: batış 4,0-11,3 m/s) — hızlı varışta kapı-altı pitch-down (``_VC_GLIDE_KP``)
+#: yaklaşmayı dikleştirirken gaz PI'ı eski faz hedefini tuttuğundan yasa
+#: uçağı YAVAŞLATAMIYOR, yalnız batışı derinleştiriyordu. Açık anahtar
+#: W3-C twin davranışını (zincir 4'ün %100 nesli) birebir geri verir;
+#: hız yasası gaz hedefi uyumu + kapı-altı terim düzeltmesiyle yeniden
+#: açılacak (bkz. CHANGELOG 0.9.2 / plan §13.5).
+_VC_LAW_ENABLED: bool = False
 _VC_REF_SLEW_KTPS: float = 5.0
 #: Yaklaşma-hız referansının rampa hızı (kt/sn). Faz 3→4 sınırında referans
 #: ölçülen hızdan başlar ve bu hızla tabana iner — adım sıçraması değil
@@ -1202,7 +1213,7 @@ class PX4Twin:
         # hedefiyle bayt-bayt aynı kalır (GA penceresi / yatay kanal /
         # rölanti-gaz devri korumaları — bkz. modül docstring).
         vc_ref: float | None = None
-        if phase >= 4 and override_spd is None:
+        if _VC_LAW_ENABLED and phase >= 4 and override_spd is None:
             vc_ref = self._approach_speed_ref(vc, dt_f)
         else:
             self._vc_ref = None
