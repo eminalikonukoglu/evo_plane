@@ -4,6 +4,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-21 (W5 dalgası — 3B Morfoloji Stüdyosu + tanım birikimi + zincir 7)
+
+### Added
+- **W5 — `airframe/morphology.py` (3B morfoloji + AeroSandbox):** genler (NACA 4-haneli m, p, t; taper λ; uç burulma — dihedral sabit 2°), `layout_from_geometry` (gerçek uçak yerleşimi: kök/uç kord, MAC, y_MAC, CG, yatay kuyruk `S_h = 0.26·S·(V_H/0.72)`, fin), `tessellate` → **997 düğüm / 890 dörtgen sabit topolojili yoğun quad ağ** (kanat 9 durak × 25 halka, yatay kuyruk 5×17, fin 4×17, gövde 17×14, kanopi 6×7, lüle; 12 bölge). Gerçek **AeroSandbox VLM** (480 panel = 5 yüzey × 12×8; trim CL = 0.35 sekant; `ΔCp = F_n/(q·A)` panel yükü; yoğun ağ → en yakın collocation eşlemesi; 8 tohum × 44 adım VLM akış çizgileri). **NeuralFoil** airfoil değerlendirmesi (65 hücum açısı; Re = 8×10⁶, M = 0.30, n_crit = 9.0). Optimizasyon turları: **Nelder-Mead** airfoil (m∈[0, 0.06], p∈[0.25, 0.55], t∈[0.08, 0.14]; hedef CL'de L/D maks) + **Powell** planform (kanat-yalnız VLM 8×5 trim CDi + μ·eğilme; `J = CDi_wing + μ·bend`, μ = 0.0013; tur başına güven kutusu ±0.10 λ / ±1.2° burulma). Sidecar `morph_gNNN.json` (`w5_morphology/1`, kanonik sha256). CLI: `python -m airframe.morphology --from-run … --out-dir artifacts/w5_morph`. 7 test (`tests/test_morphology.py`).
+- **W5 — `timelapse/showcase.py` + `timelapse/showcase_assets.py` (3B Morfoloji Stüdyosu vitrini; stdlib + vanilla JS):** A9 oynatıcı HTML'ine 5. bölüm enjekte edilir: Canvas2D painter sıralı perspektif 3B görüntüleyici (**Yüzey / Basınç ΔCp / Akış / Tel kafes**; orbit, zoom, pan, 4 ön ayar görünüm, önceki nesil hayaleti, düğüm-enterpolasyonlu **morph oynatma**); planform evrimi (üstten, ölçekli), airfoil kesiti evrimi (NACA 4-haneli, kamber çizgisi, t ölçüsü), NeuralFoil L/D eğrisi, planform J/CDi eğrisi, 19 sütunlu nesil tablosu, seçili nesil gen/aero kartı ve gen 0'a göre değişim okları; ΔCp için "panel yükü — yüzey basıncı değil" notu ve gövde şablonu sınırı açıkça yazılır. 9 test (`tests/test_showcase.py`). Çıktı: `artifacts/preview_w5/index.html` (610 KB; 5 nesil, 180 NeuralFoil + 344 planform değerlendirmesi).
+- **Tanım birikimi (`orchestrator/run0.py`):** her koşum köküne `aircraft_def.json` + `autopilot_def.json` izi yazılır (snapshot paketi `gen_NNN/` dışında; manifest 4 dosya kalır). `evolve_generation` tabanı kaynak şampiyon paketin koşum dizinindeki izden okur (`_load_source_aircraft_def` / `_load_source_autopilot_def`); iz yoksa eski davranış (example()/DEFAULT), bozuk iz açık hata. `evolution_diff.json`/özet `evolution_base` bloğu taşır. 2 yeni test (`tests/test_evolve_generation.py`).
+
+### Changed
+- **Zincir 7 (`run-gens --n 5 --count 20 --seed 43 --root artifacts/w5_chain`, 423,33 sn, 0 hata):** gen_000 %35 → gen_001 %80 → gen_002 **%90** → gen_003 %90 → gen_004 %80; şampiyon gen_002 (skor 0,4250), plateau ile durdu (gen_002→gen_004 net iyileşme 0). Geometri artık birikir: gen1 14.0 m / 29.64 m², gen2–4 14.0 m / 29.60 m² (zincir 6'da gen3–4 9.96 m / 27.87 m²'ye düşüyordu); `fw_throttle_kp` 0.40 → 0.44 → 0.484 → 0.50336 → 0.50551. Zincir 6 verisi (`artifacts/gen0..4_run`) değiştirilmedi.
+- **W5 morfoloji serisi (zincir 7 geometrisiyle, `artifacts/w5_morph`):** airfoil NACA 0012 → NACA 1208 → NACA 1308; L/D_af 62.80 → 78.43 → 78.60 (sonra plato); planform λ 1.000 → 0.900 → 0.801 → 0.701 → 0.601, burulma 0 → −3.34° → −2.70°; J (kanat-yalnız trim CDi + μ·bend) 0.011662 → 0.006588 (−%43.5; gen1→gen4 aynı geometride −%4.6). Tam uçak VLM: CDi 0.01036 → 0.00574, L/D toplam 22.00 → 34.40 (+%56.4; gen1→gen4 −%1.9 — kuyruk etkileşimi sınırı). 14.0 m açıklık limit kutusunun üst sınırı.
+- Test paketi **281 → 297** (morphology 7 + showcase 9); repo geneli ruff temiz. Sözleşmeler değişmedi (`contracts/` dokunulmadı). Sürüm 0.11.0 (`pyproject.toml`, `CITATION.cff`).
+- README/plan/`timelapse/README.md` W5 durumuyla güncellendi; kanıt raporu `docs/w5_morphology_report.md`.
+
+### Fixed (yeni W5 kodu — yayın öncesi yakalandı)
+- Yoğun ağ uç kapağı dörtgenleri (kanat/yatay kuyruk/dikey kuyruk): hatalı eşleme (son hücre dejenere, uçta boşluk) doğru çift eşlemeyle düzeltildi; uç kapağı dörtgenleri artık kapanır (testli).
+- `bend_index` trapez sayısal integrali yerine kapalı form → `bend_index(1.0) == 1.0` tam.
+- Vitrin eğrileri: payload'daki kümülatif turlar her nesilde tekrar sayılıyordu (447/889 yerine 180/344); morph yüzdesi tek saat (`clockNow()`) + [0, 1] kırpma ile taşmaz.
+
 ## [0.10.0] - 2026-12-21 (W4 dalgası — dürüst telemetri + RCA→gövde döngüsü + ikiz hız yasası + Tier-2 spike + zincir 5/6)
 
 ### Added

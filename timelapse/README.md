@@ -199,3 +199,20 @@ API özeti: `PlayerBuilder(snapshots_root=Path("evolution_snapshots"))`;
 ve `build_from_run(run_dir, out_path) -> tuple[Path, list[dict]]`; çoklu
 kök için `collect_from_runs([run_dir, ...]) -> list[dict]` ve
 `build_from_runs([run_dir, ...], out_path) -> tuple[Path, list[dict]]`.
+
+## W5 — 3B Morfoloji Stüdyosu (`showcase.py`, v0.11.0)
+
+`python -m timelapse.showcase --from-run <kökler>... --morph-dir artifacts/w5_morph --out artifacts/preview_w5`
+komutu A9 oynatıcı HTML'ini üretir ve içine W5 bölümünü enjekte eder: `showcase_assets.py`
+içindeki `W5_CSS` `</head>` öncesine, `W5_HTML` `<main>` hemen sonrasına, veri
+(`<script id="morph-data">`) + `W5_JS` `</body>` öncesine girer; eski `#panel-mesh` CSS ile
+gizlenir, `#panel-w5` ve `#panel-graph` tam genişlik olur. `morph_gNNN.json` sidecar'ları
+yüklenirken şema (`w5_morphology/1`), kanonik SHA-256, ağ sayaçları ve nesil kümesi
+timelapse nesilleriyle eşitliği doğrulanır (bozuk iz → açık hata, sessiz atlama yok).
+
+Stüdyo: Canvas2D 3B görüntüleyici (**Yüzey / Basınç ΔCp / Akış / Tel kafes**; orbit, zoom, pan,
+ön ayarlar, önceki nesil hayaleti, düğüm-enterpolasyonlu morph oynatma), planform ve airfoil
+evrimi, NeuralFoil L/D ve planform J eğrileri, nesil tablosu; alttaki nesil kaydırıcısıyla iki
+yönlü senkron. Ek bağımlılık yoktur (stdlib + vanilla JS; morf verisi HTML'e gömülüdür).
+Test/otomasyon kancası: `window.W5Studio` (`jump`, `setGen`, `setMode`, `setView`, `setAngles`,
+`setGhost`, `state`).

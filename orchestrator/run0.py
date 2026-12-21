@@ -81,6 +81,7 @@ Kod sahipliği: A1 (plan.md §14.2) — ``orchestrator/`` dışına KOD yazılma
 
 from __future__ import annotations
 
+import copy
 import csv
 import json
 import re
@@ -120,6 +121,8 @@ from snapshots.ledger import (
 from snapshots.writer import MANIFEST_FILENAME, SnapshotWriter
 
 __all__ = [
+    "AIRCRAFT_DEF_FILENAME",
+    "AUTOPILOT_DEF_FILENAME",
     "EVOLVED_AIRCRAFT_ID_TEMPLATE",
     "EVOLVED_AUTOPILOT_NAME_TEMPLATE",
     "EVOLVE_EVENT",
@@ -165,6 +168,17 @@ PROFILE_TRACE_FILENAME = "profile.json"
 #: Evrilmiş görev profilinin run dizinine yazılan iz dosyası (A3 → A4/A6
 #: zincirinin sözleşme taşıyıcısı; ``gen_mission_scenarios(profile=...)``
 #: girdisinin kalıcı kanıtı; zincirde bir sonraki turun tabanı).
+
+AIRCRAFT_DEF_FILENAME = "aircraft_def.json"
+#: Koşumda GERÇEKTE kullanılan gövde tanımının run dizinine yazılan izi (W5):
+#: ``evolve_generation`` sonraki turun tabanını buradan okur (nesiller arası
+#: geometri birikimi). Snapshot paketine (``gen_NNN/``) GİRMEZ — manifest
+#: hash'i değişmez; dosya yoksa evrim eski davranışla ``example()`` tabanına düşer.
+
+AUTOPILOT_DEF_FILENAME = "autopilot_def.json"
+#: Koşumda GERÇEKTE kullanılan otopilot tanımının run dizinine yazılan izi
+#: (W5): kazanç/yapı birikimi bir sonraki evrim turunun tabanıdır
+#: (``DEFAULT_AUTOPILOT_DEF`` yerine kaynak run dizinindeki tanım okunur).
 
 _WING_TARGET_PARAM = "wing.area"
 #: Gradyan bacağını tetikleyen A7 hedefi (RCA ``wing.area``); A2
@@ -439,6 +453,18 @@ def run_generation(
         run_dir.mkdir(parents=True, exist_ok=True)
         plan_path = run_dir / "plan.json"
         plan_path.write_text(to_json(plan), encoding="utf-8")
+        # W5 birikim izleri: koşumda GERÇEKTE kullanılan tanımlar run dizinine
+        # yazılır (snapshot paketinin dışında — manifest hash'i değişmez);
+        # ``evolve_generation`` sonraki turun tabanını buradan okur.
+        effective_aircraft_def = (
+            dict(aircraft_def)
+            if aircraft_def is not None
+            else AircraftDefinition.example().to_dict()
+        )
+        aircraft_def_path = run_dir / AIRCRAFT_DEF_FILENAME
+        _write_json(aircraft_def_path, effective_aircraft_def)
+        autopilot_def_path = run_dir / AUTOPILOT_DEF_FILENAME
+        _write_json(autopilot_def_path, autopilot)
         _write_json(run_dir / "scenarios.json", scenarios)
         profile_trace_path = run_dir / PROFILE_TRACE_FILENAME
         if profile is not None:
@@ -501,6 +527,8 @@ def run_generation(
             "wall_s": wall,
             "run_dir": str(run_dir),
             "plan_path": str(plan_path),
+            "aircraft_def_path": str(aircraft_def_path),
+            "autopilot_def_path": str(autopilot_def_path),
             "scenarios_path": str(run_dir / "scenarios.json"),
             "flight_summaries_path": str(run_dir / "flight_summaries.json"),
             "champion_csv_path": str(csv_path),
@@ -695,6 +723,67 @@ def _load_source_profile(source_run_dir: Path) -> tuple[MissionPhase, ...] | Non
     if not isinstance(phases, list):
         raise TypeError(f"profile izi 'phases' listesi taşımalı: {trace_path}")
     return _profile_from_dicts(phases, trace_path)
+
+
+def _load_source_aircraft_def(
+    source_run_dir: Path,
+) -> tuple[AircraftDefinition, dict[str, Any]]:
+    """Kaynak run dizinindeki ``aircraft_def.json`` izini okur (gövde birikimi).
+
+    W5 zincir kuralı (``profile.json`` deseniyle aynı): kaynak paketin run
+    dizininde iz varsa EVRİLMİŞ tanım taban alınır — ``evolve_generation``
+    aksiyonları ``AircraftDefinition.example()`` üzerine değil, önceki neslin
+    gerçek tanımı üzerine uygular (açıklık/alan/süpürme/kuyruk hacmi nesiller
+    boyunca birikir). İz YOKSA (eski paketler — geriye uyum) ``example()``
+    tabanı döner ve bu ``bilgi`` sözlüğünde açıkça raporlanır. Var olan iz
+    bozuksa sessizce tabana düşülmez: ``ValueError`` fırlatılır.
+
+    Returns:
+        ``(tanım, bilgi)``; ``bilgi`` = ``{"source": ..., "path": ...}``.
+    """
+    path = source_run_dir.parent / AIRCRAFT_DEF_FILENAME
+    if not path.is_file():
+        return AircraftDefinition.example(), {
+            "source": "default: AircraftDefinition.example() (kaynak run dizininde aircraft_def.json yok — geriye uyum)",
+            "path": "",
+        }
+    payload = _load_json_object(path)
+    try:
+        definition = AircraftDefinition.from_dict(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"kaynak aircraft_def izi okunamadı ({path}): {exc}"
+        ) from exc
+    return definition, {
+        "source": "previous_generation: kaynak run dizini aircraft_def.json",
+        "path": str(path),
+    }
+
+
+def _load_source_autopilot_def(
+    source_run_dir: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Kaynak run dizinindeki ``autopilot_def.json`` izini okur (kazanç birikimi).
+
+    İz varsa kazançlar/yapı blokları önceki nesilden devralınır; yoksa
+    ``DEFAULT_AUTOPILOT_DEF`` tabanı (geriye uyum) döner. Bozuk iz sessizce
+    yutulmaz: ``gains`` sözlüğü yoksa ``ValueError`` fırlatılır.
+    """
+    path = source_run_dir.parent / AUTOPILOT_DEF_FILENAME
+    if not path.is_file():
+        return copy.deepcopy(dict(DEFAULT_AUTOPILOT_DEF)), {
+            "source": "default: DEFAULT_AUTOPILOT_DEF (kaynak run dizininde autopilot_def.json yok — geriye uyum)",
+            "path": "",
+        }
+    payload = _load_json_object(path)
+    if not isinstance(payload.get("gains"), dict):
+        raise TypeError(
+            f"kaynak autopilot_def izi 'gains' sözlüğü taşımalı: {path}"
+        )
+    return copy.deepcopy(payload), {
+        "source": "previous_generation: kaynak run dizini autopilot_def.json",
+        "path": str(path),
+    }
 
 
 def _profile_from_dicts(
@@ -1303,6 +1392,9 @@ def evolve_generation(
         A2 apply_actions (sabit limit kutusu) + A5 apply_gain_actions +
         A3 apply_profile_actions (mission_profile bacağı; profil zinciri
         tabanı kaynak ``profile.json`` izinden devralınır) →
+        [W5 birikim: gövde tabanı kaynak run dizinindeki ``aircraft_def.json``
+        izinden, otopilot tabanı ``autopilot_def.json`` izinden devralınır;
+        iz yoksa eski davranış birebir ``example()`` / ``DEFAULT_AUTOPILOT_DEF``] →
         [use_gradient ve wing hedefi varsa: A2 optimize_wing →
         apply_optimized — kanat hedefi artık gradyanla yön bulur] →
         evrilmiş tanım/otopilot/profille GERÇEK koşum (run_generation,
@@ -1430,9 +1522,31 @@ def evolve_generation(
             action for action in actions if action.action_type != ActionType.MISSION_PROFILE
         ]
         source_profile = _load_source_profile(source)  # profil zinciri tabanı
+        # W5 birikim: gövde ve otopilot tabanı kaynak run dizinindeki izlerden
+        # (aircraft_def.json / autopilot_def.json) devralınır; iz yoksa eski
+        # davranış birebir (example() / DEFAULT_AUTOPILOT_DEF — geriye uyum).
+        base_aircraft, base_aircraft_info = _load_source_aircraft_def(source)
+        base_autopilot, base_autopilot_info = _load_source_autopilot_def(source)
+        evolution_base: dict[str, Any] = {
+            "aircraft_def": base_aircraft_info,
+            "autopilot_def": base_autopilot_info,
+            "aircraft_id_before": base_aircraft.aircraft_id,
+            "geometry_before": {
+                name: getattr(base_aircraft.geometry, name)
+                for name in (
+                    "wingspan_m",
+                    "wing_area_m2",
+                    "sweep_deg",
+                    "tail_volume_ratio",
+                    "gear_height_m",
+                    "cg_fraction",
+                    "control_surface_scale",
+                )
+            },
+        }
 
         air_result = apply_actions(
-            AircraftDefinition.example(), other_actions, limit_box=DEFAULT_LIMIT_BOX
+            base_aircraft, other_actions, limit_box=DEFAULT_LIMIT_BOX
         )
         # Gradyan kanat bacağı: wing hedefi varsa ve gradyan açıksa kanat
         # yazımı kör ±%2 küçük adımı değil, A2 optimize_wing gradyanıyla yön
@@ -1457,7 +1571,7 @@ def evolve_generation(
             generation=target_generation,
             aircraft_id=EVOLVED_AIRCRAFT_ID_TEMPLATE.format(generation=target_generation),
         )
-        ap_result = apply_gain_actions(dict(DEFAULT_AUTOPILOT_DEF), other_actions)
+        ap_result = apply_gain_actions(base_autopilot, other_actions)
         profile_result = apply_profile_actions(profile_actions, profile=source_profile)
         evolved_autopilot = dict(ap_result.definition)
         evolved_autopilot["name"] = EVOLVED_AUTOPILOT_NAME_TEMPLATE.format(
@@ -1581,6 +1695,7 @@ def evolve_generation(
             "gains_delta": gains_delta,
             "blocks_added": blocks_added,
             "profile_changes": profile_changes,
+            "evolution_base": evolution_base,
             "scenario_pool": {
                 "count": int(count),
                 "seed": int(seed),
@@ -1645,6 +1760,7 @@ def evolve_generation(
                 "profile_applied": len(profile_result.applied),
                 "profile_skipped": len(profile_result.skipped),
                 "profile_changes": profile_changes,
+                "evolution_base": evolution_base,
                 "profile_line": _profile_changes_line(profile_changes),
                 "profile_trace_path": str(core.get("profile_trace_path", "")),
                 "source_success_rate": source_rate,

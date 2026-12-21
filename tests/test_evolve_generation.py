@@ -408,3 +408,86 @@ def test_default_autopilot_def_is_the_evolution_base() -> None:
     assert DEFAULT_GAINS["fw_roll_rate_kp"] == pytest.approx(1.0)
     assert DEFAULT_GAINS["fw_yaw_rate_kp"] == pytest.approx(0.5)
     assert DEFAULT_AUTOPILOT_DEF["gains"]["fw_throttle_kp"] == pytest.approx(0.4)
+
+
+# ------------------------------------------------- W5: tanım/kazanç birikimi
+
+
+def test_second_evolution_accumulates_definition_and_gains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W5 birikim: 2. tur tabanı 1. turun izleridir; evrilmiş değerler sıfırlanmaz."""
+    _install_stubs(monkeypatch)
+    out_root = tmp_path / "run"
+    source = _write_source(out_root)
+
+    first = evolve_generation(
+        source_run_dir=source, count=1, seed=43, use_twin=True, out_root=out_root
+    )
+    run1 = out_root / "artifacts" / "gen1_run"
+    def1 = _read_json(run1 / "aircraft_def.json")
+    ap1 = _read_json(run1 / "autopilot_def.json")
+    assert def1["generation"] == 1 and def1["aircraft_id"] == "jet_f16class_g001"
+    assert ap1["gains"]["fw_yaw_rate_kp"] == pytest.approx(0.5 * 1.08)
+    # İlk tur: kaynak run dizininde iz yok → taban example() / DEFAULT olarak raporlanır.
+    assert first["evolution_base"]["aircraft_def"]["path"] == ""
+    assert first["evolution_base"]["autopilot_def"]["path"] == ""
+    assert first["evolution_base"]["geometry_before"]["wingspan_m"] == pytest.approx(9.96)
+    assert (run1 / "gen_001" / "snapshot_manifest.json").is_file()
+    # Snapshot paketi değişmedi: iz dosyaları paketin/manifestin dışında kalır.
+    manifest = _read_json(run1 / "gen_001" / "snapshot_manifest.json")
+    assert set(manifest["files"]) == {
+        "aircraft_mesh",
+        "autopilot_graph",
+        "champion_flight",
+        "metrics",
+    }
+
+    second = evolve_generation(
+        source_run_dir=run1 / "gen_001",
+        count=1,
+        seed=44,
+        use_twin=True,
+        out_root=out_root,
+    )
+    base_info = second["evolution_base"]
+    assert base_info["aircraft_def"]["path"].endswith("aircraft_def.json")
+    assert base_info["autopilot_def"]["path"].endswith("autopilot_def.json")
+    assert base_info["aircraft_id_before"] == "jet_f16class_g001"
+    assert base_info["geometry_before"]["tail_volume_ratio"] == pytest.approx(
+        def1["geometry"]["tail_volume_ratio"]
+    )
+    run2 = out_root / "artifacts" / "gen2_run"
+    def2 = _read_json(run2 / "aircraft_def.json")
+    ap2 = _read_json(run2 / "autopilot_def.json")
+    assert def2["generation"] == 2 and def2["aircraft_id"] == "jet_f16class_g002"
+    # 2. tur tek senaryoda tam başarı üretti (RCA boş) → yeni aksiyon yok;
+    # tanım/kazanç 1. turun evrilmiş değerlerini KORUR (eski kod example()'a dönerdi).
+    assert second["actions_total"] == 0
+    assert def2["geometry"] == pytest.approx(def1["geometry"])
+    assert ap2["gains"]["fw_yaw_rate_kp"] == pytest.approx(ap1["gains"]["fw_yaw_rate_kp"])
+    assert ap2["gains"]["fw_throttle_kp"] == pytest.approx(ap1["gains"]["fw_throttle_kp"])
+    assert ap2["structure"]["blocks"][-2:] == [
+        "engine_out_recovery_guidance",
+        "flare_trigger_phase_gate",
+    ]
+    diff2 = _read_json(run2 / "evolution_diff.json")
+    assert diff2["airframe_changed_fields"] == []
+    assert diff2["evolution_base"]["aircraft_def"]["path"].endswith("aircraft_def.json")
+
+
+def test_corrupt_source_aircraft_def_trace_fails_loudly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bozuk ``aircraft_def.json`` izi sessizce tabana düşmez: Türkçe hata."""
+    _install_stubs(monkeypatch)
+    out_root = tmp_path / "run"
+    source = _write_source(out_root)
+    (source.parent / "aircraft_def.json").write_text(
+        json.dumps({"aircraft_id": "x"}), encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="Evrim turu başarısız") as info:
+        evolve_generation(source_run_dir=source, count=1, out_root=out_root)
+    assert isinstance(info.value.__cause__, ValueError)
+    assert "aircraft_def" in str(info.value.__cause__)
+    assert not (out_root / "artifacts" / "gen1_run").exists()

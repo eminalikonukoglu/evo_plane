@@ -65,38 +65,44 @@ Tablodaki koşu sayıları **tasarım hedefleridir**; bugüne kadar ölçülenle
 
 **[Canlı demo](https://eminalikonukoglu.github.io/evo-plane/)**: kanat optimizasyonunu, iniş düzeltmesini ve kayıtlı tam görev uçuşlarını tarayıcıda inceleyin.
 
-| Ölçülen sonuç | Önce | Sonra |
-|---------------|------|-------|
-| Kanat optimizasyonu (yapısal cezalı), sürükleme hedefi J | 0,0605 | **0,0343** (−%43,3) |
-| Kanat açıklığı | 9,96 m | 14,00 m (izin verilen üst sınır) |
-| 3 g sınırını aşan inişler (9 senaryo) | 7 | **0** |
+**W5 (v0.11.0) — 3B Morfoloji Stüdyosu + tanım birikimi.** Tek sayfalık vitrin (`artifacts/preview_w5/index.html`) A9 oynatıcısının 4 panelini korur ve tam genişlik **3B Morfoloji Stüdyosu** ekler: 997 düğüm / 890 dörtgen sabit topolojili uçak (gövde + kanat + kuyruk), **Yüzey / Basınç ΔCp / Akış / Tel kafes** modları, sürükle-döndür + zoom, önceki nesil hayaleti, nesiller arası **morph oynatma**; planform ve airfoil evrimi, NeuralFoil L/D ve planform J iyileşme eğrileri, nesil tablosu. Motor `airframe/morphology.py`: gerçek **AeroSandbox VLM** (480 panel, trim CL = 0.35, ΔCp panel yükü, akış çizgileri) + **NeuralFoil** + Nelder-Mead (profil) ve Powell (planform) turları. Ayrıntı: [W5 raporu](docs/w5_morphology_report.md).
 
-**Zincir 6 (v0.10.0, `run-gens --n 5 --count 20 --seed 43`, 412,87 sn, 0 hata):** evrim turunda RCA aksiyonları uygulanıyor; her nesil farklı senaryo tohumu kullanıyor (seed+g). Aynı tohumlarda aksiyonsuz taban ayrıca koşuldu (`run-gen0 --count 20 --seed {44..47}`):
+| Nesil | Açıklık / alan | λ / burulma | Profil | L/D profil | CDi VLM | L/D toplam | J planform |
+|-------|----------------|-------------|--------|-----------|---------|-----------|------------|
+| 0 | 9.96 m / 27.87 m² | 1.000 / 0.00° | NACA 0012 | 62.80 | 0.01036 | 22.00 | 0.011662 |
+| 1 | 14.00 m / 29.64 m² | 0.900 / −1.20° | NACA 1208 | 78.43 | 0.00554 | 35.07 | 0.006906 |
+| 2 | 14.00 m / 29.60 m² | 0.801 / −2.40° | NACA 1308 | 78.60 | 0.00562 | 34.82 | 0.006694 |
+| 3 | 14.00 m / 29.60 m² | 0.701 / −3.34° | NACA 1308 | 78.60 | 0.00579 | 34.23 | 0.006615 |
+| 4 | 14.00 m / 29.60 m² | 0.601 / −2.70° | NACA 1308 | 78.60 | 0.00574 | 34.40 | 0.006588 |
 
-| Nesil (tohum) | Aksiyon (uyg./atla.) | Tam başarı | Aynı tohumda aksiyonsuz taban |
-|---------------|----------------------|-----------|-------------------------------|
-| gen_000 (43) | — (taban) | %35,00 | — (taban) |
-| gen_001 (44) | 9 / 3 | %80,00 | %40,00 |
-| gen_002 (45) | 5 / 2 | %85,00 | %30,00 |
-| gen_003 (46) | 5 / 2 | **%90,00** | %35,00 |
-| gen_004 (47) | 2 / 0 | %80,00 | %25,00 |
+**Zincir 7 (v0.11.0, `run-gens --n 5 --count 20 --seed 43 --root artifacts/w5_chain`, 423,33 sn, 0 hata):** tanım izleri (`aircraft_def.json`, `autopilot_def.json`) nesiller arası birikir; geometri gen_001'de 14.0 m / 29.64 m²'ye çıkar, gen_002'de alan 29.60 m²'ye ince ayar yapar ve sonraki nesillerde korunur (zincir 6'da gen_003–004 tabana, 9.96 m / 27.87 m²'ye düşüyordu). Kazanç `fw_throttle_kp` 0.40 → 0.44 → 0.484 → 0.50336 → 0.50551.
 
-Evrilmiş nesil toplamı 67/80 = %83,75, taban toplamı 26/80 = %32,5; fark tohum değişiminden değil, uygulanan aksiyonlardan geliyor (şampiyon gen_003, skor 0,4250). Zincir 5'te twin'li nesiller A5 ikiz hız yasası nedeniyle çökmüştü (66/80 kaza); yasa devre dışı (`_VC_LAW_ENABLED=False`).
+| Nesil (tohum) | Aksiyon (uyg./atla.) | Tam başarı | max G p99 | Bileşik skor |
+|---------------|----------------------|-----------|-----------|--------------|
+| gen_000 (43) | — (taban) | %35,00 | 4,021 | 0,2375 |
+| gen_001 (44) | 9 / 3 | %80,00 | 5,442 | 0,3750 |
+| gen_002 (45) | 5 / 2 | **%90,00** | 6,085 | **0,4250** |
+| gen_003 (46) | 3 / 2 | %90,00 | 5,244 | 0,4250 |
+| gen_004 (47) | 3 / 2 | %80,00 | 5,995 | 0,4000 |
 
-> **Sınırlar (dürüst):** tek zincir, nesil başına 20 senaryo; "zincir ortalaması ≥%80" ölçütü taban nesli dahil %74,0 (evrilmiş 4 nesil ort. %83,75, dördü de ≥%80). `evolve_generation` her turu taban tanımdan türetir — kazanç/gövde aksiyonları nesiller arası birikmez, yalnız profil zinciri devralınır. max G p99 5,3–6,1 ile ≤3,0 hedefi henüz karşılanmadı. Ayrıntı: [W4 kapanış raporu](docs/w4_closing_report.md).
->
-> **v0.9.1 notu:** o zincirde dört evrim turunun hiçbirinde gövde ya da otopilot değişikliği uygulanmadı (0 aksiyon); %33→%100→%67 farkı senaryo tohumlarından gelir, evrim kanıtı değildir.
+Şampiyon gen_002 (skor 0,4250); gen_002 → gen_004 net iyileşme 0 olduğu için plateau kuralı zinciri durdurdu. Evrilmiş nesillerde kaza %0 (0/80). Bu zincirde aynı-tohum aksiyonsuz taban koşusu tekrarlanmadı.
+
+> **Sınırlar (dürüst):** (1) Morfoloji genleri (profil, λ, burulma) uçuş dinamiğine geri beslenmez; JSBSim uçuşları sözleşme geometrisiyle (açıklık, alan, süpürme) koşar, W5 katmanı bu geometriyi VLM/NeuralFoil ile ayrıntılandırır ve kendi genlerini evrimleştirir. (2) Gövde/kanopi/lüle sabit F-16 referans şablonudur; VLM yalnız taşıyıcı yüzeyleri (kanat + kuyruklar) çözer. (3) ΔCp = F<sub>n</sub>/(q·A) bir VLM panel yüküdür, yüzey basıncı değildir; üst/alt yoğun ağ dörtgenleri aynı paneli paylaşır. (4) Planform turu kanat-yalnızdır: kanat-yalnız J 0.006906 → 0.006588 (−%4.6) iyileşirken tam uçak L/D toplamı gen_001 → gen_004'te 35.07 → 34.40 (−%1.9) olur (α_trim 3.81° → 4.23°). (5) L/D toplam = CL/(CDi_VLM + CD_NeuralFoil) yaklaşık birleştirmedir; NeuralFoil ampirik tahmincidir (Re 8×10⁶, M 0.30, CL 0.35). (6) 14.0 m, limit kutusunun üst sınırıdır; zincir tek tohumla (43) koşuldu; max G p99 4.0–6.1 ile ≤3.0 hedefi henüz karşılanmadı. Ayrıntı: [W5 raporu](docs/w5_morphology_report.md), [W4 kapanış raporu](docs/w4_closing_report.md).
+
+**Önceki dalga (v0.10.0, W4):** kanat optimizasyonu (yapısal cezalı) sürükleme hedefi J 0,0605 → **0,0343** (−%43,3), kanat açıklığı 9,96 → **14,00 m**, 3 g sınırını aşan inişler (9 senaryo) 7 → **0**. Zincir 6: gen_000 %35 → %80 → %85 → **%90** → %80 (şampiyon gen_003, 0,4250); aynı-tohum aksiyonsuz taban %25–40 (toplam %32,5'e karşı evrilmiş %83,75). Zincir 5'te twin'li nesiller A5 ikiz hız yasası nedeniyle çökmüştü (66/80 kaza); yasa devre dışı (`_VC_LAW_ENABLED=False`). v0.9.1 notu: o koşuda 0 aksiyon uygulanmıştı; fark tohumlardan gelir, evrim kanıtı değildir.
 
 | Bileşen | Durum |
 |---------|-------|
 | Tier-1 döngüsü (JSBSim + PX4 ikizi), RCA, snapshot, timelapse | ✅ çalışıyor |
+| Tanım birikimi (gövde + kazanç izleri nesiller arası) | ✅ çalışıyor — zincir 7: gen2–4 geometrisi korunur |
 | Gradyan tabanlı kanat optimizasyonu | ✅ çalışıyor |
-| RCA → aksiyon → gövde/otopilot evrimi | ✅ çalışıyor — zincir 6: 4 turda 2–9 aksiyon, evrilmiş nesiller %80–90 |
+| W5: 3B morfoloji (AeroSandbox VLM + NeuralFoil + 3B stüdyo) | ✅ çalışıyor — 5 nesil, 997 düğüm / 890 dörtgen, 4 görünüm modu |
+| RCA → aksiyon → gövde/otopilot evrimi | ✅ çalışıyor — zincir 7: gen_002 %90 (şampiyon) |
 | Tier-2: JSBSim ↔ PX4 SITL bağlantısı | 🔄 ilk çift-sim açılışı + 90 sn MAVLink telemetri yakalama (53.804 çerçeve) |
 | Tier-2: toplu doğrulama koşuları | ⏳ henüz uygulanmadı |
 | LQR / MPC / uyarlamalı otopilot yarışı | ⏳ Faz 4 |
 
-**Mühendislik notları:** [Gradyanlı evrim turu](docs/engineering/gradient_evolution.md) · [Flare ve temas düzeltmesi](docs/engineering/flare_touchdown.md) · [Jet modeli taraması](docs/jet_model_scan.md)
+**Mühendislik notları:** [Gradyanlı evrim turu](docs/engineering/gradient_evolution.md) · [Flare ve temas düzeltmesi](docs/engineering/flare_touchdown.md) · [Jet modeli taraması](docs/jet_model_scan.md) · [W5 morfoloji raporu](docs/w5_morphology_report.md)
 
 ## 🖼️ Galeri
 
@@ -130,6 +136,7 @@ Timelapse oynatıcısı (`timelapse/`) her nesil için diske yazılan 4 dosyalı
 2. **Otopilot mimari evrimi** — Mermaid blok şeması: yeni dallar, değişen kazançlar
 3. **Şampiyon iniş karşılaştırması** — aynı 35 kt senaryosunda Gen 0 pistten çıkar → Gen N merkez çizgisi
 4. **Performans eğrileri** — başarı % tırmanışı, max G düşüşü, slider + Oynat
+5. **W5 — 3B Morfoloji Stüdyosu** (`python -m timelapse.showcase …`) — AeroSandbox VLM + NeuralFoil verisiyle Yüzey / Basınç ΔCp / Akış / Tel kafes modları, planform ve airfoil evrimi, L/D ve J iyileşme eğrileri
 
 Demo önizleme: `python -m timelapse.build --demo` → `artifacts/preview_a9/index.html`
 
@@ -190,6 +197,10 @@ pip install -e ".[sim]"    # px4_twin, runner_jsbsim, airframe tam gücünü kul
 
 python -m orchestrator.cli run-gen0 --count 3          # Gen 0 taban çizgisi
 python -m orchestrator.cli run-gens --n 5 --seed 43    # 5 nesillik evrim zinciri
+
+# W5: morfoloji sidecar'ları + 3B Morfoloji Stüdyosu vitrini (zincir 7 kökleri)
+python -m airframe.morphology --from-run artifacts/w5_chain/artifacts/gen0_run --from-run artifacts/w5_chain/artifacts/gen1_run --from-run artifacts/w5_chain/artifacts/gen2_run --from-run artifacts/w5_chain/artifacts/gen3_run --from-run artifacts/w5_chain/artifacts/gen4_run --out-dir artifacts/w5_morph
+python -m timelapse.showcase --from-run artifacts/w5_chain/artifacts/gen0_run --from-run artifacts/w5_chain/artifacts/gen1_run --from-run artifacts/w5_chain/artifacts/gen2_run --from-run artifacts/w5_chain/artifacts/gen3_run --from-run artifacts/w5_chain/artifacts/gen4_run --morph-dir artifacts/w5_morph --out artifacts/preview_w5
 ```
 
 ## 📜 Donmuş Sözleşmeler
