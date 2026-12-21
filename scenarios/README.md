@@ -488,3 +488,40 @@ print([(p.name, p.speed_kt) for p in r.changed_phases])"
 Not: `build_pool(50)` grid boyutunun (1500) altında olduğu için spec gereği
 `ValueError` yükseltir; küçük duman havuzu için `build_pool(50, small_ok=True)`
 veya `build_monte_carlo(50)` kullanın.
+
+## Parti üretimi ve CSV köprüsü — `scenarios/batch.py` (W6)
+
+`ScenarioGenerator` (yukarıdaki grid + MC) ve `gen_mission_scenarios` API'leri
+değişmedi; `batch.py` üzerine iki yetenek ekler:
+
+- **Parametrik parti:** `generate_batch(axes=None, *, mode="factorial"|"weighted", count=None, seed=42, weights=None, max_rows=200_000)`
+  → `list[BatchRow]` (her satırda şema-geçerli `scenario`, `label`, `probability`).
+  Eksenler: `speeds_kt`, `directions_deg`, `mass_fractions`, `cg_offsets_m`,
+  `failure_types`, `severities`, `onset_phases` (boş/`None` = tohumlu otomatik
+  faz çizimi). Varsayılan eksenler mevcut 1500 köşelik grid ile **birebir aynı**
+  senaryoları üretir (kimlik ön eki `g`). `weighted` modda her eksen için ağırlık
+  listesi verilebilir (`weights`); `probability` = seçilen eksen ağırlıklarının
+  çarpımıdır (tam çarpımda toplam 1). `count_combinations(...)` sayı + kırılım
+  döner; `max_rows` güvenlik sınırı aşılırsa `ValueError`.
+- **CSV köprüsü:** `CSV_COLUMNS` (18 kolon: `scenario_id, label, notes,
+  probability, seed, profile, wind_speed_kt, wind_direction_deg, wind_gust_kt,
+  wind_shear_enabled, wind_shear_top_alt_m, mass_kg, cg_offset_m, failure_type,
+  failure_onset_phase, failure_severity, payload_margin_kg, phases_json`).
+  `rows_to_csv(rows)` / `csv_bytes(rows)` (UTF-8 BOM, `repr` float → birebir tur);
+  `parse_csv(text, default_seed=42)` → `CsvParseResult(rows, errors, total_rows)`:
+  her satır bağımsız doğrulanır (zorunlu: `wind_speed_kt`, `wind_direction_deg`,
+  `mass_kg`, `failure_type`; diğerleri varsayılan/türetimle dolar; `jsonschema`
+  varsa `scenario.schema.json` v1.1.0 ile de doğrulanır). Hatalı satırlar
+  `{row, scenario_id, errors[]}` olarak raporlanır; geçerli satırlar döner.
+  `scenario_hash(scenario)` fiziksel içerik özetidir (`scenario_id`/`seed` hariç;
+  kuyruk reuse eşleşmesi buna dayanır). `validate_scenario_record(record)` tek
+  kaydı doğrular.
+
+CLI::
+
+    python -m scenarios.batch --preset full --out senaryolar.csv
+    python -m scenarios.batch --preset small --speeds 0,20,40 --failures none,engine --out kucuk.csv
+    python -m scenarios.batch --check senaryolar.csv
+    python -m scenarios.batch --weighted 200 --seed 7 --out agirlikli.csv
+
+Hazır seçimler: `PRESETS` (`full`, `small`). Testler: `tests/test_scenario_batch.py`.

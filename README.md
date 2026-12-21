@@ -97,12 +97,29 @@ Tablodaki koşu sayıları **tasarım hedefleridir**; bugüne kadar ölçülenle
 | Tanım birikimi (gövde + kazanç izleri nesiller arası) | ✅ çalışıyor — zincir 7: gen2–4 geometrisi korunur |
 | Gradyan tabanlı kanat optimizasyonu | ✅ çalışıyor |
 | W5: 3B morfoloji (AeroSandbox VLM + NeuralFoil + 3B stüdyo) | ✅ çalışıyor — 5 nesil, 997 düğüm / 890 dörtgen, 4 görünüm modu |
+| Tek kuyruk + motor işçisi + yönetim paneli + senaryo CSV (W6) | ✅ çalışıyor — panel API + 2 motor ile 10/10 gerçek uçuş, 0 hata |
 | RCA → aksiyon → gövde/otopilot evrimi | ✅ çalışıyor — zincir 7: gen_002 %90 (şampiyon) |
 | Tier-2: JSBSim ↔ PX4 SITL bağlantısı | 🔄 ilk çift-sim açılışı + 90 sn MAVLink telemetri yakalama (53.804 çerçeve) |
 | Tier-2: toplu doğrulama koşuları | ⏳ henüz uygulanmadı |
 | LQR / MPC / uyarlamalı otopilot yarışı | ⏳ Faz 4 |
 
-**Mühendislik notları:** [Gradyanlı evrim turu](docs/engineering/gradient_evolution.md) · [Flare ve temas düzeltmesi](docs/engineering/flare_touchdown.md) · [Jet modeli taraması](docs/jet_model_scan.md) · [W5 morfoloji raporu](docs/w5_morphology_report.md)
+**Mühendislik notları:** [Gradyanlı evrim turu](docs/engineering/gradient_evolution.md) · [Flare ve temas düzeltmesi](docs/engineering/flare_touchdown.md) · [Jet modeli taraması](docs/jet_model_scan.md) · [W5 morfoloji raporu](docs/w5_morphology_report.md) · [W6 kuyruk/panel raporu](docs/w6_queue_admin_report.md)
+
+## 🧰 Tek Kuyruk, Motor ve Yönetim Paneli (W6)
+
+Senaryo listesini **CSV** olarak üret/yükle, **motorlara** (ayrı süreçler) tek kuyruktan koşturt, sonuçları **HTML panelde** değerlendir:
+
+| Parça | Komut | Ne yapar |
+|-------|-------|----------|
+| Yönetim paneli | `python -m admin.server --port 8765` → <http://127.0.0.1:8765/> | Dashboard (kuyruk, işçiler, partiler), senaryo listesi oluşturucu (tam çarpım / ağırlıklı örneklem, canlı kombinasyon + süre tahmini), CSV indir/yükle, değerlendirme (`metrics.evaluate` özeti, RCA, outcome, filtrelenebilir tablo, iş detayı + telemetri grafiği), kuyruk yönetimi (retry/iptal/sil) |
+| Motor işçisi | `python -m engine.worker --workers 5 --chunk 10 --telemetry` | SQLite kuyruğundan (`artifacts/w6_queue/queue.sqlite3`) iş çeker, gerçek JSBSim + PX4 ikiziyle koşar, `flight_summary`'yı kuyruğa + `artifacts/w6_runs/` dizinine yazar; istenildiği kadar açılabilir (`--once`, `--max-chunks`, `--idle-exit`, `--worker-id`) |
+| Senaryo partisi | `python -m scenarios.batch --preset full --out senaryolar.csv` | Eksenlerden tam çarpım (varsayılan 1500 = mevcut grid) ya da ağırlıklı örneklem; CSV dışa/içe aktarma + satır bazlı doğrulama (`--check`) |
+
+- Panel ile motor **ayrı süreçlerdir**; tek ortak nokta kuyruk dosyası + `artifacts/w6_runs/`. Panel kapansa da motor çalışır; motor kapansa da panelden kuyruğa iş eklenir.
+- Eksenler: rüzgâr hızı, yön, kütle kesri, CG, arıza türü; isteğe bağlı şiddet ve başlangıç fazı (listelenirse çarpıma girer: `1 + 4 × şiddet × faz` arıza varyantı). 200.000 satır güvenlik sınırı; süre tahmini ≈0,44 uçuş/sn (5 işçi ölçümü).
+- Aynı fiziksel senaryo + aynı tanım paketi (`aircraft_def` + `autopilot_def` + `options`, `def_hash`) daha önce koştuysa `reuse` ile sonuç kopyalanır.
+- **Demo (gerçek uçuşlar, 2026-12-21):** panel API'siyle üretilmiş 6 senaryo + CSV dışa aktarılıp içe aktarılan 4 senaryo; iki motor aynı kuyruktan (`workers 2/chunk 3` ve `workers 1/chunk 2`, `--telemetry`): 10/10 tamam, 0 hata, tam başarı %100, max G p99 4.443 / 4.601; telemetri 76.001 satır → panelde 497 satır. Ayrıntı: [W6 raporu](docs/w6_queue_admin_report.md).
+- **Sınırlar:** Tier-1 uçuşu paket-içi f16 modelini kullanır (`aircraft_def` tanım paketinde taşınır, uçuş fiziğini değiştirmez; `autopilot_def` ve `options` etki eder); kuyruk tek makine (yerel SQLite) içindir; panel varsayılan localhost, `--token` basit paylaşılan sırdır (TLS yok); iş `wall_s` yalnız tek işlik parçalarda dolar; `scenarios.batch` otomatik faz çiziminde `probability` faz dağılımını içermez.
 
 ## 🖼️ Galeri
 
@@ -197,6 +214,11 @@ pip install -e ".[sim]"    # px4_twin, runner_jsbsim, airframe tam gücünü kul
 
 python -m orchestrator.cli run-gen0 --count 3          # Gen 0 taban çizgisi
 python -m orchestrator.cli run-gens --n 5 --seed 43    # 5 nesillik evrim zinciri
+
+# W6: tek kuyruk + motor işçisi + yönetim paneli (ayrı süreçler)
+python -m scenarios.batch --preset small --out artifacts/senaryolar.csv  # CSV üret (--check ile doğrula)
+python -m admin.server --port 8765                                       # panel: http://127.0.0.1:8765/
+python -m engine.worker --workers 5 --chunk 10 --telemetry              # motor (ayrı terminal, çoklu açılabilir)
 
 # W5: morfoloji sidecar'ları + 3B Morfoloji Stüdyosu vitrini (zincir 7 kökleri)
 python -m airframe.morphology --from-run artifacts/w5_chain/artifacts/gen0_run --from-run artifacts/w5_chain/artifacts/gen1_run --from-run artifacts/w5_chain/artifacts/gen2_run --from-run artifacts/w5_chain/artifacts/gen3_run --from-run artifacts/w5_chain/artifacts/gen4_run --out-dir artifacts/w5_morph

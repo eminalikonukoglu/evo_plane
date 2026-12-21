@@ -1,0 +1,1092 @@
+"""W6 — Tek kuyruk (SQLite WAL) — ``engine.store``.
+
+Kuyruk tek bir SQLite dosyasıdır (varsayılan ``artifacts/w6_queue/queue.sqlite3``).
+Admin paneli (yazıcı: parti/iş ekleme, retry/iptal) ile bir veya daha çok
+engine süreci (tüketici: ``claim`` → koş → ``complete``/``fail``) aynı dosyaya
+bağlanır. WAL kipi + ``BEGIN IMMEDIATE`` yazma kilidi sayesinde:
+
+* iki engine aynı işi **alamaz** (atomik seçim + durum güncellemesi tek yazma
+  işleminde),
+* okuyucular (admin paneli) yazıcıyı beklemez,
+* engine çökerse lease süresi dolan işler bir sonraki ``claim``'de yeniden
+  ``pending`` (veya deneme hakkı bittiyse ``failed``) olur.
+
+Tablolar:
+
+``meta``    — şema sürümü, oluşturma zamanı, varsayılan tanım paketi (JSON).
+``batches`` — parti: etiket, kaynak (generated/csv), eksenler, tanım paketi
+              (``aircraft_def`` + ``autopilot_def`` + ``options``) ve ``def_hash``.
+``jobs``    — senaryo başına bir satır: senaryo JSON'u, durum, öncelik, deneme
+              sayacı, lease, sonuç alanları (``outcome``, ``max_g``,
+              ``failure_reasons_json``, ``summary_json``, ``wall_s``, ``run_dir``).
+``workers`` — engine kayıtları: pid, durum, kalp atışı, parça/iş sayaçları.
+
+Durumlar: ``pending → running → done | failed``; ``pending → canceled``;
+``failed | canceled → pending`` (``retry_job``). ``done`` + ``reused=1``:
+aynı fiziksel senaryo + aynı tanım paketiyle daha önce koşulmuş iş.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import secrets
+import sqlite3
+import time
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from typing import Any, Self
+
+from scenarios.batch import scenario_hash
+
+#: Kuyruk şeması sürümü (``meta.schema_version``).
+QUEUE_SCHEMA_VERSION: str = "w6_queue/1"
+#: Geçerli iş durumları.
+JOB_STATUSES: tuple[str, ...] = ("pending", "running", "done", "failed", "canceled")
+#: Geçerli uçuş sonuçları (``flight_summary.outcome``).
+JOB_OUTCOMES: tuple[str, ...] = ("full_success", "partial_success", "failure")
+#: İş başına varsayılan deneme hakkı (ilk deneme + 1 tekrar).
+DEFAULT_MAX_ATTEMPTS: int = 2
+#: Tanım paketi seçeneklerinin varsayılanları.
+DEFAULT_OPTIONS: dict[str, Any] = {"use_twin_commands": True, "cruise_speedup": 1.0}
+#: Varsayılan kuyruk dosyası yolu (gitignored ``artifacts/`` altında).
+DEFAULT_QUEUE_PATH: str = "artifacts/w6_queue/queue.sqlite3"
+#: Varsayılan koşum çıktı kökü (gitignored).
+DEFAULT_RUNS_ROOT: str = "artifacts/w6_runs"
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS batches (
+    batch_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'generated',
+    created_at REAL NOT NULL,
+    seed INTEGER,
+    mode TEXT,
+    axes_json TEXT,
+    scenario_count INTEGER NOT NULL,
+    def_hash TEXT NOT NULL,
+    def_json TEXT NOT NULL,
+    options_json TEXT NOT NULL DEFAULT '{}',
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id TEXT NOT NULL REFERENCES batches(batch_id) ON DELETE CASCADE,
+    scenario_id TEXT NOT NULL,
+    scenario_hash TEXT NOT NULL,
+    def_hash TEXT NOT NULL,
+    scenario_json TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    probability REAL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'running', 'done', 'failed', 'canceled')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 2,
+    lease_token TEXT,
+    lease_expires_at REAL,
+    worker_id TEXT,
+    available_at REAL NOT NULL DEFAULT 0,
+    error TEXT,
+    reused INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT,
+    max_g REAL,
+    failure_reasons_json TEXT,
+    summary_json TEXT,
+    wall_s REAL,
+    run_dir TEXT,
+    created_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, priority DESC, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_batch ON jobs(batch_id, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_dedupe ON jobs(scenario_hash, def_hash, status);
+CREATE TABLE IF NOT EXISTS workers (
+    worker_id TEXT PRIMARY KEY,
+    pid INTEGER,
+    host TEXT,
+    started_at REAL,
+    heartbeat_at REAL,
+    status TEXT NOT NULL DEFAULT 'idle',
+    current_job TEXT,
+    chunks_done INTEGER NOT NULL DEFAULT 0,
+    jobs_done INTEGER NOT NULL DEFAULT 0,
+    jobs_failed INTEGER NOT NULL DEFAULT 0,
+    info TEXT
+);
+"""
+
+
+def canonical_json(payload: Any) -> str:
+    """Deterministik JSON (anahtar sıralı, sık, UTF-8)."""
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def normalize_def_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Tanım paketini (``aircraft_def`` + ``autopilot_def`` + ``options``) doğrular.
+
+    Raises:
+        TypeError: Paket/blok tipleri hatalıysa.
+        ValueError: Zorunlu bloklar eksik ya da seçenek değerleri geçersizse.
+    """
+    if not isinstance(bundle, dict):
+        raise TypeError(f"def_bundle sözlük olmalı: {type(bundle).__name__}")
+    aircraft_def = bundle.get("aircraft_def")
+    autopilot_def = bundle.get("autopilot_def")
+    options_in = bundle.get("options") or {}
+    if not isinstance(aircraft_def, dict) or not aircraft_def:
+        raise ValueError("def_bundle.aircraft_def boş olmayan sözlük olmalı")
+    if not isinstance(autopilot_def, dict) or not autopilot_def:
+        raise ValueError("def_bundle.autopilot_def boş olmayan sözlük olmalı")
+    if not isinstance(options_in, dict):
+        raise TypeError("def_bundle.options sözlük olmalı")
+    # not: tip hataları TypeError, değer hataları ValueError (ruff TRY004).
+    unknown = sorted(set(options_in) - set(DEFAULT_OPTIONS))
+    if unknown:
+        raise ValueError(f"bilinmeyen seçenekler: {unknown} (izinli: {list(DEFAULT_OPTIONS)})")
+    options = dict(DEFAULT_OPTIONS)
+    options.update(options_in)
+    if not isinstance(options["use_twin_commands"], bool):
+        raise TypeError("options.use_twin_commands boolean olmalı")
+    speedup = options["cruise_speedup"]
+    if isinstance(speedup, bool) or not isinstance(speedup, (int, float)) or float(speedup) <= 0.0:
+        raise ValueError("options.cruise_speedup pozitif sayı olmalı")
+    options["cruise_speedup"] = float(speedup)
+    return {"aircraft_def": aircraft_def, "autopilot_def": autopilot_def, "options": options}
+
+
+def def_bundle_hash(bundle: dict[str, Any]) -> str:
+    """Normalize tanım paketinin SHA-256 özeti (fiziksel bağlam anahtarı)."""
+    normalized = normalize_def_bundle(bundle)
+    return hashlib.sha256(canonical_json(normalized).encode("utf-8")).hexdigest()
+
+
+def _row_normalize(raw: Any) -> dict[str, Any]:
+    """``BatchRow``/sözlük girdisini ``{scenario, label, notes, probability}``e çevirir."""
+    if hasattr(raw, "to_dict"):
+        data = raw.to_dict()
+    elif isinstance(raw, dict):
+        data = raw
+    else:
+        raise TypeError(f"parti satırı BatchRow ya da sözlük olmalı: {type(raw).__name__}")
+    if "scenario" in data and isinstance(data.get("scenario"), dict):
+        scenario = data["scenario"]
+        label = str(data.get("label") or "")
+        notes = str(data.get("notes") or "")
+        probability = data.get("probability")
+    elif "scenario_id" in data and "wind" in data:
+        scenario = data
+        label, notes, probability = "", "", None
+    else:
+        raise ValueError("parti satırında 'scenario' sözlüğü yok")
+    if probability is not None:
+        if isinstance(probability, bool) or not isinstance(probability, (int, float)):
+            raise TypeError(f"probability sayı olmalı: {probability!r}")
+        probability = float(probability)
+    return {"scenario": scenario, "label": label, "notes": notes, "probability": probability}
+
+
+class QueueStore:
+    """SQLite (WAL) tek kuyruk deposu.
+
+    Örneklem kısa ömürlüdür (istek/işlem başına açılabilir); bağlantı
+    ``with QueueStore(path) as store:`` ile kapatılır. Tüm yazma işlemleri
+    ``BEGIN IMMEDIATE`` ile serileştirilir; okumalar çok okuyuculu WAL'den
+    geçer.
+    """
+
+    def __init__(self, path: str | Path, *, timeout_s: float = 30.0) -> None:
+        self.path = Path(path)
+        self.timeout_s = float(timeout_s)
+        if str(self.path) != ":memory:":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.path), timeout=self.timeout_s, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute(f"PRAGMA busy_timeout={int(self.timeout_s * 1000)}")
+        if str(self.path) != ":memory:":
+            self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._init_schema()
+
+    # ------------------------------------------------------------ yaşam döngüsü
+    def close(self) -> None:
+        """Bağlantıyı kapatır (idempotent)."""
+        try:
+            self._conn.close()
+        except sqlite3.Error:  # pragma: no cover — zaten kapalı
+            pass
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    @contextlib.contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        """Yazma işlemi: ``BEGIN IMMEDIATE`` → COMMIT/ROLLBACK."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
+
+    def _init_schema(self) -> None:
+        self._conn.executescript(_SCHEMA_SQL)
+        existing = self.get_meta("schema_version")
+        if existing is None:
+            with self._tx() as conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+                    (QUEUE_SCHEMA_VERSION,),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO meta(key, value) VALUES ('created_at', ?)",
+                    (repr(time.time()),),
+                )
+        elif existing != QUEUE_SCHEMA_VERSION:
+            raise ValueError(
+                f"kuyruk şeması uyumsuz: dosyada {existing!r}, bu kod {QUEUE_SCHEMA_VERSION!r} bekliyor ({self.path})"
+            )
+
+    # ------------------------------------------------------------ meta
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        """``meta`` tablosundan değer okur."""
+        row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return None if row is None else str(row["value"])
+
+    def set_meta(self, key: str, value: str) -> None:
+        """``meta`` tablosuna yazar."""
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, str(value)),
+            )
+
+    def get_default_def(self) -> dict[str, Any] | None:
+        """Kuyruk düzeyinde varsayılan tanım paketi (yoksa ``None``)."""
+        raw = self.get_meta("default_def")
+        if not raw:
+            return None
+        try:
+            loaded = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(loaded, dict):
+            return None
+        try:
+            return normalize_def_bundle(loaded)
+        except (TypeError, ValueError, KeyError):
+            return None
+
+    def set_default_def(self, bundle: dict[str, Any]) -> dict[str, Any]:
+        """Varsayılan tanım paketini doğrulayıp kaydeder."""
+        normalized = normalize_def_bundle(bundle)
+        self.set_meta("default_def", canonical_json(normalized))
+        return normalized
+
+    # ------------------------------------------------------------ partiler
+    def create_batch(
+        self,
+        rows: Sequence[Any],
+        *,
+        def_bundle: dict[str, Any],
+        label: str = "",
+        notes: str = "",
+        source: str = "generated",
+        seed: int | None = None,
+        mode: str | None = None,
+        axes: dict[str, Any] | None = None,
+        priority: int = 0,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        reuse: bool = True,
+        batch_meta: dict[str, Any] | None = None,
+        batch_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Yeni parti + iş satırlarını tek işlemde ekler (isteğe bağlı reuse).
+
+        Args:
+            rows: ``BatchRow`` ya da ``{"scenario", "label", "notes", "probability"}``.
+            def_bundle: ``{"aircraft_def", "autopilot_def", "options"}``.
+            label: Parti etiketi (panelde görünür).
+            source: ``"generated"`` | ``"csv"`` | ``"manual"``.
+            seed, mode, axes: Üretim üst verisi (parti kaydına yazılır).
+            priority: İş önceliği (büyük önce).
+            max_attempts: İş başına deneme hakkı (≥ 1).
+            reuse: Aynı fiziksel senaryo + aynı tanım paketiyle bitmiş iş varsa
+                sonucu kopyala (``done`` + ``reused=1``); yoksa ``pending``.
+            batch_meta: Ek üst veri (ör. içe aktarma hataları, kaynak dosya adı).
+            batch_id / now: Test enjeksiyonu (varsayılan: zaman damgalı rastgele).
+
+        Returns:
+            ``{"batch_id", "count", "pending", "reused", "def_hash"}``.
+
+        Raises:
+            ValueError: Boş parti, yinelenen ``scenario_id``, geçersiz
+                ``max_attempts``/``source`` ya da tanım paketi.
+        """
+        if not rows:
+            raise ValueError("parti boş olamaz (en az bir senaryo satırı)")
+        if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+            raise ValueError("max_attempts ≥ 1 tam sayı olmalı")
+        if source not in ("generated", "csv", "manual"):
+            raise ValueError(f"bilinmeyen kaynak: {source!r}")
+        normalized_def = normalize_def_bundle(def_bundle)
+        def_hash = def_bundle_hash(normalized_def)
+        ts = time.time() if now is None else float(now)
+        prepared: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for idx, raw in enumerate(rows):
+            item = _row_normalize(raw)
+            scenario = item["scenario"]
+            sid = scenario.get("scenario_id")
+            if not isinstance(sid, str) or not sid:
+                raise ValueError(f"satır {idx}: scenario_id eksik/boş")
+            if sid in seen_ids:
+                raise ValueError(f"yinelenen scenario_id: {sid!r} (satır {idx})")
+            seen_ids.add(sid)
+            item["scenario_id"] = sid
+            item["scenario_hash"] = scenario_hash(scenario)
+            prepared.append(item)
+
+        pending = 0
+        reused = 0
+        with self._tx() as conn:
+            if batch_id is None:
+                stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime(ts))
+                while True:
+                    candidate = f"b{stamp}-{secrets.token_hex(2)}"
+                    exists = conn.execute(
+                        "SELECT 1 FROM batches WHERE batch_id = ?", (candidate,)
+                    ).fetchone()
+                    if exists is None:
+                        batch_id = candidate
+                        break
+            else:
+                exists = conn.execute(
+                    "SELECT 1 FROM batches WHERE batch_id = ?", (batch_id,)
+                ).fetchone()
+                if exists is not None:
+                    raise ValueError(f"batch_id zaten var: {batch_id!r}")
+            conn.execute(
+                "INSERT INTO batches(batch_id, label, notes, source, created_at, seed, mode, "
+                "axes_json, scenario_count, def_hash, def_json, options_json, meta_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    batch_id,
+                    str(label),
+                    str(notes),
+                    source,
+                    ts,
+                    seed,
+                    mode,
+                    canonical_json(axes) if axes is not None else None,
+                    len(prepared),
+                    def_hash,
+                    canonical_json(normalized_def),
+                    canonical_json(normalized_def["options"]),
+                    canonical_json(batch_meta or {}),
+                ),
+            )
+            for item in prepared:
+                scenario = item["scenario"]
+                scenario_json = canonical_json(scenario)
+                reuse_row = None
+                if reuse:
+                    reuse_row = conn.execute(
+                        "SELECT outcome, max_g, failure_reasons_json, summary_json, wall_s, run_dir "
+                        "FROM jobs WHERE scenario_hash = ? AND def_hash = ? AND status = 'done' "
+                        "AND summary_json IS NOT NULL ORDER BY id DESC LIMIT 1",
+                        (item["scenario_hash"], def_hash),
+                    ).fetchone()
+                if reuse_row is not None:
+                    reused += 1
+                    conn.execute(
+                        "INSERT INTO jobs(batch_id, scenario_id, scenario_hash, def_hash, "
+                        "scenario_json, label, notes, probability, priority, status, attempts, "
+                        "max_attempts, reused, outcome, max_g, failure_reasons_json, summary_json, "
+                        "wall_s, run_dir, created_at, finished_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'done', 0, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            batch_id,
+                            item["scenario_id"],
+                            item["scenario_hash"],
+                            def_hash,
+                            scenario_json,
+                            item["label"],
+                            item["notes"],
+                            item["probability"],
+                            int(priority),
+                            max_attempts,
+                            reuse_row["outcome"],
+                            reuse_row["max_g"],
+                            reuse_row["failure_reasons_json"],
+                            reuse_row["summary_json"],
+                            reuse_row["wall_s"],
+                            reuse_row["run_dir"],
+                            ts,
+                            ts,
+                            ts,
+                        ),
+                    )
+                else:
+                    pending += 1
+                    conn.execute(
+                        "INSERT INTO jobs(batch_id, scenario_id, scenario_hash, def_hash, "
+                        "scenario_json, label, notes, probability, priority, status, attempts, "
+                        "max_attempts, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)",
+                        (
+                            batch_id,
+                            item["scenario_id"],
+                            item["scenario_hash"],
+                            def_hash,
+                            scenario_json,
+                            item["label"],
+                            item["notes"],
+                            item["probability"],
+                            int(priority),
+                            max_attempts,
+                            ts,
+                            ts,
+                        ),
+                    )
+        return {
+            "batch_id": batch_id,
+            "count": len(prepared),
+            "pending": pending,
+            "reused": reused,
+            "def_hash": def_hash,
+        }
+
+    def get_batch(self, batch_id: str) -> dict[str, Any] | None:
+        """Parti kaydını (tanım paketi çözülmüş) döndürür."""
+        row = self._conn.execute("SELECT * FROM batches WHERE batch_id = ?", (batch_id,)).fetchone()
+        if row is None:
+            return None
+        return self._batch_dict(row)
+
+    @staticmethod
+    def _batch_dict(row: sqlite3.Row) -> dict[str, Any]:
+        def_json = json.loads(row["def_json"])
+        return {
+            "batch_id": row["batch_id"],
+            "label": row["label"],
+            "notes": row["notes"],
+            "source": row["source"],
+            "created_at": row["created_at"],
+            "seed": row["seed"],
+            "mode": row["mode"],
+            "axes": json.loads(row["axes_json"]) if row["axes_json"] else None,
+            "scenario_count": row["scenario_count"],
+            "def_hash": row["def_hash"],
+            "def_bundle": def_json,
+            "options": json.loads(row["options_json"]) if row["options_json"] else {},
+            "meta": json.loads(row["meta_json"]) if row["meta_json"] else {},
+        }
+
+    def list_batches(self) -> list[dict[str, Any]]:
+        """Tüm partiler + durum/sonuç sayaçları (en yeni önce)."""
+        rows = self._conn.execute("SELECT * FROM batches ORDER BY created_at DESC, batch_id DESC").fetchall()
+        agg_rows = self._conn.execute(
+            "SELECT batch_id, status, outcome, COUNT(*) AS n, AVG(max_g) AS avg_g, "
+            "SUM(CASE WHEN reused = 1 THEN 1 ELSE 0 END) AS reused FROM jobs GROUP BY batch_id, status, outcome"
+        ).fetchall()
+        agg: dict[str, dict[str, Any]] = {}
+        for ar in agg_rows:
+            bucket = agg.setdefault(
+                str(ar["batch_id"]),
+                {
+                    "total": 0, "pending": 0, "running": 0, "done": 0, "failed": 0, "canceled": 0,
+                    "full_success": 0, "partial_success": 0, "failure_outcome": 0, "reused": 0,
+                    "_g_sum": 0.0, "_g_n": 0,
+                },
+            )
+            status = str(ar["status"])
+            count = int(ar["n"])
+            bucket["total"] += count
+            bucket[status] = bucket.get(status, 0) + count
+            bucket["reused"] += int(ar["reused"] or 0)
+            if status == "done":
+                outcome = ar["outcome"]
+                if outcome == "full_success":
+                    bucket["full_success"] += count
+                elif outcome == "partial_success":
+                    bucket["partial_success"] += count
+                elif outcome == "failure":
+                    bucket["failure_outcome"] += count
+                if ar["avg_g"] is not None:
+                    bucket["_g_sum"] += float(ar["avg_g"]) * count
+                    bucket["_g_n"] += count
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = self._batch_dict(row)
+            bucket = agg.get(item["batch_id"])
+            if bucket is None:
+                bucket = {
+                    "total": 0, "pending": 0, "running": 0, "done": 0, "failed": 0, "canceled": 0,
+                    "full_success": 0, "partial_success": 0, "failure_outcome": 0, "reused": 0,
+                    "_g_sum": 0.0, "_g_n": 0,
+                }
+            g_n = bucket.pop("_g_n")
+            g_sum = bucket.pop("_g_sum")
+            bucket["avg_max_g"] = (g_sum / g_n) if g_n else None
+            evaluated = bucket["done"]
+            bucket["evaluated"] = evaluated
+            bucket["full_success_rate"] = (
+                bucket["full_success"] / evaluated if evaluated else None
+            )
+            item["counts"] = bucket
+            # Tanım paketinin büyük gövdesi liste yanıtına girmez (özet yeter).
+            item.pop("def_bundle", None)
+            out.append(item)
+        return out
+
+    def batch_rows(self, batch_id: str) -> list[dict[str, Any]]:
+        """Partinin senaryo satırlarını (CSV yeniden dışa aktarımı için) döndürür."""
+        rows = self._conn.execute(
+            "SELECT scenario_json, label, notes, probability FROM jobs WHERE batch_id = ? ORDER BY id ASC",
+            (batch_id,),
+        ).fetchall()
+        return [
+            {
+                "scenario": json.loads(r["scenario_json"]),
+                "label": r["label"],
+                "notes": r["notes"],
+                "probability": r["probability"],
+            }
+            for r in rows
+        ]
+
+    def delete_batch(self, batch_id: str) -> int:
+        """Partiyi ve işlerini siler; çalışan iş varsa ``ValueError``."""
+        with self._tx() as conn:
+            exists = conn.execute("SELECT 1 FROM batches WHERE batch_id = ?", (batch_id,)).fetchone()
+            if exists is None:
+                raise KeyError(f"parti bulunamadı: {batch_id!r}")
+            running = conn.execute(
+                "SELECT COUNT(*) AS n FROM jobs WHERE batch_id = ? AND status = 'running'", (batch_id,)
+            ).fetchone()["n"]
+            if running:
+                raise ValueError(
+                    f"partide {running} çalışan iş var; önce iptal edin ya da bitmesini bekleyin"
+                )
+            deleted = conn.execute("DELETE FROM jobs WHERE batch_id = ?", (batch_id,)).rowcount
+            conn.execute("DELETE FROM batches WHERE batch_id = ?", (batch_id,))
+        return int(deleted)
+
+    # ------------------------------------------------------------ işler: engine tarafı
+    def _reclaim_expired(self, conn: sqlite3.Connection, ts: float) -> None:
+        """Lease süresi dolmuş ``running`` işleri kurtarır (pending ya da failed)."""
+        conn.execute(
+            "UPDATE jobs SET status = 'pending', lease_token = NULL, lease_expires_at = NULL, "
+            "worker_id = NULL, available_at = ?, updated_at = ?, "
+            "error = COALESCE(error, 'lease süresi doldu — işçi yanıt vermedi') "
+            "WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? "
+            "AND attempts < max_attempts",
+            (ts, ts, ts),
+        )
+        conn.execute(
+            "UPDATE jobs SET status = 'failed', lease_token = NULL, lease_expires_at = NULL, "
+            "error = COALESCE(error, 'lease süresi doldu — deneme hakkı bitti'), finished_at = ?, "
+            "updated_at = ? WHERE status = 'running' AND lease_expires_at IS NOT NULL "
+            "AND lease_expires_at < ? AND attempts >= max_attempts",
+            (ts, ts, ts),
+        )
+
+    def claim(
+        self,
+        *,
+        limit: int,
+        worker_id: str,
+        lease_s: float = 600.0,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Kuyruktan en çok ``limit`` bekleyen işi atomik olarak sahiplenir.
+
+        Önce lease'i dolmuş ``running`` işler kurtarılır; sonra öncelik
+        (büyük önce) ve id sırasına göre ``pending`` işler seçilir, tek
+        ``BEGIN IMMEDIATE`` işleminde ``running`` yapılır (``attempts`` +1,
+        lease token + süre). İki engine aynı işi alamaz.
+
+        Returns:
+            İş sözlükleri: ``id, batch_id, scenario_id, scenario, label, notes,
+            probability, priority, attempts, max_attempts, scenario_hash,
+            def_hash, lease_token``.
+        """
+        if limit < 1:
+            raise ValueError("limit ≥ 1 olmalı")
+        ts = time.time() if now is None else float(now)
+        lease_token = f"{worker_id}:{secrets.token_hex(4)}"
+        with self._tx() as conn:
+            self._reclaim_expired(conn, ts)
+            picked = conn.execute(
+                "SELECT id FROM jobs WHERE status = 'pending' AND available_at <= ? "
+                "ORDER BY priority DESC, id ASC LIMIT ?",
+                (ts, int(limit)),
+            ).fetchall()
+            ids = [int(r["id"]) for r in picked]
+            if not ids:
+                return []
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"UPDATE jobs SET status = 'running', attempts = attempts + 1, lease_token = ?, "
+                f"lease_expires_at = ?, worker_id = ?, started_at = COALESCE(started_at, ?), "
+                f"updated_at = ?, error = NULL WHERE id IN ({placeholders}) AND status = 'pending'",
+                [lease_token, ts + float(lease_s), worker_id, ts, ts, *ids],
+            )
+            rows = conn.execute(
+                f"SELECT * FROM jobs WHERE id IN ({placeholders}) ORDER BY priority DESC, id ASC",
+                ids,
+            ).fetchall()
+        claimed: list[dict[str, Any]] = []
+        for row in rows:
+            if row["lease_token"] != lease_token:
+                continue
+            claimed.append(self._claim_dict(row))
+        return claimed
+
+    @staticmethod
+    def _claim_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "batch_id": row["batch_id"],
+            "scenario_id": row["scenario_id"],
+            "scenario": json.loads(row["scenario_json"]),
+            "label": row["label"],
+            "notes": row["notes"],
+            "probability": row["probability"],
+            "priority": int(row["priority"]),
+            "attempts": int(row["attempts"]),
+            "max_attempts": int(row["max_attempts"]),
+            "scenario_hash": row["scenario_hash"],
+            "def_hash": row["def_hash"],
+            "lease_token": row["lease_token"],
+            "worker_id": row["worker_id"],
+        }
+
+    def renew_lease(
+        self, job_ids: Sequence[int], *, lease_token: str, lease_s: float = 600.0, now: float | None = None
+    ) -> int:
+        """Sahiplenilmiş işlerin lease süresini uzatır (uzun parça koşumları için)."""
+        if not job_ids:
+            return 0
+        ts = time.time() if now is None else float(now)
+        placeholders = ",".join("?" for _ in job_ids)
+        with self._tx() as conn:
+            cur = conn.execute(
+                f"UPDATE jobs SET lease_expires_at = ?, updated_at = ? WHERE id IN ({placeholders}) "
+                f"AND status = 'running' AND lease_token = ?",
+                [ts + float(lease_s), ts, *job_ids, lease_token],
+            )
+        return int(cur.rowcount)
+
+    def complete(
+        self,
+        job_id: int,
+        *,
+        lease_token: str,
+        summary: dict[str, Any],
+        run_dir: str | None = None,
+        wall_s: float | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """İşi ``done`` yapar ve ``flight_summary`` sonucunu yazar.
+
+        Returns:
+            Güncelleme uygulandıysa ``True`` (iş hâlâ bu lease ile ``running``
+            olmalı; aksi halde lease kaybedilmiştir → ``False``).
+        """
+        if not isinstance(summary, dict):
+            raise TypeError(f"summary sözlük olmalı: {type(summary).__name__}")
+        ts = time.time() if now is None else float(now)
+        outcome = summary.get("outcome")
+        if outcome not in JOB_OUTCOMES:
+            raise ValueError(f"geçersiz outcome: {outcome!r} (izinli: {list(JOB_OUTCOMES)})")
+        max_g = summary.get("max_g")
+        if isinstance(max_g, bool) or not isinstance(max_g, (int, float)):
+            max_g = None
+        reasons = summary.get("failure_reasons")
+        if not isinstance(reasons, list):
+            reasons = []
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET status = 'done', outcome = ?, max_g = ?, failure_reasons_json = ?, "
+                "summary_json = ?, wall_s = ?, run_dir = ?, finished_at = ?, updated_at = ?, "
+                "lease_token = NULL, lease_expires_at = NULL, error = NULL "
+                "WHERE id = ? AND status = 'running' AND lease_token = ?",
+                (
+                    outcome,
+                    None if max_g is None else float(max_g),
+                    canonical_json(reasons),
+                    canonical_json(summary),
+                    None if wall_s is None else float(wall_s),
+                    run_dir,
+                    ts,
+                    ts,
+                    int(job_id),
+                    lease_token,
+                ),
+            )
+        return cur.rowcount == 1
+
+    def fail(
+        self,
+        job_id: int,
+        *,
+        lease_token: str,
+        error: str,
+        retry: bool = True,
+        retry_delay_s: float = 0.0,
+        now: float | None = None,
+    ) -> str | None:
+        """İşi başarısız işaretler; deneme hakkı varsa yeniden ``pending`` yapar.
+
+        Returns:
+            Yeni durum (``"pending"`` ya da ``"failed"``); iş bu lease ile
+            ``running`` değilse ``None``.
+        """
+        ts = time.time() if now is None else float(now)
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT attempts, max_attempts FROM jobs WHERE id = ? AND status = 'running' "
+                "AND lease_token = ?",
+                (int(job_id), lease_token),
+            ).fetchone()
+            if row is None:
+                return None
+            attempts = int(row["attempts"])
+            max_attempts = int(row["max_attempts"])
+            if retry and attempts < max_attempts:
+                conn.execute(
+                    "UPDATE jobs SET status = 'pending', lease_token = NULL, lease_expires_at = NULL, "
+                    "worker_id = NULL, available_at = ?, error = ?, updated_at = ? WHERE id = ?",
+                    (ts + float(retry_delay_s), str(error), ts, int(job_id)),
+                )
+                return "pending"
+            conn.execute(
+                "UPDATE jobs SET status = 'failed', lease_token = NULL, lease_expires_at = NULL, "
+                "error = ?, finished_at = ?, updated_at = ? WHERE id = ?",
+                (str(error), ts, ts, int(job_id)),
+            )
+            return "failed"
+
+    # ------------------------------------------------------------ işler: admin tarafı
+    def retry_job(self, job_id: int, *, now: float | None = None) -> bool:
+        """``failed``/``canceled`` işi sıfırdan ``pending`` yapar (deneme sayacı sıfır)."""
+        ts = time.time() if now is None else float(now)
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET status = 'pending', attempts = 0, error = NULL, available_at = ?, "
+                "lease_token = NULL, lease_expires_at = NULL, worker_id = NULL, started_at = NULL, "
+                "finished_at = NULL, updated_at = ? WHERE id = ? AND status IN ('failed', 'canceled')",
+                (ts, ts, int(job_id)),
+            )
+        return cur.rowcount == 1
+
+    def cancel_job(self, job_id: int, *, now: float | None = None) -> bool:
+        """Bekleyen işi iptal eder (``running`` iş iptal edilemez)."""
+        ts = time.time() if now is None else float(now)
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET status = 'canceled', finished_at = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (ts, ts, int(job_id)),
+            )
+        return cur.rowcount == 1
+
+    def retry_failed(self, *, batch_id: str | None = None, now: float | None = None) -> int:
+        """``failed``/``canceled`` işleri (varsa partide) yeniden kuyruğa alır."""
+        ts = time.time() if now is None else float(now)
+        sql = (
+            "UPDATE jobs SET status = 'pending', attempts = 0, error = NULL, available_at = ?, "
+            "lease_token = NULL, lease_expires_at = NULL, worker_id = NULL, started_at = NULL, "
+            "finished_at = NULL, updated_at = ? WHERE status IN ('failed', 'canceled')"
+        )
+        params: list[Any] = [ts, ts]
+        if batch_id is not None:
+            sql += " AND batch_id = ?"
+            params.append(batch_id)
+        with self._tx() as conn:
+            cur = conn.execute(sql, params)
+        return int(cur.rowcount)
+
+    def cancel_batch(self, batch_id: str, *, now: float | None = None) -> int:
+        """Partinin bekleyen işlerini iptal eder; iptal edilen sayısını döndürür."""
+        ts = time.time() if now is None else float(now)
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET status = 'canceled', finished_at = ?, updated_at = ? "
+                "WHERE batch_id = ? AND status = 'pending'",
+                (ts, ts, batch_id),
+            )
+        return int(cur.rowcount)
+
+    # ------------------------------------------------------------ işçiler
+    def register_worker(
+        self,
+        worker_id: str,
+        *,
+        pid: int | None = None,
+        host: str | None = None,
+        info: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Engine sürecini kaydeder (yeniden başlatmada üzerine yazar)."""
+        ts = time.time() if now is None else float(now)
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO workers(worker_id, pid, host, started_at, heartbeat_at, status, "
+                "chunks_done, jobs_done, jobs_failed, info) VALUES (?, ?, ?, ?, ?, 'idle', 0, 0, 0, ?) "
+                "ON CONFLICT(worker_id) DO UPDATE SET pid = excluded.pid, host = excluded.host, "
+                "started_at = excluded.started_at, heartbeat_at = excluded.heartbeat_at, "
+                "status = 'idle', current_job = NULL, chunks_done = 0, jobs_done = 0, "
+                "jobs_failed = 0, info = excluded.info",
+                (
+                    worker_id,
+                    pid,
+                    host,
+                    ts,
+                    ts,
+                    canonical_json(info or {}),
+                ),
+            )
+
+    def heartbeat_worker(
+        self,
+        worker_id: str,
+        *,
+        status: str = "idle",
+        current_job: str | None = None,
+        chunks_done: int = 0,
+        jobs_done: int = 0,
+        jobs_failed: int = 0,
+        now: float | None = None,
+    ) -> None:
+        """İşçi kalp atışı + sayaçları günceller."""
+        ts = time.time() if now is None else float(now)
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE workers SET heartbeat_at = ?, status = ?, current_job = ?, chunks_done = ?, "
+                "jobs_done = ?, jobs_failed = ? WHERE worker_id = ?",
+                (ts, status, current_job, int(chunks_done), int(jobs_done), int(jobs_failed), worker_id),
+            )
+
+    def stop_worker(self, worker_id: str, *, now: float | None = None) -> None:
+        """İşçiyi ``stopped`` yapar (kalp atışı zamanı güncellenir)."""
+        ts = time.time() if now is None else float(now)
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE workers SET status = 'stopped', current_job = NULL, heartbeat_at = ? "
+                "WHERE worker_id = ?",
+                (ts, worker_id),
+            )
+
+    def list_workers(self, *, now: float | None = None, stale_s: float = 30.0) -> list[dict[str, Any]]:
+        """İşçi kayıtları + ``alive`` bayrağı (kalp atışı ``stale_s`` içindeyse)."""
+        ts = time.time() if now is None else float(now)
+        rows = self._conn.execute("SELECT * FROM workers ORDER BY heartbeat_at DESC").fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            heartbeat = row["heartbeat_at"]
+            age = (ts - float(heartbeat)) if heartbeat is not None else None
+            status = str(row["status"])
+            out.append(
+                {
+                    "worker_id": row["worker_id"],
+                    "pid": row["pid"],
+                    "host": row["host"],
+                    "status": status,
+                    "current_job": row["current_job"],
+                    "started_at": row["started_at"],
+                    "heartbeat_at": heartbeat,
+                    "heartbeat_age_s": age,
+                    "alive": bool(status != "stopped" and age is not None and age <= stale_s),
+                    "chunks_done": int(row["chunks_done"]),
+                    "jobs_done": int(row["jobs_done"]),
+                    "jobs_failed": int(row["jobs_failed"]),
+                    "info": json.loads(row["info"]) if row["info"] else {},
+                }
+            )
+        return out
+
+    # ------------------------------------------------------------ okuma / istatistik
+    @staticmethod
+    def _job_brief(row: sqlite3.Row) -> dict[str, Any]:
+        scenario = json.loads(row["scenario_json"])
+        wind = scenario.get("wind") if isinstance(scenario.get("wind"), dict) else {}
+        failure = scenario.get("failure") if isinstance(scenario.get("failure"), dict) else {}
+        reasons = json.loads(row["failure_reasons_json"]) if row["failure_reasons_json"] else []
+        return {
+            "id": int(row["id"]),
+            "batch_id": row["batch_id"],
+            "scenario_id": row["scenario_id"],
+            "label": row["label"],
+            "notes": row["notes"],
+            "probability": row["probability"],
+            "priority": int(row["priority"]),
+            "status": row["status"],
+            "attempts": int(row["attempts"]),
+            "max_attempts": int(row["max_attempts"]),
+            "worker_id": row["worker_id"],
+            "reused": bool(row["reused"]),
+            "outcome": row["outcome"],
+            "max_g": row["max_g"],
+            "failure_reasons": reasons if isinstance(reasons, list) else [],
+            "wall_s": row["wall_s"],
+            "error": row["error"],
+            "created_at": row["created_at"],
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "updated_at": row["updated_at"],
+            "scenario_brief": {
+                "wind_speed_kt": wind.get("speed_kt"),
+                "wind_direction_deg": wind.get("direction_deg"),
+                "mass_kg": scenario.get("mass_kg"),
+                "cg_offset_m": scenario.get("cg_offset_m"),
+                "failure_type": failure.get("type"),
+                "failure_onset_phase": failure.get("onset_phase"),
+                "failure_severity": failure.get("severity"),
+                "profile": scenario.get("profile"),
+                "seed": scenario.get("seed"),
+            },
+        }
+
+    def list_jobs(
+        self,
+        *,
+        batch_id: str | None = None,
+        status: str | None = None,
+        outcome: str | None = None,
+        search: str | None = None,
+        limit: int = 500,
+        offset: int = 0,
+        order: str = "desc",
+    ) -> list[dict[str, Any]]:
+        """İş özetleri (senaryo alanları kısa; büyük ``scenario_json`` yok)."""
+        if status is not None and status not in JOB_STATUSES:
+            raise ValueError(f"bilinmeyen durum: {status!r}")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if batch_id is not None:
+            clauses.append("batch_id = ?")
+            params.append(batch_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if outcome is not None:
+            clauses.append("outcome = ?")
+            params.append(outcome)
+        if search:
+            clauses.append("(scenario_id LIKE ? OR label LIKE ?)")
+            like = f"%{search}%"
+            params.extend([like, like])
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        direction = "ASC" if order.lower() == "asc" else "DESC"
+        params.extend([int(limit), int(offset)])
+        rows = self._conn.execute(
+            f"SELECT * FROM jobs{where} ORDER BY id {direction} LIMIT ? OFFSET ?", params
+        ).fetchall()
+        return [self._job_brief(r) for r in rows]
+
+    def get_job(self, job_id: int) -> dict[str, Any] | None:
+        """Tek işin tam kaydı (senaryo + özet çözülmüş)."""
+        row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (int(job_id),)).fetchone()
+        if row is None:
+            return None
+        item = self._job_brief(row)
+        item["scenario_hash"] = row["scenario_hash"]
+        item["def_hash"] = row["def_hash"]
+        item["scenario"] = json.loads(row["scenario_json"])
+        item["summary"] = json.loads(row["summary_json"]) if row["summary_json"] else None
+        item["run_dir"] = row["run_dir"]
+        return item
+
+    def evaluation_inputs(self, batch_id: str) -> dict[str, Any]:
+        """Partinin değerlendirme girdileri: özetler + senaryo haritası + sayaçlar."""
+        rows = self._conn.execute(
+            "SELECT scenario_id, scenario_json, summary_json, status, outcome FROM jobs "
+            "WHERE batch_id = ? ORDER BY id ASC",
+            (batch_id,),
+        ).fetchall()
+        summaries: list[dict[str, Any]] = []
+        scenarios: dict[str, dict[str, Any]] = {}
+        counts = {"total": 0, "pending": 0, "running": 0, "done": 0, "failed": 0, "canceled": 0}
+        for row in rows:
+            counts["total"] += 1
+            status = str(row["status"])
+            if status in counts:
+                counts[status] += 1
+            sid = row["scenario_id"]
+            scenarios[sid] = json.loads(row["scenario_json"])
+            if status == "done" and row["summary_json"]:
+                summary = json.loads(row["summary_json"])
+                if isinstance(summary, dict):
+                    summaries.append(summary)
+        return {"summaries": summaries, "scenarios": scenarios, "counts": counts}
+
+    def stats(self, *, now: float | None = None, stale_s: float = 30.0) -> dict[str, Any]:
+        """Kuyruk özeti: durum/outcome sayaçları, oranlar, hız, bekleyen yaşı."""
+        ts = time.time() if now is None else float(now)
+        counts = {status: 0 for status in JOB_STATUSES}
+        for row in self._conn.execute("SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"):
+            counts[str(row["status"])] = int(row["n"])
+        outcomes = {outcome: 0 for outcome in JOB_OUTCOMES}
+        done_agg = self._conn.execute(
+            "SELECT outcome, COUNT(*) AS n, AVG(max_g) AS avg_g, AVG(wall_s) AS avg_wall FROM jobs "
+            "WHERE status = 'done' GROUP BY outcome"
+        ).fetchall()
+        g_values: list[float] = []
+        wall_values: list[float] = []
+        reused = 0
+        for row in done_agg:
+            outcome = str(row["outcome"])
+            if outcome in outcomes:
+                outcomes[outcome] = int(row["n"])
+        for row in self._conn.execute(
+            "SELECT max_g, wall_s, reused FROM jobs WHERE status = 'done'"
+        ):
+            if row["max_g"] is not None:
+                g_values.append(float(row["max_g"]))
+            if row["wall_s"] is not None and not row["reused"]:
+                wall_values.append(float(row["wall_s"]))
+            reused += int(row["reused"] or 0)
+        done = counts["done"]
+        throughput = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM jobs WHERE status = 'done' AND reused = 0 "
+            "AND finished_at IS NOT NULL AND finished_at >= ?",
+            (ts - 60.0,),
+        ).fetchone()["n"]
+        oldest = self._conn.execute(
+            "SELECT MIN(created_at) AS c FROM jobs WHERE status = 'pending'"
+        ).fetchone()["c"]
+        return {
+            "schema_version": self.get_meta("schema_version", QUEUE_SCHEMA_VERSION),
+            "path": str(self.path),
+            "counts": {**counts, "total": sum(counts.values())},
+            "reused": reused,
+            "outcomes": outcomes,
+            "full_success_rate": (outcomes["full_success"] / done) if done else None,
+            "partial_success_rate": (outcomes["partial_success"] / done) if done else None,
+            "failure_rate": (outcomes["failure"] / done) if done else None,
+            "avg_max_g": (sum(g_values) / len(g_values)) if g_values else None,
+            "avg_wall_s": (sum(wall_values) / len(wall_values)) if wall_values else None,
+            "done_last_60s": int(throughput),
+            "throughput_per_min": float(throughput),
+            "oldest_pending_age_s": (ts - float(oldest)) if oldest is not None else None,
+            "workers_alive": sum(1 for w in self.list_workers(now=ts, stale_s=stale_s) if w["alive"]),
+        }

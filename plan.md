@@ -1,7 +1,7 @@
 # Self-Evolving UAV — Kapalı Döngü Eş-Tasarım (Co-Design) Motoru
 
-> **Durum:** v0.11.0 — **W5 dalgası kapandı.** Tanım birikimi (`aircraft_def.json`/`autopilot_def.json` izleri; `evolve_generation` kaynağı şampiyonun koşum kökünden okur), **3B morfoloji boru hattı** (`airframe/morphology.py`: AeroSandbox VLM 480 panel + ΔCp + akış çizgileri, NeuralFoil, Nelder-Mead airfoil + Powell planform turları, 997 düğüm / 890 dörtgen sabit topolojili ağ, `morph_gNNN.json` sidecar'ları) ve **3B Morfoloji Stüdyosu vitrini** (`timelapse/showcase.py` → `artifacts/preview_w5/index.html`). **Zincir 7** (`run-gens --n 5 --count 20 --seed 43 --root artifacts/w5_chain`, 423,33 sn, 0 hata): gen_000 %35 → gen_001 %80 → gen_002 **%90** → gen_003 %90 → gen_004 %80; şampiyon gen_002 (skor 0,4250), plateau ile durdu; geometri gen_001'de 14.0 m / 29.64 m²'ye çıkar, gen_002–004'te 14.0 m / 29.60 m²'de korunur (zincir 6'da gen_003–004 9.96 m / 27.87 m²'ye düşüyordu). W5 morfoloji serisi: NACA 0012 → NACA 1308 (L/D_af 62.80 → 78.60), λ 1.000 → 0.601, burulma 0 → −2.70°, kanat-yalnız J 0.011662 → 0.006588 (−%43.5; gen1→gen4 aynı geometride −%4.6). Ayrıntı: `docs/w5_morphology_report.md`, `docs/w4_closing_report.md`.
-> **KALAN:** (1) Morfoloji genlerinin (profil, λ, burulma) JSBSim uçuş dinamiğine geri beslenmesi ve planform turuna kuyruk etkileşiminin eklenmesi (şu an kanat-yalnız VLM; tam uçak L/D gen1→gen4 −%1.9), (2) A5 hız yasasının doğru tasarımı — gaz hedefi uyumu + kapı-altı pitch-down yok (şu an kapalı), (3) max G ≤ 3,0 hedefi (dürüst G ile: zincir 6 p99 5,3–6,1; zincir 7 4,0–6,1), (4) Tier-2 toplu doğrulama koşuları (spike altyapısı hazır), (5) `profile.approach_speed` hedef adı eşlenmiyor (`approach.speed_margin_kt`), (6) span cezası (ertelendi), (7) zincir 7 için aynı-tohum aksiyonsuz taban koşusu (W5'te tekrarlanmadı)
+> **Durum:** v0.12.0 — **W6 dalgası kapandı.** Tek kuyruk (`engine/store.py`, SQLite WAL `w6_queue/1`: atomik claim + lease, retry, iptal, reuse, istatistik), kuyruktan çeken **motor işçisi** (`engine/worker.py`: `Tier1Runner` ile gerçek JSBSim + PX4 ikizi, `--workers/--chunk/--once/--idle-exit/--telemetry`, kalp atışı), motorlardan **ayrı yönetim paneli** (`admin/server.py` + `admin/assets.py`: Panel / Senaryo Listesi / Değerlendirme / Kuyruk; `metrics.evaluate` özeti, RCA, iş detayı + telemetri grafiği) ve **senaryo partisi + CSV köprüsü** (`scenarios/batch.py`: parametrik tam çarpım / ağırlıklı örneklem, `CSV_COLUMNS`, satır bazlı doğrulama; varsayılan eksenler 1500 grid ile birebir aynı). Gerçek uçtan uca demo: panel API'siyle 6 üretilmiş + 4 CSV senaryosu, iki motor aynı kuyruktan → 10/10 tamam, 0 hata, tam başarı %100, max G p99 4.443 / 4.601. Test 297 → **338**; sözleşme şemaları değişmedi (yalnız OWNERSHIP.toml A1 satırına `engine/*`, `admin/*` eklendi). Önceki dalga (W5, v0.11.0): 3B Morfoloji Stüdyosu + tanım birikimi + zincir 7 (gen_000 %35 → gen_002 **%90** → %80, şampiyon gen_002 0,4250; geometri 14.0 m / 29.60 m²'de birikir). Ayrıntı: `docs/w6_queue_admin_report.md`, `docs/w5_morphology_report.md`.
+> **KALAN:** (1) Morfoloji genlerinin (profil, λ, burulma) JSBSim uçuş dinamiğine geri beslenmesi ve planform turuna kuyruk etkileşiminin eklenmesi; (2) A5 hız yasasının doğru tasarımı — gaz hedefi uyumu + kapı-altı pitch-down yok (şu an kapalı); (3) max G ≤ 3,0 hedefi (zincir 6 p99 5,3–6,1; zincir 7 4,0–6,1; W6 demosu 3,9–4,6); (4) Tier-2 toplu doğrulama koşuları (spike altyapısı hazır); (5) `profile.approach_speed` hedef adı eşlenmiyor (`approach.speed_margin_kt`); (6) span cezası (ertelendi); (7) zincir 7 için aynı-tohum aksiyonsuz taban koşusu; (8) kuyruk/panel için kalıcı motor havuzu (parça başına Pool yerine), HTTPS/kimlik doğrulama ve CSV/kuyruk biçimlerinin donmuş şemaya terfii (isteğe bağlı)
 
 ## 1. Vizyon
 
@@ -279,6 +279,8 @@ self_evolving_uav/
 ├── metrics/              ← A7
 ├── snapshots/            ← A8 (yazıcı kodu)
 ├── timelapse/            ← A9
+├── engine/               ← A1 (W6: tek kuyruk SQLite + motor işçisi)
+├── admin/                ← A1 (W6: yönetim paneli — motor süreçlerinden ayrı)
 ├── tests/                ← A10
 ├── artifacts/            ← koşum çıktıları; yalnız üreten agent yazar, herkes okur
 │   ├── gen_NNN/aircraft.xml, scenario_pool.parquet, flight_result*.parquet, ...
@@ -342,3 +344,22 @@ STEADY-STATE (her nesil):    A2 → A3 → (A4 ∥ A5 kalibrasyon) → A6 → A7
 - Her agent kendi worktree dizininde çalışır; merge'ler A10 QA kapısından geçer.
 - **Ön koşul:** Depo sahibinin GitHub kullanıcı adı/onayı (push hakları için). *(Not: GitHub'da "Emin Ali Konukoğlu" adına doğrulanmış bir hesap bulunamadı; benzer soyadlı hesaplar farklı kişilere ait görünüyor — kullanıcı adı teyit edilecek.)*
 
+
+## 15. W6 Dalı: Tek Kuyruk + Motor İşçisi + Yönetim Paneli (v0.12.0)
+
+Hedef: sistemi birçok kez açıp **tek kuyruktan** test listesi (CSV) beslemek; motorun ayrı bir "engine" gibi çalışması; yönetim panelinin motorlardan ayrı süreçte değerlendirmeyi HTML'de göstermesi, dashboard ve senaryo listesi oluşturmayı üstlenmesi.
+
+| Bileşen | Klasör (sahip) | Giriş noktası | Özet |
+|---------|----------------|---------------|------|
+| Senaryo partisi + CSV | `scenarios/` (A3; yeni modül `batch.py`) | `python -m scenarios.batch` | Eksenler: hız, yön, kütle kesri, CG, arıza türü, şiddet, başlangıç fazı. `factorial` (tam çarpım; varsayılan 1500 = mevcut grid) / `weighted` (ağırlıklı örneklem); `probability` kolonu; `CSV_COLUMNS` (18 kolon) dışa/içe aktarma; satır bazlı hata raporu; `jsonschema` doğrulaması; 200.000 satır güvenlik sınırı |
+| Tek kuyruk | `engine/store.py` (A1) | `QueueStore(path)` | SQLite WAL, şema `w6_queue/1`: `meta`, `batches`, `jobs`, `workers`. Atomik `claim` (öncelik + id, `attempts+1`, lease token/süre), süresi dolan lease kurtarma, `complete`/`fail` (gecikmeli retry), `retry_job`/`retry_failed`, `cancel_job`/`cancel_batch`, `delete_batch` (running engeli), reuse (`scenario_hash + def_hash`), `stats`/`list_jobs`/`evaluation_inputs` |
+| Motor işçisi | `engine/worker.py` (A1) | `python -m engine.worker` | Uzun ömürlü süreç: `claim` → partiye göre grupla → `Tier1Runner.run(scenarios, "", autopilot_def, telemetry_dir=…, use_twin_commands=…, cruise_speedup=…)` → `runs/<batch_id>/summaries/<scenario_id>.json` (+ `telemetry/`) → `complete`/`fail`; `--workers/--chunk/--poll/--lease/--retry-delay/--runs-dir/--telemetry/--once/--max-chunks/--idle-exit/--worker-id`; kalp atışı |
+| Yönetim paneli | `admin/server.py`, `admin/assets.py` (A1) | `python -m admin.server` | `ThreadingHTTPServer` + tek sayfa HTML (harici bağımlılık yok): Panel (dashboard), Senaryo Listesi (oluşturucu + canlı tahmin + CSV indir/yükle), Değerlendirme (`metrics.evaluate(summaries, 0, scenarios=…)`, RCA, outcome, filtrelenebilir tablo, iş detayı + telemetri grafiği), Kuyruk (retry/iptal/detay). Varsayılan `127.0.0.1`; `--token`; 32 MB gövde sınırı; `#tab=eval&batch=…&job=…` bağlantıları |
+| Testler | `tests/test_scenario_batch.py` (11), `test_queue_store.py` (11), `test_engine_worker.py` (10), `test_admin_server.py` (9) | `pytest -q` | Toplam 338 test yeşil; `ruff check .` temiz |
+
+Akış (özet)::
+
+    [Panel / CLI] --CSV üret|yükle--> [SQLite kuyruk] <--claim/complete-- [engine.worker #1..#N] --runs/--> [Panel değerlendirme]
+                                          (artifacts/w6_queue/queue.sqlite3)                 (artifacts/w6_runs/)
+
+Kanıt (gerçek JSBSim + PX4 ikizi, 2026-12-21): 6 üretilmiş + 4 CSV senaryosu; iki motor (`workers 2/chunk 3` ve `workers 1/chunk 2`, `--telemetry --idle-exit 6`) aynı kuyruktan → 10/10 tamam, 0 hata; A 6 iş / 2 parça (15,5 + 15,9 sn), B 4 iş / 2 parça (15,8 + 15,8 sn); tam başarı %100; max G p99 4.443 / 4.601; telemetri 76.001 satır → panelde 497 satır. Ayrıntı, CSV/kuyruk sözleşmeleri, API tablosu ve dürüst sınırlar: [`docs/w6_queue_admin_report.md`](docs/w6_queue_admin_report.md).
