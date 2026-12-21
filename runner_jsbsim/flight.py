@@ -76,7 +76,30 @@ from px4_twin.controller import PX4Twin
 from runner_jsbsim._lazy import require_jsbsim
 from scenarios.mission import FULL_MISSION, mission_total_s
 
-__all__ = ["DEFAULT_AUTOPILOT_DEF", "DRIVABLE_FCS_CHANNELS", "run_flight"]
+__all__ = [
+    "DEFAULT_AUTOPILOT_DEF",
+    "DRIVABLE_FCS_CHANNELS",
+    "NEW_FAILURE_REASONS",
+    "run_flight",
+]
+
+NEW_FAILURE_REASONS: tuple[str, ...] = (
+    "no_touchdown_float",
+    "goaround_abort",
+    "shear_energy_unmanaged",
+)
+#: W4 kalıntı sebep üçlüsü — CANONICAL TEK KAYNAK (W4 plan §2a Değişiklik 3,
+#: §3 sabit tablosu; flight_summary.schema.json 1.2.0 enum'u bu adlarla
+#: eşlenmiştir; a7 ``metrics`` bu üçlüyü yalnız buradan import eder, kopya
+#: tanım YASAKTır — Analiz-A bulgusu R: G=3.0 üç-kopya dersinin tekrarı).
+#: Üretim kuralları (``run_flight`` sonuç eşlemesi):
+#: * temassız-bitmiş koşum (temas yok, GA yok) → ``no_touchdown_float``
+#:   (``partial_success`` altında; A5 hız yasası bu kalıntıyı temasa getirir);
+#: * GA'ya kaçış (sapma > 200 m / enerji) → ``goaround_abort``
+#:   (``partial_success`` altında);
+#: * ALCALMA'dan itibaren 600+ kt dalış / enerji yönetimsizliği →
+#:   ``shear_energy_unmanaged`` (``failure`` ve ``partial_success`` altına
+#:   eklenebilir; ``full_success`` ASLA reason taşımaz).
 
 DT: float = 1.0 / 120.0
 #: JSBSim fizik adımı (sn); koşumcunun hedef dt'si (plan.md §10 bütçe tablosu).
@@ -297,6 +320,42 @@ TD_WINDOW_S: float = 0.2
 #: anındaki maksimum alçalma hızı").
 TD_WIN_SAMPLES: int = round(TD_WINDOW_S / DT)
 #: Penceredeki fizik adımı sayısı (120 Hz × 0,2 sn = 24 örnek ≈ 0,19 sn).
+
+TD_TOUCHDOWN_AGL_FT: float = 5.6
+#: Temas bant eşiği (ft AGL): takım statik yüksekliğinin (5.64-5.65 ft) altı
+#: gerçek sıkışmadır. Eski tek-eşik kuralının eşiği aynen korunur (W3-C
+#: flare bloğu ve m42/m43 bayt-uyumu); ``_BaselineAutopilot.step``'teki
+#: ``on_ground = agl < 5.6`` kontrolü kontrol-yüzeyi kararıdır ve aynı
+#: sayıyı birebir taşımaya devam eder.
+
+TD_FLOAT_BAND_TOP_FT: float = 5.70
+#: Kilitlenme koruma bandının üst sınırı (ft AGL): takım statik yüksekliği
+#: (5.64-5.65) + ±0.05 ft ölçüm toleransı. Bu bandın ALTINDA ve banta
+#: YAKLAŞAN (aşağıdaki pencere) adımlar temas sayılır; bandın üstündeki
+#: uçuş temas değildir.
+
+TD_CREEP_MIN_FT_S: float = 0.02
+TD_CREEP_MAX_FT_S: float = 0.12
+#: Kilitlenme (sink≈0) koruma penceresi (ft/s): adımın banda kapanma hızı
+#: bu aralıktaysa adım temas sayılır — plan §2a "banta ~0,1 ft/s inen adım
+#: da temas sayılır". Üst sınır ~0.12: gerçek bir temasın son adımları
+#: ≥0.3 m/s (~1 ft/s) iner ve klasik bant eşiğini zaten keser; alt sınır
+#: 0.02: m44-000001/2 real-mode süzülmesi takım yüksekliğinde ~0.01 ft/s
+#: ile ASILI kalır (kontrol edilebilir iniş değil, sonsuz float) — bu
+#: yüzey KASITLI olarak temas sayılmaz ve ``no_touchdown_float`` reason'ı
+#: üretir (kalıntının A5 hız yasasıyla çözülmesi planın kaldıracıdır).
+
+TD_STEP_CAP_FT: float = 0.5
+#: (b) koşulunun makul-adım üst sınırı (ft/adım ≈ 60 ft/s dikey): temas
+#: adımındaki |ΔAGL| bunu aşamaz — çözücü gliçinin tek adımda sıçraması
+#: temas ÜRETMEZ (sahte temas koruması). Fiziksel dalış zirvesi ~41 ft/s
+#: (0.34 ft/adım) bandın içindedir.
+
+SHEAR_ENERGY_VC_KT: float = 600.0
+#: Shear-enerji yönetimsizliği eşiği (kt, ``shear_energy_unmanaged``):
+#: ALCALMA'dan itibaren hız vektörü bu bandı aşarsa dalış enerjisi
+#: yönetilememiştir (plan §2a Değişiklik 3: "600+ kt dive"). Sadece izleme
+#: değil, ``failure``/``partial_success`` reason'ına dönüşen eşiktir.
 
 DRIVABLE_FCS_CHANNELS: tuple[str, ...] = tuple(
     channel.name for channel in F16_CHANNEL_MAP if channel.drivable
@@ -1047,6 +1106,64 @@ def _eval_gate(
     }
 
 
+def _touchdown_step(
+    agl_ft: float,
+    prev_agl_ft: float | None,
+    hdot_fps: float,
+    prev_win_sink_ms: float | None,
+    dt: float,
+) -> bool:
+    """Adım-bazlı temas kararı (W4 plan §2a Değişiklik 2 — üç koşullu kural).
+
+    Eski kural tek eştikti (``agl < 5.6``); iki kırılganlığı vardı: (1) takım
+    yüksekliğinde sink≈0 kilitlenmesinde uçak asılı kaldığından bant ASLA
+    kesilmezdi (temas görünmezdi), (2) tek örnekli eşiğin fiziksel doğrulaması
+    yoktu. Yeni kural her fizik adımını üç koşulla değerlendirir:
+
+    * (a) AGl bant eşiği: ``agl < TD_TOUCHDOWN_AGL_FT`` (5.6 ft) — klasik
+      sıkışma yolu, eşik değeri birebir korunur;
+    * (b) |ΔAGl| makul adım: adımın AGL değişimi ``TD_STEP_CAP_FT``'yi aşamaz
+      (çözücü gliçi sahte temas üretmez). Kilitlenme koruması: uçak bant
+      üstü ``TD_FLOAT_BAND_TOP_FT`` bandında ve banda ``TD_CREEP_MIN``,
+      ``TD_CREEP_MAX`` (ft/s) aralığında GERÇEKten yaklaşan adımlarla iniyorsa
+      ("banta ~0,1 ft/s inen adım") temas sayılır; buna karşılık m44-000001/2
+      tipi ~0.01 ft/s'lik ASILI hover kapanma hızının altında kaldığından
+      temas SAYILMAZ (kalıntı ``no_touchdown_float``'tır; A5 hız yasasının
+      işidir);
+    * (c) hız vektörü yer-yönlü: dikey hız aşağı bileşende olmalı
+      (``hdot <= 0``). Sıçrama (bounce) anı tek-örnek istisnası: bir önceki
+      pencere örneği aşağı-yönlüyse (``prev_win_sink_ms > 0``) temas yine
+      sayılır — takım sıkışıp geri sekilen ilk adım kaybolmaz.
+
+    Args:
+        agl_ft: Adım sonu radyo-altimetre yüksekliği (ft; temiz kanal).
+        prev_agl_ft: Bir önceki fizik adımının agl değeri (ilk adımda None).
+        hdot_fps: Adım sonu dikey hız (ft/s; negatif = alçalma).
+        prev_win_sink_ms: Temas penceresinin son örneği (m/s, aşağı pozitif);
+            pencere boşsa None.
+        dt: Adım süresi (sn; kapanma hızı birimi için).
+
+    Returns:
+        bool: Bu adım temas mı?
+    """
+    d_agl = 0.0 if prev_agl_ft is None else agl_ft - prev_agl_ft
+    if abs(d_agl) > TD_STEP_CAP_FT:  # (b) makul-adım üst sınırı
+        return False
+    earthward = hdot_fps <= 0.0 or (
+        prev_win_sink_ms is not None and prev_win_sink_ms > 0.0
+    )
+    if agl_ft < TD_TOUCHDOWN_AGL_FT:  # (a) bant eşiği + (c)
+        return earthward
+    if prev_agl_ft is None or dt <= 0.0:  # kapanma hızı tanımsız
+        return False
+    closing_ft_s = max(0.0, -d_agl) / dt
+    return (
+        agl_ft < TD_FLOAT_BAND_TOP_FT
+        and TD_CREEP_MIN_FT_S <= closing_ft_s <= TD_CREEP_MAX_FT_S
+        and hdot_fps < 0.0
+    )
+
+
 class _TelemetryWriter:
     """100 Hz telemetri CSV yazarı (düşük-örneklemeli satır tamponu)."""
 
@@ -1095,10 +1212,13 @@ def run_flight(
     döngüsü (PX4Twin komut kararı + Gen-0 taban otopilotu + rüzgâr/arıza
     enjeksiyonu + çarpma/dokunma algılama) → faz kapı izlemesi → sonuç
     eşleme. Dönüş sözlüğü ``runner.summarize`` girdileriyle uyumlu ham
-    alanlar taşır: ``outcome``, ``reasons`` (``failure_reasons`` hammaddesi),
-    ``max_g``, ``sink_rate_ms``, ``tailstrike``, ``runway_deviation_m``,
-    ``recovery_time_s``; artı izleme alanları (``gates``, ``phase_times``,
-    ``td_*``, ``twin_mode``, ``twin_stub``, ``twin_fault``, ``wall_s`` ...).
+    alanlar taşır: ``outcome``, ``reasons`` (``failure_reasons`` hammaddesi;
+    W4'te ``NEW_FAILURE_REASONS`` üçlüsünü de üretir), ``max_g``,
+    ``sink_rate_ms``, ``tailstrike``, ``runway_deviation_m``,
+    ``recovery_time_s``, temas gerçekleştiyse şema 1.2.0 ``touchdown``
+    bloğu; artı izleme alanları (``gates``, ``phase_times``, ``td_*``,
+    ``dive_vc_kt``, ``twin_mode``, ``twin_stub``, ``twin_fault``,
+    ``wall_s`` ...).
 
     Batış tanımı (``sink_rate_ms``; flight_summary şeması: "yaklaşma/iniş
     anındaki maksimum alçalma hızı"): **temas anı dikey hızı** — yerle
@@ -1128,6 +1248,26 @@ def run_flight(
     edilir). Go-around penceresinde taban otopilot yetkiyi devralır:
     ``real`` modda ikiz komutları tüketilmez (güvenlik önceliği; ikiz-GA
     el sıkışması Faz 4'te).
+
+    W4 dürüst telemetri (plan §2a): (1) **G dürüstleşmesi** — eski
+    ``AGL > 100 ft`` nz muafiyeti KALDIRILDI; tüm fazlardaki pilot yükü
+    özet ``max_g``'ye sayılır. Ölçüm kafesi 100 Hz'dir ve CSV ``nz``
+    kolonuyla BİREBİR aynı adımları kullanır (``g_acc``/``tele_acc`` aynı
+    birikim kuralı; telemetri istenmese de kafe etkindir) — özet max_g
+    CSV çapraz testinde tanım gereği özdeştir (1e-9 kanıtı); değer
+    telemetri kanalı hassasiyetinde (4 ondalık) raporlanır. Yapısal aşım
+    (nz > 9) denetimi her fizik adımındadır (120 Hz). (2) **Temas
+    algılama** — tek eşik yerine adım-bazlı üç koşul
+    (``_touchdown_step``): bant eşiği (5.6 ft) + makul adım (|ΔAGl| üst
+    sınırı; kilitlenmede banda ~0.1 ft/s yaklaşan adım temas sayılır,
+    asılı hover sayılmaz) + yer-yönlü hız vektörü. Flare latch/sıfırlama
+    mantığı değişmeden korunur. Temas anı ölçümü şema 1.2.0'ın opsiyonel
+    ``touchdown`` bloğuna (agl_ft, sink_ms, vc_kt, timestamp) yazılır.
+    (3) **Kalıntı reason'ları** — ``NEW_FAILURE_REASONS`` (canonical
+    üçlü): temassız-bitmiş → ``no_touchdown_float``, GA'ya kaçış →
+    ``goaround_abort``, 600+ kt dalış (ALCALMA'dan itibaren
+    ``dive_vc_kt``) → ``shear_energy_unmanaged``; ``full_success`` asla
+    reason taşımaz.
 
     Arıza enjeksiyonları (plan.md §2 karar 4 — derinleştirilmiş; hepsi
     yalnız iç süreç + mevcut alan değerleri, şema donuktur):
@@ -1223,9 +1363,11 @@ def run_flight(
     shear_top = float(shear["top_alt_m"]) if shear.get("enabled") else 1e9
 
     m: dict[str, Any] = {
-        "max_g": 0.0, "dive_sink": 0.0, "dev_max_after_td": 0.0, "touched": False,
+        "max_g": 0.0, "dive_sink": 0.0, "dive_vc_kt": 0.0,
+        "dev_max_after_td": 0.0, "touched": False,
         "crashed": False, "td_sink": 0.0, "td_theta": 0.0, "td_dev": 0.0,
-        "td_t": -1.0, "land_nz": 0.0, "phase_times": [0.0] * N_PHASES,
+        "td_t": -1.0, "td_agl": 0.0, "td_vc_kt": 0.0, "land_nz": 0.0,
+        "phase_times": [0.0] * N_PHASES,
         "phase_idx": 0, "t_phase_start": 0.0, "gates": [], "cross_max": 0.0,
         "h_sum": 0.0, "h_n": 0,
         "go_around": False, "ga_t": -1.0, "ga_reason": None,
@@ -1235,6 +1377,11 @@ def run_flight(
     td_win: deque[float] = deque(maxlen=TD_WIN_SAMPLES)
     writer: _TelemetryWriter | None = None
     tele_acc = 0.0
+    g_acc = 0.0
+    #: 100 Hz G ölçüm kafesi birikimcisi — telemetri yazıcısının tele_acc
+    #: birikimiyle AYNI kuralda çalışır (telemetri istenmese de her koşumda
+    #: etkindir); böylece özet max_g, CSV nz kolonuyla tanım gereği özdeş
+    #: örnek kümesini kullanır (1e-9 çapraz kanıt).
     failure_t: float | None = None
     #: Arıza başlangıç sim-süresi: spool-down/rampa saatleri bununla işler
     #: (faz indeksi yalnız eşik; zaman hassasiyeti bu damgadan gelir).
@@ -1368,6 +1515,7 @@ def run_flight(
                 break
 
             s2 = _read_state(fdm, scenario["failure"], rng)
+            prev_s = last_s  # bir önceki fizik adımının durumu (temas ΔAGL'i)
             last_s = s2
             m["h_sum"] += s2["hdot"]
             m["h_n"] += 1
@@ -1378,21 +1526,46 @@ def run_flight(
             cross2 = de2 * math.cos(psi0) - dn2 * math.sin(psi0)
             nz = abs(s2["nz"])
             agl2 = s2["agl"]
-            if agl2 > 100.0:
+            # G dürüstleşmesi (W4 plan §2a Değişiklik 1): eski "AGL > 100 ft"
+            # muafiyeti KALDIRILDI — tüm fazlardaki nz özet max_g'ye sayılır.
+            # Muafiyet, yaklaşma/iniş/temas penceresindeki gerçek yükleri
+            # (100 ft altı) özete körleştiriyordu. Ölçüm kafesi: 100 Hz —
+            # CSV nz kolonuyla BİREBİR AYNI adımlar (tele_acc ile aynı
+            # birikim kuralı, telemetri istenmese de çalışır); özet max_g
+            # böylece CSV çapraz testinde TANIM GEREĞİ özdeştir (1e-9 kanıtı)
+            # ve örnekler-arası kayıp ≤ bir adımlık nz artışıdır (~6e-4 g
+            # ölçüm; çifte-kayıt yerine tek tanım). Yapısal aşımla düşme
+            # eşiği (nz > 9) ise HER fizik adımında (120 Hz) denetlenir —
+            # güvenlik kontrolü örnekleme altına düşmez. Yerde/temasta nz
+            # ~1.0-6.5 bandındadır (temas tepesi batış × süratle ölçeklenir;
+            # 9 g temas kaza düzeyi yapısal yüktür).
+            if nz > 9.0:  # uçuşta/yerde yapısal aşımla düşme (120 Hz denetim)
+                m["crashed"] = True
+                end_t = t
+                break
+            g_acc += dt_eff * TELEMETRY_HZ
+            if g_acc >= 1.0:  # 100 Hz G ölçüm kafesi (CSV adımlarıyla özdeş)
+                g_acc -= 1.0
                 if nz > m["max_g"]:
                     m["max_g"] = nz
                     m["max_g_t"] = t
-                if nz > 9.0:  # uçuşta yapısal aşımla düşme
-                    m["crashed"] = True
-                    end_t = t
-                    break
             if m["phase_idx"] >= 4:
                 m["dive_sink"] = max(m["dive_sink"], max(0.0, -s2["hdot"]) * FPS2MS)
+            if m["phase_idx"] >= 3:  # alçalma→iniş enerji izleme (shear dalışı)
+                m["dive_vc_kt"] = max(m["dive_vc_kt"], s2["vc"] / KT2FPS)
             if agl2 > 30.0:
                 was_airborne = True
-            if was_airborne and not m["touched"] and agl2 < 5.6:
+            if was_airborne and not m["touched"] and _touchdown_step(
+                agl2,
+                prev_s["agl"] if prev_s is not None else None,
+                s2["hdot"],
+                td_win[-1] if td_win else None,
+                dt_eff,
+            ):
                 m["touched"] = True
                 m["td_t"] = t
+                m["td_agl"] = max(0.0, agl2)
+                m["td_vc_kt"] = s2["vc"] / KT2FPS
                 # temas anı batışı: temas ÖNCESİ ~0,2 sn penceresinin ortalama
                 # dikey hızı (m/s, aşağı pozitif); pencere bu adımın s2'sini
                 # İÇERMEZ (temas sıkışma sivri uçusu ölçümü kirletmesin).
@@ -1472,6 +1645,11 @@ def run_flight(
         outcome, reasons = "failure", ["crash"]
     elif not m["touched"]:  # go-around (karar 9) veya görev sonunda temas yok
         outcome = "partial_success"  # yarı başarı: go-around tam başarı sayılmaz
+        # W4 kalıntı reason'ı (plan §2a Değişiklik 3; NEW_FAILURE_REASONS):
+        # GA'ya kaçış → goaround_abort; temassız-bitmiş float →
+        # no_touchdown_float. partial_success reason TAYIN EDİLEBİLİR:
+        # şema 1.2.0 bu etiketleri partial altında taşır.
+        reasons.append("goaround_abort" if m["go_around"] else "no_touchdown_float")
     else:
         if m["land_nz"] > HARD_NZ:  # plan.md: sert iniş = G > 3.0
             reasons.append("hard_landing")
@@ -1479,13 +1657,31 @@ def run_flight(
             reasons.append("runway_exit")
         if reasons:
             outcome = "failure"
+    if outcome != "full_success" and m["dive_vc_kt"] > SHEAR_ENERGY_VC_KT:
+        # Shear-enerji yönetimsizliği: ALCALMA'dan itibaren 600+ kt dalış.
+        # Hem failure hem partial_success altına eklenebilir (şema 1.2.0);
+        # full_success ASLA reason taşımaz (outcome ile tutarlılık kuralı).
+        reasons.append("shear_energy_unmanaged")
+
+    touchdown_block: dict[str, float] | None = None
+    if m["touched"]:
+        # flight_summary.schema.json 1.2.0 opsiyonel touchdown bloğu
+        # (A4 üretir; a9 panel4 / a7 tüketir). Alanlar temas adımının
+        # ölçümleridir; yokluk (temas yok) varsayım ÜRETMEZ.
+        touchdown_block = {
+            "agl_ft": round(m["td_agl"], 3),
+            "sink_ms": round(m["td_sink"], 3),
+            "vc_kt": round(m["td_vc_kt"], 1),
+            "timestamp": round(m["td_t"], 2),
+        }
 
     result: dict[str, Any] = {
         "outcome": outcome,
         "reasons": reasons,
-        "max_g": round(m["max_g"], 3),
+        "max_g": round(m["max_g"], 4),
         "sink_rate_ms": round(m["td_sink"], 3),  # temas anı batışı (şema tanımı)
         "dive_sink_ms": round(m["dive_sink"], 3),  # izleme: faz-4+ dalış zirvesi
+        "dive_vc_kt": round(m["dive_vc_kt"], 1),  # izleme: alçalma hız zirvesi
         "td_theta_deg": round(m["td_theta"], 2),
         "tailstrike": bool(m["td_theta"] > TAILSTRIKE_THETA_DEG),
         "runway_deviation_m": round(
@@ -1509,6 +1705,8 @@ def run_flight(
         ),
         "wall_s": round(wall, 3),
     }
+    if touchdown_block is not None:
+        result["touchdown"] = touchdown_block
     if telemetry_path is not None:
         result["flight_result"] = {
             "scenario_id": str(scenario["scenario_id"]),

@@ -17,7 +17,10 @@ A7'ye (Metrik & Kök Neden) yayınlanır. Go-around `partial_success` sayılır
 | Dosya | İçerik | Durum |
 |---|---|---|
 | `detect.py` | `detect_wsl()` — WSL2 varlık algılama; `wsl_distro_list()` — kurulu dağıtımlar | **Gerçek** |
-| `sitl.py` | `Tier2Runner` — yapılandırma (`from_config`), kurulum denetimi (`check_px4_install` — gerçek dosya kontrolleri), toplu koşum (`run`) | `run` **stub** (Faz 1) |
+| `sitl.py` | `Tier2Runner` — yapılandırma (`from_config`), kurulum denetimi (`check_px4_install` — gerçek dosya kontrolleri), **tek-senaryo spike koşumu** (`run`) + `--one-shot` CLI | `run` **gerçek spike** (W4 §2e) |
+| `_lazy.py` | `require_pymavlink()` — MAVLink yakalama bağımlılığının tembel yüklemesi (import = yalnız stdlib; CI ``[sim]`` kurmaz) | **Gerçek** |
+| `mavlink_capture.py` | UDP 14540/14550 MAVLink yakalama: ham datagram ``.bin`` kaydı + tip başına mesaj sayacı + son-mesaj örnekleri (pymavlink `common` lehçesi, parser-only) | **Gerçek** (W4 §2e) |
+| `container_boot.py` | Kanıtlı boot reçetesi koşturucusu: `docker run` argv üretimi (mount + PATH öne ek + partner IP çözümü), `px4-rc.mavlink` `-t` override üretimi, boot keyline bekleyici, **yalnızca kendi konteynerini** durduran `stop_container` | **Gerçek** (W4 §2e) |
 | `readiness.py` | `full_report()` — derin hazırlık taraması (dağıtım tablosu, PX4 kaynak/ikili, araç zinciri, RAM/çekirdek, port ön taraması); `ReadinessLevel` merdiveni; `setup_plan()` — SIRALI kurulum planı | **Gerçek** (salt-okunur tarama) |
 | `container.py` | `container_report()` — Docker B planı taraması (CLI/daemon, PX4 dev imajı, VM RAM, port ön taraması); `ContainerLevel` merdiveni; `container_setup_plan()` — SIRALI konteyner kurulum planı | **Gerçek** (salt-okunur tarama) |
 | `bridge_recipe.py` | `build_recipe()` — F-16U köprü paketi reçetesi (PX4 v1.18 kaynağından okunmuş: model dizini, `22000_jsbsim_f16u` init gövdesi, 3 yama noktası); `render_init_airframe` / `render_bridge_config_xml` / `render_install_commands` / `verify_recipe` — kurulum komutlarını ÜRETİR, koşturmaz | **Gerçek** (salt-okunur üretim + çakışma denetimi) |
@@ -190,8 +193,57 @@ for cmd, desc in container_setup_plan(creport["level"]):
 cfg = BridgeConfig()          # 14560 HIL / 14550 GCS, 120 Hz, lockstep=True
 print(launch_command(cfg))    # gerçek komut dizesi (çalıştırmaz)
 
-runner.run(...)  # NotImplementedError: Faz 1 kalibrasyonunda etkinleşir
+# W4 §2e spike — TEK senaryo koşumu (docker daemon'a dokunulmaz):
+#   python -m px4_sitl.sitl --one-shot artifacts/arch_chain4/gen0_run/scenarios.json
+#   # çıktı: artifacts/a6_tier2_spike/run_<saat>_<id>/{boot.log, raw_udp14540.bin,
+#   #        raw_udp14550.bin, tier2_run_summary.json, telemetry_summary.json, keylines.txt}
 ```
+
+## Tier-2 SPIKE — gerçek boot + MAVLink telemetri (docs/w4_five_agent_plan.md §2e)
+
+`Tier2Runner.run` artık **ilk senaryoyu gerçek PX4 SITL + JSBSim F-16U ile
+uçurur** (spike sınırı: tam görev eşlemesi sonraki dalda). Kanıtlı reçete
+(``a6_bridge_smoke_keylines.txt``) kodlanmıştır:
+
+1. **İmaj**: `px4dev-jsbsim:v1` — `px4io/px4-dev:v1.18.0` + JSBSim C++ v1.3.3 +
+   `jsbsim_bridge` (C++17 yamalı). `px4io/px4-sitl:latest` yalnız stok duman
+   imajıdır: JSBSim C++ kitaplığı, köprü derlemesi ve F-16U airframe'i
+   olmadığından kanıtlı F-16U boot'unu üretmez.
+2. **Host mount**: `%USERPROFILE%\PX4-Autopilot → /root/PX4-Autopilot` (derlenen
+   `bin/px4` 50,6 MB host ağacında; `a6_container_build` kanıtı).
+3. **Model/dünya**: `sitl_run.sh f16u LSZH` → `PX4_SIM_MODEL=jsbsim_f16u` →
+   airframe `22000_jsbsim_f16u` → `SYS_AUTOSTART=22000` (rcS satır 56).
+4. **Telemetri**: PX4 MAVLink uçları partner adresini yalnız başlangıçta bilir
+   (`mavlink_main.cpp:1197` — varsayılan 127.0.0.1, öğrenme yok). Konteynerde
+   PATH öne eklenen `px4-rc.mavlink` override'ı her `mavlink start` satırına
+   `-t $MAVLINK_PARTNER_IP` ekler; IP `host.docker.internal`'den çözülür
+   (Windows ana makinesine unicast — Docker Desktop UDP yolu duman kanıtlı).
+   Ana makine `UDP 14540` (onboard) + `14550` (GCS) dinler.
+5. **Yaşam döngüsü**: boot kanıt satırı `Simulator connected on TCP port 4560`
+   beklenir; yakalama (varsayılan 90 sn, plan bandı 60–120) bitince
+   **yalnızca bizim konteynerimiz** `docker stop` ile durdurulur. Docker
+   daemon/motoruna ASLA kill/restart yapılmaz; eşzamanlılık=1 (Docker VM 5 GiB).
+
+Çıktı sözleşmesi (spike): `tier2_run_summary.json` — başlangıç/bitiş zamanı,
+süre, boot kanıt satırları, mesaj tipi başına sayaç (HEARTBEAT,
+LOCAL_POSITION_NED, ATTITUDE, ...), `sec_per_flight` (sn/uçuş — plan §10 P7'nin
+ilk kalibrasyon verisi) ve `telemetry_ref` (artifacts altı ham kayıt yolu).
+
+## MAVLink → flight_summary eşleme taslağı (sonraki dal için)
+
+| MAVLink akışı (port) | flight_summary alanına eşlenebilir | Yöntem taslağı |
+|---|---|---|
+| `LOCAL_POSITION_NED` (14550) | `touchdown.sink_ms`, `touchdown.agl_ft` | iniş penceresinde `vz` ekstremumu; `z` referansla AGl |
+| `ATTITUDE`/`ATTITUDE_QUATERNION` (14550) | `runway_deviation_m`, yörünge hatası | `yaw` + (x,y) LSZH pist doğrultusuna projeksiyon |
+| `VFR_HUD` (varsa) / `AIRSPEED` türetim | `touchdown.vc_kt` | `airspeed` iniş eşiğinde örnekleme |
+| `GLOBAL_POSITION_INT` (14550) | iniş noktası / runway_exit | lat/lon → pist lokal çerçevesi |
+| `SERVO_OUTPUT_RAW_0` (14550) | kontrol yüzeyi aktivitesi / trim | kanal sapma entegrali |
+| `COMMAND_ACK` (14540, gelecek dal) | görev komut kabul izleri | komut-ack eşleştirme (offboard 14580 publish gerektirir) |
+| `HEARTBEAT` (14550) | outcome sınıflandırması (armed/mode) | `custom_mode`/`base_mode` geçiş zaman çizgisi |
+| `STATUSTEXT` (14550) | `failure_reasons` delilleri | PX4 uyarı metinleri (örn. land detector) |
+
+> Bu tablo **taslaktır**: alan eşlemesi ve eşikler sonraki dalın (tam görev
+> eşlemesi) işidir; §2e spike yalnız "kanıt sınıfı değişti" kanıtını üretir.
 
 ## Sahiplik
 

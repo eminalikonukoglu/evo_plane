@@ -25,20 +25,32 @@ from metrics.actions import (
     recommend,
 )
 from metrics.engine import (
+    RCA_APPROACH_ENERGY_EXCESS,
     RCA_ENGINE_OUT_RECOVERY_INSUFFICIENT,
+    RCA_FLARE_SPEED_LAW,
+    RCA_HEAVY_SHEAR_CRASH,
     RCA_LATE_FLARE,
+    RCA_LATERAL_ENERGY_MGMT,
     RCA_RUDDER_SATURATION_CROSSWIND,
+    RCA_SHEAR_ENERGY_MGMT,
     RCA_TAILSTRIKE_HIGH_WEIGHT,
     RCA_TRAJECTORY_TRACKING_WEAKNESS,
     RCA_WIND_SHEAR_ENERGY_MGMT,
 )
 
-#: engine.py'daki 6 RCA sabiti — tablo anahtar kümesinin referansı.
+#: engine.py'daki 11 RCA sabiti — tablo anahtar kümesinin referansı
+#: (W4-A7: 5 kural eklendi — flare_speed_law, approach_energy_excess,
+#: lateral_energy_mgmt, shear_energy_mgmt, heavy_shear_crash).
 EXPECTED_RCA_LABELS: frozenset[str] = frozenset(
     {
+        RCA_APPROACH_ENERGY_EXCESS,
         RCA_ENGINE_OUT_RECOVERY_INSUFFICIENT,
+        RCA_FLARE_SPEED_LAW,
+        RCA_HEAVY_SHEAR_CRASH,
         RCA_LATE_FLARE,
+        RCA_LATERAL_ENERGY_MGMT,
         RCA_RUDDER_SATURATION_CROSSWIND,
+        RCA_SHEAR_ENERGY_MGMT,
         RCA_TAILSTRIKE_HIGH_WEIGHT,
         RCA_TRAJECTORY_TRACKING_WEAKNESS,
         RCA_WIND_SHEAR_ENERGY_MGMT,

@@ -368,7 +368,7 @@ def test_verification_public_api_exposes_runnable_summary() -> None:
 def test_verification_main_report_is_green(capsys: pytest.CaptureFixture[str]) -> None:
     """Sentetik bitki doğrulaması uçtan uca yeşil kapanmalı (rc=0).
 
-    Ölçüm: ~0.65 sn (22 vaka); bütçeye uygun olduğundan birebir çağrılır.
+    Ölçüm: ~0.65 sn (29 vaka); bütçeye uygun olduğundan birebir çağrılır.
     """
     assert verification.main() == 0
 

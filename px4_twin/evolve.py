@@ -211,6 +211,18 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
             "(rad/(fps))."
         ),
     ),
+    "fw.approach_speed_kt": GainTargetSpec(
+        target_param="fw.approach_speed_kt",
+        owner="a5-autopilot",
+        gain_key="fw_approach_speed_kt",
+        structural_block=None,
+        note=(
+            "A7 flare_speed_law DECREASE hedefi → yaklaşma-hız referansı "
+            "tabanı (kt); ikiz faz 4-5'te bu kazancı yaklaşma/flare hız "
+            "yasasının tabanı olarak okur (controller._approach_speed_ref). "
+            "DEFAULT_GAINS 150.0 (plan §2b '150 kt taban')."
+        ),
+    ),
     # --- Bugün uygulanan yapı hedefleri (blok adı sözleşmeye yazılır) -------
     "engine_out.recovery_block": GainTargetSpec(
         target_param="engine_out.recovery_block",
@@ -233,6 +245,19 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
             "yazılır; 'phase' yapısal belirteçlidir → validate_mapping temiz."
         ),
     ),
+    "flare.speed_law_block": GainTargetSpec(
+        target_param="flare.speed_law_block",
+        owner="a5-autopilot",
+        gain_key=None,
+        structural_block="flare_speed_law_guidance",
+        note=(
+            "A7 W4 yapı hedefi: flare penceresine yaklaşma-hız yasası bloğu; "
+            "structure.blocks'a 'flare_speed_law_guidance' yazılır "
+            "('guidance' yapısal belirteçlidir → validate_mapping temiz). "
+            "Blok adı sözleşme taşıyıcısıdır; yasanın davranışı bu dalda "
+            "controller.py'de canlıdır (fw_approach_speed_kt kazanç yolu)."
+        ),
+    ),
     # --- A3/A1 sahipliğindeki hedefler (skip) --------------------------------
     "engine_out.glide_profile": GainTargetSpec(
         target_param="engine_out.glide_profile",
@@ -251,6 +276,18 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
         gain_key=None,
         structural_block=None,
         note="Görev tanımı A3 üretir, A1 onaylar — otopilot kapsamı dışı.",
+    ),
+    "profile.approach_speed": GainTargetSpec(
+        target_param="profile.approach_speed",
+        owner="a3-mission",
+        gain_key=None,
+        structural_block=None,
+        note=(
+            "A7 W4 MISSION_PROFILE hedefi (approach_energy_excess / "
+            "shear_energy_mgmt satırları): görev profili yaklaşma hızı A3 "
+            "üretir, A1 onaylar — otopilot kapsamı dışı (ikiz tarafındaki "
+            "canlı yol fw.approach_speed_kt kazancıdır)."
+        ),
     ),
 }
 

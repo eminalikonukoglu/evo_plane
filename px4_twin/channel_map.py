@@ -336,6 +336,11 @@ _STRUCTURAL_TOKENS: tuple[str, ...] = (
     "slew",
 )
 
+#: Kanala değil ikiz yasasına referans olan kazanç anahtarları (kanal sürücüsü
+#: değildir; ``fw_approach_speed_kt`` yaklaşma-hızı referansıdır, kt) — FAZLA
+#: raporu üretmez (A5 hız yasası, W4-A5).
+_REFERENCE_GAIN_KEYS: frozenset[str] = frozenset({"fw_approach_speed_kt"})
+
 
 def _matches(token: str, channel: FcsChannel) -> bool:
     """Belirtecin kanal rolüyle eşleşip eşleşmediğini döndürür (alt dize).
@@ -363,7 +368,9 @@ def validate_mapping(
     kazanç anahtarıyla karşılanır. Yalnızca sürülebilir (``drivable=True``)
     ve ``SERVICE`` olmayan kanallar ZORUNLU sayılır; otomatik planlanan
     kanallar (TEF/LEF/Hook/Canopy) için referans alan blok/anahtar UYARI
-    üretir (ikiz bu kanalları süremez). Şema düzeyi tam doğrulama (zorunlu
+    üretir (ikiz bu kanalları süremez). Kanal sürücüsü olmayan referans
+    kazanç anahtarları (``_REFERENCE_GAIN_KEYS``: ör. ``fw_approach_speed_kt``,
+    yaklaşma-hızı referansı kt) kapsam dışıdır; FAZLA raporu üretmez. Şema düzeyi tam doğrulama (zorunlu
     alanlar, enum'lar, ``generation >= 0``) ``PX4Twin.from_definition``'ın
     görevidir; burada yalnız tüketilen alanların tür/şema uyarısı yapılır.
 
@@ -492,7 +499,11 @@ def validate_mapping(
             )
 
     _scan(blocks, "yapı bloğu", allow_structural=True)
-    _scan(gain_keys, "kazanç anahtarı", allow_structural=False)
+    _scan(
+        [key for key in gain_keys if key not in _REFERENCE_GAIN_KEYS],
+        "kazanç anahtarı",
+        allow_structural=False,
+    )
 
     issues: list[str] = []
     if not blocks and not gain_keys:
