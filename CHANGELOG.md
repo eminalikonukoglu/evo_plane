@@ -10,10 +10,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
 - Paket üst verisi: anahtar kelimeler, sınıflandırıcılar, proje bağlantıları.
 
 ### Changed
+- README'ye canlı demo bağlantısı eklendi.
 - README: mermaid akış şeması ve ölçülen sonuçlarla **Mevcut Durum** bölümü; hedefler ile ölçümler ayrıldı, Tier-2 toplu koşumunun henüz uygulanmadığı belirtildi.
 - Gradyan ve flare bölümleri README'den `docs/engineering/` altına taşındı.
 
 ### Fixed
+- **0.9.1 sonuç yorumu düzeltildi:** zincir 4'te dört evrim turunda da 0 aksiyon uygulandı, gövde ve kazançlar değişmedi. Başarı oranı ve şampiyon skorundaki artış, nesil başına farklı senaryo tohumlarından gelir; evrim kanıtı değildir.
 - README'de bozuk durum rozeti ve GitHub'da oynatılmayan video etiketi.
 - `SECURITY.md` desteklenen sürüm tablosu (0.4.x → 0.9.x).
 

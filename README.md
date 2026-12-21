@@ -15,7 +15,7 @@
 ![Agents](https://img.shields.io/badge/agents-10-8A2BE2)
 ![Status](https://img.shields.io/badge/status-Faz%203%20%7C%20aktif%20geli%C5%9Ftirme-orange)
 
-[Plan (30 Karar)](plan.md) · [Mimari](docs/architecture.md) · [Sözleşmeler](contracts/) · [Değişiklikler](CHANGELOG.md) · [Katkı](CONTRIBUTING.md)
+[**Canlı Demo**](https://eminalikonukoglu.github.io/evo-plane/) · [Plan (30 Karar)](plan.md) · [Mimari](docs/architecture.md) · [Sözleşmeler](contracts/) · [Değişiklikler](CHANGELOG.md) · [Katkı](CONTRIBUTING.md)
 
 </div>
 
@@ -24,7 +24,7 @@
 > ### 🇬🇧 TL;DR
 > **evo_plane** is a closed-loop co-design engine for simulated jet UAVs. Each *generation* evolves **both** the airframe (AeroSandbox, gradient-based, inside a fixed limit box) **and** the autopilot control laws, then flies them through stress scenarios: full mission profile, 0–40 kt wind with gust and shear, MTOW+20%, 4 failure types. The design is a two-tier funnel: **Tier-1** screens on JSBSim with a Python twin of the PX4 control laws, **Tier-2** validates the borderline cases on real PX4 SITL. Target: **≥99% mission success, max G ≤ 3.0**.
 >
-> **Status (v0.9.1):** the Tier-1 loop runs end to end. Tier-2 has booted JSBSim and PX4 together, but batch validation is not implemented yet. Simulation only, no real hardware.
+> **Status (v0.9.1):** the Tier-1 loop runs end to end, but improvement across generations has not been demonstrated yet (no design changes were applied in the recorded v0.9.1 chain). Tier-2 has booted JSBSim and PX4 together, but batch validation is not implemented yet. Simulation only, no real hardware.
 
 ---
 
@@ -63,15 +63,15 @@ Tablodaki koşu sayıları **tasarım hedefleridir**; bugüne kadar ölçülenle
 
 ## 📈 Mevcut Durum
 
-v0.9.1 itibarıyla ölçülen sonuçlar (zincir 4: `run-gens --n 5 --seed 43`, 105 sn, hatasız):
+**[Canlı demo](https://eminalikonukoglu.github.io/evo-plane/)**: kanat optimizasyonunu, iniş düzeltmesini ve kayıtlı tam görev uçuşlarını tarayıcıda inceleyin.
 
-| Nesil | gen_000 | gen_001 | gen_002 | gen_003 | gen_004 |
-|-------|---------|---------|---------|---------|---------|
-| Tam başarı | %33 | %33 | %33 | **%100** | %67 |
+| Ölçülen sonuç | Önce | Sonra |
+|---------------|------|-------|
+| Kanat optimizasyonu (yapısal cezalı), sürükleme hedefi J | 0,0605 | **0,0343** (−%43,3) |
+| Kanat açıklığı | 9,96 m | 14,00 m (izin verilen üst sınır) |
+| 3 g sınırını aşan inişler (9 senaryo) | 7 | **0** |
 
-Şampiyon skoru 0,3015 → **0,6202** (+%106).
-
-> **Örneklem küçük:** bu zincirde nesil başına varsayılan 3 uçuş koşuldu ve her nesil farklı bir senaryo tohumu kullanır. Sonuçlar döngünün uçtan uca çalıştığını gösterir; istatistiksel bir başarı oranı kanıtı değildir.
+> **Nesiller arası gelişim henüz kanıtlanmadı.** v0.9.1 zincirinde (`run-gens --n 5 --seed 43`) tam başarı %33, %33, %33, %100, %67 ölçüldü. Ancak bu koşuda dört evrim turunun hiçbirinde gövde ya da otopilot değişikliği uygulanmadı; her nesil 3 farklı senaryo uçtu. Aradaki fark senaryolardan gelir, evrimden değil.
 
 | Bileşen | Durum |
 |---------|-------|
