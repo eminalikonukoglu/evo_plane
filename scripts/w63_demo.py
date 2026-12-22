@@ -32,25 +32,28 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import http.cookiejar
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT: Path = Path(__file__).resolve().parents[1]
 SCRIPT_DIR: Path = Path(__file__).resolve().parent
-for _path in (str(REPO_ROOT), str(SCRIPT_DIR)):
-    if _path not in sys.path:
-        sys.path.insert(0, _path)
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
+from _demo_common import (
+    REPO_ROOT,
+    PanelClient,
+    fmt_num,
+    wait_all_running,
+)
+from _demo_common import wait_settled as _wait_settled
+from _demo_common import worker_command as _worker_command
 from w6_demo import demo_axes
 
 from admin.auth import add_user
@@ -74,54 +77,19 @@ BIG_ROWS_PER_SPEED: int = 3000
 BIG_MAX_SPEEDS: int = 16
 
 
-# ------------------------------------------------------------------ HTTP istemcisi
-
-
-class PanelClient:
-    """Kendi çerez kavanozuyla panel API'sine istek atan küçük istemci."""
-
-    def __init__(self, base: str) -> None:
-        self.base = base
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
-
-    def call(
-        self,
-        method: str,
-        path: str,
-        body: Any = None,
-        *,
-        headers: dict[str, str] | None = None,
-        timeout: float = 120.0,
-    ) -> tuple[int, Any, dict[str, str]]:
-        """İstek atar → ``(durum, JSON gövde ya da None, küçük harfli yanıt başlıkları)``."""
-        data: bytes | None = None
-        request_headers: dict[str, str] = dict(headers or {})
-        if body is not None:
-            data = json.dumps(body).encode("utf-8")
-            request_headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(
-            self.base + path, data=data, headers=request_headers, method=method
-        )
-        try:
-            with self.opener.open(request, timeout=timeout) as response:
-                raw = response.read()
-                status = int(response.status)
-                response_headers = {k.lower(): v for k, v in response.headers.items()}
-        except urllib.error.HTTPError as exc:
-            raw = exc.read()
-            status = int(exc.code)
-            response_headers = {k.lower(): v for k, v in exc.headers.items()}
-        content_type = response_headers.get("content-type", "")
-        parsed = (
-            json.loads(raw.decode("utf-8"))
-            if raw and "application/json" in content_type
-            else None
-        )
-        return status, parsed, response_headers
-
-
 # ------------------------------------------------------------------ saf yardımcılar
+
+
+def retention_age_days(retention_days: float) -> float:
+    """Sahte eski telemetri dosyasının yaşını (gün) hesaplar.
+
+    Dosya her zaman saklama eşiğinden eski olmalıdır ki worker başlangıçtaki
+    otomatik temizlikte silsin: ``max(3.0, retention_days + 1.0)``. Varsayılan
+    eşikte (≤ 2 gün) yaş 3 gündür (eski sabit davranış); daha büyük eşiklerde
+    eşiğin 1 gün üstüne çıkar (H54: ``--telemetry-retention-days > 3`` yanlış
+    BAŞARISIZ vermez).
+    """
+    return max(3.0, float(retention_days) + 1.0)
 
 
 def big_axes(speeds_count: int) -> dict[str, Any]:
@@ -147,79 +115,31 @@ def worker_command(
     worker_id: str,
 ) -> list[str]:
     """Tek motor sürecinin komut satırı (gerçek uçuş; tek parça yeterince iş)."""
-    return [
-        sys.executable,
-        "-m",
-        "engine.worker",
-        "--queue",
-        str(queue_path),
-        "--runs-dir",
-        str(runs_root),
-        "--workers",
-        "1",
-        "--chunk",
-        str(chunk),
-        "--poll",
-        "0.25",
-        "--once",
-        "--telemetry-mode",
-        "all",
-        "--pool-mode",
-        "auto",
-        "--cancel-poll",
-        str(cancel_poll),
-        "--telemetry-retention-days",
-        str(retention_days),
-        "--telemetry-retention-interval",
-        "3600",
-        "--worker-id",
-        worker_id,
-    ]
-
-
-def wait_all_running(
-    client: PanelClient, batch_id: str, count: int, proc: subprocess.Popen[str],
-    *, timeout_s: float = 90.0,
-) -> tuple[bool, list[dict[str, Any]]]:
-    """Partideki tüm işler ``running`` olana dek (ya da motor çıkana dek) bekler."""
-    deadline = time.monotonic() + timeout_s
-    jobs: list[dict[str, Any]] = []
-    while time.monotonic() < deadline:
-        status, data, _ = client.call(
-            "GET", f"/api/batches/{batch_id}/jobs?order=asc&limit=200"
-        )
-        if status == 200 and isinstance(data, dict):
-            jobs = list(data.get("jobs") or [])
-            if len(jobs) == count and all(job.get("status") == "running" for job in jobs):
-                return True, jobs
-        if proc.poll() is not None:
-            break
-        time.sleep(0.05)
-    return False, jobs
+    return _worker_command(
+        queue_path=queue_path,
+        runs_root=runs_root,
+        chunk=chunk,
+        worker_id=worker_id,
+        telemetry_mode="all",
+        pool_mode="auto",
+        extra_args=(
+            "--cancel-poll",
+            str(cancel_poll),
+            "--telemetry-retention-days",
+            str(retention_days),
+            "--telemetry-retention-interval",
+            "3600",
+        ),
+    )
 
 
 def wait_settled(client: PanelClient, batch_id: str, *, timeout_s: float = 20.0) -> dict[str, Any]:
     """Partide bekleyen/koşan iş kalmayana dek değerlendirme ucunu yoklar."""
-    deadline = time.monotonic() + timeout_s
-    payload: dict[str, Any] = {}
-    while True:
-        status, data, _ = client.call(
-            "GET", f"/api/batches/{batch_id}/evaluation?rows_limit=50"
-        )
-        if status == 200 and isinstance(data, dict):
-            payload = data
-            counts = data.get("counts") or {}
-            if counts.get("pending", 0) == 0 and counts.get("running", 0) == 0:
-                return payload
-        if time.monotonic() >= deadline:
-            return payload
-        time.sleep(0.1)
+    return _wait_settled(client, batch_id, timeout_s=timeout_s, rows_limit=50)
 
 
 def _fmt_num(value: Any, digits: int = 1) -> str:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return "-"
-    return f"{float(value):.{digits}f}"
+    return fmt_num(value, digits, text=False)
 
 
 # ------------------------------------------------------------------ ana akış
@@ -328,7 +248,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     old_file = runs_root / "eski_parti" / "telemetry" / "eski_telemetri.csv"
     old_file.parent.mkdir(parents=True, exist_ok=True)
     old_file.write_text("t,x\n" + ("0,1\n" * 400), encoding="utf-8")
-    old_ts = time.time() - 3.0 * 86400.0
+    old_ts = time.time() - retention_age_days(float(args.telemetry_retention_days)) * 86400.0
     os.utime(old_file, (old_ts, old_ts))
 
     try:

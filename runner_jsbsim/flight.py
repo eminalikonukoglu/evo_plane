@@ -439,6 +439,11 @@ def _twin_state(t: float, s: dict[str, float]) -> dict[str, float]:
     ana çaresi). Anahtar yoksa/eski ikizde tanımsızsa ikiz sessizce
     heading-only yola düşer (``px4_twin.verification`` P-savunma vakası) —
     bayt-uyum kırılması değildir; yeni ikizle yeni koşum beklenen davranıştır.
+
+    W7-C1 ikinci opsiyonel anahtar ``gear_up`` (1.0 = takım komutu ve konumu
+    yukarı, ``_read_state`` okur; eksikse 0.0): ikiz yalnız faz 5 takım-yukarı
+    göbek inişi pitch yasasında (batış ön-yükü + dalış tabanı) kullanır;
+    normal inişlerde 0.0'dır ve yasa değişmez.
     """
     return {
         "t": t,
@@ -452,6 +457,7 @@ def _twin_state(t: float, s: dict[str, float]) -> dict[str, float]:
         "psi": s["psi"],
         "phase": s["phase"],
         "cross_m": s["cross"],
+        "gear_up": s.get("gear_up", 0.0),
     }
 
 
@@ -663,6 +669,7 @@ class _BaselineAutopilot:
         thr, e_cmd, a_cmd, r_cmd, steer = 0.2, 0.0, 0.0, 0.0, 0.0
         kp, kd = 2.4, 1.3  # faz 0 değerleri; fazlar 1-5 kendi değerini kurar
         flare_active = False
+        gear_stuck_up = False
         #: Faz-0'da hiçbir zaman flare yoktur; fazlar 1-5 kendi kapısını
         #: kurar (aşağıda). Ortak kuyrukta flare_servo_cmd bu bayrakla dolar.
 
@@ -716,6 +723,19 @@ class _BaselineAutopilot:
                 kp, kd, a_lim = 2.2, 1.5, 0.40
                 thr = 0.10 if vc > 150.0 * KT2FPS else 0.20
             theta_t = _clamp(theta_raw, th_lo, th_hi)
+            # W7-C1: takımı yukarı kilitli (flap_gear tam arıza + kol yukarı
+            # donmuş) uçakta göbek inişi. Düşük sürüklemeli bu konfigürasyonda
+            # uçak 45 ft kapısına 250-310 kt ile gelir; gear-down için ~220 kt'a
+            # ayarlı baseline flare servosu aynı pitch çekişini (V/V_ref)²
+            # büyütüp uçağı 45 ft üstüne fırlatıyor, kapı kapanınca twin
+            # burnu indiriyor ve uçak 45 ft çevresinde limit-cycle'a girip
+            # 760 s duvarına takılıyordu (no_touchdown_float). Göbek inişinde
+            # flare yetki devri yapılmaz: twin'in faz-5 yasası (gear_up batış
+            # ön-yükü + dalış tabanı) uçağı yumuşak batışla (0.3-1.1 m/s)
+            # temasa indirir; temas algısı ve derotasyon ortak kuyrukta aynen
+            # çalışır. Normal iniş (gear_stuck_up False) bayt-bayt eskisidir.
+            gear_jam = ftype == "flap_gear" and sev >= FLAP_GEAR_JAM_SEV
+            gear_stuck_up = bool(phase == 5 and gear_jam and self._gear_frozen() < 0.5)
             if phase == 5 and not self.go_around and td_time < 0.0:
                 # AGl-birincil flare kapısı (v1.1 flare) — İKİ KATMAN:
                 #
@@ -746,9 +766,13 @@ class _BaselineAutopilot:
                 # flare_active sona eren her adımda (balloon dahil) latch
                 # düşer (aşağıdaki else, eski davranışla birebir); balloon
                 # sonrası yeniden silahlanma dik batış şartına döner.
-                if agl < FLARE_ENGAGE_AGL_FT and (
-                    max(0.0, -hdot) * FPS2MS > FLARE_REARM_SINK_MS
-                    or not self._flare_used
+                if (
+                    agl < FLARE_ENGAGE_AGL_FT
+                    and not gear_stuck_up
+                    and (
+                        max(0.0, -hdot) * FPS2MS > FLARE_REARM_SINK_MS
+                        or not self._flare_used
+                    )
                 ):
                     self.flare_on = True  # kapı açıldı (latch: temas dek)
                 flare_active = self.flare_on and agl < FLARE_ENGAGE_AGL_FT
@@ -818,9 +842,15 @@ class _BaselineAutopilot:
             a_cmd = _clamp(2.2 * (bank_t - phi) - 1.2 * p, -a_lim, a_lim)
             r_cmd = _clamp(-0.5 * r, -0.2, 0.2)
 
-            gear_jam = ftype == "flap_gear" and sev >= FLAP_GEAR_JAM_SEV
             if phase < 5:  # takım yalnızca INIS'te iner (dalış sürati için)
-                gear_cmd = 0.0
+                # WOW/AGL koruması (W7-C1): takım yerde veya 150 ft altında
+                # toplanmaz. Sabit zamanlı faz 0→1 geçişi uçağı yerde/çok
+                # alçakta yakalarsa gear=0 takımı çekip gövdeyi yere düşürüyor
+                # ve negatif nz sıçraması (4.4-5.3 g) üretiyordu. 150 ft
+                # eşiği faz 0'ın kendi takım-topla kuralıyla aynıdır; normal
+                # uçuşta uçak 40 s'de bu eşiğin çok üstündedir (davranış
+                # değişmez).
+                gear_cmd = 0.0 if agl > 150.0 else 1.0
             elif gear_jam:  # tam arıza: kol arıza anındaki konumda donar
                 gear_cmd = self._gear_frozen()
             elif self.go_around:  # go-around: takım geri (basit kural)
@@ -950,6 +980,10 @@ def _read_state(fdm: Any, failure: dict[str, Any], rng: random.Random) -> dict[s
     (touchdown) algılaması ve pist sapması ölçümü sensör hatasıyla
     kirletilmez — ölçüm sağlığı ile kontrol gürültüsü ayrıdır.
 
+    Opsiyonel ``gear_up`` (0.0/1.0) W7-C1 anahtarıdır: takım komutu
+    (``gear/gear-cmd-norm``) ve konumu (``gear/gear-pos-norm``) yukarıysa
+    1.0; ikiz faz-5 takım-yukarı göbek inişi pitch yasasını besler.
+
     RNG akış hizası: yeni eklenen kanalların (baro/hız) çizimleri mevcut
     kanalların çizim sırasını BOZMAMAK için akışın sonuna alınır — böylece
     eski sensor_noise senaryolarında inner-loop gürültü dizisi birebir
@@ -982,6 +1016,15 @@ def _read_state(fdm: Any, failure: dict[str, Any], rng: random.Random) -> dict[s
         "lon": g("position/long-gc-deg"),
         "beta": noisy(g("aero/beta-deg"), 0.5),
         "alpha": noisy(g("aero/alpha-rad"), 0.008),
+        # Opsiyonel ikiz anahtarı (gear_up): takım komutu ve konumu yukarı
+        # ise 1.0. İkiz yalnız faz 5 pitch yasasında (takım yukarı göbek
+        # inişi) kullanır; STATE_KEYS zorunlu 10 anahtarını genişletmez.
+        "gear_up": 1.0
+        if (
+            g("gear/gear-cmd-norm") < 0.5
+            and g("gear/gear-pos-norm") < 0.5
+        )
+        else 0.0,
     }
     # Derinleştirme kanalları: baro irtifa + hız gürültüsü (severity ölçekli).
     # Çizimler bilinçli olarak SONDA: mevcut gürültü akışı hizası korunur.

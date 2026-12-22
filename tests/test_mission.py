@@ -7,18 +7,31 @@
 * ``apply_wind_scale``: donmuş faz üzerinde zarf ölçekleme ve aralık denetimi
 * ``gen_mission_scenarios``: aynı seed → birebir aynı havuz (determinizm)
 * ``inject_phase``: donmuş ``scenario.schema.json`` sözleşme uyumu
+* ``apply_profile_actions``: ``approach.speed_margin_kt`` ve
+  ``profile.approach_speed`` hedefleri → YAKLAŞMA faz hızı (adım/bant/kırpım,
+  istifleme, donmuşluk ve ``recommend`` entegrasyonu)
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
+from metrics.actions import ActionType, Direction, EvolutionAction, recommend
+from metrics.engine import RCA_APPROACH_ENERGY_EXCESS
 from scenarios.mission import (
+    APPROACH_SPEED_MARGIN_TARGET,
+    APPROACH_SPEED_MAX_KT,
+    APPROACH_SPEED_MIN_KT,
+    APPROACH_SPEED_TARGETS,
     FULL_MISSION,
     PHASE_NAME_TO_ONSET_PHASE,
+    PROFILE_APPROACH_SPEED_TARGET,
     PROFILE_VALUES,
     WIND_MAX_KT,
     MissionPhase,
+    apply_profile_actions,
     apply_wind_scale,
     gen_mission_scenarios,
     inject_phase,
@@ -213,3 +226,315 @@ def test_phase_onset_mapping_stays_inside_schema_enum() -> None:
 
     assert set(PHASE_NAME_TO_ONSET_PHASE) == set(EXPECTED_PHASE_NAMES)
     assert set(PHASE_NAME_TO_ONSET_PHASE.values()) <= set(PROFILE_VALUES)
+
+
+# ------------------------------------------------------- apply_profile_actions
+
+
+def _profile_action(
+    target: str,
+    direction: Direction,
+    weight: float,
+    action_type: ActionType = ActionType.MISSION_PROFILE,
+) -> EvolutionAction:
+    """Test aksiyonu kurar (``EvolutionAction`` frozen sözleşmesi)."""
+    return EvolutionAction(
+        action_type=action_type,
+        target_param=target,
+        direction=direction,
+        weight=weight,
+        rationale="test gerekçesi",
+        source_cause="test",
+    )
+
+
+def _profile_with_approach_speed(speed_kt: float) -> tuple[MissionPhase, ...]:
+    """Kanonik profilin YAKLAŞMA hızı değiştirilmiş kopyasını döndürür."""
+    return tuple(
+        replace(phase, speed_kt=speed_kt) if phase.name == "YAKLASMA" else phase
+        for phase in FULL_MISSION
+    )
+
+
+def test_apply_profile_actions_maps_profile_approach_speed_both_directions() -> None:
+    """``profile.approach_speed`` YAKLAŞMA hızına aynı kuralla iner/çıkar."""
+    assert APPROACH_SPEED_TARGETS == (
+        APPROACH_SPEED_MARGIN_TARGET,
+        PROFILE_APPROACH_SPEED_TARGET,
+    )
+
+    decrease = apply_profile_actions(
+        [_profile_action(PROFILE_APPROACH_SPEED_TARGET, Direction.DECREASE, 0.90)]
+    )
+    (record,) = decrease.applied
+    assert decrease.skipped == ()
+    assert record.target_param == PROFILE_APPROACH_SPEED_TARGET
+    assert record.phase_name == "YAKLASMA"
+    assert record.action_type is ActionType.MISSION_PROFILE
+    assert record.direction is Direction.DECREASE
+    assert record.weight == pytest.approx(0.90)
+    assert record.signed_step_kt == pytest.approx(-4.5)
+    assert record.before_kt == pytest.approx(180.0)
+    assert record.requested_kt == pytest.approx(175.5)
+    assert record.after_kt == pytest.approx(175.5)
+    assert record.bound is None
+    assert decrease.changed_phases == (decrease.profile[4],)
+    assert decrease.profile[4].speed_kt == pytest.approx(175.5)
+
+    increase = apply_profile_actions(
+        [_profile_action(PROFILE_APPROACH_SPEED_TARGET, Direction.INCREASE, 0.60)]
+    )
+    (up,) = increase.applied
+    assert increase.skipped == ()
+    assert up.target_param == PROFILE_APPROACH_SPEED_TARGET
+    assert up.phase_name == "YAKLASMA"
+    assert up.direction is Direction.INCREASE
+    assert up.weight == pytest.approx(0.60)
+    assert up.signed_step_kt == pytest.approx(3.0)
+    assert up.before_kt == pytest.approx(180.0)
+    assert up.requested_kt == pytest.approx(183.0)
+    assert up.after_kt == pytest.approx(183.0)
+    assert up.bound is None
+    assert increase.changed_phases == (increase.profile[4],)
+    assert increase.profile[4].speed_kt == pytest.approx(183.0)
+
+
+@pytest.mark.parametrize("target", APPROACH_SPEED_TARGETS)
+def test_apply_profile_actions_clamps_approach_speed_at_band_bounds(target: str) -> None:
+    """Alt/üst bantta istek sınıra kırpılır; requested/after farkı ve bound şeffaf."""
+    low_profile = _profile_with_approach_speed(41.0)
+    low = apply_profile_actions(
+        [_profile_action(target, Direction.DECREASE, 0.90)], profile=low_profile
+    )
+    (low_record,) = low.applied
+    assert low.skipped == ()
+    assert low_record.target_param == target
+    assert low_record.before_kt == pytest.approx(41.0)
+    assert low_record.signed_step_kt == pytest.approx(-4.5)
+    assert low_record.requested_kt == pytest.approx(36.5)
+    assert low_record.after_kt == pytest.approx(40.0)
+    assert low_record.bound == "low"
+    assert low.profile[4].speed_kt == pytest.approx(APPROACH_SPEED_MIN_KT)
+    assert low.changed_phases == (low.profile[4],)
+    assert low_profile[4].speed_kt == pytest.approx(41.0)
+
+    high_profile = _profile_with_approach_speed(199.0)
+    high = apply_profile_actions(
+        [_profile_action(target, Direction.INCREASE, 0.90)], profile=high_profile
+    )
+    (high_record,) = high.applied
+    assert high.skipped == ()
+    assert high_record.target_param == target
+    assert high_record.before_kt == pytest.approx(199.0)
+    assert high_record.signed_step_kt == pytest.approx(4.5)
+    assert high_record.requested_kt == pytest.approx(203.5)
+    assert high_record.after_kt == pytest.approx(200.0)
+    assert high_record.bound == "high"
+    assert high.profile[4].speed_kt == pytest.approx(APPROACH_SPEED_MAX_KT)
+    assert high.changed_phases == (high.profile[4],)
+    assert high_profile[4].speed_kt == pytest.approx(199.0)
+
+
+@pytest.mark.parametrize(
+    ("target", "speed_kt", "direction", "requested", "side"),
+    [
+        (APPROACH_SPEED_MARGIN_TARGET, 40.0, Direction.DECREASE, 35.5, "alt"),
+        (PROFILE_APPROACH_SPEED_TARGET, 40.0, Direction.DECREASE, 35.5, "alt"),
+        (PROFILE_APPROACH_SPEED_TARGET, 200.0, Direction.INCREASE, 204.5, "üst"),
+        (APPROACH_SPEED_MARGIN_TARGET, 200.0, Direction.INCREASE, 204.5, "üst"),
+    ],
+    ids=["margin-low", "profile-low", "profile-high", "margin-high"],
+)
+def test_apply_profile_actions_skips_zero_movement_at_band_boundary(
+    target: str,
+    speed_kt: float,
+    direction: Direction,
+    requested: float,
+    side: str,
+) -> None:
+    """Sınırda dışa dönük istek sıfır hareket üretir: applied değil skipped."""
+    profile = _profile_with_approach_speed(speed_kt)
+    result = apply_profile_actions(
+        [_profile_action(target, direction, 0.90)], profile=profile
+    )
+    assert result.applied == ()
+    assert result.changed_phases == ()
+    (skip,) = result.skipped
+    assert skip.target_param == target
+    assert skip.action_type is ActionType.MISSION_PROFILE
+    assert skip.direction is direction
+    assert skip.weight == pytest.approx(0.90)
+    assert "istenen " in skip.reason
+    assert f"{requested} kt mutlak {side} sınırda sıfır hareket" in skip.reason
+    assert f"[{APPROACH_SPEED_MIN_KT}, {APPROACH_SPEED_MAX_KT}]" in skip.reason
+    assert result.profile == profile
+    assert result.profile[4].speed_kt == pytest.approx(speed_kt)
+
+
+def test_apply_profile_actions_skips_step_rounded_to_zero() -> None:
+    """Adım yuvarlamayla sıfırlanırsa aksiyon gerekçeyle skipped olur."""
+    result = apply_profile_actions(
+        [_profile_action(PROFILE_APPROACH_SPEED_TARGET, Direction.INCREASE, 0.001)]
+    )
+    assert result.applied == ()
+    assert result.changed_phases == ()
+    (skip,) = result.skipped
+    assert "adım yuvarlamayla sıfırlandı" in skip.reason
+    assert "180.0 kt değişmedi" in skip.reason
+
+
+def test_apply_profile_actions_keeps_input_profile_and_returns_new_tuple() -> None:
+    """Girdi profili (FULL_MISSION) değişmez; yeni demet ve yeni YAKLAŞMA örneği."""
+    snapshot = tuple(phase.speed_kt for phase in FULL_MISSION)
+    result = apply_profile_actions(
+        [_profile_action(PROFILE_APPROACH_SPEED_TARGET, Direction.DECREASE, 0.90)],
+        profile=FULL_MISSION,
+    )
+    assert tuple(phase.speed_kt for phase in FULL_MISSION) == snapshot
+    assert FULL_MISSION[4].speed_kt == pytest.approx(180.0)
+    assert isinstance(result.profile, tuple)
+    assert result.profile is not FULL_MISSION
+    assert len(result.profile) == 6
+    assert [phase.name for phase in result.profile] == list(EXPECTED_PHASE_NAMES)
+    assert result.profile[4] is not FULL_MISSION[4]
+    for index in (0, 1, 2, 3, 5):
+        assert result.profile[index] is FULL_MISSION[index]
+    assert result.changed_phases == (result.profile[4],)
+    assert tuple(phase.name for phase in result.changed_phases) == ("YAKLASMA",)
+    assert result.changed_phases[0].speed_kt == pytest.approx(175.5)
+
+
+def test_apply_profile_actions_stacks_both_targets_in_call_order() -> None:
+    """İki hedef adı aynı çağrıda sırayla birikir: 180 → 175.5 → 171.0."""
+    actions = [
+        _profile_action(APPROACH_SPEED_MARGIN_TARGET, Direction.DECREASE, 0.90),
+        _profile_action(PROFILE_APPROACH_SPEED_TARGET, Direction.DECREASE, 0.90),
+    ]
+    result = apply_profile_actions(actions)
+    assert result.skipped == ()
+    first, second = result.applied
+    assert first.target_param == APPROACH_SPEED_MARGIN_TARGET
+    assert first.before_kt == pytest.approx(180.0)
+    assert first.signed_step_kt == pytest.approx(-4.5)
+    assert first.after_kt == pytest.approx(175.5)
+    assert first.bound is None
+    assert second.target_param == PROFILE_APPROACH_SPEED_TARGET
+    assert second.before_kt == pytest.approx(175.5)
+    assert second.signed_step_kt == pytest.approx(-4.5)
+    assert second.requested_kt == pytest.approx(171.0)
+    assert second.after_kt == pytest.approx(171.0)
+    assert second.bound is None
+    assert result.profile[4].speed_kt == pytest.approx(171.0)
+    assert result.changed_phases == (result.profile[4],)
+
+    # Bant kırpımı her adımda uygulanır: 44.0 → 40.0 (low), ikinci adım skip.
+    near_low = _profile_with_approach_speed(44.0)
+    clamped = apply_profile_actions(actions, profile=near_low)
+    (only,) = clamped.applied
+    assert only.target_param == APPROACH_SPEED_MARGIN_TARGET
+    assert only.before_kt == pytest.approx(44.0)
+    assert only.requested_kt == pytest.approx(39.5)
+    assert only.after_kt == pytest.approx(40.0)
+    assert only.bound == "low"
+    (skip,) = clamped.skipped
+    assert skip.target_param == PROFILE_APPROACH_SPEED_TARGET
+    assert "mutlak alt sınırda sıfır hareket" in skip.reason
+    assert clamped.profile[4].speed_kt == pytest.approx(APPROACH_SPEED_MIN_KT)
+    assert clamped.changed_phases == (clamped.profile[4],)
+
+
+def test_apply_profile_actions_applies_recommended_profile_approach_speed() -> None:
+    """``recommend``in ``profile.approach_speed`` aksiyonu artık applied."""
+    actions = recommend({"root_causes": [RCA_APPROACH_ENERGY_EXCESS]})
+    profile_actions = [
+        action for action in actions if action.action_type is ActionType.MISSION_PROFILE
+    ]
+    assert [action.target_param for action in profile_actions] == [
+        PROFILE_APPROACH_SPEED_TARGET
+    ]
+    recommended = profile_actions[0]
+    assert recommended.direction is Direction.DECREASE
+    assert recommended.weight == pytest.approx(0.90)
+
+    result = apply_profile_actions(actions)
+    assert [record.target_param for record in result.applied] == [
+        PROFILE_APPROACH_SPEED_TARGET
+    ]
+    (record,) = result.applied
+    assert record.direction is Direction.DECREASE
+    assert record.weight == pytest.approx(0.90)
+    assert record.signed_step_kt == pytest.approx(-4.5)
+    assert record.before_kt == pytest.approx(180.0)
+    assert record.requested_kt == pytest.approx(175.5)
+    assert record.after_kt == pytest.approx(175.5)
+    assert record.bound is None
+    # Diğer (A5 kazanç) aksiyonu hâlâ sahiplik gerekçesiyle skipped.
+    assert [skip.target_param for skip in result.skipped] == ["throttle_pid.kp"]
+    assert "otopilot kazancı A5" in result.skipped[0].reason
+    approach = next(phase for phase in result.profile if phase.name == "YAKLASMA")
+    assert approach.speed_kt == pytest.approx(175.5)
+
+
+def test_apply_profile_actions_skips_unknown_mission_profile_target() -> None:
+    """Eşlenmeyen ``mission_profile`` hedefi skipped; gerekçe iki bilineni listeler."""
+    action = _profile_action("engine_out.glide_profile", Direction.INCREASE, 0.60)
+    result = apply_profile_actions([action])
+    assert result.applied == ()
+    assert result.changed_phases == ()
+    (skip,) = result.skipped
+    assert skip.target_param == "engine_out.glide_profile"
+    assert skip.action_type is ActionType.MISSION_PROFILE
+    assert skip.direction is Direction.INCREASE
+    assert skip.weight == pytest.approx(0.60)
+    assert skip.reason == (
+        "mission_profile hedefi bu modülde eşlenmedi: 'engine_out.glide_profile' "
+        "(bilinen: 'approach.speed_margin_kt', 'profile.approach_speed')"
+    )
+    assert result.profile == FULL_MISSION
+
+
+def test_apply_profile_actions_skips_foreign_weight_and_direction_violations() -> None:
+    """Yabancı tür, ağırlık ve yön ihlalleri gerekçeyle skip; profil dokunulmaz."""
+    actions = [
+        _profile_action("wing.area", Direction.INCREASE, 0.90, ActionType.AIRFRAME_GEOMETRY),
+        _profile_action(PROFILE_APPROACH_SPEED_TARGET, Direction.DECREASE, 0.0),
+        _profile_action(PROFILE_APPROACH_SPEED_TARGET, Direction.DECREASE, 1.2),
+        EvolutionAction(
+            action_type=ActionType.MISSION_PROFILE,
+            target_param=PROFILE_APPROACH_SPEED_TARGET,
+            direction="sideways",  # type: ignore[arg-type]
+            weight=0.90,
+            rationale="test gerekçesi",
+            source_cause="test",
+        ),
+    ]
+    result = apply_profile_actions(actions)
+    assert result.applied == ()
+    assert result.changed_phases == ()
+    assert result.profile == FULL_MISSION
+    assert [skip.target_param for skip in result.skipped] == [
+        "wing.area",
+        PROFILE_APPROACH_SPEED_TARGET,
+        PROFILE_APPROACH_SPEED_TARGET,
+        PROFILE_APPROACH_SPEED_TARGET,
+    ]
+    assert result.skipped[0].reason == (
+        "gövde geometrisi A2 (AeroSandbox) sahipliğindedir"
+    )
+    assert "ağırlık (0, 1] dışında" in result.skipped[1].reason
+    assert "ağırlık (0, 1] dışında" in result.skipped[2].reason
+    assert "bilinmeyen yön" in result.skipped[3].reason
+
+
+def test_apply_profile_actions_rejects_invalid_inputs() -> None:
+    """Tip ihlalleri TypeError; bozuk/kanonik olmayan profil ValueError."""
+    action = _profile_action(PROFILE_APPROACH_SPEED_TARGET, Direction.DECREASE, 0.90)
+
+    with pytest.raises(TypeError, match="actions liste olmalı"):
+        apply_profile_actions(action)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="EvolutionAction"):
+        apply_profile_actions(["profile.approach_speed"])  # type: ignore[list-item]
+    with pytest.raises(TypeError, match="MissionPhase demeti olmalı"):
+        apply_profile_actions([action], profile="full_mission")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="kanonik 6 faz"):
+        apply_profile_actions([action], profile=FULL_MISSION[:5])

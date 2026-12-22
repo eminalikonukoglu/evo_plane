@@ -290,17 +290,21 @@ pool = gen_mission_scenarios(3, profile=result.profile)  # evrilmiş profille
 
 | Kural | Değer |
 |---|---|
-| Uygulanan hedef | `approach.speed_margin_kt` → YAKLAŞMA fazının `speed_kt`'si |
+| Uygulanan hedefler | `approach.speed_margin_kt` ve `profile.approach_speed` → YAKLAŞMA fazının `speed_kt`'si (iki ad da aynı faza aynı kuralla uygulanır; uygulanan ad `ProfileAppliedAction.target_param`'da korunur) |
 | Adım | `yön × ağırlık × 5 kt` (birincil 0.90→4.5, destek 0.60→3.0, yardımcı 0.40→2.0) |
 | Mutlak bant | `[40, 200] kt` — alt: havuzun 0-40 kt rüzgâr bandıyla tutarlılık (en güçlü havuz rüzgârı yaklaşma hızına erişemez); üst: 200 kt tavan (taban 180 + 20 kt pay) |
 | Kırpım | Bant dışı istek sınıra kırpılır (`bound`="low"/"high", istenen≠uygulanan şeffaf); kırpım sıfır hareket üretirse aksiyon gerekçeyle `skipped` |
 | Donmuşluk | Fazlar `dataclasses.replace` ile KOPYA üzerinde değişir; `FULL_MISSION` asla değiştirilmez |
-| Skip gerekçeleri | Sahiplik dışı türler (gövde→A2, otopilot→A5, kütle→A2/A1), eşlenmeyen `mission_profile` hedefleri (ör. `engine_out.glide_profile`), ağırlık/yön ihlali, sıfır hareket |
+| İstifleme | Aynı çağrıda iki hedef de varsa aksiyonlar listedeki sırayla ardışık uygulanır (ör. 180 → 175.5 → 171.0); her adım bant içinde kırpılır |
+| Skip gerekçeleri | Sahiplik dışı türler (gövde→A2, otopilot→A5, kütle→A2/A1), eşlenmeyen `mission_profile` hedefleri (ör. `engine_out.glide_profile`; gerekçe bilinen iki hedefi listeler: `approach.speed_margin_kt`, `profile.approach_speed`), ağırlık/yön ihlali, sıfır hareket |
 
 Adım boyu gerekçesi: havacılık pratiğinde hız tamponları 5 kt
 kademeleriyle konuşulur (Vref+5); shear enerji marjı tek nesilde bu
 kademiyi aşmamalı, ağırlık (0-1) ise RCA önceliğini payın büyüklüğüne
-çevirir.
+çevirir. `profile.approach_speed` (W4 `mission_profile` hedefi:
+`approach_energy_excess` / `shear_energy_mgmt` / `heavy_shear_crash`)
+`approach.speed_margin_kt` ile aynı kuralı paylaşır — fazladan yaklaşma
+enerjisi kaynakta kırpılır.
 
 ### Sonuç Yapısı (`ProfileActionResult`, frozen)
 
@@ -519,20 +523,53 @@ değişmedi; `batch.py` üzerine iki yetenek ekler:
   `mass_kg`, `failure_type`; diğerleri varsayılan/türetimle dolar; `jsonschema`
   varsa `scenario.schema.json` v1.1.0 ile de doğrulanır). Hatalı satırlar
   `{row, scenario_id, errors[]}` olarak raporlanır; geçerli satırlar döner.
-  `scenario_hash(scenario)` fiziksel içerik özetidir (`scenario_id`/`seed` hariç;
-  kuyruk reuse eşleşmesi buna dayanır). `validate_scenario_record(record)` tek
-  kaydı doğrular. **Formül enjeksiyonu sertleştirmesi:** dışa aktarımda `label`
-  ve `notes` hücreleri `=`, `+`, `-`, `@`, sekme (`\t`) ya da CR (`\r`) ile
-  başlıyorsa başına tek `'` eklenir (Excel formül yorumlamasını engeller); diğer
-  hücreler değişmez. İçe aktarımda aynı ön ek simetrik olarak çözülür (`'` +
-  formül karakteri → baştaki tek `'` atılır), böylece `export → import` birebir
-  aynı etiket/notu geri verir; `'normal` gibi formül olmayan değer değişmez.
+  Boş zorunlu sayısal hücre (`wind_speed_kt`, `wind_direction_deg`, `mass_kg`)
+  artık `AssertionError` değil satır hatasıdır (`<alan> zorunlu, boş olamaz`);
+  diğer satırlar işlenmeye devam eder. `scenario_hash(scenario)` fiziksel
+  içerik özetidir (`scenario_id`/`seed` hariç; kuyruk reuse eşleşmesi buna
+  dayanır). `validate_scenario_record(record)` tek kaydı doğrular.
+  **Formül enjeksiyonu sertleştirmesi (simetrik):** dışa aktarımda `label`,
+  `notes` ve `scenario_id` hücreleri `=`, `+`, `-`, `@`, sekme (`\t`) ya da CR
+  (`\r`) ile başlıyorsa **ya da** `'` + bu öneklerle başlıyorsa (ör. `'=SUM(A1)`)
+  başına tek `'` eklenir (Excel formül yorumlamasını engeller; `'=SUM(A1)` →
+  `''=SUM(A1)`, `''=SUM` → `'''=SUM`). İçe aktarımda önek simetrik olarak
+  çözülür (`'=SUM` → `=SUM`, `''=SUM` → `'=SUM`, çok tırnaklıda yalnız bir `'`
+  atılır), böylece `export → import` birebir aynı metni geri verir; `'normal`
+  gibi formül olmayan değer değişmez. `label`/`notes` hücrelerinde baş/son
+  boşluklar **korunur** (`.strip()` uygulanmaz); diğer hücreler ayrıştırmada
+  kırpılır. BOM'lu UTF-8 ve CRLF/LF satır sonları kabul edilir.
+- **Model doğrulamaları (`scenarios.models`):** `Wind` tüm sayılarında
+  `math.isfinite` ister (NaN/inf reddi; `bool`/metin `ValueError`), `shear_enabled`
+  boolean olmalıdır. `Failure` tür/faz enum'u + sonlu `severity ∈ [0, 1]`.
+  `Scenario` `scenario_id` için boş olmayan `[A-Za-z0-9_.:-]{1,80}` şeması,
+  `seed` için negatif olmayan tam sayı (`bool` değil), `profile ∈ PROFILE_VALUES`
+  (`takeoff/climb/cruise/approach/landing/full_mission`), sonlu `mass_kg > 0`,
+  sonlu `cg_offset_m` ve sonlu `payload_margin_kg ≥ 0` (ya da `None`) ister;
+  şema-dışı örnekler `ValueError` verir.
 
 CLI::
 
     python -m scenarios.batch --preset full --out senaryolar.csv
     python -m scenarios.batch --preset small --speeds 0,20,40 --failures none,engine --out kucuk.csv
     python -m scenarios.batch --check senaryolar.csv
-    python -m scenarios.batch --weighted 200 --seed 7 --out agirlikli.csv
+    python -m scenarios.batch --mode weighted --count 200 --seed 7 --out agirlikli.csv
+    python -m scenarios.batch --weighted 200 --seed 7 --out agirlikli.csv   # kısayol: --mode weighted --count 200
 
-Hazır seçimler: `PRESETS` (`full`, `small`). Testler: `tests/test_scenario_batch.py`.
+Hazır seçimler: `PRESETS` (`full`, `small`). Seçenekler: `--mode factorial|weighted`
+(`--count N` weighted için zorunlu), `--seed` (varsayılan 42), `--max-rows`
+(varsayılan 200000 güvenlik sınırı), `--weights-file` (eksen ağırlıkları JSON'u),
+`--out`, `--check`, `--version`. `--weighted N`, `--mode weighted --count N`
+ile eşdeğerdir; ikisi farklı değerlerle birlikte verilirse kullanım hatasıdır.
+
+Çıkış kodları:
+
+| Kod | Anlam |
+|---|---|
+| `0` | Başarı: parti üretildi/CSV yazıldı ya da `--check` tüm satırları geçerli buldu. `--out` verilmezse dosya yazılmaz, `Uyarı: dosya yazılmadı (--out verin)` basılır (rc 0). |
+| `1` | `--check`: CSV'de en az bir hatalı satır var (satır numarası + nedenler 20 satıra kadar basılır). |
+| `2` | Kullanım/ayrıştırma/G/Ç hatası: `--speeds abc`, geçersiz eksen, `--weights-file` yok/bozuk JSON, `--check` dosyası yok/başlığında zorunlu kolon eksik, `--max-rows` aşımı, `--out` yazılamadı vb. → `Hata: ...` + rc 2 (traceback yok). |
+
+Not (PowerShell): Türkçe karakterli çıktı için gerekirse
+`$env:PYTHONIOENCODING="utf-8"` ayarlayın; argümanları tırnaklayın
+(`--speeds "0,20,40"`). Testler: `tests/test_scenario_batch.py`,
+`tests/test_scenarios_validation.py`, sözleşme turları `tests/test_w63_contracts.py`.

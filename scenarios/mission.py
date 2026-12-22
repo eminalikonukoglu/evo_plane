@@ -32,12 +32,13 @@ gust genliği hız marjına karşı küçük kalır).
 
 Profil evrimi (``apply_profile_actions``): A7 kök neden aksiyonlarından
 ``mission_profile`` türündekiler bu modülde uygulanabilir hale gelmiştir —
-``approach.speed_margin_kt`` hedefi YAKLAŞMA fazının hedef hızına rüzgâr
-kesmesi payı ekler/azaltır (adım = ağırlık × 5 kt; mutlak hız bandı
-40-200 kt, gerekçeler fonksiyon docstring'inde). Fazlar donmuş dataclass
-olduğundan değişim ``dataclasses.replace`` ile kopya üzerinde yapılır;
-``FULL_MISSION`` asla değiştirilmez. Sahiplik dışı türler (gövde → A2,
-otopilot → A5, kütle → A2/A1) gerekçeyle ``skipped`` listesine düşer.
+``approach.speed_margin_kt`` ve ``profile.approach_speed`` hedefleri YAKLAŞMA
+fazının hedef hızına aynı kuralla uygulanır (adım = yön × ağırlık × 5 kt;
+mutlak hız bandı 40-200 kt, gerekçeler fonksiyon docstring'inde). Fazlar
+donmuş dataclass olduğundan değişim ``dataclasses.replace`` ile kopya
+üzerinde yapılır; ``FULL_MISSION`` asla değiştirilmez. Sahiplik dışı türler
+(gövde → A2, otopilot → A5, kütle → A2/A1) gerekçeyle ``skipped`` listesine
+düşer.
 
 Sahiplik: A3 (plan.md §14.1); yazma hakkı yalnızca ``scenarios/`` klasöründe.
 """
@@ -293,8 +294,20 @@ APPROACH_SPEED_MAX_KT: float = 200.0
 #: sıfır hareket üretirse aksiyon gerekçeyle atlanır.
 
 APPROACH_SPEED_MARGIN_TARGET: str = "approach.speed_margin_kt"
-#: Bu modülde uygulanan tek ``mission_profile`` hedefi (A7 ACTION_TABLE;
-#: A7'nin RCA_WIND_SHEAR_ENERGY_MGMT birincil aksiyonu).
+#: A7 ``wind_shear_energy_mgmt`` hedefi (A7 ACTION_TABLE): YAKLAŞMA fazı
+#: hızına rüzgâr kesmesi payı ekler/azaltır.
+
+PROFILE_APPROACH_SPEED_TARGET: str = "profile.approach_speed"
+#: A7 W4 ``mission_profile`` hedefi (``approach_energy_excess`` /
+#: ``shear_energy_mgmt`` / ``heavy_shear_crash`` satırları): YAKLAŞMA fazı
+#: hızına ``approach.speed_margin_kt`` ile aynı kuralla uygulanır.
+
+APPROACH_SPEED_TARGETS: tuple[str, ...] = (
+    APPROACH_SPEED_MARGIN_TARGET,
+    PROFILE_APPROACH_SPEED_TARGET,
+)
+#: Bu modülde uygulanan ``mission_profile`` hedefleri: iki ad da aynı YAKLAŞMA
+#: faz hızına eşlenir (adım = yön × ağırlık × 5 kt; bant [40, 200] kt).
 
 _FOREIGN_TYPE_REASONS: dict[ActionType, str] = {
     # Sahiplik dışı aksiyon türlerinin Türkçe skip gerekçeleri; A7'nin A2/A5
@@ -317,7 +330,8 @@ class ProfileAppliedAction:
     """Uygulanan tek profil aksiyonunun kaydı (kırpım dahil, şeffaf).
 
     Attributes:
-        target_param: A7 hedef dizgesi (``approach.speed_margin_kt``).
+        target_param: Uygulanan aksiyonun A7 hedef dizgesi
+            (``approach.speed_margin_kt`` ya da ``profile.approach_speed``).
         phase_name: Güncellenen faz adı (``YAKLASMA``).
         action_type: Aksiyon türü (A7 ``ActionType``; her zaman
             ``mission_profile``).
@@ -487,10 +501,14 @@ def apply_profile_actions(
 
     * ``airframe_geometry`` / ``autopilot_*`` / ``weight_budget`` → sahiplik
       dışı; gerekçeyle ``skipped`` (A7'nin A2/A5 yönlendirmesi sürer).
-    * ``mission_profile`` + ``approach.speed_margin_kt`` → YAKLAŞMA fazının
-      ``speed_kt``'si işaretli adım kadar kaydırılır.
+    * ``mission_profile`` + ``approach.speed_margin_kt`` ya da
+      ``profile.approach_speed`` → YAKLAŞMA fazının ``speed_kt``'si işaretli
+      adım kadar kaydırılır. İki hedef adı da aynı faza aynı kuralla
+      uygulanır; hangisinin uygulandığı ``ProfileAppliedAction.target_param``
+      alanında korunur.
     * ``mission_profile`` + diğer hedefler (ör. ``engine_out.glide_profile``)
-      → bu modülde uygulama alanı yok; gerekçeyle ``skipped``.
+      → bu modülde uygulama alanı yok; gerekçeyle ``skipped`` (gerekçe iki
+      bilinen hedefi listeler).
 
     Adım boyu (gerekçe): ``signed_step_kt = yön × ağırlık × 5.0 kt``.
     Havacılık pratiğinde hız tamponları 5 kt kademeleriyle konuşulur
@@ -510,10 +528,10 @@ def apply_profile_actions(
 
     Donmuşluk: fazlar ``dataclasses.replace`` ile KOPYA üzerinde
     güncellenir; girdi profili (ve ``FULL_MISSION``) asla değiştirilmez.
-    ``recommend`` aynı hedefi tek aksiyonda birleştirdiğinden tek çağrıda
-    çift uygulama beklenmez; arbitrer listelerde ardışık uygulama
-    (istifleme) çağıranın sorumluluğudur ve her adım yine bant içinde
-    kırpılır.
+    ``recommend`` aynı (tür, hedef) çiftini tek aksiyonda birleştirir; ancak
+    iki hedef adı aynı YAKLAŞMA hızına eşlendiğinden aynı çağrıda ikisi de
+    varsa aksiyonlar listedeki sırayla ardışık uygulanır (istifleme) ve her
+    adım yine bant içinde kırpılır.
 
     Args:
         actions: A7 ``recommend`` çıktısı gibi ``EvolutionAction`` listesi.
@@ -562,11 +580,12 @@ def apply_profile_actions(
                 )
             )
             continue
-        if action.target_param != APPROACH_SPEED_MARGIN_TARGET:
+        if action.target_param not in APPROACH_SPEED_TARGETS:
+            known = ", ".join(repr(target) for target in APPROACH_SPEED_TARGETS)
             skipped.append(
                 _skip(
                     f"mission_profile hedefi bu modülde eşlenmedi: "
-                    f"{action.target_param!r} (bilinen: {APPROACH_SPEED_MARGIN_TARGET})"
+                    f"{action.target_param!r} (bilinen: {known})"
                 )
             )
             continue

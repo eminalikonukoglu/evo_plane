@@ -136,6 +136,35 @@ def test_worker_entry_skipped_scenario_writes_no_telemetry(
     assert len(all_summaries) == 3
 
 
+def test_worker_entry_telemetry_and_flight_result_names_use_safe_name(
+    tmp_path: Path, fake_flight: list[dict[str, Any]]
+) -> None:
+    """H06: ``sc:1`` gibi kimlikler dosya adında ``safe_name`` (``sc_1``) olur; ADS oluşmaz."""
+    scenarios = [_scenario("sc:1"), _scenario("sc:2")]
+    telemetry_dir = tmp_path / "telemetry"
+    telemetry_dir.mkdir()
+    summaries = worker_entry(
+        scenarios, "", {"name": "ap"}, telemetry_dir=telemetry_dir
+    )
+    assert [s["scenario_id"] for s in summaries] == ["sc:1", "sc:2"]
+    assert [c["telemetry_path"].name for c in fake_flight] == ["sc_1.csv", "sc_2.csv"]
+    assert sorted(p.name for p in telemetry_dir.iterdir()) == [
+        "sc_1.csv",
+        "sc_1.flight_result.json",
+        "sc_2.csv",
+        "sc_2.flight_result.json",
+    ]
+    assert all(":" not in p.name for p in telemetry_dir.iterdir())
+    # Worker'ın aday listesi runner'ın yazdığı iki dosyayı da bulur.
+    candidates = worker_mod._telemetry_candidates(telemetry_dir, "sc:1")
+    assert sorted(p.name for p in candidates) == ["sc_1.csv", "sc_1.flight_result.json"]
+    worker_mod._discard_telemetry(telemetry_dir, "sc:1")
+    assert sorted(p.name for p in telemetry_dir.iterdir()) == [
+        "sc_2.csv",
+        "sc_2.flight_result.json",
+    ]
+
+
 def test_tier1_runner_sequential_forwards_cancel_dir(
     tmp_path: Path, fake_flight: list[dict[str, Any]]
 ) -> None:

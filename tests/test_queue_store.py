@@ -476,19 +476,23 @@ def test_cancel_running_requires_running_and_token(tmp_path: Path) -> None:
         assert [j["id"] for j in remaining] == [pending["id"]]
 
 
-def test_claim_skips_cancel_requested_and_expired_reclaim_cancels(tmp_path: Path) -> None:
-    """claim cancel_requested=1 işi almaz; lease dolunca böyle iş pending değil canceled olur."""
+def test_fail_retry_clears_cancel_requested_and_expired_reclaim_cancels(tmp_path: Path) -> None:
+    """H04: fail(retry=True) cancel_requested=0 yapar (claim alır); lease dolan iptal işi canceled."""
     path = tmp_path / "queue.sqlite3"
     with QueueStore(path) as store:
         store.create_batch(_rows(2), def_bundle=_bundle(), batch_id="K", now=100.0)
         j0, j1 = store.claim(limit=2, worker_id="w1", lease_s=10.0, now=100.0)
         assert store.request_cancel(j0["id"], now=101.0) == "cancel_requested"
-        # fail(retry=True) pending'e döndürür ama cancel_requested=1 kalır → claim almaz
+        # H04: fail(retry=True) pending'e döndürür ve cancel_requested=0 yapar → claim alabilir
         assert store.fail(j0["id"], lease_token=j0["lease_token"], error="geçici", retry=True,
                           now=102.0) == "pending"
-        assert store.get_job(j0["id"])["cancel_requested"] is True
-        assert store.claim(limit=5, worker_id="w2", lease_s=30.0, now=103.0) == []
-        # j1 running (lease 110'da dolar); iptal iste + lease dolsun → canceled
+        j0_after_fail = store.get_job(j0["id"])
+        assert j0_after_fail is not None and j0_after_fail["status"] == "pending"
+        assert j0_after_fail["cancel_requested"] is False
+        retaken = store.claim(limit=5, worker_id="w2", lease_s=30.0, now=103.0)
+        assert [j["id"] for j in retaken] == [j0["id"]]
+        assert retaken[0]["attempts"] == 2 and retaken[0]["worker_id"] == "w2"
+        # j1 running (w1 lease 110'da dolar); iptal iste + lease dolsun → canceled
         assert store.request_cancel(j1["id"], now=104.0) == "cancel_requested"
         assert store.claim(limit=5, worker_id="w3", lease_s=30.0, now=111.0) == []
         j1_after = store.get_job(j1["id"])
@@ -498,10 +502,7 @@ def test_claim_skips_cancel_requested_and_expired_reclaim_cancels(tmp_path: Path
         assert j1_after["cancel_requested"] is False
         raw1 = _raw_job(path, j1["id"])
         assert raw1["lease_token"] is None and raw1["lease_expires_at"] is None
-        # j0 hâlâ pending + cancel_requested=1 (claim edilmedi, pending'e geri dönmedi)
-        j0_after = store.get_job(j0["id"])
-        assert j0_after is not None and j0_after["status"] == "pending"
-        assert j0_after["cancel_requested"] is True
+        assert raw1["worker_id"] is None  # iptal edilen işte worker_id NULL
         # j1 retry_job ile yeniden kuyruğa alınabilir
         assert store.retry_job(j1["id"], now=120.0) is True
         claimed = store.claim(limit=5, worker_id="w4", lease_s=30.0, now=121.0)

@@ -29,8 +29,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import multiprocessing
 import re
+import sys
 import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -359,6 +361,11 @@ def worker_entry(
     aranır (ad kuralı ``_cancel_name`` = ``engine.worker.safe_name``); dosya
     varsa senaryo uçuş koşulmadan ATLANIR — özet üretilmez, telemetri
     yazılmaz. Bu, motor işçisinin parça-içi kooperatif iptalidir.
+
+    Dosya adları ``safe_name`` (``_cancel_name``) ile güvenlidir: telemetri
+    ``<safe_name(scenario_id)>.csv``, flight_result
+    ``<safe_name(scenario_id)>.flight_result.json`` (``:`` içeren kimlik
+    Windows'ta NTFS ADS oluşturmaz; worker aynı kuralı kullanır).
     """
     try:
         require_jsbsim()
@@ -370,13 +377,15 @@ def worker_entry(
         raise RuntimeError(msg) from exc
     summaries: list[dict[str, Any]] = []
     for scenario in batch:
+        base_name = _cancel_name(scenario["scenario_id"])
         if cancel_dir is not None:
-            marker = Path(cancel_dir) / f"{_cancel_name(scenario['scenario_id'])}.cancel"
+            marker = Path(cancel_dir) / f"{base_name}.cancel"
             if marker.exists():
                 continue
         telemetry_path: Path | None = None
         if telemetry_dir is not None:
-            telemetry_path = telemetry_dir / f"{scenario['scenario_id']}.csv"
+            # Dosya adı safe_name (_cancel_name) ile güvenli: Windows'ta ':' NTFS ADS oluşturmaz.
+            telemetry_path = telemetry_dir / f"{base_name}.csv"
         metrics = run_flight(
             scenario,
             autopilot_def,
@@ -385,7 +394,7 @@ def worker_entry(
             cruise_speedup=cruise_speedup,
         )
         if telemetry_dir is not None and "flight_result" in metrics:
-            result_path = telemetry_dir / f"{scenario['scenario_id']}.flight_result.json"
+            result_path = telemetry_dir / f"{base_name}.flight_result.json"
             result_path.write_text(
                 json.dumps(metrics["flight_result"], indent=2), encoding="utf-8"
             )
@@ -405,8 +414,18 @@ def worker_entry(
     return summaries
 
 
+def _package_version() -> str:
+    """Kurulu paket sürümü (``importlib.metadata``; bulunamazsa ``0.0.0``)."""
+    try:
+        from importlib import metadata
+
+        return metadata.version("evo-plane")
+    except Exception:  # noqa: BLE001 — paket kurulu değilse CLI yine çalışsın
+        return "0.0.0"
+
+
 def main(argv: list[str] | None = None) -> int:
-    """CLI: ``--smoke-gen`` gerçek 3 senaryoluk hızlı doğrulama koşumu.
+    """CLI: ``--smoke-gen`` hızlı doğrulama koşumu (varsayılanlar 3 senaryo / seed 42 / 1 işçi).
 
     ``scenarios.mission.gen_mission_scenarios(count, seed)`` ile senaryo
     havuzu üretir, ``Tier1Runner`` ile (varsayılan tek işçi, çakışmayan
@@ -418,14 +437,34 @@ def main(argv: list[str] | None = None) -> int:
     (``twin_mode="real"``); varsayılan ``fallback`` Gen-0 taban çizgisidir
     (v1 davranışı birebir korunur). ``--cruise-speedup`` SEYIR fazında
     sim-süre sıkıştırması açar (1.0 = kapalı; plan §10 revize notu).
+
+    ``--smoke-gen``: hızlı doğrulama kipini açıkça seçer; verilmeyen
+    ``--count`` / ``--seed`` / ``--workers`` / ``--out-dir`` için sırasıyla
+    ``3`` / ``42`` / ``1`` / ``artifacts/smoke_gen`` kullanılır (bu değerler
+    bayraksız varsayılanlarla aynıdır; bayrak geriye-uyum için korunur ve
+    açıkça seçmek/help'te görmek içindir). Açıkça verilen bayraklar kazanır.
+
+    Çıkış kodları: 0 başarı, 1 şema doğrulama hatası, 2 kullanım hatası ya
+    da jsbsim eksikliği (``Hata: ... pip install -e ".[sim]"``).
     """
     parser = argparse.ArgumentParser(
         description="A4 Tier-1 gerçek JSBSim koşumcusu (plan.md §11 Faz 1)"
     )
-    parser.add_argument("--smoke-gen", action="store_true", help="hızlı doğrulama koşumu")
-    parser.add_argument("--count", type=int, default=3, help="senaryo sayısı")
-    parser.add_argument("--seed", type=int, default=42, help="senaryo tohumu")
-    parser.add_argument("--workers", type=int, default=1, help="işçi süreç sayısı")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_package_version()}")
+    parser.add_argument(
+        "--smoke-gen",
+        action="store_true",
+        help=(
+            "hızlı doğrulama kipi: verilmeyen --count/--seed/--workers/--out-dir için"
+            " 3/42/1/artifacts/smoke_gen kullanılır (bayraksız varsayılanlarla aynı;"
+            " açıkça seçmek için)"
+        ),
+    )
+    parser.add_argument("--count", type=int, default=None, help="senaryo sayısı (varsayılan 3)")
+    parser.add_argument("--seed", type=int, default=None, help="senaryo tohumu (varsayılan 42)")
+    parser.add_argument(
+        "--workers", type=int, default=None, help="işçi süreç sayısı (varsayılan 1; en az 1)"
+    )
     parser.add_argument("--telemetry", action="store_true", help="100 Hz telemetri üret")
     parser.add_argument(
         "--twin",
@@ -446,28 +485,60 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
-        "--out-dir", type=Path, default=Path("artifacts/smoke_gen"), help="çıktı dizini"
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="çıktı dizini (varsayılan: artifacts/smoke_gen)",
     )
     args = parser.parse_args(argv)
 
+    count = 3 if args.count is None else int(args.count)
+    seed = 42 if args.seed is None else int(args.seed)
+    workers = 1 if args.workers is None else int(args.workers)
+    out_dir = Path("artifacts/smoke_gen") if args.out_dir is None else Path(args.out_dir)
+    if workers < 1:
+        parser.error("--workers en az 1 olmalı")
+    if count < 1:
+        parser.error("--count en az 1 olmalı")
+    if seed < 0:
+        parser.error("--seed negatif olamaz")
+    if not math.isfinite(args.cruise_speedup) or args.cruise_speedup <= 0.0:
+        parser.error("--cruise-speedup sonlu ve > 0 olmalı")
+
+    try:
+        require_jsbsim()
+    except ImportError:
+        print(
+            'Hata: jsbsim paketi kurulu değil; bağımlılıkları kurun: pip install -e ".[sim]"',
+            file=sys.stderr,
+        )
+        return 2
+
     from scenarios.mission import gen_mission_scenarios
 
-    scenarios = gen_mission_scenarios(args.count, args.seed)
-    telemetry_dir = args.out_dir / "telemetry" if args.telemetry else None
+    scenarios = gen_mission_scenarios(count, seed)
+    telemetry_dir = out_dir / "telemetry" if args.telemetry else None
     use_twin_commands = args.twin == "real"
     started = time.perf_counter()
-    runner = Tier1Runner(workers=max(1, args.workers))
-    summaries = runner.run(
-        scenarios,
-        "",
-        dict(DEFAULT_AUTOPILOT_DEF),
-        telemetry_dir=telemetry_dir,
-        use_twin_commands=use_twin_commands,
-        cruise_speedup=args.cruise_speedup,
-    )
+    runner = Tier1Runner(workers=workers)
+    try:
+        summaries = runner.run(
+            scenarios,
+            "",
+            dict(DEFAULT_AUTOPILOT_DEF),
+            telemetry_dir=telemetry_dir,
+            use_twin_commands=use_twin_commands,
+            cruise_speedup=args.cruise_speedup,
+        )
+    except ImportError:
+        print(
+            'Hata: jsbsim paketi kurulu değil; bağımlılıkları kurun: pip install -e ".[sim]"',
+            file=sys.stderr,
+        )
+        return 2
     wall = time.perf_counter() - started
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
     schema_path = (
         Path(__file__).resolve().parents[1] / "contracts" / "schemas" / "flight_summary.schema.json"
     )
@@ -487,7 +558,7 @@ def main(argv: list[str] | None = None) -> int:
             if errors:
                 failures += 1
                 print(f"ŞEMA HATASI {summary['scenario_id']}: {errors[0].message}")
-        args.out_dir.joinpath(f"flight_summary_{summary['scenario_id']}.json").write_text(
+        out_dir.joinpath(f"flight_summary_{summary['scenario_id']}.json").write_text(
             json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         print(
@@ -497,11 +568,13 @@ def main(argv: list[str] | None = None) -> int:
             f"batış={summary['sink_rate_ms']:.2f} m/s "
             f"sebepler={summary['failure_reasons'] or '-'}"
         )
+    if args.smoke_gen:
+        print(f"kip: smoke-gen (hızlı doğrulama: {count} senaryo, seed {seed}, {workers} işçi)")
     print(f"ikiz modu: {args.twin}")
     if args.cruise_speedup != 1.0:
         print(f"seyir sıkıştırma: {args.cruise_speedup:g}×")
     print(f"toplam: {len(summaries)} uçuş / {wall:.2f} sn duvar süresi")
-    print(f"çıktılar: {args.out_dir}")
+    print(f"çıktılar: {out_dir}")
     return 1 if failures else 0
 
 

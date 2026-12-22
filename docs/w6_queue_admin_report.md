@@ -563,7 +563,7 @@ Sonuç      : BAŞARILI
 - Panel (headless Edge, users modu): giriş katmanı (`#login-overlay`: "KOVAN 2.0 — Yönetim Paneli / Bu panel için oturum açın. / Kullanıcı adı / Parola / Giriş yap"; header "giriş gerekli"); proxy ile `admin-user` girişi sonrası Dashboard (`#who` "admin-user · admin" + "Çıkış"; "Son işlemler" kartında 6 audit satırı; iki parti: 30 000 işlik büyük parti ve 4 senaryoluk gerçek uçuş 100,0%) ve Değerlendirme sekmesi (`3 / 4 değerlendirilen`, %100 tam başarı, max G p99 4.44, iş #4 `iptal — hata: kullanıcı isteğiyle iptal edildi`, kırılım tabloları, `1–4 / 4 iş`, "Partiyi sil" admin rolünde etkin).
 - Not: ilk demo koşusu (`artifacts/w63_demo_run1`, senaryo haritası optimizasyonu öncesi) da BAŞARILI idi; evaluation 758,1 ms / breakdown 2 531,5 ms ölçüldü. Koordinatör optimizasyonundan sonraki `run2` sayıları yukarıdadır.
 
-### 13.7 W6.3'ten sonra kalan açıklar (dürüst)
+### 13.7 W6.3'ten sonra kalan açıklar (W7 sonrası güncel durum: §14.7)
 
 1. **İptal uçuş içinde kesmez:** kooperatif iptal uçuşlar arasında etkilidir; tek bir `run_flight` çağrısının ortasında durdurma yoktur. Havuz kipinde (`workers > 1`) marker ancak ilgili alt süreç yeni senaryoya geçerken okunur; alt dilimde başlamış uçuş biter (özet yine yazılmaz, iş `canceled` olur).
 2. **Stateless oturum:** `POST /api/logout` yalnız çerezi siler (`Max-Age=0`); ele geçirilmiş eski imzalı çerez `session_hours` (varsayılan 12) dolana kadar geçerlidir. Sunucu tarafı oturum iptal listesi yoktur.
@@ -573,3 +573,84 @@ Sonuç      : BAŞARILI
 6. **Kullanıcı dosyası:** tek JSON dosyası; eşzamanlı `add_user` yarışına karşı dosya kilidi yok (yazma atomik tmp+replace, son yazan kazanır); parola politikası yalnız ≥ 6 karakter (karmaşıklık/2FA yok); `admin.auth add-user --password` parolayı komut satırında alabilir (geçmişe düşer; önerilen `getpass`).
 7. **Kuyruk/dağıtım:** kuyruk tek makine (yerel SQLite); ileri şema migration aracı yok (v1/v2→v3 otomatik); auth yalnız panel HTTP katmanındadır — motor işçisi kuyruk dosyasına doğrudan erişir; çok makine dağıtımı yok.
 8. **W6 dışı kalanlar:** morfoloji geri beslemesi, A5 hız yasası, max G ≤ 3,0 hedefi, Tier-2 toplu doğrulama, LQR/MPC; telemetri arşivleme (yaş temizliği worker içinde + `prune-telemetry` ile manuel çalışır, sıkıştırma arşivi/saklama katmanı yok).
+
+## 14. W7 (v0.16.0) — uçuş kalitesi, UX/güvenlik düzeltmeleri ve zincir 7 taban koşusu
+
+W7'nin kapsamı: (a) max G ≤ 3,0 hedefi / kalkış geçişi (C1), (b) `profile.approach_speed` eşlemesi (C3), (c) zincir 7 aynı-tohum aksiyonsuz taban koşusu, (d) 5 ajanlı kullanıcı deneyimi denetimi ve 5 ajanlı düzeltme dalgası (A1–A5). Kuyruk şeması `w6_queue/3`, 9 sözleşme şeması değişmedi; sürüm 0.16.0.
+
+### 14.1 Kalkış geçişi ve G sıçramaları (C1 — `px4_twin/controller.py`, `runner_jsbsim/flight.py`)
+
+- **Kök neden (ölçüm):** Faz 0'da `PX4Twin.step` hız PI'ı `_SPD_TARGETS_KT[0] = 180 kt` ile uçağı pistte 180,6 kt'de tutuyordu; F-16 bu hızda burnunu kaldıramıyor (rotasyon ~205–220 kt). t=40,0 s'deki sabit zamanlı faz 0→1 geçişinde taban otopilot `phase < 5 → gear=0` yazıp takımı yerde topluyor, AGL 5,5→2,4 ft; **nz −4,44 g** (t=40,825 s; yan rüzgârda 5,28 g). İkinci sıçrama: yan rüzgârda faz 0 yuvarlanmasında aileron ±0,30 roll-rate limit-cycle zıplaması (2,9 g). Gizli regresyon: kalkış düzelince `flap_gear` tam arızası takımı yukarıda donduruyor; düşük sürüklemeli göbek inişi 45 ft kapısına 250–310 kt ile gelip `no_touchdown_float` üretiyordu.
+- **Düzeltmeler:** faz 0 hız PI'ı kapalı (askeri güç rampası; ~22–26 s'de kalkış, t=40'ta ~500–960 ft; açık `speed_fps` override'ı hariç); faz 1 bumpless devir (yerde/`on_ground` → faz 0 rotasyon yasası birebir; <200 ft kalkış tırmanışı 0,16; 200→600 ft doğrusal harman; >600 ft eski yasa); faz 0 & AGL<30 ft aileron tavanı 0,10; `flight.py` takım WOW/AGL koruması (`phase < 5` → `gear_cmd = 0.0 if agl > 150 else 1.0`); opsiyonel `gear_up` ikiz anahtarı (`STATE_KEYS` 10 zorunlu anahtar değişmedi) + faz 5 göbek inişi yasası (batış ön-yükü +24 fps, dalış tabanı −0,24 rad); takım yukarı kilitli göbek inişinde 45 ft gear-down flare servosu atlanır; elevator komut LPF τ=0,08 s. `_VC_LAW_ENABLED=False` aynen korundu.
+- **Gerçek uçuş önce/sonra:**
+
+| Set | Önce | Sonra |
+|-----|------|-------|
+| Temiz demo 4'lüsü (`demo_axes(4)`) | 4/4 full; max G 4,443 / 4,028; batış 0,442 / 0,330 m/s | 4/4 full; max G **1,748 / 1,926**; batış 0,449 / 0,331 m/s |
+| Geniş sonda 18 (0/20/40 kt × 0/90/180° × none/engine) | 16/18 full; **18/18 >3 g**; max 5,278; ort 4,279 | 16/18 full (aynı 2 partial); **0/18 >3 g**; max 2,412; ort 1,928 |
+| W7 90 resmi set | 74 full / 12 partial / 4 fail; >3 g 54/90; p99 5,278; ort 3,421 | **80 full / 6 partial / 4 fail**; >3 g **14/90**; p99 **4,051**; ort 2,294 |
+
+- **Kalan >3 g (dürüst):** 13/14 iş `sensor_noise` (theta gürültüsünün sonlu-fark rate tahmini → elevator/pitch döngüsü; 3,06–4,05 g; 11 full, 1 partial, 1 hard_landing). Alternatifler (kayan pencere regresyonu, p/q ek LPF, p/r filtreleri) temiz uçuşta 3,7–4,6 g limit-cycle üretti → reddedildi. 1 iş `cg_shift` hard_landing (064; 1,13 m/s, ~210 kt). Hard_landing 2→2, crash 2→2 (tailstrike 0). Testler: yeni `tests/test_flight_quality.py` 10, `test_flight_wiring.py` `gear_up` opsiyonel anahtarıyla güncel, `px4_twin.verification` 29/29.
+
+### 14.2 `profile.approach_speed` eşlemesi (C3 — `scenarios/mission.py`)
+
+`PROFILE_APPROACH_SPEED_TARGET = "profile.approach_speed"` ve `APPROACH_SPEED_TARGETS = (APPROACH_SPEED_MARGIN_TARGET, PROFILE_APPROACH_SPEED_TARGET)` eklendi; `apply_profile_actions` iki hedefi de YAKLAŞMA fazı hızına aynı kuralla uygular (adım `sign × weight × 5,0 kt`, bant `[40,0, 200,0]` kt, `bound` raporu, sıfır harekette `skipped`, sırayla istifleme, girdi profili değişmez); bilinmeyen hedef gerekçesi iki hedefi listeler; `airframe/evolve.py` TargetSpec notu + `scenarios/README.md` güncel. `tests/test_mission.py` 22 → **36** (+14).
+
+### 14.3 Zincir 7 aynı-tohum aksiyonsuz taban koşusu — dürüst düzeltme
+
+v0.15.0 (`a03d051`) worktree'sinden, gen_000 tanımlarıyla (`aircraft_def.json` + `autopilot_def.json`), evrilmiş her neslin seed'i ve havuzuyla (44–47), `use_twin_commands=True` ve 20 senaryoyla koşuldu (`artifacts/w7_baseline/baseline_summary.json`):
+
+| Nesil (seed) | Taban (aksiyonsuz) tam başarı / max G p99 / skor | Zincir 7 evrilmiş | Senaryo bazında aynı outcome |
+|--------------|---------------------------------------------------|-------------------|------------------------------|
+| gen_001 (44) | %80 · 5,691 · 0,375 | %80 · 5,442 · 0,375 | **20/20** |
+| gen_002 (45) | %90 · 6,188 · 0,425 | %90 · 6,085 · 0,425 | **20/20** |
+| gen_003 (46) | %90 · 5,316 · 0,425 | %90 · 5,244 · 0,425 | **20/20** |
+| gen_004 (47) | %80 · 5,432 · 0,400 | %80 · 5,995 · 0,400 | **20/20** |
+
+**Bulgu:** Evrilmiş her nesil, gen_000 tanımlarıyla aynı seed havuzunda ve aynı twin-real modunda koşulduğunda **birebir aynı outcome'ları** veriyor (skorlar aynı; yalnız max G p99 küçük farklarla). Yani zincir 7'deki gen_000 %35 → gen_001–004 %80–90 farkı evrim aksiyonlarından değil; gen_000'ın `use_twin_commands=False` (fallback) ile, evrilmiş nesillerin `use_twin=True` (real twin) + farklı seed havuzlarıyla koşulmasından gelir. README "Zincir 7" bölümüne dürüst düzeltme eklendi; KALAN'a "tabanı twin-real yap + aksiyonsuz A/B otomatiği" maddesi eklendi. (Not: bu, `run_generations`'ın taban çağrısının `use_twin_commands` vermemesinden kaynaklanan tasarım kusurudur; zincir 7 sayıları bu haliyle "evrim kazancı" olarak sunulamaz.)
+
+### 14.4 UX denetimi (5 ajan) + düzeltme dalgası (A1–A5)
+
+- **Denetim:** D1 (arayüz JS/HTML), D2 (panel API/sunucu/auth), D3 (motor/kuyruk/araç/senaryo/sözleşme), F1 (panel eksik özellikleri), F2 (panel dışı CLI/araç/doküman) — salt-okunur, çoğu bulgu geçici kuyruk + gerçek HTTP/sahte-DOM/sonda ile kanıtlı. Birleştirilmiş rapor: **`docs/ux_audit_report.md`** (54 hata: 2 Kritik, 10 Yüksek, 28 Orta, 14 Düşük; 36 eksik özellik: 11 P1, 19 P2, 6 P3).
+- **Düzeltme dalgası (5 ajan, dosya sahipliği ayrık):**
+  - **A1 — `admin/assets.py`:** arayüz yeniden yazıldı (~5296 satır, 259 KB): H10, H11, H27–H36, H43–H49 + F01–F18 (Kuyruk sayfalama + outcome/parti/altyapı/reuse filtreleri; ilerleme %/ETA + görünür hata dilimi + doğru durum; "Değerlendirmeyi indir ▾" JSON/Kırılım CSV/İşler CSV/Karşılaştırma CSV/Telemetri CSV; iş detayı çekmecesi + zaman çizelgesi + aksiyonlar + `&job=`; "Kullanıcılar" sekmesi; denetim çekmecesi + eylem/aktör filtresi; giriş/oturum UX (parola göster, Caps Lock, `expires_at` geri sayım, token formu, çıkış onayı, builder koruması); not/klonla; toplu seçim + `retry-failed status` + onay modalı; Senaryo Listesi doğrulama/yardım/canlı tahmin/ağırlık tablosu; CSV şablon/önizleme/öncelik/deneme/tohum/hata raporu; eval sayfa boyutu/sıralama/ilk-son; kırılım/RCA/outcome tıklama süzgeci + terim sözlüğü; etkileşimli telemetri (hover/zoom/pan/legend/resize/tüm kolonlar); sistem kartı + işçi config + kopyalanabilir komut; erişilebilirlik/klavye/kopyala; `tr-TR` biçim; parti/iş silme + çoklu silme + telemetri budama). Doğrulama: `node --check`, sahte-DOM 8 senaryo, gerçek sunucu dumanı, headless Edge ekran görüntüleri; yeni `tests/test_admin_ui_assets.py` (9).
+  - **A2 — `admin/server.py`, `admin/auth.py`, yeni `admin/tls.py`:** H01 (oturum her istekte kullanıcı dosyasından tazelenir: silinen → 401, rol değişimi anında), H07 (katı tamsayı, 64-bit sınır, `OverflowError` → 400, genel 500 JSON), H08 (`Content-Length` katı, `Transfer-Encoding` reddi, tembel gövde, 4 MB JSON / 32 MB import), H09 (kullanıcı 5 / IP 20 hata / 300 sn → 429 + `Retry-After`; `auth.login_failed` audit; parola ≥8), H11-part (katı bool/seed/max_attempts/priority/def_key), H13 (`create_batch(enqueue=)`), H22 (`RecursionError`/NaN/Infinity/derinlik), H23 (telemetri 422/413, tek geçiş), H24 (TLS handshake worker thread'de, 10 sn; `FakeContext` testi), H25 (`Content-Type: application/json` → 415, `Origin` kontrolü → 403, boş gövde → 400), H26 (import 20 000 satır, keşif `os.walk` + gizli dizin + TTL önbelleği), H37, H38 (`compare_digest`, log maskeleme, güvenli HTML kaçışı), H39 (users modunda viewer/operator'a yol/autopilot_def gizleme; `run_dir` `runs_root` altında mı), H41 (HEAD/OPTIONS JSON + 405/500 JSON), H42 (`sqlite3.Error` → rc 2; `session_hours ≤ 720`; `iterations ≤ 5 000 000`; users `version` tam sayı 1). Yeni uçlar: `GET/POST /api/users` (admin, users modu; audit `user.add/remove/set-role/set-password`), `GET /api/jobs/<id>/telemetry?format=csv`, `POST /api/batches/<id>/notes` (operator; `batch.notes`), `retry-failed` `status`, `/api/jobs` + parti işleri `infra_failure`/`reused`, `DELETE /api/jobs/<id>` (admin; terminal; `job.delete`), `GET /api/storage`, `POST /api/telemetry/prune` (admin; `telemetry.prune`), `/api/me.expires_at`. CLI: `admin.auth set-password`, `rotate-secret`, `--password-stdin`, `list-users --with-last-login`, `--version`, dostu port hatası, `EVO_USERS_FILE`; `admin/tls.py gen/check` (openssl; yoksa Türkçe hata rc 2). Testler: auth 25, server 40, evaluation 15, sql_eval 11, users_api 9, security 21, tls 10 = **131**.
+  - **A3 — `engine/store.py`, `engine/tools.py`, `engine/__init__.py`:** store sözleşmesi (`create_batch(enqueue:)` atomik canceled, `retry_failed(status:)`, `list_jobs/count_jobs(infra_failure, reused)`, `list_audit(actor:)`, `set_batch_notes`, `delete_job`, `prune_audit`), H02, H04, H14, H17, H18 (LIKE `ESCAPE`, doğrulamalar), H52 (sürüm kontrolü DDL'den önce, `.bak-*` yedeği, `migration_note`), iptalde `worker_id=NULL`, bozuk JSON dayanıklılığı; tools: `doctor`, `workers`, `jobs`, `job cancel|retry`, `batch cancel|retry-failed|delete|notes`, `audit` (listele/dışa aktar/buda), `backup`, `vacuum`, `set-default-def` (`--dry-run|--yes`, `--json`, audit aktörü `cli`), H16/H20/H06-prune, G08/G11/G07/G12. Testler: yeni `tests/test_store_w7.py` 17, `tests/test_tools_cli.py` 17 (store+tools 77).
+  - **A4 — `engine/worker.py`, `runner_jsbsim/runner.py`, `scenarios/batch.py`, `scenarios/models.py`:** H05 lease yenileme thread'i (`lease_s/3`; `heartbeat_interval_s=0`'da da), H06 runner `safe_name` + `.flight_result.json` temizliği (iptal/politika/gzip/prune) + `first` kotası senaryo başına, H12 `Hata:`/rc 2 + `complete/fail/...` kısa backoff'lu `_retry_db` + döngü `db_error`, H15 havuz zaman aşımında `terminate()+join()` + taze havuz, H19 `runs/<batch>/cancel/<worker>-<chunk_seq>-cancel/`, H03 boş zorunlu hücre satır hatası, H50 kaçış simetrisi (çok tırnaklı) + `.strip()` kaldırma (+ H40 `scenario_id` kaçışı), H51/G09 (`--weighted` takma adı, `Hata:` rc 2, `--out` uyarısı), H53 model doğrulamaları, H54 (argüman doğrulama, Ctrl+C 130), G03 (`--progress-interval`, `--log-file`, `--stop-file`, `reason="stopped"`), G17 (`--smoke-gen` anlamlı: count=3/seed=42/workers=1/out-dir varsayılanı; ImportError → `Hata:` rc 2), `--version`, `EVO_QUEUE`/`EVO_RUNS_DIR`, migration bildirimi. Testler: `test_worker_robustness` 22, `test_scenarios_validation` 35, `test_runner_cli` 5, `test_runner_cancel` +1.
+  - **A5 — README/docs/scripts/orchestrator:** `scripts/_demo_common.py` (`PanelClient`, `http_json`, `wait_settled`, `wait_all_running`, `worker_command`, `unique_summary_path`…), `scripts/README.md`, 3 betik ortak modüle geçti; `w63_demo` retention yaşı `max(3,0, gün+1)` (H54; `--telemetry-retention-days 14` canlı BAŞARILI), `w6_demo` ok koşuluna motor çıkış kodları/timeout, `w7_batch` çakışmasız özet adı + `AdminApp` hata yakalama + sıkı `ok`; `orchestrator.__version__`/`--version`, `run` → `run-gens` yönlendirmesi + rc 2 + önceki koşum uyarısı (`--resume` ertelendi); `README.md` v0.16.0 (Hızlı Başlangıç, varsayılan yollar tablosu, Sorun Giderme), yeni `docs/operator_guide.md` (30 KB, 10 bölüm).
+- **Kapsam:** 54/54 hata ele alındı (H21 kısmi: 30 sn soket zaman aşımı var, bağlantı semaforu yok; H24/G16 TLS canlı testi ortamda `openssl` olmadığından sahte bağlam/sahte `subprocess.run` ile); 36/36 eksik özellik (35 tam; G13 `run-gens --resume` ertelendi, `run` yönlendirmesi + uyarı var; F13 hızlı süzgeç 20 000 iş sınırına kadar tarar; G15 yaygın-parola kara listesi yok — parola ≥8).
+- **Dürüst sınırlar (UI):** Gerçek tarayıcıda görsel/etkileşim testi yalnız headless Edge ekran görüntüsüyle yapıldı (jsdom/playwright yok); A1'in sahte-DOM harness'i 8 senaryo + gerçek sunucu sözleşme dumanı geçti. F05'te kendi hesabını silme istemcide kapalı; "son admin" koruması sunucu hatası toast'ı ile gösterilir.
+
+### 14.5 W7 resmi A/B koşusu ve doğrulama
+
+`python scripts/w7_batch.py --queue artifacts/w7_quality/queue.sqlite3 --runs-dir artifacts/w7_quality/runs --label "W7 sonrasi" --workers 5 --chunk 10 --pool-mode persistent --telemetry-mode failed --compare-with-batch b20261222-070237-49c3` → BAŞARILI (90/90 done, 178,9 sn; 5 işçi, `use_twin_commands=True`):
+
+```
+W7 oncesi  (b20261222-070237-49c3): full 74 · partial 12 · failure 4 · p99 5.278 · ort 3.421 · >3g 54/90
+W7 sonrasi (b20261222-090127-1afb): full 80 · partial  6 · failure 4 · p99 4.051 · ort 2.294 · >3g 14/90
+/api/compare deltası: full_success_rate +0.0667 · partial −0.0667 · crash 0.0 · max_g_p99 −1.2268 · avg_max_g −1.1264
+```
+
+- Özet dosyaları: `artifacts/w7_quality/w7_W7_oncesi.json`, `w7_W7_sonrasi.json`, `w7_W7_sonrasi_compare.json`; batch özetleri script çıktısında (öncesi 74 full/12 partial/4 failure: crash 2, hard_landing 2; sonrası 80 full/6 partial/4 failure: crash 2, hard_landing 2; sebepler goaround_abort 5, shear_energy_unmanaged 5, no_touchdown_float 1).
+- **Panel dumanı (headless Edge, gerçek sunucu `admin.server --queue artifacts/w7_quality/queue.sqlite3 --runs-root artifacts/w7_quality/runs --port 8765`):** Dashboard ve Değerlendirme sekmeleri sorunsuz render; "Kullanıcılar" sekmesi, Sistem ve depolama kartı (106 dosya · 120,0 MB + Telemetriyi buda), kopyalanabilir `--queue` yollu motor komutu, "Değerlendirmeyi indir ▾", "? Terimler", "Yeniden dene (hepsi 0 + iptal 0)", "Seçilenleri yeniden dene", "Notu düzenle", "Bu ayarları yükle", `tr-TR` sayı biçimi, tıklanabilir RCA/outcome/kırılım çipleri ve kova içi sayaçlar doğrulandı.
+- **Testler:** tam `pytest` **711 passed** (ikinci koşu 96,96 sn; ilk tam koşuda tek seferlik bir soket zaman aşımı görüldü, tek başına ve sonraki tam koşuda geçti — C1'in arka plan sondalarının bitişiyle çakışma olarak değerlendirildi, tekrarlanmadı); `ruff check .` temiz; `px4_twin.verification` 29/29; `scripts/w6_demo.py` (2 uçuş) ve `scripts/w63_demo.py --telemetry-retention-days 14` canlı BAŞARILI (A5); `test_admin_ui_assets` 9.
+- **Sürüm:** `pyproject.toml`/`CITATION.cff` 0.16.0; editable metadata `pip install -e . --no-deps` ile tazelendi (`--version` 0.16.0).
+
+### 14.6 W6.2/W6.3 ile karşılaştırma (kümülatif)
+
+| Sürüm | Dalga | Test |
+|-------|-------|------|
+| 0.12.0 | W6 (kuyruk + panel + CSV) | … |
+| 0.13.0 | W6.1 (sertleştirme) | 393 |
+| 0.14.0 | W6.2 (ölçek/adalet/dayanıklılık) | 429 |
+| 0.15.0 | W6.3 (güvenlik/ölçek/SQL/sözleşme) | 500 |
+| 0.16.0 | W7 (uçuş kalitesi + UX/güvenlik düzeltmeleri + zincir 7 tabanı) | **711** |
+
+### 14.7 W7 sonrası kalan açıklar (dürüst)
+
+1. **A5 yaklaşma-hız yasası (VC law)** hâlâ kapalı (`_VC_LAW_ENABLED=False`): gaz hedefi uyumu + kapı-altı pitch-down düzeltmesiyle yeniden açılması W7'de yapılmadı.
+2. **max G > 3 g:** temiz demo 1,75–1,93 g ve 18'lik sonda 0/18; W7 90'da 14/90 >3 g (13 `sensor_noise`, 1 `cg_shift` hard_landing 3,77 g). Gürültü-farkındalıklı süzgeç / gerçek p,q,r durum sözleşmesi sonraki dalga.
+3. **Kooperatif iptal tek uçuşun (`run_flight`) ortasında kesmez** (C4 yapılmadı).
+4. **Zincir 7 dersi:** taban ile evrilmiş nesiller aynı twin modunda değildi ve aksiyonsuz taban evrilmişlerle birebir aynı outcome'ları verdi; sonraki zincirlerde `run_generations` tabanı twin-real + otomatik aksiyonsuz A/B gerekli.
+5. **Denetim kalanları:** G13 `run-gens --resume` ertelendi; TLS canlı el sıkışma/`admin.tls gen` gerçek `openssl` ile denenmedi; H21 bağlantı semaforu yok (30 sn soket zaman aşımı var); G15 yaygın-parola kara listesi yok; 2FA/oturum iptal listesi yok; F13 hızlı süzgeç 20 000 iş sınırı.
+6. **Önceki KALAN'lardan açık:** morfoloji geri beslemesi (Tier-1 hâlâ paket-içi f16), span cezası, Tier-2 toplu doğrulama, telemetri arşivleme/zamanlanmış saklama, çok büyük partide `done_summaries`/`scenario_map` akışlı hâle getirme + breakdown önbelleği, kullanıcı dosyası yazma kilidi + çok makine dağıtımı, ileri şema migration aracı, LQR/MPC.

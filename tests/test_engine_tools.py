@@ -544,8 +544,8 @@ def test_cli_enqueue_csv_and_generate(tmp_path: Path, capsys: pytest.CaptureFixt
         "enqueue-csv", "--queue", str(q), "--csv", str(tmp_path / "yok.csv"), "--label", "x",
     ])
     assert rc == 2
-    out = capsys.readouterr().out
-    assert "Hata:" in out and "bulunamadı" in out
+    captured = capsys.readouterr()
+    assert "Hata:" in captured.err and "bulunamadı" in captured.err
     rows = generate_batch(_AXES3, seed=42)
     csv_file = tmp_path / "senaryolar.csv"
     csv_file.write_bytes(rows_to_csv(rows).encode("utf-8-sig") + _BAD_CSV_ROW.encode("utf-8"))
@@ -625,14 +625,14 @@ def test_cli_enqueue_csv_and_generate(tmp_path: Path, capsys: pytest.CaptureFixt
         "enqueue-generate", "--queue", str(q), "--label", "x", "--preset", "small",
         "--mode", "weighted",
     ])
-    assert rc == 2 and "Hata:" in capsys.readouterr().out
+    assert rc == 2 and "Hata:" in capsys.readouterr().err
     rc = main(["enqueue-generate", "--queue", str(q), "--label", "x", "--speeds", "abc"])
-    assert rc == 2 and "Hata:" in capsys.readouterr().out
+    assert rc == 2 and "Hata:" in capsys.readouterr().err
     rc = main([
         "enqueue-generate", "--queue", str(q), "--label", "x", "--preset", "small",
         "--weights-file", str(tmp_path / "agirlik-yok.json"),
     ])
-    assert rc == 2 and "bulunamadı" in capsys.readouterr().out
+    assert rc == 2 and "bulunamadı" in capsys.readouterr().err
 
 
 def test_cli_purge_requires_mode_flag_and_applies(
@@ -659,14 +659,14 @@ def test_cli_purge_requires_mode_flag_and_applies(
         assert store.cancel_batch("taze", now=now - day + 1) == 1
     rc = main(["purge", "--queue", str(q), "--older-than-days", "5"])
     assert rc == 2
-    out = capsys.readouterr().out
-    assert "Hata:" in out and "--dry-run" in out
+    captured = capsys.readouterr()
+    assert "Hata:" in captured.err and "--dry-run" in captured.err
     rc = main(["purge", "--queue", str(q), "--dry-run", "--yes"])
-    assert rc == 2 and "birlikte" in capsys.readouterr().out
+    assert rc == 2 and "birlikte" in capsys.readouterr().err
     rc = main(["purge", "--queue", str(q), "--older-than-days", "-1", "--dry-run"])
-    assert rc == 2 and "negatif" in capsys.readouterr().out
+    assert rc == 2 and "negatif" in capsys.readouterr().err
     rc = main(["purge", "--queue", str(q), "--statuses", "done,ufo", "--dry-run"])
-    assert rc == 2 and "bilinmeyen durum" in capsys.readouterr().out
+    assert rc == 2 and "bilinmeyen durum" in capsys.readouterr().err
     # Deneme: yalnız aday raporu, silme yok.
     rc = main([
         "purge", "--queue", str(q), "--older-than-days", "5",
@@ -715,18 +715,18 @@ def test_cli_prune_telemetry_requires_mode_flag_and_applies(
     os.utime(fresh, (now - day, now - day))
     rc = main(["prune-telemetry", "--runs-root", str(runs_root), "--older-than-days", "5"])
     assert rc == 2
-    out = capsys.readouterr().out
-    assert "Hata:" in out and "--dry-run" in out
+    captured = capsys.readouterr()
+    assert "Hata:" in captured.err and "--dry-run" in captured.err
     rc = main([
         "prune-telemetry", "--runs-root", str(runs_root), "--older-than-days", "5",
         "--dry-run", "--yes",
     ])
-    assert rc == 2 and "birlikte" in capsys.readouterr().out
+    assert rc == 2 and "birlikte" in capsys.readouterr().err
     rc = main([
         "prune-telemetry", "--runs-root", str(tmp_path / "yok"), "--older-than-days", "5",
         "--dry-run",
     ])
-    assert rc == 2 and "Hata:" in capsys.readouterr().out
+    assert rc == 2 and "Hata:" in capsys.readouterr().err
     rc = main([
         "prune-telemetry", "--runs-root", str(runs_root), "--older-than-days", "5", "--dry-run",
     ])

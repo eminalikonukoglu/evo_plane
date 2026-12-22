@@ -296,6 +296,50 @@ yaklaşma-fazı enerji devri (bu görevin kapsamı dışı).
   rolü kaldırıldı). Kaldırılan sabit: yok (yeniden adlandırma + rol
   ayrımı).
 
+## W7-C1 uçuş kalitesi — kalkış geçişi ve G sıçramaları (2026-12-22)
+
+Kök neden (ölçüm): ikiz `real` modda faz 0 hız PI'ı uçağı pistte 180.6 kt'de
+tutuyor, uçak rotasyona giremiyordu; t=40 s sabit zamanlı faz 1 geçişi takımı
+yerde toplayıp gövdeyi düşürüyordu (zirve |nz| 4.4–5.3 g, AGL 2.4 ft, faz 1).
+Kontrolcü tarafı düzeltmeleri `px4_twin/controller.py` + `px4_twin/README.md`
+"W7-C1" bölümündedir (faz 0 hız PI'ı kapalı; faz 1 yerde/200 ft altında kalkış
+yasası + 200–600 ft bumpless harman; kalkış yuvarlanmasında aileron 0.10).
+
+`runner_jsbsim/flight.py` değişiklikleri:
+
+1. **Takım WOW/AGL koruması:** faz < 5'te `gear_cmd = 0.0 if agl > 150 else
+   1.0` (eski `phase < 5 → 0.0` sabit zamanlı faz geçişi uçağı yerde
+   yakalarsa takımı çekip gövdeyi yere düşürüyordu). 150 ft eşiği faz 0'ın
+   kendi takım-topla kuralıyla aynıdır; normal uçuşta uçak 40 s'de bu eşiğin
+   üstündedir.
+2. **Opsiyonel `gear_up` ikiz anahtarı:** `_read_state` `gear/gear-cmd-norm` ve
+   `gear/gear-pos-norm` < 0.5 ise `gear_up=1.0` üretir; `_twin_state` bunu
+   `STATE_KEYS` 10 zorunlu anahtarının yanına opsiyonel olarak taşır
+   (`cross_m` gibi; test_flight_wiring projeksiyonu güncellendi).
+3. **Takımı yukarı kilitli göbek inişinde flare servosu atlanır:** `flap_gear`
+   tam arızasında (kol yukarı donmuş) uçak 45 ft kapısına 250–310 kt ile gelir;
+   gear-down (~220 kt) için ayarlı baseline 45 ft flare yasası aynı pitch
+   çekişini (V/V_ref)² büyütüp uçağı 45 ft üstüne fırlatıyor ve kapı
+   kapanınca 45 ft çevresinde limit-cycle → `no_touchdown_float` üretiyordu
+   (kalkış düzeltilince `gear_state` artık 0.0 olduğundan `flap_gear` jam'i
+   gerçekten yukarıda donuyor; taban bu senaryolarda hatalı biçimde aşağıda
+   donuyordu). Bu konfigürasyonda `flare_active` açılmaz; twin'in faz-5
+   `gear_up` yasası uçağı 0.3–1.1 m/s batışla temasa indirir. Normal iniş
+   (`gear_stuck_up=False`) davranışı bayt-bayt eskisidir.
+
+Gerçek uçuş A/B (5 işçi, `real` mod, aynı 90 senaryo, W7 öncesi/sonrası):
+
+| Set | Önce | Sonra |
+|---|---|---|
+| Temiz demo 4'lüsü | 4/4 full, max G 4.443/4.028 | 4/4 full, max G 1.748/1.926; batış 0.449/0.331 m/s |
+| Geniş sonda 18 (m=1.0, none/engine) | 16/18 full, 18/18 >3 g, max 5.278 | 16/18 full, 0/18 >3 g, max 2.412 |
+| W7 90 | 74 full / 12 partial / 4 fail; 54 >3 g, p99 5.278, ort 3.421 | 80 full / 6 partial / 4 fail (crash 2, HL 2); 14 >3 g, p99 4.051 (tavan indeks), max 4.051, ort 2.294 |
+
+Kalan >3 g kaynakları (dürüst): 13/14 `sensor_noise` senaryosu (gürültünün
+sonlu-fark rate tahmini → elevator/pitch döngüsüne taştığı yük; alternatif
+süzgeçler temiz uçuşta limit-cycle üretti) + 1 `cg_shift` hard_landing.
+Hard_landing sayısı tabanla aynı (2), crash aynı (2), tailstrike 0.
+
 ## İkiz Modları (A5 gerçek `PX4Twin.step` bağlantısı)
 
 `PX4Twin.step(state, dt) → dict[kanal_adı → float]` dönüş sözleşmesi

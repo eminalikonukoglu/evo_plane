@@ -408,6 +408,69 @@ siler; irtifa kalıntısı P-guidance yapısından gelen analitik 71 ft'tir
   ~0.2 m/s marjla yapışıyor; baseline kendi dahil üç senaryoda da
   nz>3.0 ile iniyor).
 
+## W7-C1 uçuş kalitesi — kalkış geçişi ve G sıçramaları (2026-12-22)
+
+W7 öncesi 90 gerçek uçuşun (5 işçi, gerçek JSBSim + ikiz `real` mod) 54'ünde
+`max_g > 3.0` idi (p99/zirve 5.278; 74 full_success). Telemetri imzası: zirve
+|nz| 3.0–5.28 g t≈40.76–40.92 s, **faz 1**, AGL≈2.4 ft, VC 174–184 kt.
+
+**Kök neden (ölçümle doğrulandı):** Faz 0'da (KALKIS) `step` hız PI'ını
+`_SPD_TARGETS_KT[0]=180 kt` hedefiyle çalıştırıyordu; PI kalkış rampasını
+kısıp uçağı pistte 180.6 kt'de tutuyordu. F-16 modeli bu hızda burnunu
+kaldıramıyor (rotasyon ~205–220 kt), uçak 40 s boyunca AGL 5.5 ft'de kalıyor;
+t=40.0 s'de sabit zamanlı faz 1 geçişi takımı toplayıp (gear=0) gövdeyi yere
+düşürüyor ve nz −2.4…−5.3 g sıçraması üretiyordu (ardından göbekten kalkıp
+görevi tamamlıyordu).
+
+**Değişiklikler (`px4_twin/controller.py`):**
+
+1. **Faz 0 hız PI'ı kapalı** (açık `set_targets(speed_fps=...)` override'ı
+   hariç): `_SPD_TARGETS_KT` notundaki "faz 0'da kullanılmaz (rampa yasası)"
+   ile uyumlu; rampa tam askeri güce (0.5) çıkar, uçak ~22–26 s'de rotasyona
+   girip tırmanır (t=40'ta ~500–960 ft AGL).
+2. **Faz 1 kalkış→tırmanış devri (bumpless):** faz 1 yerdeyse (ya da
+   `on_ground`) faz 0 rotasyon yasası (0.15/0.0 rad) birebir sürer; havada
+   `ROTATION_AGL_FT` 200 ft altında kalkış tırmanış yasası (0.16 rad), 200→600
+   ft bandında (`CLIMB_HANDOVER_START/END_AGL_FT`) tırmanış yasasına doğrusal
+   harman, 600 ft üstünde eski tırmanış yasası. Sabit zamanlı geçiş uçağı
+   yerde/çok alçakta yakalasa bile ani 0.26 rad pitch-up sıçraması olmaz.
+3. **Kalkış yuvarlanmasında aileron limiti:** faz 0 ve AGL < 30 ft'de aileron
+   tavanı 0.10; yüksek dinamik basınçta ±0.30 aileron roll-rate döngüsünü
+   limit-cycle'a sokup gövdeyi zıplatıyor, yan rüzgârda kalkışı ~370 kt'ye
+   geciktirip 2.9 g rotasyon sıçraması üretiyordu.
+4. **Faz 5 `gear_up` opsiyonel dalı:** `state["gear_up"]` (A4 `_read_state`/
+   `_twin_state` besler; yoksa 0) yalnız takım yukarı kilitli göbek inişinde
+   (`flap_gear` tam arıza) devreye girer: `raw -= fw_pitch_vs_kp·24 fps` batış
+   ön-yükü + dalış tabanı −0.24 rad (`_PHASE5_GEAR_UP_*`). Alt-hatası yasası
+   saf oransal olduğundan sıfır irtifada hdot hedefi çöküyordu; takım yukarı
+   (düşük sürükleme, negatif trim alfa) uçak pist yüksekliğinde asılı kalıp
+   760 s duvarına takılıyordu. `gear_up=False` (normal iniş) bayt-bayt eski
+   yasadır. `_VC_LAW_ENABLED=False` durumuna dokunulmadı.
+5. **Elevator komut filtresi** `_ELEVATOR_FILTER_TAU = 0.08 s` (slew öncesi;
+   taban Gen-0 otopilotuyla aynı tau): `sensor_noise` gürültüsünün (theta
+   σ=0.01 → sonlu fark q tahmini) elevator'a taşıdığı yüksek frekanslı yük
+   salınımını azaltır (W7 90'da >3 g 15→14, max 4.28→4.05 g; bir partial
+   go-around full_success'e döndü).
+
+**Ölçüm (gerçek uçuş, `use_twin_commands=True`, varsayılan `DEFAULT_AUTOPILOT_DEF`
++ `AircraftDefinition.example()`):**
+
+| Set | Önce | Sonra |
+|---|---|---|
+| Temiz demo 4'lüsü (`demo_axes(4)`) | 4/4 full, max G **4.443 / 4.028** | 4/4 full, max G **1.748 / 1.926**; batış 0.449 / 0.331 m/s |
+| Geniş sonda 18 (0/20/40 kt × 0/90/180° × none/engine, m=1.0) | 16/18 full, **18/18 >3 g**, max 5.278, ort 4.279 | 16/18 full (aynı 2 goaround/shear), **0/18 >3 g**, max 2.412, ort 1.928 |
+| W7 tam set 90 | 74 full / 12 partial / 4 fail; **54 >3 g**, p99 5.278, ort 3.421 | **80 full / 6 partial / 4 fail** (crash 2, hard_landing 2); **14 >3 g**, p99 4.051 (tavan indeks), ort 2.294 |
+
+**Dürüst kalan >3 g kaynakları (W7 90 sonrası):** 14 işin 13'ü
+`sensor_noise` senaryolarıdır (gürültünün sonlu-fark rate tahminine ve pitch
+döngüsüne taşıdığı yüksek frekanslı yük; 250–310 kt/400+ kt yüksek dinamik
+basınçta belirgin; max 3.06–4.05 g, biri hard_landing) — q tahminini
+değiştiren alternatifler (pencere regresyonu, p/q ek LPF) temiz uçuşta
+3.7–4.6 g limit-cycle ürettiğinden reddedildi; kalan çözüm gerçek gövde
+rate'lerinin (p/q/r) durum sözleşmesine eklenmesi veya gürültü-farkındalıklı
+süzgeçtir (C1 kapsamı dışı). Kalan 1 iş `cg_shift` hard_landing (temas
+sink 1.13 m/s, 210 kt) — tabanla aynı sayıda (2) hard_landing vardır.
+
 ## Stub'lar ve Yol Haritası
 
 - `PX4Twin.step(state, dt)` — **gerçek** (Faz 1): yukarıdaki "Gerçek step()"

@@ -309,7 +309,10 @@ ACTION_TARGET_MAP: dict[str, TargetSpec] = {
         step_fraction=0.0,
         note=(
             "Görev profili yaklaşma hızı (W4 §2c: fazladan enerji kaynakta "
-            "kırpılır) — A3 üretir, A1 onaylar; gövde kapsamı dışı."
+            "kırpılır) — CANLI A3 yolu scenarios.mission.apply_profile_actions: "
+            "YAKLAŞMA fazı hızına approach.speed_margin_kt ile aynı kuralla "
+            "uygulanır (adım = ağırlık × 5 kt; bant 40-200 kt); A3 üretir, "
+            "A1 onaylar — gövde kapsamı dışı."
         ),
     ),
 }

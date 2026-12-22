@@ -22,6 +22,8 @@ Alt modüller:
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version
+
 from orchestrator.config import OrchestratorConfig
 from orchestrator.gen0 import Gen0Plan, build_plan, to_json, validate_plan
 from orchestrator.selection import (
@@ -50,6 +52,7 @@ __all__ = [
     "GenState",
     "OrchestratorConfig",
     "PromotionDecision",
+    "__version__",
     "append_event",
     "build_plan",
     "decide_promotion",
@@ -58,4 +61,9 @@ __all__ = [
     "to_json",
     "validate_plan",
 ]
-__version__ = "0.1.0"
+
+try:
+    #: Tek sürüm kaynağı: kurulu ``evo-plane`` paket metaverisi (pyproject.toml).
+    __version__ = version("evo-plane")
+except PackageNotFoundError:  # paket kurulu değilse (ör. saf kaynak ağacı)
+    __version__ = "0.0.0"

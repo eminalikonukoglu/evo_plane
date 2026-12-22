@@ -83,13 +83,82 @@ def test_unknown_command_and_missing_command_exit_2(capsys: pytest.CaptureFixtur
 
 
 def test_help_smoke_lists_all_subcommands(capsys: pytest.CaptureFixture[str]) -> None:
-    """``--help`` çıkış kodu 0; tüm alt komut adları çıktıda görünür."""
+    """``--help`` çıkış kodu 0; tüm alt komut adları ve ``--version`` görünür."""
     with pytest.raises(SystemExit) as info:
         cli.main(["--help"])
     assert info.value.code == 0
     out = capsys.readouterr().out
     for subcommand in ("status", "run", "plan-gen0", "run-gen0", "run-gens"):
         assert subcommand in out, f"--help çıktısında {subcommand} yok"
+    assert "--version" in out
+
+
+def test_version_flag_uses_package_metadata(capsys: pytest.CaptureFixture[str]) -> None:
+    """``--version`` çıkış 0; sürüm ``orchestrator.__version__`` (paket metaverisi)."""
+    import orchestrator
+
+    with pytest.raises(SystemExit) as info:
+        cli.main(["--version"])
+    assert info.value.code == 0
+    out = capsys.readouterr().out
+    assert orchestrator.__version__ in out
+    assert orchestrator.__version__ != "0.1.0"
+
+
+def test_run_command_redirects_to_run_gens(capsys: pytest.CaptureFixture[str]) -> None:
+    """Kullanımdan kalkan ``run``: run-gens yönlendirmesi + çıkış 2 (config okunmaz)."""
+    code = cli.main(["run", "--config", "olmayan-config.json"])
+
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_ERROR == 2
+    assert "Hata: 'run' kullanımdan kalktı; 'run-gens' kullanın" in out
+    assert "python -m orchestrator.cli run-gens --n 2 --count 3" in out
+    assert "Faz 1" not in out
+
+
+def test_run_gens_warns_when_previous_state_exists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Kökte önceki koşum varsa (gen_state.json) gen_000 uyarısı stderr'e basılır."""
+    from orchestrator import multigen
+
+    calls: list[dict[str, object]] = []
+
+    def fake_run_generations(**kwargs: object) -> dict[str, object]:
+        calls.append(kwargs)
+        return {
+            "n_planned": 1,
+            "completed": 1,
+            "failed": 0,
+            "generations": [],
+            "champion": None,
+            "errors": [],
+            "plateau": {"status": "insufficient", "note": "yetersiz veri"},
+            "stopped_reason": "completed",
+            "wall_s": 0.1,
+            "events_path": str(tmp_path / "artifacts" / "gen_events.jsonl"),
+        }
+
+    monkeypatch.setattr(multigen, "run_generations", fake_run_generations)
+    (tmp_path / cli.STATE_FILENAME).write_text("{}", encoding="utf-8")
+
+    code = cli.main(["run-gens", "--n", "1", "--count", "1", "--root", str(tmp_path)])
+
+    captured = capsys.readouterr()
+    assert code == cli.EXIT_OK
+    assert "Uyarı:" in captured.err
+    assert "--resume" in captured.err and "gen_000" in captured.err
+    assert calls and calls[0]["n_generations"] == 1
+
+    # Temiz kökte uyarı yok
+    clean_root = tmp_path / "temiz"
+    clean_root.mkdir()
+    code2 = cli.main(["run-gens", "--n", "1", "--count", "1", "--root", str(clean_root)])
+    captured2 = capsys.readouterr()
+    assert code2 == cli.EXIT_OK
+    assert "Uyarı:" not in captured2.err
 
 
 def test_status_without_state_prints_no_run_message(

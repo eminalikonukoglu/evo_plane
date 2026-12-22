@@ -806,8 +806,10 @@ def test_safe_name_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
         workers = store.list_workers(now=1e12)
         assert len(workers) == 1 and workers[0]["status"] == "stopped"
         assert workers[0]["info"]["telemetry_mode"] == "none"
-    assert main(["--queue", str(queue_path), "--chunk", "0"]) == 2
-    assert main(["--queue", str(queue_path), "--workers", "0"]) == 2
+    for bad_args in (["--chunk", "0"], ["--workers", "0"]):
+        with pytest.raises(SystemExit) as bad_value:
+            main(["--queue", str(queue_path), *bad_args])
+        assert bad_value.value.code == 2
     with pytest.raises(SystemExit) as bad_mode:
         main(["--queue", str(queue_path), "--telemetry-mode", "bogus"])
     assert bad_mode.value.code == 2
@@ -1159,7 +1161,11 @@ def test_persistent_pool_close_terminate_and_empty_run() -> None:
 
 
 def test_persistent_pool_timeout_drops_chunk_summaries() -> None:
-    """(c) ``get(timeout)`` TimeoutError → o dilimdeki senaryolar düşürülmüş ``failure`` özeti."""
+    """(c) ``get(timeout)`` TimeoutError → dilim düşer, havuz terminate+join ile sıfırlanır.
+
+    Takılan görev havuzu zehirlediği için bu koşudaki bekleyen dilimler de
+    düşürülmüş ``failure`` özeti alır; sonraki ``run()`` taze havuz kurar (H15).
+    """
     scenarios = _fake_scenarios(10)  # plan_batches: 5 dilim × 2 senaryo
 
     def action(index: int, _args: tuple[Any, ...]) -> tuple[str, Any]:
@@ -1171,18 +1177,23 @@ def test_persistent_pool_timeout_drops_chunk_summaries() -> None:
     runner = _PersistentPoolRunner(2, batch_size=4, timeout_s=0.5, pool=fake_pool, entry=_ok_entry)
     out = runner.run(scenarios, "f16.xml", {})
     assert [s["scenario_id"] for s in out] == [s["scenario_id"] for s in scenarios]
-    assert len(fake_pool.calls) == 5
-    assert fake_pool.timeouts == [0.5] * 5
+    assert len(fake_pool.calls) == 5  # tüm dilimler submit edildi, get yalnız 0 ve 1 için çağrıldı
+    assert fake_pool.timeouts == [0.5, 0.5]
+    assert fake_pool.terminated == 1 and fake_pool.joined == 1
+    assert runner._pool is None  # sonraki run() havuzu tembel yeniden kurar
     timed_out_sids = {s["scenario_id"] for s in fake_pool.calls[1][1][0]}
-    assert len(timed_out_sids) == 2
+    assert timed_out_sids == {"s02", "s03"}
     for summary in out:
-        if summary["scenario_id"] in timed_out_sids:
+        if summary["scenario_id"] in {"s00", "s01"}:
+            assert summary["outcome"] == "full_success" and summary["max_g"] == 2.5
+        else:
             assert summary["outcome"] == "failure"
             assert summary["failure_reasons"] == []
             assert summary["max_g"] == 0.0
             assert summary["tier"] == "tier1"
-        else:
-            assert summary["outcome"] == "full_success" and summary["max_g"] == 2.5
+    # close() havuz zaten kapatıldığı için anında ve idempotent döner.
+    runner.close()
+    assert fake_pool.terminated == 1 and fake_pool.joined == 1 and fake_pool.closed == 0
 
 
 def test_persistent_pool_entry_exception_drops_chunk_summaries() -> None:
@@ -1536,7 +1547,9 @@ def test_worker_in_chunk_cancel_watcher_skips_marked_scenario(tmp_path: Path) ->
         assert result["jobs_done"] == 1 and result["jobs_canceled"] == 1
         assert result["jobs_failed"] == 0
         assert len(runner.calls) == 1
-        assert runner.calls[0]["cancel_dir"] == str(runs_root / "IC" / "cancel")
+        assert runner.calls[0]["cancel_dir"] == str(
+            runs_root / "IC" / "cancel" / "ic-w-1-cancel"
+        )
         assert runner.marker_seen is True
         canceled = store.get_job(int(target["id"]))
         assert canceled is not None and canceled["status"] == "canceled"

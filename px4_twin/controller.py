@@ -84,6 +84,16 @@ _THETA_CLAMP: tuple[tuple[float, float], ...] = (
 
 _AILERON_LIMIT: tuple[float, ...] = (0.30, 0.15, 0.15, 0.15, 0.40, 0.40)
 #: Faz bazlı aileron komut sınırı (Gen-0 taban yasası ile aynı).
+_AILERON_TAKEOFF_LIMIT: float = 0.10
+#: Faz 0 kalkış yuvarlanması/ilk tırmanış (AGL < 30 ft) aileron otoritesi tavanı.
+#: Yerde kanat yatay hedeflenir (``_roll_setpoint`` → 0.0) ve yön burun tekeriyle
+#: tutulur; ±0.30 aileron yüksek dinamik basınçta roll-rate döngüsünü limit-
+#: cycle'a sokup gövdeyi zıplatıyordu (W7-C1 yan rüzgâr: uçak 5.5-5.8 ft AGL'de
+#: sıçrayarak 370 kt'ye kadar kalkamıyor, döngü temizlenince ~250 kt'de
+#: sıçramasız kalkıyor; yüksekte 2.9 g rotasyon sıçraması buradan geliyordu).
+#: 0.10 aileron kanadı yatay tutmaya yeter; 30 ft üstünde tam limit (0.30) döner.
+_AILERON_TAKEOFF_AGL_FT: float = 30.0
+#: Faz 0 aileron kısıtının uygulandığı üst AGL sınırı (ft).
 
 GROUND_AGL_FT: float = 5.6
 #: agl bu değerin altındaysa ve t > 1.0 ise yerde sayılır (A4 kuralı).
@@ -94,6 +104,17 @@ ROTATION_VC_KT: float = 147.5
 #: ikiz durumunda kütle kesri gelmediğinden orta kütle (0.5) varsayılır.
 ROTATION_AGL_FT: float = 200.0
 #: Kalkış tırmanışında ilk 200 ft'de daha dik pitch hedefi (Gen-0 kuralı).
+CLIMB_HANDOVER_START_AGL_FT: float = 200.0
+#: Faz 1 (TIRMANIS) pitch yasasının kalkış yasasından devralmaya başladığı
+#: AGL (ft). Bunun altında/yerde uçak hâlâ kalkış rejimindedir: pitch setpoint
+#: faz 0 rotasyon/tırmanış yasasıyla sürer (W7-C1: t=40 s sabit faz geçişi
+#: uçağı yerde/çok alçakta yakalarsa ani burun-yukarı sıçraması ve yerde
+#: tekerlek kaldırma olmasın diye).
+CLIMB_HANDOVER_END_AGL_FT: float = 600.0
+#: Kalkış pitch yasasından faz 1 tırmanış yasasına doğrusal harmanın tamamlandığı
+#: AGL (ft): 200→600 ft bandında kalkış değeri (0.16/0.12 rad) ile tırmanış
+#: komutu karışır; 600 ft üstünde yasa tamamen tırmanış yasasıdır (bumpless
+#: devir; ayrıca _THETA_SLEW_RATE sürüklemesi geçişi yumuşatır).
 
 _ELEVATOR_LIMIT: float = 0.50
 _RUDDER_LIMIT: float = 0.25
@@ -246,6 +267,12 @@ _THETA_SLEW_RATE: float = 0.06
 #: geçişlerindeki ani guidance sıçramalarını (−0.30 dalış → flare) ve flare
 #: mikro-geçişlerini yumuşatır; 150 ft geçişindeki pencere batışını ~1.6
 #: m/s düşürür (GA eşiği altına — diag_after1/2 kanıtı).
+_ELEVATOR_FILTER_TAU: float = 0.08
+#: Elevator komut hedefine 1. derece alçak geçiren zaman sabiti (sn). Taban
+#: Gen-0 otopilotu elevator'ini aynı tau ile filtreler (``_filt("e", ...,
+#: 0.08)``); ikizde bu filtre yoktu, kalan sensör gürültüsü doğrudan
+#: elevator'a taşınıyordu. Filtre hedefe (slew öncesi) uygulanır; temiz
+#: uçuşta 0.08 sn gecikme mertebesindedir.
 _THETA_SLEW_RATE_FLARE: float = 0.144
 #: Son 60 ft'teki flare sürükleme hızı (rad/sn) — taban otopilotun 0.0012
 #: rad/adım karşılığı; flare zamanında toplanabilsin diye hızlandırılır.
@@ -307,6 +334,23 @@ _VC_GLIDE_KP: float = 0.0003
 _VC_GLIDE_MAX_RAD: float = 0.04
 #: Kapı-altı glide düzeltmesinin burun-aşağı tavanı (rad ~2,3°); faz-5
 #: kıskacı (lo5) ayrıca sınırlar.
+_PHASE5_GEAR_UP_SINK_BIAS_FPS: float = 24.0
+#: Faz 5 (INIS) pitch yasasına takım YUKARIYKEN eklenen batış ön-yükü (ft/s,
+#: aşağı pozitif; ``raw -= fw_pitch_vs_kp * ön_yük``). Opsiyonel durum anahtarı
+#: ``state["gear_up"]`` (A4 `_twin_state` besler; yoksa 0 = nötr) yalnız takım
+#: yukarıdayken devrededir: alt-hatası yasası saf oransal olduğundan irtifa
+#: sıfıra yaklaşırken hdot hedefi de sıfıra çöküyor; takımı yukarı kilitli
+#: ``flap_gear`` göbek inişinde daha az sürükleme + negatif trim alfa ile
+#: uçak pist yüksekliğinde asılı kalıp 760 s görev duvarına takılıyordu
+#: (no_touchdown_float). Normal (takım aşağı) inişler bu sabitten ETKİLENMEZ
+#: (gear_up=0 → bayt-bayt eski yasa); değer W7-C1 ölçümüyle kalibre edilir.
+_PHASE5_GEAR_UP_THETA_MIN_RAD: float = -0.24
+#: Takım yukarı faz-5 dalış tabanı (rad): ``_THETA_CLAMP[5]`` tabanı (-0.12)
+#: yerine geçer. Yüksek irtifada daha dik dalış (düşük sürüklemeli gövde
+#: pistin üstüne vakitlice insin), 150 ft bandında batış profilinin kendisi
+#: değişmediği için GA batış eşiği (6 m/s) korunur; 45 ft flare kapısı ve
+#: altındaki baseline flare servosu aynen çalışır. Normal inişte (gear_up=0)
+#: kullanılmaz.
 
 
 def _wrap_pi(angle: float) -> float:
@@ -793,32 +837,44 @@ class PX4Twin:
         hdot: float,
         on_ground: bool,
         speed_ref: float | None = None,
+        gear_up: bool = False,
     ) -> float:
         """Position_ctrl pitch setpoint'ini üretir (faz profili + korumalar).
 
         ``set_targets(pitch_rad=...)`` verilmişse doğrudan o kullanılır
         (guidance bypass). Faz 0 kalkış: rotaasyon/tırmanış yasası; fazlar
         1-5: alt hatası + tırmanma hızı geri beslemesi, faz-bazlı sıkıştırma
-        ve mush/stall korumaları Gen-0 taban yasasıyla aynıdır. Faz 4-5'te
-        ``speed_ref`` (yaklaşma-hız boşaltma referansı) geldiyse hız taşması
-        sınırlı burun-yukarı boşaltma katkısı üretir (TECS-benzeri hız-irtifa
+        ve mush/stall korumaları Gen-0 taban yasasıyla aynıdır. Faz 1 sabit
+        zamanlı başlar: uçak hâlâ yerdeyse/200 ft altındaysa kalkış yasası
+        sürer, 200→600 ft bandında tırmanış yasasına doğrusal harmanlanır
+        (W7-C1 bumpless kalkış→tırmanış devri). Faz 4-5'te ``speed_ref``
+        (yaklaşma-hız boşaltma referansı) geldiyse hız taşması sınırlı
+        burun-yukarı boşaltma katkısı üretir (TECS-benzeri hız-irtifa
         ayrımı): taşma yoksa katkı 0'dır — yetersiz hızda dalış istemez
         (GA penceresinde hız devri yok koruması). Katkı yalnız
         ``_VC_BLEED_FLOOR_AGL_FT`` üstünde etkindir: kapı altında yasa taban
-        davranışa döner ve son çöküş hızı korunur (temas penceresi).
+        davranışa döner ve son çöküş hızı korunur (temas penceresi). Faz 5'te
+        opsiyonel ``gear_up`` (takım yukarı kilidi) alt-hatası yasasının asılı
+        kalmasını kesen batış ön-yükü ve daha dik dalış tabanı devreye alır
+        (normal inişte ``gear_up=False`` → yasa değişmez).
         """
         pitch_override = self._override.get("pitch_rad")
         if pitch_override is not None:
             return pitch_override
         if phase == 0:
-            if on_ground:
-                if vc >= ROTATION_VC_KT * KT2FPS:
-                    return 0.15  # rotaasyon
-                return 0.0  # yuvarlanma: burun yatık
-            return 0.16 if agl < ROTATION_AGL_FT else 0.12
+            return self._takeoff_pitch(agl, vc, on_ground)
         alt_target = self._override.get("alt_ft", _ALT_TARGETS_FT[phase])
         raw = self._gain("fw_pitch_alt_kp") * (alt_target - alt)
         raw -= self._gain("fw_pitch_vs_kp") * hdot
+        if (
+            phase == 5
+            and gear_up
+            and "alt_ft" not in self._override
+        ):
+            # Takım yukarı (ör. flap_gear kilitli göbek inişi): sıfır irtifa
+            # hedefindeki asılı kalmayı kesen batış ön-yükü (normal iniş
+            # gear_up=0 iken bu dal hiç çalışmaz).
+            raw -= self._gain("fw_pitch_vs_kp") * _PHASE5_GEAR_UP_SINK_BIAS_FPS
         if (
             phase >= 4
             and speed_ref is not None
@@ -842,7 +898,27 @@ class PX4Twin:
             if excess_fps > 0.0:
                 raw -= min(_VC_GLIDE_KP * excess_fps, _VC_GLIDE_MAX_RAD)
         lo, hi = _THETA_CLAMP[phase]
+        if phase == 5 and gear_up:
+            lo = min(lo, _PHASE5_GEAR_UP_THETA_MIN_RAD)
         theta_sp = min(max(raw, lo), hi)
+        if phase == 1:
+            # W7-C1 kalkış→tırmanış devri (bumpless): faz 1 sabit zamanlı
+            # başlar; uçak hâlâ yerdeyse veya 200 ft altındaysa kalkış/rotasyon
+            # yasası sürdürülür, 200→600 ft bandında tırmanış yasasına doğrusal
+            # harmanlanır. Böylece yerdeyken 0.26 rad'lık burun-yukarı sıçraması
+            # (ve geç/kalın kalkışta negatif nz) oluşmaz. 600 ft üstünde yasa
+            # bayt-bayt eski tırmanış yasasıdır.
+            takeoff_sp = self._takeoff_pitch(agl, vc, on_ground)
+            if on_ground:
+                theta_sp = takeoff_sp
+            elif agl < CLIMB_HANDOVER_END_AGL_FT:
+                frac = saturation(
+                    (agl - CLIMB_HANDOVER_START_AGL_FT)
+                    / (CLIMB_HANDOVER_END_AGL_FT - CLIMB_HANDOVER_START_AGL_FT),
+                    0.0,
+                    1.0,
+                )
+                theta_sp = takeoff_sp + frac * (theta_sp - takeoff_sp)
         if phase == 2 and vc < 240.0 * KT2FPS:  # mush koruması
             theta_sp = min(theta_sp, 0.05)
         if phase >= 4 and vc < 160.0 * KT2FPS:  # stall dalış koruması
@@ -850,6 +926,20 @@ class PX4Twin:
         if phase == 5 and on_ground:
             theta_sp = 0.0  # derotasyon
         return theta_sp
+
+    def _takeoff_pitch(self, agl: float, vc: float, on_ground: bool) -> float:
+        """Kalkış (faz 0) ve faz-1 düşük AGL devir pitch setpoint'i.
+
+        Yerdeyken rotaasyon hızı eşiğinde 0.15 rad, altında 0.0 rad (burun
+        yatık); havadayken ilk ``ROTATION_AGL_FT`` altında 0.16 rad, üstünde
+        0.12 rad burun-yukarı (Gen-0 taban kuralı). Faz 1 bu yasayı yerde ve
+        ``CLIMB_HANDOVER_END_AGL_FT`` üstüne kadar harmanla sürdürür.
+        """
+        if on_ground:
+            if vc >= ROTATION_VC_KT * KT2FPS:
+                return 0.15  # rotaasyon
+            return 0.0  # yuvarlanma: burun yatık
+        return 0.16 if agl < ROTATION_AGL_FT else 0.12
 
     def _cross_rate_update(self, cross_m: float, t: float) -> float:
         """Enine-iz hızını filtreli sonlu farkla üretir (``cross_m`` PD'si için).
@@ -966,6 +1056,24 @@ class PX4Twin:
         return saturation(
             head_p + xtk + ki_head * head_i, -_BANK_LIMIT, _BANK_LIMIT
         )
+
+    @staticmethod
+    def _read_gear_up(state: dict) -> bool:
+        """İsteğe bağlı ``state["gear_up"]`` bayrağını savunmacı okur.
+
+        A4'ün ``_read_state``/``_twin_state`` izdüşümü ``gear_up`` = 1.0
+        taşır (takım komutu ve konumu yukarı — ``flap_gear`` kilitli göbek
+        inişi); anahtar yoksa/bozuksa sessizce ``False`` döner (``cross_m``
+        ile aynı opsiyonel-alan disiplini: asla yükseltmez).
+        """
+        raw = state.get("gear_up")
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)):
+            value = float(raw)
+            if math.isfinite(value):
+                return value >= 0.5
+        return False
 
     @staticmethod
     def _read_cross_m(state: dict) -> float | None:
@@ -1221,7 +1329,7 @@ class PX4Twin:
         cross_rate = self._cross_rate_update(cross_m, t) if cross_m is not None else 0.0
         psi_err_filt = self._filter("psi_err", psi_err, dt_f, _ERR_FILTER_TAU)
         theta_sp = self._pitch_setpoint(
-            phase, alt, agl, vc, hdot, on_ground, vc_ref
+            phase, alt, agl, vc, hdot, on_ground, vc_ref, self._read_gear_up(state)
         )
         # Pitch setpoint sürüklemesi: taban otopilotun kanıtlanmış theta_s
         # yumuşatması (faz/flare mikro-geçişlerinde ani burun komutunu keser;
@@ -1285,7 +1393,10 @@ class PX4Twin:
             dt_f,
             _RATE_INTEGRAL_LIMIT,
         )
-        aileron = saturation(aileron_raw, -_AILERON_LIMIT[phase], _AILERON_LIMIT[phase])
+        aileron_limit = _AILERON_LIMIT[phase]
+        if phase == 0 and agl < _AILERON_TAKEOFF_AGL_FT:
+            aileron_limit = min(aileron_limit, _AILERON_TAKEOFF_LIMIT)
+        aileron = saturation(aileron_raw, -aileron_limit, aileron_limit)
         elevator_raw = self._pid(
             "pitch_rate",
             q_sp,
@@ -1295,7 +1406,12 @@ class PX4Twin:
             dt_f,
             _RATE_INTEGRAL_LIMIT,
         )
-        elevator = saturation(-elevator_raw, -_ELEVATOR_LIMIT, _ELEVATOR_LIMIT)
+        elevator_cmd = -elevator_raw
+        if _ELEVATOR_FILTER_TAU > 0.0:
+            elevator_cmd = self._filter(
+                "elevator_lpf", elevator_cmd, dt_f, _ELEVATOR_FILTER_TAU
+            )
+        elevator = saturation(elevator_cmd, -_ELEVATOR_LIMIT, _ELEVATOR_LIMIT)
         rudder_rate = self._pid(
             "yaw_rate",
             r_sp,
@@ -1377,16 +1493,28 @@ class PX4Twin:
 
         # --- hız hattı: faz tabanı + hız PI ---
         throttle_base = self._throttle_base(phase, t, agl, vc, alt)
-        throttle_pi = self._pid(
-            "throttle",
-            speed_target,
-            vt,
-            self._gain("fw_throttle_kp"),
-            self._gain("fw_throttle_ki"),
-            dt_f,
-            _THR_INTEGRAL_LIMIT,
-        )
-        throttle = saturation(throttle_base + throttle_pi, 0.0, _THR_MIL)
+        if phase == 0 and override_spd is None:
+            # Faz 0 KALKIS: hız hedefi kullanılmaz (rampa yasası — bkz.
+            # _SPD_TARGETS_KT notu). Hız PI'ı kapatılmazsa 180 kt'lik faz-0
+            # hedefi kalkış rampasını kısıp uçağı yerde 180 kt'de tutuyor,
+            # rotasyon hızına (F-16 modelinde ~210 kt) çıkmasını engelliyordu
+            # → t=40 s faz 1 geçişi yerde/5 ft AGL'de yakalıyor, takım
+            # toplanınca gövde yere çöküp nz sıçraması (4.4-5.3 g) üretiyordu
+            # (W7-C1). Rampa tabanı tek başına tam askeri güce çıkar
+            # (Gen-0 taban otopilotuyla aynı davranış); açık speed_fps
+            # override'ı verildiyse PI yine çalışır.
+            throttle = saturation(throttle_base, 0.0, _THR_MIL)
+        else:
+            throttle_pi = self._pid(
+                "throttle",
+                speed_target,
+                vt,
+                self._gain("fw_throttle_kp"),
+                self._gain("fw_throttle_ki"),
+                dt_f,
+                _THR_INTEGRAL_LIMIT,
+            )
+            throttle = saturation(throttle_base + throttle_pi, 0.0, _THR_MIL)
 
         # Speedbrake kıskacı eski faz hedefiyle sabit kalır: yaklaşma-hız
         # referansı fren programını KAYDIRMAZ (W3-C kanıt penceresinde fren

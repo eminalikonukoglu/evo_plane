@@ -16,6 +16,8 @@ Sahiplik: A3 (plan.md §14.1); yazma hakkı yalnızca ``scenarios/`` klasöründ
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,6 +33,29 @@ FAILURE_TYPES: tuple[str, ...] = (
 
 ONSET_PHASES: tuple[str, ...] = ("takeoff", "climb", "cruise", "approach", "landing")
 # Görev fazları (plan.md §6); arıza enjeksiyonu bunlardan birinde başlar.
+
+PROFILE_VALUES: tuple[str, ...] = (
+    "takeoff",
+    "climb",
+    "cruise",
+    "approach",
+    "landing",
+    "full_mission",
+)
+# Şema ``profile`` enum'u (scenario.schema.json v1.1.0).
+
+#: Şema senaryo kimliği kuralı: boş olamaz, A-Z a-z 0-9 _ . : - ve en çok 80 karakter.
+SCENARIO_ID_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_.:-]{1,80}\Z")
+
+
+def _finite_number(name: str, value: Any) -> float:
+    """Sonlu sayı doğrulaması (bool/str/NaN/inf reddedilir; hata ``ValueError``)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} sayı olmalı: {value!r}")  # noqa: TRY004 — şema-dışı örnek ValueError
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{name} sonlu olmalı: {value!r}")
+    return number
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,14 +73,22 @@ class Wind:
     shear_top_alt_m: float
 
     def __post_init__(self) -> None:
-        """Temel fiziksel aralıkları doğrular."""
-        if self.speed_kt < 0.0:
+        """Temel fiziksel aralıkları doğrular (sonlu sayı, bool tipi, aralıklar)."""
+        speed = _finite_number("speed_kt", self.speed_kt)
+        direction = _finite_number("direction_deg", self.direction_deg)
+        gust = _finite_number("gust_kt", self.gust_kt)
+        top_alt = _finite_number("shear_top_alt_m", self.shear_top_alt_m)
+        if not isinstance(self.shear_enabled, bool):
+            raise ValueError(  # noqa: TRY004 — şema-dışı örnek ValueError
+                f"shear_enabled boolean olmalı: {self.shear_enabled!r}"
+            )
+        if speed < 0.0:
             raise ValueError(f"speed_kt negatif olamaz: {self.speed_kt}")
-        if self.gust_kt < 0.0:
+        if gust < 0.0:
             raise ValueError(f"gust_kt negatif olamaz: {self.gust_kt}")
-        if not 0.0 <= self.direction_deg <= 360.0:
+        if not 0.0 <= direction <= 360.0:
             raise ValueError(f"direction_deg [0, 360] dışında: {self.direction_deg}")
-        if self.shear_top_alt_m < 0.0:
+        if top_alt < 0.0:
             raise ValueError(f"shear_top_alt_m negatif olamaz: {self.shear_top_alt_m}")
 
     def to_dict(self) -> dict[str, Any]:
@@ -83,12 +116,13 @@ class Failure:
     severity: float
 
     def __post_init__(self) -> None:
-        """Sözcük dağarcığını ve şiddet aralığını doğrular."""
+        """Sözcük dağarcığını ve şiddet aralığını doğrular (sonlu sayı)."""
         if self.type not in FAILURE_TYPES:
             raise ValueError(f"bilinmeyen arıza türü: {self.type!r}")
         if self.onset_phase not in ONSET_PHASES:
             raise ValueError(f"bilinmeyen görev fazı: {self.onset_phase!r}")
-        if not 0.0 <= self.severity <= 1.0:
+        severity = _finite_number("severity", self.severity)
+        if not 0.0 <= severity <= 1.0:
             raise ValueError(f"severity [0, 1] aralığında değil: {self.severity}")
 
     def to_dict(self) -> dict[str, Any]:
@@ -126,18 +160,37 @@ class Scenario:
     payload_margin_kg: float | None = None
 
     def __post_init__(self) -> None:
-        """Kütle gibi temel alanları doğrular; CG'de sınır aşımına izin verilir."""
-        if self.mass_kg <= 0.0:
+        """Kimlik/tohum/profil ve temel sayısal alanları doğrular; CG'de sınır aşımına izin verilir."""
+        if not isinstance(self.scenario_id, str) or not SCENARIO_ID_PATTERN.match(
+            self.scenario_id
+        ):
+            raise ValueError(
+                "scenario_id 1-80 karakter olmalı; yalnız A-Z a-z 0-9 _ . : - içerebilir: "
+                f"{self.scenario_id!r}"
+            )
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int) or self.seed < 0:
+            raise ValueError(f"seed negatif olmayan tam sayı olmalı: {self.seed!r}")
+        if self.profile not in PROFILE_VALUES:
+            raise ValueError(
+                f"profile geçersiz: {self.profile!r} (izinli: {list(PROFILE_VALUES)})"
+            )
+        if not isinstance(self.wind, Wind):
+            raise ValueError(  # noqa: TRY004 — şema-dışı örnek ValueError
+                f"wind Wind olmalı: {type(self.wind).__name__}"
+            )
+        if not isinstance(self.failure, Failure):
+            raise ValueError(  # noqa: TRY004 — şema-dışı örnek ValueError
+                f"failure Failure olmalı: {type(self.failure).__name__}"
+            )
+        mass = _finite_number("mass_kg", self.mass_kg)
+        if mass <= 0.0:
             raise ValueError(f"mass_kg pozitif olmalı: {self.mass_kg}")
+        _finite_number("cg_offset_m", self.cg_offset_m)
         if self.payload_margin_kg is not None:
-            margin = self.payload_margin_kg
-            if isinstance(margin, bool) or not isinstance(margin, (int, float)):
-                raise TypeError(
-                    f"payload_margin_kg sayısal olmalı ya da None: {margin!r}"
-                )
+            margin = _finite_number("payload_margin_kg", self.payload_margin_kg)
             if margin < 0.0:
                 raise ValueError(
-                    f"payload_margin_kg negatif olamaz (şema minimum 0): {margin}"
+                    f"payload_margin_kg negatif olamaz (şema minimum 0): {self.payload_margin_kg}"
                 )
 
     def to_dict(self) -> dict[str, Any]:

@@ -30,11 +30,19 @@ Durumlar: ``pending → running → done | failed``; ``pending → canceled``;
 aynı fiziksel senaryo + aynı tanım paketiyle daha önce koşulmuş iş.
 
 Şema sürümü ``w6_queue/3``: ``w6_queue/1`` ve ``w6_queue/2`` dosyaları açılışta
-otomatik yükseltilir — eksik ``jobs`` kolonları (``cancel_requested`` +
-``infra_failure``, varsayılan 0) ``PRAGMA table_info(jobs)`` kontrolüyle
-``ALTER TABLE jobs ADD COLUMN`` ile eklenir, ``audit`` tablosu
-``CREATE TABLE IF NOT EXISTS`` ile kurulur; bilinmeyen sürüm ``ValueError``
-ile reddedilir.
+otomatik yükseltilir — önce yalnız ``meta`` tablosundaki sürüm okunur (bilinmeyen
+ya da gelecek sürüm DDL çalıştırılmadan ``ValueError`` ile reddedilir), eski
+sürümden yükseltmeden önce ``<queue>.bak-<eski_sürüm>-<ts>`` yedeği alınır
+(``migration_note`` / ``migration_backup_path``), eksik ``jobs`` kolonları
+(``cancel_requested`` + ``infra_failure``, varsayılan 0) ``PRAGMA
+table_info(jobs)`` kontrolüyle ``ALTER TABLE jobs ADD COLUMN`` ile eklenir,
+``audit`` tablosu ``CREATE TABLE IF NOT EXISTS`` ile kurulur.
+
+Parti ekleme (``create_batch``): ``enqueue=False`` iken yeni (reuse edilmeyen)
+işler aynı yazma işleminde ``canceled`` olarak eklenir (dönüşte
+``pending=0``, ``canceled=n``); reuse kopyası yalnız ``infra_failure = 0 AND
+error IS NULL`` bitmiş işlerden alınır, kopyanın ``summary_json`` içindeki
+``scenario_id`` yeni kimliğe yazılır.
 
 Adalet/yaşlanma (``claim(..., aging_s=3600.0)``): etkin öncelik
 ``priority + MAX(0.0, now - created_at) / aging_s``; yaşlı iş her ``aging_s``
@@ -352,9 +360,12 @@ def normalize_def_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(options["use_twin_commands"], bool):
         raise TypeError("options.use_twin_commands boolean olmalı")
     speedup = options["cruise_speedup"]
-    if isinstance(speedup, bool) or not isinstance(speedup, (int, float)) or float(speedup) <= 0.0:
-        raise ValueError("options.cruise_speedup pozitif sayı olmalı")
-    options["cruise_speedup"] = float(speedup)
+    if isinstance(speedup, bool) or not isinstance(speedup, (int, float)):
+        raise TypeError("options.cruise_speedup sonlu ve pozitif sayı olmalı")
+    speedup_f = float(speedup)
+    if not math.isfinite(speedup_f) or speedup_f <= 0.0:
+        raise ValueError("options.cruise_speedup sonlu ve pozitif sayı olmalı")
+    options["cruise_speedup"] = speedup_f
     return {"aircraft_def": aircraft_def, "autopilot_def": autopilot_def, "options": options}
 
 
@@ -386,7 +397,37 @@ def _row_normalize(raw: Any) -> dict[str, Any]:
         if isinstance(probability, bool) or not isinstance(probability, (int, float)):
             raise TypeError(f"probability sayı olmalı: {probability!r}")
         probability = float(probability)
+        if not math.isfinite(probability) or probability < 0.0:
+            raise ValueError(f"probability sonlu ve ≥ 0 olmalı: {probability!r}")
     return {"scenario": scenario, "label": label, "notes": notes, "probability": probability}
+
+
+def _safe_json_loads(raw: Any, default: Any) -> Any:
+    """Bozuk/eksik JSON'da çökmeden ``default`` döndürür (okuma tarafı dayanıklılığı)."""
+    if raw is None:
+        return default
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return default
+    if not isinstance(raw, str):
+        return default
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _json_dict_or_empty(raw: Any) -> dict[str, Any]:
+    """JSON nesnesi çözülürse onu, değilse boş sözlük döndürür."""
+    loaded = _safe_json_loads(raw, None)
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _like_escape(text: str) -> str:
+    """``LIKE`` deseni için ``%``, ``_`` ve ``\\`` kaçışlar (``ESCAPE '\\'`` ile)."""
+    return str(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class QueueStore:
@@ -401,16 +442,24 @@ class QueueStore:
     def __init__(self, path: str | Path, *, timeout_s: float = 30.0) -> None:
         self.path = Path(path)
         self.timeout_s = float(timeout_s)
+        #: Bu açılışta yapılan şema yükseltmesinin notu (ör. ``"w6_queue/2 → w6_queue/3"``).
+        self.migration_note: str | None = None
+        #: Yükseltme öncesi alınan yedeğin yolu (yükseltme yoksa ``None``).
+        self.migration_backup_path: str | None = None
         if str(self.path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.path), timeout=self.timeout_s, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute(f"PRAGMA busy_timeout={int(self.timeout_s * 1000)}")
-        if str(self.path) != ":memory:":
-            self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._init_schema()
+        try:
+            self._conn.execute(f"PRAGMA busy_timeout={int(self.timeout_s * 1000)}")
+            if str(self.path) != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._init_schema()
+        except BaseException:
+            self.close()
+            raise
 
     # ------------------------------------------------------------ yaşam döngüsü
     def close(self) -> None:
@@ -437,10 +486,26 @@ class QueueStore:
             raise
         self._conn.execute("COMMIT")
 
+    def _read_schema_version(self) -> str | None:
+        """Yalnız ``meta`` tablosundan ``schema_version`` okur (hiçbir DDL çalıştırmaz).
+
+        ``meta`` tablosu yoksa (yeni dosya) ``None`` döner.
+        """
+        has_meta = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'"
+        ).fetchone()
+        if has_meta is None:
+            return None
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()
+        return None if row is None else str(row["value"])
+
     def _init_schema(self) -> None:
-        self._conn.executescript(_SCHEMA_SQL)
-        existing = self.get_meta("schema_version")
+        existing = self._read_schema_version()
         if existing is None:
+            # Yeni kuyruk (ya da meta.schema_version'sız boş dosya): şemayı kur.
+            self._conn.executescript(_SCHEMA_SQL)
             with self._tx() as conn:
                 conn.execute(
                     "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
@@ -450,12 +515,39 @@ class QueueStore:
                     "INSERT OR IGNORE INTO meta(key, value) VALUES ('created_at', ?)",
                     (repr(time.time()),),
                 )
+        elif existing == QUEUE_SCHEMA_VERSION:
+            # Güncel sürüm: eksik yardımcı tablolar varsa tamamla (idempotent DDL).
+            self._conn.executescript(_SCHEMA_SQL)
         elif existing in (QUEUE_SCHEMA_VERSION_V1, QUEUE_SCHEMA_VERSION_V2):
+            self._backup_before_migration(existing)
             self._migrate_to_current()
-        elif existing != QUEUE_SCHEMA_VERSION:
+            self.migration_note = f"{existing} → {QUEUE_SCHEMA_VERSION}"
+        else:
             raise ValueError(
                 f"kuyruk şeması uyumsuz: dosyada {existing!r}, bu kod {QUEUE_SCHEMA_VERSION!r} bekliyor ({self.path})"
             )
+
+    def _backup_before_migration(self, old_version: str) -> Path:
+        """Yükseltme öncesi kuyruk dosyasının SQLite yedek kopyasını alır.
+
+        Dosya adı ``<queue>.bak-<eski_sürüm>-<ts>`` (ör. ``queue.sqlite3.bak-2-20261222-120000``).
+        WAL içeriği ``Connection.backup`` ile tek dosyaya kopyalanır.
+        """
+        short = old_version.rsplit("/", 1)[-1] or old_version
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        candidate = Path(f"{self.path}.bak-{short}-{stamp}")
+        counter = 1
+        while candidate.exists():
+            candidate = Path(f"{self.path}.bak-{short}-{stamp}-{counter}")
+            counter += 1
+        dest = sqlite3.connect(str(candidate))
+        try:
+            self._conn.backup(dest)
+            dest.commit()
+        finally:
+            dest.close()
+        self.migration_backup_path = str(candidate)
+        return candidate
 
     def _migrate_to_current(self) -> None:
         """``w6_queue/1`` ya da ``w6_queue/2`` dosyasını yerinde ``w6_queue/3``'e yükseltir.
@@ -541,13 +633,20 @@ class QueueStore:
             audit_id = int(cur.lastrowid)
         return audit_id
 
-    def list_audit(self, *, limit: int = 50, action: str | None = None) -> list[dict[str, Any]]:
+    def list_audit(
+        self,
+        *,
+        limit: int = 50,
+        action: str | None = None,
+        actor: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Denetim kayıtları (en yeni önce: ``at DESC, id DESC``).
 
         Args:
             limit: En çok kaç kayıt (1..``AUDIT_LIST_MAX_LIMIT``). ``< 1`` →
                 ``ValueError``; üst sınırı aşan değer 500'e kırpılır.
             action: Yalnız bu eylemin kayıtları (``None`` → tümü).
+            actor: Yalnız bu aktörün kayıtları (tam eşleşme; ``None`` → tümü).
 
         Returns:
             ``{"id", "at", "actor", "action", "target", "detail"}`` sözlükleri.
@@ -556,10 +655,16 @@ class QueueStore:
             raise ValueError("limit ≥ 1 tam sayı olmalı")
         capped = min(int(limit), AUDIT_LIST_MAX_LIMIT)
         sql = "SELECT id, at, actor, action, target, detail FROM audit"
+        clauses: list[str] = []
         params: list[Any] = []
         if action is not None:
-            sql += " WHERE action = ?"
+            clauses.append("action = ?")
             params.append(action)
+        if actor is not None:
+            clauses.append("actor = ?")
+            params.append(actor)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY at DESC, id DESC LIMIT ?"
         params.append(capped)
         rows = self._conn.execute(sql, params).fetchall()
@@ -574,6 +679,29 @@ class QueueStore:
             }
             for row in rows
         ]
+
+    def prune_audit(self, older_than_days: float, *, now: float | None = None) -> int:
+        """``at < now − older_than_days * 86400`` olan denetim kayıtlarını siler.
+
+        Args:
+            older_than_days: Gün cinsinden eşik (sonlu ve ≥ 0 olmalı; aksi
+                ``ValueError``).
+            now: Referans zaman (``None`` → ``time.time()``).
+
+        Returns:
+            Silinen kayıt sayısı.
+        """
+        try:
+            days = float("nan") if isinstance(older_than_days, bool) else float(older_than_days)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("older_than_days sonlu ve ≥ 0 sayı olmalı") from exc
+        if not math.isfinite(days) or days < 0.0:
+            raise ValueError("older_than_days sonlu ve ≥ 0 sayı olmalı")
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - days * 86400.0
+        with self._tx() as conn:
+            cur = conn.execute("DELETE FROM audit WHERE at < ?", (cutoff,))
+        return int(cur.rowcount)
 
     # ------------------------------------------------------------ partiler
     def create_batch(
@@ -590,6 +718,7 @@ class QueueStore:
         priority: int = 0,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         reuse: bool = True,
+        enqueue: bool = True,
         batch_meta: dict[str, Any] | None = None,
         batch_id: str | None = None,
         now: float | None = None,
@@ -604,17 +733,23 @@ class QueueStore:
             seed, mode, axes: Üretim üst verisi (parti kaydına yazılır).
             priority: İş önceliği (büyük önce).
             max_attempts: İş başına deneme hakkı (≥ 1).
-            reuse: Aynı fiziksel senaryo + aynı tanım paketiyle bitmiş iş varsa
+            reuse: Aynı fiziksel senaryo + aynı tanım paketiyle başarıyla bitmiş
+                (``done``, ``infra_failure=0``, ``error IS NULL``) iş varsa
                 sonucu kopyala (``done`` + ``reused=1``); yoksa ``pending``.
+            enqueue: ``False`` → yeni (reuse edilmeyen) işler aynı yazma
+                işleminde ``canceled`` olarak eklenir (``pending=0``,
+                ``canceled=n``); reuse edilen ``done`` işler ``done`` kalır.
             batch_meta: Ek üst veri (ör. içe aktarma hataları, kaynak dosya adı).
             batch_id / now: Test enjeksiyonu (varsayılan: zaman damgalı rastgele).
 
         Returns:
-            ``{"batch_id", "count", "pending", "reused", "def_hash"}``.
+            ``{"batch_id", "count", "pending", "reused", "canceled", "def_hash"}``
+            — ``pending`` kuyruğa giren (``enqueue=False`` iken 0), ``canceled``
+            doğrudan iptal edilmiş yeni iş sayısıdır.
 
         Raises:
             ValueError: Boş parti, yinelenen ``scenario_id``, geçersiz
-                ``max_attempts``/``source`` ya da tanım paketi.
+                ``max_attempts``/``source``/``probability`` ya da tanım paketi.
         """
         if not rows:
             raise ValueError("parti boş olamaz (en az bir senaryo satırı)")
@@ -642,6 +777,7 @@ class QueueStore:
 
         pending = 0
         reused = 0
+        canceled = 0
         with self._tx() as conn:
             if batch_id is None:
                 stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime(ts))
@@ -686,13 +822,20 @@ class QueueStore:
                 if reuse:
                     reuse_row = conn.execute(
                         "SELECT outcome, max_g, failure_reasons_json, summary_json, wall_s, "
-                        "run_dir, infra_failure, error FROM jobs WHERE scenario_hash = ? "
+                        "run_dir FROM jobs WHERE scenario_hash = ? "
                         "AND def_hash = ? AND status = 'done' AND summary_json IS NOT NULL "
+                        "AND infra_failure = 0 AND error IS NULL "
                         "ORDER BY id DESC LIMIT 1",
                         (item["scenario_hash"], def_hash),
                     ).fetchone()
                 if reuse_row is not None:
                     reused += 1
+                    summary_json = reuse_row["summary_json"]
+                    copied_summary = _safe_json_loads(summary_json, None)
+                    if isinstance(copied_summary, dict):
+                        copied_summary = dict(copied_summary)
+                        copied_summary["scenario_id"] = item["scenario_id"]
+                        summary_json = canonical_json(copied_summary)
                     conn.execute(
                         "INSERT INTO jobs(batch_id, scenario_id, scenario_hash, def_hash, "
                         "scenario_json, label, notes, probability, priority, status, attempts, "
@@ -700,7 +843,7 @@ class QueueStore:
                         "wall_s, run_dir, infra_failure, error, created_at, finished_at, "
                         "updated_at) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'done', 0, ?, 1, ?, ?, ?, ?, ?, ?, "
-                        "?, ?, ?, ?, ?)",
+                        "0, NULL, ?, ?, ?)",
                         (
                             batch_id,
                             item["scenario_id"],
@@ -715,17 +858,15 @@ class QueueStore:
                             reuse_row["outcome"],
                             reuse_row["max_g"],
                             reuse_row["failure_reasons_json"],
-                            reuse_row["summary_json"],
+                            summary_json,
                             reuse_row["wall_s"],
                             reuse_row["run_dir"],
-                            reuse_row["infra_failure"],
-                            reuse_row["error"],
                             ts,
                             ts,
                             ts,
                         ),
                     )
-                else:
+                elif enqueue:
                     pending += 1
                     conn.execute(
                         "INSERT INTO jobs(batch_id, scenario_id, scenario_hash, def_hash, "
@@ -747,11 +888,35 @@ class QueueStore:
                             ts,
                         ),
                     )
+                else:
+                    canceled += 1
+                    conn.execute(
+                        "INSERT INTO jobs(batch_id, scenario_id, scenario_hash, def_hash, "
+                        "scenario_json, label, notes, probability, priority, status, attempts, "
+                        "max_attempts, cancel_requested, created_at, finished_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'canceled', 0, ?, 0, ?, ?, ?)",
+                        (
+                            batch_id,
+                            item["scenario_id"],
+                            item["scenario_hash"],
+                            def_hash,
+                            scenario_json,
+                            item["label"],
+                            item["notes"],
+                            item["probability"],
+                            int(priority),
+                            max_attempts,
+                            ts,
+                            ts,
+                            ts,
+                        ),
+                    )
         return {
             "batch_id": batch_id,
             "count": len(prepared),
             "pending": pending,
             "reused": reused,
+            "canceled": canceled,
             "def_hash": def_hash,
         }
 
@@ -871,12 +1036,20 @@ class QueueStore:
             conn.execute("DELETE FROM batches WHERE batch_id = ?", (batch_id,))
         return int(deleted)
 
+    def set_batch_notes(self, batch_id: str, notes: str) -> bool:
+        """Partinin notunu günceller; parti yoksa ``False`` döner."""
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE batches SET notes = ? WHERE batch_id = ?", (str(notes), batch_id)
+            )
+        return cur.rowcount == 1
+
     # ------------------------------------------------------------ işler: engine tarafı
     def _reclaim_expired(self, conn: sqlite3.Connection, ts: float) -> None:
         """Lease süresi dolmuş ``running`` işleri kurtarır (canceled/pending/failed)."""
         conn.execute(
             "UPDATE jobs SET status = 'canceled', lease_token = NULL, lease_expires_at = NULL, "
-            "cancel_requested = 0, error = ?, finished_at = ?, updated_at = ? "
+            "worker_id = NULL, cancel_requested = 0, error = ?, finished_at = ?, updated_at = ? "
             "WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ? "
             "AND cancel_requested = 1",
             (CANCEL_EXPIRED_REASON, ts, ts, ts),
@@ -1086,9 +1259,12 @@ class QueueStore:
             attempts = int(row["attempts"])
             max_attempts = int(row["max_attempts"])
             if retry and attempts < max_attempts:
+                # cancel_requested sıfırlanır: iptal işaretli iş pending'de sıkışmaz,
+                # sonraki claim onu yeniden alabilir (H04).
                 conn.execute(
                     "UPDATE jobs SET status = 'pending', lease_token = NULL, lease_expires_at = NULL, "
-                    "worker_id = NULL, available_at = ?, error = ?, updated_at = ? WHERE id = ?",
+                    "worker_id = NULL, cancel_requested = 0, available_at = ?, error = ?, "
+                    "updated_at = ? WHERE id = ?",
                     (ts + float(retry_delay_s), str(error), ts, int(job_id)),
                 )
                 return "pending"
@@ -1118,8 +1294,8 @@ class QueueStore:
         ts = time.time() if now is None else float(now)
         with self._tx() as conn:
             cur = conn.execute(
-                "UPDATE jobs SET status = 'canceled', cancel_requested = 0, finished_at = ?, "
-                "updated_at = ? WHERE id = ? AND status = 'pending'",
+                "UPDATE jobs SET status = 'canceled', cancel_requested = 0, worker_id = NULL, "
+                "finished_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
                 (ts, ts, int(job_id)),
             )
         return cur.rowcount == 1
@@ -1141,8 +1317,8 @@ class QueueStore:
             status = str(row["status"])
             if status == "pending":
                 conn.execute(
-                    "UPDATE jobs SET status = 'canceled', cancel_requested = 0, finished_at = ?, "
-                    "updated_at = ? WHERE id = ? AND status = 'pending'",
+                    "UPDATE jobs SET status = 'canceled', cancel_requested = 0, worker_id = NULL, "
+                    "finished_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
                     (ts, ts, int(job_id)),
                 )
                 return "canceled"
@@ -1168,7 +1344,8 @@ class QueueStore:
         with self._tx() as conn:
             cur = conn.execute(
                 "UPDATE jobs SET status = 'canceled', finished_at = ?, updated_at = ?, error = ?, "
-                "lease_token = NULL, lease_expires_at = NULL, cancel_requested = 0 "
+                "lease_token = NULL, lease_expires_at = NULL, worker_id = NULL, "
+                "cancel_requested = 0 "
                 "WHERE id = ? AND status = 'running' AND lease_token = ?",
                 (ts, ts, str(reason), int(job_id), lease_token),
             )
@@ -1181,16 +1358,41 @@ class QueueStore:
         ).fetchone()
         return bool(row is not None and int(row["cancel_requested"]))
 
-    def retry_failed(self, *, batch_id: str | None = None, now: float | None = None) -> int:
-        """``failed``/``canceled`` işleri (varsa partide) yeniden kuyruğa alır."""
+    def retry_failed(
+        self,
+        *,
+        batch_id: str | None = None,
+        status: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        """``failed``/``canceled`` işleri (varsa partide) yeniden kuyruğa alır.
+
+        Args:
+            batch_id: Yalnız bu partinin işleri (``None`` → tüm kuyruk).
+            status: ``None`` ya da ``"both"`` → failed + canceled; ``"failed"`` →
+                yalnız failed; ``"canceled"`` → yalnız canceled; başka değer
+                ``ValueError``.
+            now: Test enjeksiyonu.
+        """
+        if status is None or status == "both":
+            wanted = ("failed", "canceled")
+        elif status == "failed":
+            wanted = ("failed",)
+        elif status == "canceled":
+            wanted = ("canceled",)
+        else:
+            raise ValueError(
+                f"bilinmeyen retry_failed durumu: {status!r} (izinli: failed, canceled, both)"
+            )
         ts = time.time() if now is None else float(now)
+        placeholders = ", ".join("?" for _ in wanted)
         sql = (
             "UPDATE jobs SET status = 'pending', attempts = 0, error = NULL, available_at = ?, "
             "lease_token = NULL, lease_expires_at = NULL, worker_id = NULL, started_at = NULL, "
             "finished_at = NULL, cancel_requested = 0, infra_failure = 0, updated_at = ? "
-            "WHERE status IN ('failed', 'canceled')"
+            f"WHERE status IN ({placeholders})"
         )
-        params: list[Any] = [ts, ts]
+        params: list[Any] = [ts, ts, *wanted]
         if batch_id is not None:
             sql += " AND batch_id = ?"
             params.append(batch_id)
@@ -1203,11 +1405,24 @@ class QueueStore:
         ts = time.time() if now is None else float(now)
         with self._tx() as conn:
             cur = conn.execute(
-                "UPDATE jobs SET status = 'canceled', cancel_requested = 0, finished_at = ?, "
-                "updated_at = ? WHERE batch_id = ? AND status = 'pending'",
+                "UPDATE jobs SET status = 'canceled', cancel_requested = 0, worker_id = NULL, "
+                "finished_at = ?, updated_at = ? WHERE batch_id = ? AND status = 'pending'",
                 (ts, ts, batch_id),
             )
         return int(cur.rowcount)
+
+    def delete_job(self, job_id: int) -> bool:
+        """Yalnız terminal (``done``/``failed``/``canceled``) işi siler.
+
+        Returns:
+            Silindiyse ``True``; iş yoksa ya da ``pending``/``running`` ise ``False``.
+        """
+        with self._tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM jobs WHERE id = ? AND status IN ('done', 'failed', 'canceled')",
+                (int(job_id),),
+            )
+        return cur.rowcount == 1
 
     # ------------------------------------------------------------ işçiler
     def register_worker(
@@ -1313,7 +1528,7 @@ class QueueStore:
                     "chunks_done": int(row["chunks_done"]),
                     "jobs_done": int(row["jobs_done"]),
                     "jobs_failed": int(row["jobs_failed"]),
-                    "info": json.loads(row["info"]) if row["info"] else {},
+                    "info": _json_dict_or_empty(row["info"]) if row["info"] else {},
                 }
             )
         return out
@@ -1321,10 +1536,13 @@ class QueueStore:
     # ------------------------------------------------------------ okuma / istatistik
     @staticmethod
     def _job_brief(row: sqlite3.Row) -> dict[str, Any]:
-        scenario = json.loads(row["scenario_json"])
+        # Bozuk/nesne olmayan JSON'larda çökmeden güvenli varsayılanlara düşülür.
+        scenario = _json_dict_or_empty(row["scenario_json"])
         wind = scenario.get("wind") if isinstance(scenario.get("wind"), dict) else {}
         failure = scenario.get("failure") if isinstance(scenario.get("failure"), dict) else {}
-        reasons = json.loads(row["failure_reasons_json"]) if row["failure_reasons_json"] else []
+        reasons = _safe_json_loads(row["failure_reasons_json"], [])
+        if not isinstance(reasons, list):
+            reasons = []
         return {
             "id": int(row["id"]),
             "batch_id": row["batch_id"],
@@ -1342,7 +1560,7 @@ class QueueStore:
             "infra_failure": bool(row["infra_failure"]),
             "outcome": row["outcome"],
             "max_g": row["max_g"],
-            "failure_reasons": reasons if isinstance(reasons, list) else [],
+            "failure_reasons": reasons,
             "wall_s": row["wall_s"],
             "error": row["error"],
             "created_at": row["created_at"],
@@ -1363,16 +1581,41 @@ class QueueStore:
         }
 
     @staticmethod
+    def _flag_filter(name: str, value: bool | int | None) -> int | None:
+        """``infra_failure``/``reused`` süzgecini 0/1'e doğrular (``None`` → süzgeç yok)."""
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return 1 if value else 0
+        if isinstance(value, int) and value in (0, 1):
+            return value
+        raise ValueError(f"{name} 0, 1 ya da None olmalı: {value!r}")
+
+    @classmethod
     def _jobs_where(
+        cls,
         *,
         batch_id: str | None = None,
         status: str | None = None,
         outcome: str | None = None,
         search: str | None = None,
+        infra_failure: bool | int | None = None,
+        reused: bool | int | None = None,
     ) -> tuple[str, list[Any]]:
-        """``list_jobs``/``count_jobs`` ortak süzgeç ifadesi + parametreleri."""
+        """``list_jobs``/``count_jobs`` ortak süzgeç ifadesi + parametreleri.
+
+        ``search`` içindeki ``%``, ``_`` ve ``\\`` karakterleri ``ESCAPE '\\'``
+        ile kaçırılır (joker gibi davranmaz); ``outcome`` ``JOB_OUTCOMES``
+        içinde olmalıdır; ``infra_failure``/``reused`` 0/1 (ya da bool/None).
+        """
         if status is not None and status not in JOB_STATUSES:
             raise ValueError(f"bilinmeyen durum: {status!r}")
+        if outcome is not None and outcome not in JOB_OUTCOMES:
+            raise ValueError(
+                f"bilinmeyen outcome: {outcome!r} (izinli: {list(JOB_OUTCOMES)})"
+            )
+        infra_flag = cls._flag_filter("infra_failure", infra_failure)
+        reused_flag = cls._flag_filter("reused", reused)
         clauses: list[str] = []
         params: list[Any] = []
         if batch_id is not None:
@@ -1384,9 +1627,15 @@ class QueueStore:
         if outcome is not None:
             clauses.append("outcome = ?")
             params.append(outcome)
+        if infra_flag is not None:
+            clauses.append("infra_failure = ?")
+            params.append(infra_flag)
+        if reused_flag is not None:
+            clauses.append("reused = ?")
+            params.append(reused_flag)
         if search:
-            clauses.append("(scenario_id LIKE ? OR label LIKE ?)")
-            like = f"%{search}%"
+            clauses.append(r"(scenario_id LIKE ? ESCAPE '\' OR label LIKE ? ESCAPE '\')")
+            like = f"%{_like_escape(search)}%"
             params.extend([like, like])
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, params
@@ -1398,19 +1647,47 @@ class QueueStore:
         status: str | None = None,
         outcome: str | None = None,
         search: str | None = None,
-        limit: int = 500,
+        infra_failure: bool | int | None = None,
+        reused: bool | int | None = None,
+        limit: int | None = 500,
         offset: int = 0,
         order: str = "desc",
     ) -> list[dict[str, Any]]:
-        """İş özetleri (senaryo alanları kısa; büyük ``scenario_json`` yok)."""
+        """İş özetleri (senaryo alanları kısa; büyük ``scenario_json`` yok).
+
+        Args:
+            infra_failure, reused: 0/1 (ya da bool) bayrak süzgeci; ``None`` → tümü.
+            limit: ``None`` → sınırsız; değilse ≥ 1 tam sayı (aksi ``ValueError``).
+            offset: ≥ 0 tam sayı (aksi ``ValueError``).
+            order: ``"asc"`` ya da ``"desc"`` (küçük harf duyarsız; aksi ``ValueError``).
+        """
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+        ):
+            raise ValueError("limit ≥ 1 tam sayı olmalı (ya da None)")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset ≥ 0 tam sayı olmalı")
+        if not isinstance(order, str) or order.lower() not in ("asc", "desc"):
+            raise ValueError(f"order 'asc' ya da 'desc' olmalı: {order!r}")
         where, params = self._jobs_where(
-            batch_id=batch_id, status=status, outcome=outcome, search=search
+            batch_id=batch_id,
+            status=status,
+            outcome=outcome,
+            search=search,
+            infra_failure=infra_failure,
+            reused=reused,
         )
         direction = "ASC" if order.lower() == "asc" else "DESC"
-        params.extend([int(limit), int(offset)])
-        rows = self._conn.execute(
-            f"SELECT * FROM jobs{where} ORDER BY id {direction} LIMIT ? OFFSET ?", params
-        ).fetchall()
+        if limit is None:
+            rows = self._conn.execute(
+                f"SELECT * FROM jobs{where} ORDER BY id {direction} LIMIT -1 OFFSET ?",
+                [*params, offset],
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                f"SELECT * FROM jobs{where} ORDER BY id {direction} LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
         return [self._job_brief(r) for r in rows]
 
     def count_jobs(
@@ -1420,33 +1697,45 @@ class QueueStore:
         status: str | None = None,
         outcome: str | None = None,
         search: str | None = None,
+        infra_failure: bool | int | None = None,
+        reused: bool | int | None = None,
     ) -> int:
         """``list_jobs`` ile aynı süzgeçlerle eşleşen iş sayısı (limit/offset yok).
 
-        ``status`` enum doğrulaması ``list_jobs`` ile aynıdır (bilinmeyen
-        durum ``ValueError``).
+        ``status``/``outcome`` enum doğrulaması ve ``search`` LIKE kaçışı
+        ``list_jobs`` ile aynıdır (bilinmeyen değer ``ValueError``).
         """
         where, params = self._jobs_where(
-            batch_id=batch_id, status=status, outcome=outcome, search=search
+            batch_id=batch_id,
+            status=status,
+            outcome=outcome,
+            search=search,
+            infra_failure=infra_failure,
+            reused=reused,
         )
         row = self._conn.execute(f"SELECT COUNT(*) AS n FROM jobs{where}", params).fetchone()
         return int(row["n"])
 
     def get_job(self, job_id: int) -> dict[str, Any] | None:
-        """Tek işin tam kaydı (senaryo + özet çözülmüş)."""
+        """Tek işin tam kaydı (senaryo + özet çözülmüş; bozuk JSON'da güvenli varsayılan)."""
         row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (int(job_id),)).fetchone()
         if row is None:
             return None
         item = self._job_brief(row)
         item["scenario_hash"] = row["scenario_hash"]
         item["def_hash"] = row["def_hash"]
-        item["scenario"] = json.loads(row["scenario_json"])
-        item["summary"] = json.loads(row["summary_json"]) if row["summary_json"] else None
+        item["scenario"] = _json_dict_or_empty(row["scenario_json"])
+        summary_raw = _safe_json_loads(row["summary_json"], None)
+        item["summary"] = summary_raw if isinstance(summary_raw, dict) else None
         item["run_dir"] = row["run_dir"]
         return item
 
     def evaluation_inputs(self, batch_id: str) -> dict[str, Any]:
-        """Partinin değerlendirme girdileri: özetler + senaryo haritası + sayaçlar."""
+        """Partinin değerlendirme girdileri: özetler + senaryo haritası + sayaçlar.
+
+        Bozuk ``scenario_json`` → ``{}``; bozuk/nesne olmayan ``summary_json``
+        atlanır (çökmez).
+        """
         rows = self._conn.execute(
             "SELECT scenario_id, scenario_json, summary_json, status, outcome FROM jobs "
             "WHERE batch_id = ? ORDER BY id ASC",
@@ -1461,9 +1750,9 @@ class QueueStore:
             if status in counts:
                 counts[status] += 1
             sid = row["scenario_id"]
-            scenarios[sid] = json.loads(row["scenario_json"])
+            scenarios[sid] = _json_dict_or_empty(row["scenario_json"])
             if status == "done" and row["summary_json"]:
-                summary = json.loads(row["summary_json"])
+                summary = _safe_json_loads(row["summary_json"], None)
                 if isinstance(summary, dict):
                     summaries.append(summary)
         return {"summaries": summaries, "scenarios": scenarios, "counts": counts}

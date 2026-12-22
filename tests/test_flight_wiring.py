@@ -92,12 +92,14 @@ def test_drivable_channels_match_twin_command_channels() -> None:
 
 
 def test_twin_state_projects_exactly_state_keys() -> None:
-    """``_twin_state`` fat fdm durumundan 10 zorunlu + opsiyonel ``cross_m`` alır.
+    """``_twin_state`` fat fdm durumundan 10 zorunlu + opsiyonel alanları alır.
 
     Zorunlu 10 anahtar ``STATE_KEYS`` sözleşmesidir (pin'li). ``cross_m``
     A5'in koordinatör aktarımıdır: ikizin enine-iz PD döngüsünü besler
     (opsiyonel — bozuk/eksik değerde ikiz heading-only yola sessiz düşer,
-    ``px4_twin.verification`` P-savunma vakası). Diğer fat alanları
+    ``px4_twin.verification`` P-savunma vakası). ``gear_up`` W7-C1 opsiyonel
+    anahtarıdır: faz-5 takım-yukarı (göbek inişi) batış ön-yükünü besler;
+    eksikse ikiz nötr (0.0) okur. Diğer fat alanları
     (``p/q/r/nz/was_airborne``) izdüşüme SIZMAZ.
     """
     fat: dict[str, float] = {
@@ -107,17 +109,23 @@ def test_twin_state_projects_exactly_state_keys() -> None:
         "r": 0.3,
         "nz": 1.5,
         "cross": 4.2,
+        "gear_up": 1.0,
         "was_airborne": 1.0,
     }
 
     projected = _twin_state(1.25, fat)
 
-    assert set(projected) == {*STATE_KEYS, "cross_m"}
+    assert set(projected) == {*STATE_KEYS, "cross_m", "gear_up"}
     assert projected["t"] == 1.25
     assert projected["vc"] == float(STATE_KEYS.index("vc"))
     assert projected["cross_m"] == 4.2  # enine-iz hata metre cinsinden taşınır
+    assert projected["gear_up"] == 1.0  # W7-C1 opsiyonel takım-yukarı bayrağı
     assert "p" not in projected and "nz" not in projected
     assert "was_airborne" not in projected
+
+    fallback = dict(fat)
+    del fallback["gear_up"]
+    assert _twin_state(1.25, fallback)["gear_up"] == 0.0  # eksik → nötr
 
 
 # --------------------------------------------------------- komut yazım yolu

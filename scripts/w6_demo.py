@@ -16,10 +16,12 @@ Kullanım::
     python scripts/w6_demo.py --flights 2 --engines 1 --telemetry-mode all
     python scripts/w6_demo.py --flights 4 --engines 2 --chunk 2 --quiet
 
-Çıkış kodu: partideki tüm işler ``done``, ``failed == 0`` ve
-``evaluated == flights`` ise 0; aksi halde 1 (kullanım hatası 2).
+Çıkış kodu: partideki tüm işler ``done``, ``failed == 0``,
+``evaluated == flights``, tüm motor süreçlerinin çıkış kodu 0 ve zaman aşımı
+yoksa 0; aksi halde 1 (kullanım hatası 2).
 Yalnız stdlib + depo içi modüller kullanılır (jsbsim yalnız motor sürecinde,
-gerçek uçuşta yüklenir; bu betik jsbsim import etmez).
+gerçek uçuşta yüklenir; bu betik jsbsim import etmez). Ortak yardımcılar
+``scripts/_demo_common.py``'dedir.
 """
 
 from __future__ import annotations
@@ -31,15 +33,22 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT: Path = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+SCRIPT_DIR: Path = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from _demo_common import (
+    REPO_ROOT,
+    fmt_num,
+    fmt_rate,
+)
+from _demo_common import http_json as _http_json
+from _demo_common import wait_settled as _wait_settled
+from _demo_common import worker_command as _worker_command
 
 from admin.server import AdminApp, create_server
 
@@ -98,28 +107,15 @@ def engine_command(
     pool_mode: str = "auto",
 ) -> list[str]:
     """Bir motor sürecinin komut satırı (``python -m engine.worker ... --once``)."""
-    return [
-        sys.executable,
-        "-m",
-        "engine.worker",
-        "--queue",
-        str(queue_path),
-        "--runs-dir",
-        str(runs_root),
-        "--workers",
-        str(workers_per_engine),
-        "--chunk",
-        str(chunk),
-        "--poll",
-        "0.25",
-        "--once",
-        "--telemetry-mode",
-        telemetry_mode,
-        "--pool-mode",
-        pool_mode,
-        "--worker-id",
-        f"demo-{engine_index + 1}",
-    ]
+    return _worker_command(
+        queue_path=queue_path,
+        runs_root=runs_root,
+        workers=workers_per_engine,
+        chunk=chunk,
+        telemetry_mode=telemetry_mode,
+        pool_mode=pool_mode,
+        worker_id=f"demo-{engine_index + 1}",
+    )
 
 
 # ------------------------------------------------------------------ HTTP istemcisi
@@ -129,23 +125,7 @@ def http_json(
     base: str, method: str, path: str, body: Any = None, *, timeout: float = 30.0
 ) -> tuple[int, Any]:
     """``base + path`` ucuna istek atar → ``(durum, JSON gövde ya da None)``."""
-    data: bytes | None = None
-    headers: dict[str, str] = {}
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(base + path, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
-            status = int(response.status)
-            ctype = response.headers.get("Content-Type", "")
-    except urllib.error.HTTPError as exc:
-        raw = exc.read()
-        status = int(exc.code)
-        ctype = exc.headers.get("Content-Type", "")
-    parsed = json.loads(raw.decode("utf-8")) if "application/json" in ctype and raw else None
-    return status, parsed
+    return _http_json(base, method, path, body, timeout=timeout)
 
 
 # ------------------------------------------------------------------ motor süreçleri
@@ -214,18 +194,7 @@ def run_engines(
 
 def wait_settled(base: str, batch_id: str, *, timeout_s: float = 10.0) -> dict[str, Any]:
     """Partide bekleyen/koşan iş kalmayana dek değerlendirme ucunu yoklar."""
-    deadline = time.monotonic() + timeout_s
-    payload: dict[str, Any] = {}
-    while True:
-        status, data = http_json(base, "GET", f"/api/batches/{batch_id}/evaluation")
-        if status == 200 and isinstance(data, dict):
-            payload = data
-            counts = data.get("counts") or {}
-            if counts.get("pending", 0) == 0 and counts.get("running", 0) == 0:
-                return payload
-        if time.monotonic() >= deadline:
-            return payload
-        time.sleep(0.1)
+    return _wait_settled(base, batch_id, timeout_s=timeout_s, request_timeout=30.0)
 
 
 def probe_telemetry(
@@ -312,17 +281,11 @@ def summarize_evaluation(ev: dict[str, Any]) -> dict[str, Any]:
 
 
 def _fmt_num(value: Any, digits: int = 3) -> str:
-    if isinstance(value, bool) or value is None:
-        return "-"
-    if isinstance(value, (int, float)):
-        return f"{float(value):.{digits}f}"
-    return str(value)
+    return fmt_num(value, digits)
 
 
 def _fmt_rate(value: Any) -> str:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return "-"
-    return f"{float(value):.3f}"
+    return fmt_rate(value)
 
 
 def print_summary(summary: dict[str, Any]) -> None:
@@ -605,6 +568,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             and counts.get("running", 0) == 0
             and counts.get("canceled", 0) == 0
             and ev.get("evaluated") == args.flights
+            and not timed_out
+            and all(code == 0 for code in engine_exit_codes)
         )
         summary: dict[str, Any] = {
             "queue": str(queue_path),

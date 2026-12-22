@@ -25,9 +25,16 @@ CLI::
 
     python -m admin.auth add-user --file artifacts/w6_admin/users.json \\
         --user ayse --role admin
-    python -m admin.auth list-users --file artifacts/w6_admin/users.json
+    python -m admin.auth list-users --file artifacts/w6_admin/users.json [--with-last-login]
     python -m admin.auth set-role --file artifacts/w6_admin/users.json --user ayse --role operator
+    python -m admin.auth set-password --file artifacts/w6_admin/users.json --user ayse --password-stdin
+    python -m admin.auth rotate-secret --file artifacts/w6_admin/users.json
     python -m admin.auth remove-user --file artifacts/w6_admin/users.json --user ayse
+
+``--file`` verilmezse ``EVO_USERS_FILE`` ortam değişkeni ya da
+``artifacts/w6_admin/users.json`` kullanılır. Parola politikası: en az
+``MIN_PASSWORD_LENGTH`` (8) karakter. ``--password`` geriye uyum için kalır;
+``--password-stdin`` (borudan/ortamdan) parolayı komut geçmişine yazmamak için önerilir.
 """
 
 from __future__ import annotations
@@ -43,10 +50,12 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import tempfile
 import time
 from datetime import UTC, datetime
+from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import Any
 
@@ -60,10 +69,18 @@ ROLE_ORDER: dict[str, int] = {"viewer": 0, "operator": 1, "admin": 2}
 SESSION_COOKIE: str = "evo_admin_session"
 #: PBKDF2 varsayılan iterasyon sayısı.
 DEFAULT_ITERATIONS: int = 200_000
+#: PBKDF2 iterasyon üst sınırı (dosyadan gelen aşırı değer girişi kilitlemesin).
+MAX_ITERATIONS: int = 5_000_000
 #: Parola en az uzunluğu (karakter).
-MIN_PASSWORD_LENGTH: int = 6
+MIN_PASSWORD_LENGTH: int = 8
+#: Varsayılan kullanıcı dosyası (``EVO_USERS_FILE`` yoksa).
+DEFAULT_USERS_FILE: str = "artifacts/w6_admin/users.json"
+#: Varsayılan kuyruk dosyası (``list-users --with-last-login`` için; ``EVO_QUEUE`` yoksa).
+DEFAULT_QUEUE_FILE: str = "artifacts/w6_queue/queue.sqlite3"
 #: Kullanıcı adı kuralı: 1-40 karakter; harf, rakam, ``_``, ``.``, ``-``.
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+#: Denetim kaydındaki son giriş zamanı sorgusunun sınırı (``--with-last-login``).
+LAST_LOGIN_ACTION: str = "auth.login"
 _SALT_HEX = re.compile(r"^[0-9a-fA-F]{32}$")
 _HASH_HEX = re.compile(r"^[0-9a-fA-F]{64}$")
 _SECRET_HEX = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -94,6 +111,11 @@ def _validate_password(password: Any) -> str:
     return password
 
 
+def password_policy_text() -> str:
+    """Parola politikasının kısa Türkçe açıklaması (CLI/API iletileri için)."""
+    return f"parola en az {MIN_PASSWORD_LENGTH} karakter olmalı"
+
+
 def _validate_role(role: Any) -> str:
     if not isinstance(role, str) or role not in ROLES:
         raise ValueError(f"geçersiz rol: {role!r} (geçerli: {', '.join(ROLES)})")
@@ -103,6 +125,8 @@ def _validate_role(role: Any) -> str:
 def _validate_iterations(iterations: Any) -> int:
     if isinstance(iterations, bool) or not isinstance(iterations, int) or iterations < 1:
         raise ValueError("iterations pozitif tam sayı olmalı")
+    if iterations > MAX_ITERATIONS:
+        raise ValueError(f"iterations en çok {MAX_ITERATIONS} olabilir")
     return iterations
 
 
@@ -128,8 +152,8 @@ def _validate_users_data(data: Any) -> None:
             "kullanıcı dosyası bozuk: kök nesne (JSON object) olmalı"
         )
     version = data.get("version")
-    if isinstance(version, bool) or version != USERS_VERSION:
-        raise ValueError(f"kullanıcı dosyası bozuk: version {USERS_VERSION} olmalı")
+    if isinstance(version, bool) or not isinstance(version, int) or version != USERS_VERSION:
+        raise ValueError(f"kullanıcı dosyası bozuk: version {USERS_VERSION} (tam sayı) olmalı")
     try:
         _secret_bytes(data.get("session_secret"))
     except ValueError as exc:
@@ -217,6 +241,8 @@ def load_users_file(path: str | Path) -> dict[str, Any]:
         raise ValueError(
             f"kullanıcı dosyası bozuk (geçersiz JSON): {target}: {exc.msg} (satır {exc.lineno})"
         ) from exc
+    except (RecursionError, MemoryError) as exc:
+        raise ValueError(f"kullanıcı dosyası bozuk (iç içe geçmiş JSON): {target}") from exc
     _validate_users_data(data)
     return data
 
@@ -313,10 +339,117 @@ def set_user_role(path: str | Path, username: str, role: str) -> bool:
     return False
 
 
+def set_password(
+    path: str | Path,
+    username: str,
+    password: str,
+    *,
+    iterations: int | None = None,
+) -> bool:
+    """Kullanıcının parolasını yeni rastgele tuzla değiştirir; bulunduysa ``True``.
+
+    Args:
+        path: Kullanıcı JSON dosyası.
+        username: Kullanıcı adı.
+        password: Yeni parola (``MIN_PASSWORD_LENGTH`` en az).
+        iterations: Yeni PBKDF2 iterasyonu (``None`` → kayıttaki mevcut değer korunur).
+
+    Not: Oturum çerezi ``session_secret`` ile imzalandığından parola değişimi
+    mevcut oturumları tek başına düşürmez; tüm oturumları hemen geçersiz kılmak
+    için ``rotate_secret(path)`` çağırın.
+    """
+    new_password = _validate_password(password)
+    chosen_iterations = None if iterations is None else _validate_iterations(iterations)
+    data = load_users_file(path)
+    record = next((item for item in data["users"] if item.get("username") == username), None)
+    if record is None:
+        return False
+    effective = (
+        int(record["iterations"]) if chosen_iterations is None else int(chosen_iterations)
+    )
+    salt = secrets.token_hex(16)
+    record["salt"] = salt
+    record["hash"] = _hash_password(new_password, salt, effective)
+    record["iterations"] = effective
+    save_users_file(path, data)
+    return True
+
+
+def rotate_secret(path: str | Path) -> str:
+    """``session_secret`` için yeni 32 baytlık rastgele sır üretir ve dosyaya yazar.
+
+    Eski sırla imzalanmış tüm oturum çerezleri anında geçersiz olur (kullanıcılar
+    ve parolalar değişmez). Dönüş: yeni sır (64 altıgen karakter).
+    """
+    data = load_users_file(path)
+    old_secret = str(data["session_secret"])
+    new_secret = secrets.token_hex(32)
+    while new_secret == old_secret:  # pragma: no cover — 2^-256 olasılık
+        new_secret = secrets.token_hex(32)
+    data["session_secret"] = new_secret
+    save_users_file(path, data)
+    return new_secret
+
+
 def list_users(path: str | Path) -> list[dict[str, Any]]:
     """Kullanıcıları hash/salt olmadan listeler (``username``, ``role``, ``iterations``, ``created_at``)."""
     data = load_users_file(path)
     return [_public_user(item) for item in data["users"]]
+
+
+def last_login_times(queue_path: str | Path) -> dict[str, float]:
+    """Kuyruk denetim kaydından kullanıcı başına son başarılı giriş zamanı.
+
+    ``audit`` tablosundaki ``action = 'auth.login'`` kayıtlarının ``actor``
+    başına en büyük ``at`` değerini döndürür. Kuyruk dosyası yoksa, tablo yoksa
+    ya da dosya okunamıyorsa boş sözlük döner (hata fırlatmaz).
+    """
+    target = Path(queue_path)
+    if not target.is_file():
+        return {}
+    uri = target.resolve().as_uri() + "?mode=ro"
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(uri, uri=True, timeout=1.0)
+        rows = connection.execute(
+            "SELECT actor, MAX(at) FROM audit WHERE action = ? GROUP BY actor",
+            (LAST_LOGIN_ACTION,),
+        ).fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return {}
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except sqlite3.Error:  # pragma: no cover — kapanış hatası yok sayılır
+                pass
+    result: dict[str, float] = {}
+    for actor, last_at in rows:
+        try:
+            result[str(actor)] = float(last_at)
+        except (TypeError, ValueError):  # pragma: no cover — bozuk satır atlanır
+            continue
+    return result
+
+
+def default_users_file() -> str:
+    """Varsayılan kullanıcı dosyası: ``EVO_USERS_FILE`` ortam değişkeni ya da sabit yol."""
+    value = os.environ.get("EVO_USERS_FILE", "").strip()
+    return value or DEFAULT_USERS_FILE
+
+
+def default_queue_file() -> str:
+    """Varsayılan kuyruk dosyası: ``EVO_QUEUE`` ortam değişkeni ya da sabit yol."""
+    value = os.environ.get("EVO_QUEUE", "").strip()
+    return value or DEFAULT_QUEUE_FILE
+
+
+def package_version() -> str:
+    """Kurulu ``evo-plane`` sürümü (``importlib.metadata``; bulunamazsa ``0.0.0``)."""
+    try:
+        return importlib_metadata.version("evo-plane")
+    except importlib_metadata.PackageNotFoundError:  # pragma: no cover — kurulum dışı
+        return "0.0.0"
 
 
 def verify_credentials(path: str | Path, username: str, password: str) -> str | None:
@@ -402,9 +535,17 @@ def make_session_cookie(
 
 
 def read_session_cookie(
-    secret_hex: str, cookie_value: str, *, now: float | None = None
-) -> dict[str, str] | None:
-    """Oturum çerezini doğrular → ``{"username", "role"}``; geçersizse ``None``."""
+    secret_hex: str,
+    cookie_value: str,
+    *,
+    now: float | None = None,
+    include_exp: bool = False,
+) -> dict[str, Any] | None:
+    """Oturum çerezini doğrular → ``{"username", "role"}``; geçersizse ``None``.
+
+    ``include_exp=True`` ise sonuçta çerezdeki son kullanma zamanı (unix sn)
+    ``"exp"`` anahtarıyla da döner (``/api/me.expires_at`` için).
+    """
     key = _secret_bytes(secret_hex)
     if not isinstance(cookie_value, str):
         return None
@@ -422,7 +563,7 @@ def read_session_cookie(
         return None
     try:
         payload = json.loads(_b64url_decode(body).decode("utf-8"))
-    except (ValueError, binascii.Error, UnicodeDecodeError):
+    except (ValueError, binascii.Error, UnicodeDecodeError, RecursionError):
         return None
     if not isinstance(payload, dict):
         return None
@@ -441,7 +582,10 @@ def read_session_cookie(
     base = time.time() if now is None else _validate_timestamp(now, "now")
     if exp_f <= base:
         return None
-    return {"username": username, "role": role}
+    result: dict[str, Any] = {"username": username, "role": role}
+    if include_exp:
+        result["exp"] = exp_f
+    return result
 
 
 def cookie_header(
@@ -497,17 +641,26 @@ def _format_created(ts: float) -> str:
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    file_help = (
+        "kullanıcı JSON dosyası (varsayılan: EVO_USERS_FILE ortam değişkeni ya da "
+        f"{DEFAULT_USERS_FILE})"
+    )
     parser = argparse.ArgumentParser(
         prog="python -m admin.auth",
         description="W6.3 yönetim paneli kullanıcı dosyası yönetimi (parolalar PBKDF2 ile saklanır).",
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {package_version()}",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     add = sub.add_parser("add-user", help="kullanıcı ekle (dosya yoksa oluşturulur)")
-    add.add_argument("--file", required=True, help="kullanıcı JSON dosyası")
+    add.add_argument("--file", default=default_users_file(), help=file_help)
     add.add_argument("--user", required=True, help="kullanıcı adı ([A-Za-z0-9_.-]{1,40})")
     add.add_argument("--role", required=True, choices=ROLES, help="rol")
-    add.add_argument("--password", default=None, help="parola (verilmezse iki kez sorulur)")
+    add_password_source(add)
     add.add_argument(
         "--iterations",
         type=int,
@@ -516,28 +669,82 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     listing = sub.add_parser("list-users", help="kullanıcıları listele (hash/salt gösterilmez)")
-    listing.add_argument("--file", required=True, help="kullanıcı JSON dosyası")
+    listing.add_argument("--file", default=default_users_file(), help=file_help)
+    listing.add_argument(
+        "--with-last-login",
+        action="store_true",
+        help="denetim kaydından (auth.login) son giriş zamanını da göster",
+    )
+    listing.add_argument(
+        "--queue",
+        default=default_queue_file(),
+        help=(
+            "son giriş için okunacak kuyruk SQLite dosyası "
+            f"(varsayılan: EVO_QUEUE ortam değişkeni ya da {DEFAULT_QUEUE_FILE})"
+        ),
+    )
 
     remove = sub.add_parser("remove-user", help="kullanıcıyı sil")
-    remove.add_argument("--file", required=True, help="kullanıcı JSON dosyası")
+    remove.add_argument("--file", default=default_users_file(), help=file_help)
     remove.add_argument("--user", required=True, help="kullanıcı adı")
 
     set_role = sub.add_parser("set-role", help="kullanıcının rolünü değiştir")
-    set_role.add_argument("--file", required=True, help="kullanıcı JSON dosyası")
+    set_role.add_argument("--file", default=default_users_file(), help=file_help)
     set_role.add_argument("--user", required=True, help="kullanıcı adı")
     set_role.add_argument("--role", required=True, choices=ROLES, help="yeni rol")
+
+    set_password_parser = sub.add_parser("set-password", help="kullanıcının parolasını değiştir")
+    set_password_parser.add_argument("--file", default=default_users_file(), help=file_help)
+    set_password_parser.add_argument("--user", required=True, help="kullanıcı adı")
+    add_password_source(set_password_parser)
+    set_password_parser.add_argument(
+        "--iterations",
+        type=int,
+        default=None,
+        help="yeni PBKDF2 iterasyon sayısı (verilmezse kayıttaki değer korunur)",
+    )
+
+    rotate = sub.add_parser(
+        "rotate-secret",
+        help="session_secret'ı yenile (eski tüm oturum çerezleri anında geçersiz olur)",
+    )
+    rotate.add_argument("--file", default=default_users_file(), help=file_help)
     return parser
 
 
+def add_password_source(parser: argparse.ArgumentParser) -> None:
+    """``--password`` (geriye uyum) ile ``--password-stdin`` (önerilen) seçeneklerini ekler."""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--password",
+        default=None,
+        help="parola (komut geçmişine düşer; geriye uyum için; --password-stdin önerilir)",
+    )
+    group.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="parolayı standart girdiden oku (komut geçmişine yazmaz; önerilen)",
+    )
+
+
+def _resolve_password(args: argparse.Namespace) -> str:
+    """``--password`` / ``--password-stdin`` / iki kez getpass ile parolayı okur."""
+    if getattr(args, "password", None) is not None:
+        return str(args.password)
+    if getattr(args, "password_stdin", False):
+        line = sys.stdin.readline()
+        if line == "":
+            raise ValueError("--password-stdin: standart girdiden parola okunamadı")
+        return line.rstrip("\r\n")
+    first = getpass.getpass("Parola: ")
+    second = getpass.getpass("Parola (tekrar): ")
+    if first != second:
+        raise ValueError("parolalar eşleşmiyor")
+    return first
+
+
 def _cmd_add_user(args: argparse.Namespace) -> int:
-    password = args.password
-    if password is None:
-        first = getpass.getpass("Parola: ")
-        second = getpass.getpass("Parola (tekrar): ")
-        if first != second:
-            print("Hata: parolalar eşleşmiyor", file=sys.stderr)
-            return 2
-        password = first
+    password = _resolve_password(args)
     user = add_user(
         args.file, args.user, password, args.role, iterations=int(args.iterations)
     )
@@ -553,21 +760,26 @@ def _cmd_list_users(args: argparse.Namespace) -> int:
     if not users:
         print("Kayıtlı kullanıcı yok.")
         return 0
-    rows: list[tuple[str, str, str, str]] = [
-        ("KULLANICI", "ROL", "ITERASYON", "OLUŞTURMA")
-    ]
+    last_logins = last_login_times(args.queue) if args.with_last_login else {}
+    header: list[str] = ["KULLANICI", "ROL", "ITERASYON", "OLUŞTURMA"]
+    if args.with_last_login:
+        header.append("SON GİRİŞ")
+    rows: list[list[str]] = [header]
     for user in users:
-        rows.append(
-            (
-                str(user["username"]),
-                str(user["role"]),
-                str(user["iterations"]),
-                _format_created(user["created_at"]),
-            )
-        )
-    widths = [max(len(row[i]) for row in rows) for i in range(4)]
+        row = [
+            str(user["username"]),
+            str(user["role"]),
+            str(user["iterations"]),
+            _format_created(user["created_at"]),
+        ]
+        if args.with_last_login:
+            last_at = last_logins.get(str(user["username"]))
+            row.append(_format_created(last_at) if last_at is not None else "-")
+        rows.append(row)
+    column_count = len(header)
+    widths = [max(len(row[i]) for row in rows) for i in range(column_count)]
     for row in rows:
-        cells = [row[i].ljust(widths[i]) for i in range(4)]
+        cells = [row[i].ljust(widths[i]) for i in range(column_count)]
         print("  ".join(cells).rstrip())
     return 0
 
@@ -585,6 +797,26 @@ def _cmd_set_role(args: argparse.Namespace) -> int:
         print(f"Hata: kullanıcı bulunamadı: {args.user}", file=sys.stderr)
         return 2
     print(f"Rol güncellendi: {args.user} → {args.role}")
+    return 0
+
+
+def _cmd_set_password(args: argparse.Namespace) -> int:
+    password = _resolve_password(args)
+    iterations = None if args.iterations is None else int(args.iterations)
+    if not set_password(args.file, args.user, password, iterations=iterations):
+        print(f"Hata: kullanıcı bulunamadı: {args.user}", file=sys.stderr)
+        return 2
+    updated = next(
+        (item for item in list_users(args.file) if item["username"] == args.user), None
+    )
+    suffix = f" (iterasyon: {updated['iterations']})" if updated is not None else ""
+    print(f"Parola güncellendi: {args.user}{suffix}")
+    return 0
+
+
+def _cmd_rotate_secret(args: argparse.Namespace) -> int:
+    rotate_secret(args.file)
+    print("Oturum sırrı yenilendi; eski tüm oturum çerezleri geçersiz.")
     return 0
 
 
@@ -607,7 +839,11 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_remove_user(args)
         if args.command == "set-role":
             return _cmd_set_role(args)
-    except (ValueError, OSError) as exc:
+        if args.command == "set-password":
+            return _cmd_set_password(args)
+        if args.command == "rotate-secret":
+            return _cmd_rotate_secret(args)
+    except (ValueError, OSError, sqlite3.Error, OverflowError) as exc:
         print(f"Hata: {exc}", file=sys.stderr)
         return 2
     return 2

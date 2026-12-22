@@ -1,4 +1,4 @@
-# engine — Tek Kuyruk + Motor İşçisi (W6 / W6.1 / W6.2 / W6.3)
+# engine — Tek Kuyruk + Motor İşçisi (W6 / W6.1 / W6.2 / W6.3 / W7)
 
 plan.md §15 (W6) karşılığı: **tek kuyruk** (`store.py`) ve kuyruktan çeken
 **motor işçisi** (`worker.py`). Sahiplik: **A1** (`contracts/OWNERSHIP.toml`).
@@ -14,6 +14,99 @@ panel / CLI ──► [SQLite kuyruk: artifacts/w6_queue/queue.sqlite3] ◄─�
 |-------|--------|
 | `store.py` | `QueueStore`: `meta`, `batches`, `jobs`, `workers`, `audit` tabloları. `create_batch` (reuse: `scenario_hash + def_hash`), atomik `claim` (`aging_s=3600.0` ile yaşlanmalı öncelik: `priority + MAX(0.0, now - created_at) / aging_s`; `aging_s <= 0` → eski `priority DESC, id ASC`; `attempts+1`, lease token/süre; `cancel_requested=1` işleri almaz), süresi dolan lease kurtarma, `renew_lease`, `complete` (`infra_failure=`), `fail` (gecikmeli retry), `retry_job`/`retry_failed` (bayrakları sıfırlar), `cancel_job`/`cancel_batch`, kooperatif iptal (`request_cancel` → `"canceled"`/`"cancel_requested"`/`None`, `cancel_running(job_id, lease_token=…)`, `is_cancel_requested`), `delete_batch` (running engeli), denetim kaydı (`add_audit(actor, action, *, target="", detail="", now=None) -> id`; `list_audit(*, limit=50, action=None)` — en yeni önce `at DESC, id DESC`, alanlar `id, at, actor, action, target, detail`; `limit < 1` → `ValueError`, `limit > 500` → 500'e kırpılır, `AUDIT_LIST_MAX_LIMIT = 500`; `action` süzgeci eylem adına bakar), `count_jobs(*, batch_id=None, status=None, outcome=None, search=None)` (`list_jobs` ile aynı süzgeç anlamı, aynı `status` enum doğrulaması), `stats` (`infra_failures`), `list_batches`, `list_jobs`, `get_job` (`cancel_requested`, `infra_failure`), `evaluation_inputs`, W6.3 SQL tarafı değerlendirme agregasyonu: `evaluation_aggregates(batch_id)` (parti yoksa `None`; `counts`, `outcomes` yalnız `done`, `infra_failures`, `done`, `crash` (`json_each` ile `"crash"`), `tailstrikes` (`json_extract(summary_json,'$.tailstrike') = 1`), `max_g` `{min,max,mean,p99,count}` ya da `None` — p99 `metrics.engine._percentile` tavan indeks kuralı, `probability_mass_done`, `probability_mass_all`, `weighted` `{success,partial,failure,max_g_sum,max_g_mass}`), `breakdown_aggregates(batch_id, *, mtow_kg=12000.0)` (parti yoksa `None`; `admin.evaluation` ile birebir 5 boyut/kovalar, sabit sıra hız/yön/kütle, `(-n, key)` arıza türü/faz; kova alanları `key, n, evaluated, full_success, partial_success, failure, max_g_sum, max_g_count, probability_sum, weighted_done_mass, weighted_success`; boş kova yok), `done_summaries(batch_id)` (`id ASC` çözülmüş `done` özetleri), `scenario_map(batch_id)` (`scenario_id → scenario`, tüm işler), `failure_reason_counts(batch_id, *, limit=20)` (`failure_reasons_json` geçerli JSON dizisi olan işlerde `json_each` ile sebep sayımı; bozuk JSON/dizi olmayan satırlar ve dizi/nesne öğeleri atlanır, skalerler eski `str(reason)` karşılığına çevrilir; sıra sayı azalan, eşitlikte ilk görülme `MIN(id * 1000000 + öğe sırası)` artan; `limit < 1` → `[]`, bilinmeyen parti → `[]`; dönen kayıtlar `{reason, count}`), işçi kaydı/kalp atışı (`register_worker`, `heartbeat_worker`, `touch_worker` — yalnız kalp atışı/durum/güncel iş, `stop_worker`, `list_workers`). Şema sürümü `meta.schema_version = "w6_queue/3"`; `w6_queue/1` ve `w6_queue/2` dosyaları açılışta otomatik yükseltilir: eksik `jobs` kolonları (`cancel_requested`, `infra_failure`, varsayılan 0) `PRAGMA table_info(jobs)` kontrolüyle `ALTER TABLE jobs ADD COLUMN` ile eklenir, `audit` tablosu + `idx_audit_action` indeksi `CREATE ... IF NOT EXISTS` ile kurulur; bilinmeyen sürüm açık hatayla (`ValueError`) reddedilir. |
 | `worker.py` | `run_worker(...)` + CLI. Kuyruktan parça (`--chunk`) çeker, partiye göre gruplar, `runner.run(scenarios, "", autopilot_def, telemetry_dir=…, use_twin_commands=…, cruise_speedup=…)` çağırır. Varsayılan runner çözümü `pool_mode` ile belirlenir: `auto` (varsayılan) `workers > 1` iken **`_PersistentPoolRunner`** (tek kalıcı `spawn` havuzu; parça başına yeni `Pool` yok), `workers == 1` iken süreç içi seri `Tier1Runner(workers=1)`; `persistent` kalıcı havuzu, `per_chunk` eski `Tier1Runner(workers)` davranışını zorlar; `runner=`/`runner_factory=` enjekte edilmişse o kullanılır ve `pool_mode` yok sayılır. Uzun runner çağrısında daemon kalp atışı thread'i (`heartbeat_interval_s`, varsayılan 10 sn; `<=0` kapalı) `QueueStore(store.path)` ile `touch_worker` çağırır. Her iş için `runs/<batch_id>/summaries/<scenario_id>.json` yazılır; `cancel_requested=1` işler runner öncesi/sonrası `cancel_running` ile `canceled` olur (özet yazılmaz; telemetri dosyası her kiplinde silinir). `outcome="failure"` + boş `failure_reasons` + `max_g=0.0` → `complete(infra_failure=True)`. Üstel geri çekilme (iş başına) ve chunk-içi bisect retry aşağıda. W6.3: parça-içi kooperatif iptal gözcüsü (`cancel_poll_s=1.0` → `runs/<batch>/cancel/<safe_name(scenario_id)>.cancel` işaretleri; `cancel_poll_s<=0` kapalı) ve otomatik telemetri yaş politikası (`telemetry_retention_days=0.0` kapalı; `telemetry_retention_interval_s=3600.0`, `<=0` yalnız başlangıç). |
+
+## W7 — kuyruk sözleşmesi ve panelsiz araçlar
+
+### `store.py` değişiklikleri
+
+- **`create_batch(..., enqueue: bool = True)`**: `enqueue=False` iken yeni (reuse
+  edilmeyen) işler **aynı yazma işleminde** `status='canceled'` eklenir
+  (`finished_at = updated_at = ts`, `cancel_requested = 0`, `worker_id = NULL`);
+  reuse edilen `done` işler `done` kalır. Dönüş:
+  `{"batch_id", "count", "pending", "reused", "canceled", "def_hash"}` —
+  `pending` kuyruğa giren (enqueue=False iken 0), `canceled` doğrudan iptal
+  edilen yeni iş sayısıdır. Ayrı `cancel_batch` çağrısı gerekmez (H13).
+- **Reuse (H02/H14)**: kaynak sorgu yalnız `status='done' AND summary_json IS
+  NOT NULL AND infra_failure = 0 AND error IS NULL` işleri kopyalar; kopyada
+  `infra_failure=0`, `error=NULL` yazılır. Kopyalanan `summary_json` içindeki
+  `scenario_id` yeni işin kimliğiyle yeniden yazılır (`failure_reasons_json`
+  ve diğer özet alanları korunur) → `done_summaries` kimlikleri
+  `scenario_map` anahtarlarıyla eşleşir (RCA bağlamı çalışır).
+- **`retry_failed(*, batch_id=None, status=None, now=None)`**: `status=None` ya
+  da `"both"` → failed + canceled (eski davranış); `"failed"` → yalnız failed;
+  `"canceled"` → yalnız canceled; başka değer `ValueError`.
+- **`list_jobs` / `count_jobs` süzgeçleri**: `infra_failure: bool | None = None`
+  ve `reused: bool | None = None` (0/1; `_jobs_where` üzerinden aynı süzgeç;
+  geçersiz değer `ValueError`).
+- **`list_audit(*, limit=50, action=None, actor=None)`**: `actor` tam eşleşme
+  süzgeci. **`prune_audit(older_than_days, *, now=None) -> int`**:
+  `at < now − gün*86400` denetim kayıtlarını siler; `older_than_days` sonlu ve
+  ≥ 0 değilse `ValueError`.
+- **`set_batch_notes(batch_id, notes) -> bool`**: `batches.notes` günceller
+  (parti yoksa `False`). **`delete_job(job_id) -> bool`**: yalnız terminal
+  (`done`/`failed`/`canceled`) işi siler; yoksa/`pending`/`running` ise `False`.
+- **H04**: `fail(retry=True)` pending dalı `cancel_requested = 0` yapar; iptal
+  işaretli iş pending'de sıkışmaz, sonraki `claim` alır.
+- **H17**: `probability` sonlu (`math.isfinite`) ve ≥ 0; `cruise_speedup` sonlu
+  ve > 0 (NaN/inf/0/negatif `ValueError`, yanlış tip `TypeError`).
+- **H18**: `_jobs_where` içinde `search` LIKE kaçışı (`%`, `_`, `\` →
+  `ESCAPE '\'`); `list_jobs`: `limit` (None değilse) ≥ 1 tam sayı, `offset` ≥ 0,
+  `outcome ∈ JOB_OUTCOMES`, `order` (küçük harf duyarsız) `asc|desc` — aksi
+  `ValueError`; `count_jobs` aynı `outcome` doğrulaması.
+- **H52**: `_init_schema` önce yalnız `meta` tablosundan `schema_version` okur
+  (tablo yoksa yeni DB). Bilinmeyen/gelecek sürüm **DDL çalıştırmadan**
+  `ValueError` verir ve bağlantı kapanır. v1/v2 ise önce
+  `<queue>.bak-<eski_sürüm>-<ts>` yedeği alınır (`Connection.backup`),
+  sonra migration çalışır; `store.migration_note` (`"w6_queue/2 → w6_queue/3"`)
+  ve `store.migration_backup_path` doldurulur (migration yoksa `None`).
+- **H54/D3**: `cancel_running`, `cancel_job`, `request_cancel` (pending),
+  `cancel_batch`, `_reclaim_expired` (iptal dalı) işlerde `worker_id = NULL`;
+  `_job_brief`/`get_job`/`evaluation_inputs` bozuk JSON'da çökmez (bozuk
+  `failure_reasons_json` → `[]`, bozuk/nesne olmayan `summary_json` → `None`
+  ya da atlanır, `scenario_json` nesne değilse `{}`).
+- **`engine/__init__.py`**: `__version__` (`importlib.metadata.version("evo-plane")`,
+  hata olursa `"0.0.0"`), `env_queue_default()` (`EVO_QUEUE` yoksa
+  `artifacts/w6_queue/queue.sqlite3`), `env_runs_default()` (`EVO_RUNS_DIR`
+  yoksa `artifacts/w6_runs`).
+
+### `tools.py` — yeni komutlar ve bayraklar
+
+`--queue` varsayılanı `EVO_QUEUE` (yoksa `artifacts/w6_queue/queue.sqlite3`);
+`--runs-root` varsayılanı `EVO_RUNS_DIR` (yoksa `artifacts/w6_runs`; `purge`
+için ortam değişkeni yoksa `None` = koşum dizinlerine dokunulmaz). `--version`
+→ `engine.tools <sürüm>`. Hatalar stderr'e `Hata: ...` + çıkış kodu 2. Tüm alt
+komutlarda `--json` makine-okunur özet basar (insan çıktısı Türkçe kalır).
+
+| Komut | Açıklama |
+|-------|----------|
+| `doctor [--queue Q] [--runs-root R] [--json]` | Python sürümü, jsbsim import + sürüm (yoksa Türkçe öneri), gerekli modüller (`engine, admin, runner_jsbsim, scenarios, metrics, orchestrator`), kuyruk dosyası (`PRAGMA integrity_check`, şema sürümü, parti/iş sayısı, `default_def`), `runs_root` yazılabilirliği + boş disk, 127.0.0.1:8765 portu, 9 sözleşme şeması + örnek JSON dosyaları. Çıkış: 0 tümü iyi (uyarılar olabilir), 1 kritik sorun, 2 kullanım hatası |
+| `workers [--queue Q] [--stale-s 30] [--json]` | `list_workers` tablosu/JSON'u (`workers`, `total`, `stale_s`) |
+| `jobs [--queue Q] [--status S] [--outcome O] [--batch B] [--search METIN] [--infra-failure 0\|1] [--reused 0\|1] [--limit 50] [--offset 0] [--order desc] [--json]` | `list_jobs` + `count_jobs` toplamı; geçersiz değer → rc 2 |
+| `job cancel --id N [--dry-run\|--yes] [--json]` | `request_cancel`: pending→canceled, running→`cancel_requested`; uygun değilse rc 2; audit `job.cancel` |
+| `job retry --id N [--dry-run\|--yes] [--json]` | `retry_job`: failed/canceled→pending; uygun değilse rc 2; audit `job.retry` |
+| `batch cancel --id B [--dry-run\|--yes] [--json]` | `cancel_batch`; audit `batch.cancel` |
+| `batch retry-failed --id B [--status failed\|canceled\|both] [--dry-run\|--yes] [--json]` | `retry_failed(batch_id, status)` (varsayılan `both`); audit `batch.retry-failed` |
+| `batch delete --id B [--dry-run\|--yes] [--json]` | `delete_batch` (çalışan iş varsa rc 2); audit `batch.delete` |
+| `batch notes --id B --notes METIN [--dry-run\|--yes] [--json]` | `set_batch_notes`; audit `batch.notes` |
+| `audit [--queue Q] [--limit 50] [--action A] [--actor X] [--export FILE.csv\|FILE.json] [--older-than-days N --yes] [--json]` | Listeleme (`list_audit`), dışa aktarma (`.csv`/`.json`), budama (`prune_audit`; `--yes` zorunlu, dry-run yok, önce aday sayısı basılır, audit `audit.prune`) |
+| `backup --queue Q --out DIR [--json]` | SQLite `Connection.backup` ile `DIR/queue-<YYYYmmdd-HHMMSS>.sqlite3` (WAL varsa checkpoint); boyut ve yol basılır; çıkış 0/2 |
+| `vacuum --queue Q [--dry-run\|--yes] [--json]` | Önce/sonra dosya boyutu + `VACUUM` (WAL checkpoint); uygulamada audit `queue.vacuum` |
+| `set-default-def --queue Q --autopilot-def FILE [--aircraft-def FILE] [--options JSON] [--dry-run\|--yes] [--json]` | `normalize_def_bundle(...)` + `store.set_default_def`; eksik dosya/bozuk JSON → rc 2; audit `default_def.set` |
+
+Mutasyon komutları (`job`, `batch`, `vacuum`, `set-default-def`) `--dry-run`
+(rapor, değişiklik/audit yok) ya da `--yes` (uygula) ister; ikisi birlikte ya
+da hiçbiri → rc 2. Uygulanan mutasyonlar `audit` tablosuna aktör `"cli"` ile
+yazılır. `enqueue-csv` / `enqueue-generate` `--json` çıktısı `canceled` alanını
+da içerir; `--no-enqueue` artık `store.create_batch(..., enqueue=False)`
+kullanır (ayrı `cancel_batch` yok). `purge_batches` dönüşüne `dir_errors`
+eklendi (`rmtree` `OSError` → `{"path", "error"}`; döngü devam eder, CLI hata
+sayısını basar). `purge_batches` / `prune_telemetry` `older_than_days` sonlu ve
+≥ 0 değilse `ValueError` (NaN/inf diskteki tüm dosyaları silmez).
+`prune_telemetry` kapsamı `.csv`, `.csv.gz` ve `.flight_result.json`.
+`stats` insan çıktısı `infra_failures`, `oldest_pending_age_s`, `avg_max_g`,
+`avg_wall_s`, `done_last_60s` alanlarını da basar; yükseltme yapılan kuyrukta
+`Kuyruk <migration_note> yükseltildi (yedek: <yol>)` satırı görünür
+(`--json` çıktısında `migration_note` alanı).
 
 ## Komut
 
@@ -38,7 +131,7 @@ python -m engine.worker --queue artifacts\w6_queue\queue.sqlite3 ^
 | `--telemetry-first N` | `first` kipinde saklanacak ilk iş sayısı (varsayılan 1) |
 | `--telemetry-gzip` | Kalan telemetri `.csv` dosyalarını `.csv.gz` yapar, orijinali siler |
 | `--telemetry` | Eski bayrak (100 Hz telemetri); verilirse `--telemetry-mode` ne olursa olsun kip `all` kabul edilir |
-| `--telemetry-retention-days N` | Otomatik telemetri yaş temizliği: `runs_root/*/telemetry/` altında bu günden eski `.csv`/`.csv.gz` dosyalarını siler (varsayılan 0 = kapalı) |
+| `--telemetry-retention-days N` | Otomatik telemetri yaş temizliği: `runs_root/*/telemetry/` altında bu günden eski `.csv`/`.csv.gz`/`.flight_result.json` dosyalarını siler (varsayılan 0 = kapalı) |
 | `--telemetry-retention-interval S` | Otomatik temizlik aralığı sn (varsayılan 3600; `<=0` yalnız başlangıçta bir kez) |
 | `--heartbeat-interval S` | Uzun koşumda kalp atışı thread'i aralığı sn (varsayılan 10; `<=0` kapalı) |
 | `--cancel-poll S` | Parça-içi iptal gözcüsü yoklama aralığı sn (varsayılan 1.0; `<=0` gözcü kapalı: iptal runner dönünce uygulanır) |
@@ -165,7 +258,11 @@ yazılır. `run_worker` çıkışında (try/finally) runner'ın `close` metodu v
   `add_audit` satır kimliğini döndürür; `list_audit` en yeni önce
   (`at DESC, id DESC`) listeler, `action` ile süzülür, `limit` 1..500'dür
   (`< 1` → `ValueError`, `> 500` → 500'e kırpılır).
-- Testler: `tests/test_queue_store.py` (31), `tests/test_engine_worker.py` (45,
-  sahte runner/havuz — gerçek uçuş/süreç yok), `tests/test_runner_cancel.py` (5,
-  `worker_entry`/`Tier1Runner` iptal işaretleri; JSBSim monkeypatch). Ayrıntı:
-  `docs/w6_queue_admin_report.md`.
+- Testler: `tests/test_queue_store.py` (31), `tests/test_store_w7.py` (17, W7
+  store sözleşmesi), `tests/test_engine_tools.py` (12), `tests/test_tools_cli.py`
+  (17, W7 doctor/operasyon/audit/backup/vacuum/ortam testleri),
+  `tests/test_engine_worker.py` (45, sahte runner/havuz — gerçek uçuş/süreç
+  yok), `tests/test_runner_cancel.py` (5, `worker_entry`/`Tier1Runner` iptal
+  işaretleri; JSBSim monkeypatch). Ayrıntı: `docs/w6_queue_admin_report.md`,
+  denetim: `docs/ux_audit_report.md` (H02, H04, H13, H14, H16, H17, H18, H20,
+  H52, H54; G01, G02, G06, G07, G08, G11, G12).

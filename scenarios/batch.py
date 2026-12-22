@@ -21,11 +21,14 @@ Mevcut ``ScenarioGenerator`` (grid + MC) ve ``gen_mission_scenarios`` API'lerini
    ``csv_bytes`` / ``parse_csv``. İçe aktarmada her satır bağımsız doğrulanır:
    geçerli satırlar ``scenario.schema.json`` (v1.1.0) kayıtlarına dönüşür,
    hatalı satırlar satır numarası + neden listesiyle raporlanır (tüm içe
-   aktarma düşmez). Gust/shear/margin boş bırakılırsa üreticinin kurallarıyla
-   türetilir. Formül enjeksiyonu sertleştirmesi: dışa aktarımda ``label`` /
-   ``notes`` hücreleri ``=``, ``+``, ``-``, ``@``, sekme ya da CR ile
-   başlıyorsa başına tek ``'`` eklenir; içe aktarımda bu ön ek simetrik
-   olarak çözülür (``export → import`` birebir aynı metni geri verir).
+   aktarma düşmez; boş zorunlu sayısal hücre de satır hatasıdır). Gust/shear/
+   margin boş bırakılırsa üreticinin kurallarıyla türetilir. Formül
+   enjeksiyonu sertleştirmesi: dışa aktarımda ``label`` / ``notes`` (ve
+   ``scenario_id``) hücreleri ``=``, ``+``, ``-``, ``@``, sekme ya da CR ile
+   başlıyorsa ya da ``'`` + bu öneklerle başlıyorsa başına tek ``'`` eklenir;
+   içe aktarımda bu ön ek simetrik olarak çözülür (``export → import`` birebir
+   aynı metni geri verir; ``'=SUM(A1)`` metni bozulmaz). ``label``/``notes``
+   hücrelerinde baş/son boşluklar korunur (``strip`` uygulanmaz).
 
 Normalizasyon notu: ``scenarios.models.Failure`` başlangıç fazını 5 değerle
 sınırlar (``descent`` yok); şema v1.1.0 ve koşumcu (A4) ``descent``'i kabul
@@ -37,7 +40,12 @@ CLI::
     python -m scenarios.batch --preset full --out senaryolar.csv
     python -m scenarios.batch --speeds 0,20,40 --failures none,engine --out kucuk.csv
     python -m scenarios.batch --check senaryolar.csv
-    python -m scenarios.batch --weighted 200 --seed 7 --out agirlikli.csv
+    python -m scenarios.batch --mode weighted --count 200 --seed 7 --out agirlikli.csv
+    python -m scenarios.batch --weighted 200 --seed 7 --out agirlikli.csv  # kısayol
+
+Çıkış kodları: ``0`` başarı (``--out`` yoksa "dosya yazılmadı" uyarısı, yine 0),
+``1`` ``--check`` hatalı satır buldu, ``2`` kullanım/ayrıştırma/G/Ç hatası
+(``Hata: ...``).
 
 Sahiplik: A3 — yalnız ``scenarios/`` klasörüne yazar (plan.md §14.2).
 """
@@ -58,7 +66,7 @@ from pathlib import Path
 from typing import Any
 
 from .generator import ScenarioGenerator
-from .models import FAILURE_TYPES, ONSET_PHASES
+from .models import FAILURE_TYPES, ONSET_PHASES, PROFILE_VALUES
 
 #: Şema v1.1.0 ``failure.onset_phase`` enum'u (6 değer; ``descent`` dahil).
 ONSET_PHASE_VALUES: tuple[str, ...] = (
@@ -69,15 +77,7 @@ ONSET_PHASE_VALUES: tuple[str, ...] = (
     "approach",
     "landing",
 )
-#: Şema ``profile`` enum'u (``scenarios.mission.PROFILE_VALUES`` ile aynı).
-PROFILE_VALUES: tuple[str, ...] = (
-    "takeoff",
-    "climb",
-    "cruise",
-    "approach",
-    "landing",
-    "full_mission",
-)
+#: Şema ``profile`` enum'u (``scenarios.models.PROFILE_VALUES`` ile aynı kaynak).
 
 #: CSV başlık düzeni (düz kolonlar; iç içe alanlar sadeleştirilmiştir).
 CSV_COLUMNS: tuple[str, ...] = (
@@ -502,9 +502,12 @@ def generate_batch(
         ValueError: Eksen/mod doğrulaması ya da güvenlik sınırı.
     """
     ax = normalize_axes(axes)
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError(f"seed negatif olmayan tam sayı olmalı: {seed!r}")
     if mode not in ("factorial", "weighted"):
         raise ValueError(f"bilinmeyen mod: {mode!r} (izinli: factorial, weighted)")
-    weights = weights or {}
+    if weights is None:
+        weights = {}
     if not isinstance(weights, dict):
         raise TypeError(f"weights sözlük olmalı: {type(weights).__name__}")
     allowed_weight_keys = {
@@ -703,18 +706,45 @@ def rows_from_scenarios(
 _CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
 
 
+def _is_formula_like(text: str) -> bool:
+    """Metin Excel formülü gibi yorumlanabilir mi (önek ya da ``'``+önek)? """
+    if not text:
+        return False
+    if text[0] in _CSV_FORMULA_PREFIXES:
+        return True
+    rest = text.lstrip("'")
+    return len(rest) < len(text) and bool(rest) and rest[0] in _CSV_FORMULA_PREFIXES
+
+
 def _escape_csv_text(value: str) -> str:
-    """``label``/``notes`` hücresinde formül enjeksiyonunu engeller (başa ``'``)."""
+    """``label``/``notes`` hücresinde formül enjeksiyonunu engeller (başa ``'``).
+
+    Formül önekiyle (``=``, ``+``, ``-``, ``@``, sekme, CR) başlayan metnin yanı
+    sıra ``'`` + formül önekiyle başlayan metin de kaçırılır (``'=SUM`` →
+    ``''=SUM``); böylece ``_unescape_csv_text`` ile birebir tersinirdir ve
+    gerçek ``'=SUM(A1)`` metni bozulmaz.
+    """
     text = "" if value is None else str(value)
-    if text and text[0] in _CSV_FORMULA_PREFIXES:
+    if _is_formula_like(text):
         return "'" + text
     return text
 
 
 def _unescape_csv_text(value: str) -> str:
-    """Dışa aktarımın eklediği tek ``'`` ön ekini simetrik olarak çözer."""
-    if len(value) >= 2 and value[0] == "'" and value[1] in _CSV_FORMULA_PREFIXES:
-        return value[1:]
+    """Dışa aktarımın eklediği tek ``'`` ön ekini simetrik olarak çözer.
+
+    ``'=SUM`` → ``=SUM``; ``''=SUM`` → ``'=SUM``; ``''=SUM`` gibi çok tırnaklı
+    biçimlerde de yalnız tek tırnak atılır. ``'normal`` gibi formül olmayan
+    değerler değişmez.
+    """
+    if not value.startswith("'"):
+        return value
+    rest = value[1:]
+    if rest and rest[0] in _CSV_FORMULA_PREFIXES:
+        return rest
+    stripped = rest.lstrip("'")
+    if len(stripped) < len(rest) and stripped and stripped[0] in _CSV_FORMULA_PREFIXES:
+        return rest
     return value
 
 
@@ -747,7 +777,7 @@ def row_to_csv_dict(row: BatchRow) -> dict[str, str]:
         phases_json = json.dumps(phases, ensure_ascii=False, separators=(",", ":"))
     probability = row.probability
     return {
-        "scenario_id": str(scenario.get("scenario_id", "")),
+        "scenario_id": _escape_csv_text(str(scenario.get("scenario_id", ""))),
         "label": _escape_csv_text(row.label),
         "notes": _escape_csv_text(row.notes),
         "probability": "" if probability is None else repr(float(probability)),
@@ -895,12 +925,22 @@ def validate_scenario_record(record: dict[str, Any], *, use_jsonschema: bool = T
 
 
 def _parse_float(
-    raw: str, key: str, errors: list[str], *, default: float | None = None
+    raw: str,
+    key: str,
+    errors: list[str],
+    *,
+    default: float | None = None,
+    required: bool = False,
 ) -> float | None:
-    if raw == "":
+    """CSV sayı hücresini ayrıştırır; boş zorunlu hücre satır hatası üretir."""
+    text = raw.strip()
+    if text == "":
+        if required:
+            errors.append(f"{key} zorunlu, boş olamaz")
+            return None
         return default
     try:
-        value = float(raw.replace(",", "."))
+        value = float(text.replace(",", "."))
     except ValueError:
         errors.append(f"{key} sayı değil: {raw!r}")
         return None
@@ -973,21 +1013,27 @@ def parse_csv(
     result = CsvParseResult()
     seen_ids: dict[str, int] = {}
     for row_no, raw_row in enumerate(reader, start=2):
+        # Değerler bilinçli olarak strip edilmez: label/notes boşlukları korunur;
+        # sayısal/kimlik hücreleri _cell() ile ayrıştırma sırasında kırpılır.
         raw = {
-            (k or "").strip(): ("" if v is None else str(v).strip())
+            (k or "").strip(): ("" if v is None else str(v))
             for k, v in raw_row.items()
             if k is not None
         }
-        if not any(raw.values()):
+        if not any(value.strip() for value in raw.values()):
             continue
+
+        def cell(key: str, _raw: dict[str, str] = raw) -> str:
+            return _raw.get(key, "").strip()
+
         result.total_rows += 1
         errors: list[str] = []
-        scenario_id = raw.get("scenario_id", "")
+        scenario_id = _unescape_csv_text(cell("scenario_id"))
         if scenario_id and (
             not set(scenario_id) <= _SAFE_ID_CHARS or len(scenario_id) > 80
         ):
             errors.append("scenario_id yalnız A-Z a-z 0-9 _ . : - içerebilir (en çok 80 karakter)")
-        seed_text = raw.get("seed", "")
+        seed_text = cell("seed")
         seed = default_seed
         if seed_text:
             try:
@@ -997,30 +1043,34 @@ def parse_csv(
             except ValueError:
                 errors.append(f"seed negatif olmayan tam sayı değil: {seed_text!r}")
                 seed = default_seed
-        profile = raw.get("profile", "") or "full_mission"
+        profile = cell("profile") or "full_mission"
         if profile not in PROFILE_VALUES:
             errors.append(f"profile geçersiz: {profile!r}")
-        speed = _parse_float(raw.get("wind_speed_kt", ""), "wind_speed_kt", errors)
-        if speed is None and "wind_speed_kt" not in raw:
-            errors.append("wind_speed_kt kolonu değeri boş")
+        speed = _parse_float(
+            cell("wind_speed_kt"), "wind_speed_kt", errors, required=True
+        )
         if speed is not None and speed < 0.0:
             errors.append("wind_speed_kt negatif olamaz")
-        direction = _parse_float(raw.get("wind_direction_deg", ""), "wind_direction_deg", errors)
+        direction = _parse_float(
+            cell("wind_direction_deg"), "wind_direction_deg", errors, required=True
+        )
         if direction is not None and not 0.0 <= direction <= 360.0:
             errors.append("wind_direction_deg [0, 360] dışında")
-        mass = _parse_float(raw.get("mass_kg", ""), "mass_kg", errors)
+        mass = _parse_float(cell("mass_kg"), "mass_kg", errors, required=True)
         if mass is not None and mass <= 0.0:
             errors.append("mass_kg pozitif olmalı")
-        cg = _parse_float(raw.get("cg_offset_m", ""), "cg_offset_m", errors, default=0.0)
-        ftype = raw.get("failure_type", "")
+        cg = _parse_float(cell("cg_offset_m"), "cg_offset_m", errors, default=0.0)
+        ftype = cell("failure_type")
         if ftype not in FAILURE_TYPES:
             errors.append(f"failure_type geçersiz: {ftype!r} (izinli: {list(FAILURE_TYPES)})")
-        phase = raw.get("failure_onset_phase", "") or "cruise"
+        phase = cell("failure_onset_phase") or "cruise"
         if phase not in ONSET_PHASE_VALUES:
-            errors.append(f"failure_onset_phase geçersiz: {phase!r} (izinli: {list(ONSET_PHASE_VALUES)})")
+            errors.append(
+                f"failure_onset_phase geçersiz: {phase!r} (izinli: {list(ONSET_PHASE_VALUES)})"
+            )
         default_sev = 0.0 if ftype == "none" else 1.0
         severity = _parse_float(
-            raw.get("failure_severity", ""), "failure_severity", errors, default=default_sev
+            cell("failure_severity"), "failure_severity", errors, default=default_sev
         )
         if severity is not None and not 0.0 <= severity <= 1.0:
             errors.append("failure_severity [0, 1] dışında")
@@ -1029,33 +1079,33 @@ def parse_csv(
             default_shear = speed >= _SHEAR_MIN_SPEED_KT
         else:
             default_gust, default_shear = 0.0, False
-        gust = _parse_float(raw.get("wind_gust_kt", ""), "wind_gust_kt", errors, default=default_gust)
+        gust = _parse_float(cell("wind_gust_kt"), "wind_gust_kt", errors, default=default_gust)
         if gust is not None and gust < 0.0:
             errors.append("wind_gust_kt negatif olamaz")
         shear_enabled = _parse_bool(
-            raw.get("wind_shear_enabled", ""), "wind_shear_enabled", errors, default=default_shear
+            cell("wind_shear_enabled"), "wind_shear_enabled", errors, default=default_shear
         )
         top_alt = _parse_float(
-            raw.get("wind_shear_top_alt_m", ""),
+            cell("wind_shear_top_alt_m"),
             "wind_shear_top_alt_m",
             errors,
             default=_SHEAR_TOP_ALT_M,
         )
         if top_alt is not None and top_alt < 0.0:
             errors.append("wind_shear_top_alt_m negatif olamaz")
-        if raw.get("payload_margin_kg", "") != "":
-            margin = _parse_float(raw.get("payload_margin_kg", ""), "payload_margin_kg", errors)
+        if cell("payload_margin_kg") != "":
+            margin = _parse_float(cell("payload_margin_kg"), "payload_margin_kg", errors)
             if margin is not None and margin < 0.0:
                 errors.append("payload_margin_kg negatif olamaz")
         else:
             margin = _margin_for(mass, mtow_kg) if (mass is not None and mass > 0.0) else None
         probability: float | None = None
-        if raw.get("probability", "") != "":
-            probability = _parse_float(raw.get("probability", ""), "probability", errors)
+        if cell("probability") != "":
+            probability = _parse_float(cell("probability"), "probability", errors)
             if probability is not None and probability < 0.0:
                 errors.append("probability negatif olamaz")
         phases: list[dict[str, Any]] | None
-        phases_text = raw.get("phases_json", "")
+        phases_text = cell("phases_json")
         if phases_text:
             try:
                 loaded_phases = json.loads(phases_text)
@@ -1077,8 +1127,23 @@ def parse_csv(
                 {"row": row_no, "scenario_id": scenario_id, "errors": errors}
             )
             continue
-        assert speed is not None and direction is not None and mass is not None
-        assert gust is not None and top_alt is not None and severity is not None
+        if (
+            speed is None
+            or direction is None
+            or mass is None
+            or gust is None
+            or top_alt is None
+            or severity is None
+        ):
+            # Savunma: yukarıdaki doğrulamalar hata eklemiş olmalı; yine de eksik kalırsa satır düşer.
+            result.errors.append(
+                {
+                    "row": row_no,
+                    "scenario_id": scenario_id,
+                    "errors": errors or ["zorunlu sayısal alan eksik"],
+                }
+            )
+            continue
         record = _build_record(
             scenario_id=scenario_id,
             seed=seed,
@@ -1145,13 +1210,31 @@ def _csv_list(text: str) -> list[str]:
     return [item.strip() for item in text.split(",") if item.strip() != ""]
 
 
+def _package_version() -> str:
+    """Kurulu paket sürümü (``importlib.metadata``; bulunamazsa ``0.0.0``)."""
+    try:
+        from importlib import metadata
+
+        return metadata.version("evo-plane")
+    except Exception:  # noqa: BLE001 — paket kurulu değilse CLI yine çalışsın
+        return "0.0.0"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI: eksenlerden CSV üret / CSV doğrula / tahmini sayı bas."""
+    """CLI: eksenlerden CSV üret / CSV doğrula / tahmini sayı bas.
+
+    Çıkış kodları: ``0`` başarı (``--out`` verilmezse uyarı basılır, yine 0),
+    ``1`` ``--check`` hatalı satır buldu, ``2`` kullanım/ayrıştırma/G/Ç hatası
+    (``Hata: ...``).
+    """
     parser = argparse.ArgumentParser(
         prog="python -m scenarios.batch",
         description="Senaryo partisi üret (tam çarpım / ağırlıklı) ve CSV'ye yaz / CSV doğrula (W6).",
     )
-    parser.add_argument("--out", default=None, help="yazılacak CSV dosyası")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_package_version()}")
+    parser.add_argument(
+        "--out", default=None, help="yazılacak CSV dosyası (verilmezse dosya yazılmaz, uyarı basılır)"
+    )
     parser.add_argument("--check", default=None, metavar="CSV", help="CSV dosyasını doğrula (kuyruğa yazmaz)")
     parser.add_argument("--preset", choices=sorted(PRESETS), default=None, help="hazır eksen seçimi")
     parser.add_argument("--speeds", default=None, help="rüzgâr hızları kt, virgülle (ör. 0,10,20,30,40)")
@@ -1161,20 +1244,53 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--failures", default=None, help="arıza türleri: none,engine,flap_gear,cg_shift,sensor_noise")
     parser.add_argument("--severities", default=None, help="arıza şiddetleri (0..1), virgülle")
     parser.add_argument("--phases", default="", help="başlangıç fazları (boş = tohumlu otomatik çizim)")
-    parser.add_argument("--mode", choices=("factorial", "weighted"), default="factorial")
+    parser.add_argument(
+        "--mode",
+        choices=("factorial", "weighted"),
+        default="factorial",
+        help=(
+            "üretim modu: factorial (tam çarpım, varsayılan) | weighted "
+            "(ağırlıklı örneklem; --count gerekir)"
+        ),
+    )
     parser.add_argument("--count", type=int, default=None, help="weighted modda örnek sayısı")
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--max-rows", type=int, default=MAX_FACTORIAL_ROWS)
+    parser.add_argument(
+        "--weighted",
+        type=int,
+        default=None,
+        metavar="N",
+        help="kısayol: --mode weighted --count N",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="tohum (kimlik ön eki + otomatik faz/örneklem; varsayılan 42)",
+    )
+    parser.add_argument(
+        "--max-rows",
+        type=int,
+        default=MAX_FACTORIAL_ROWS,
+        help=f"güvenlik sınırı: en çok satır (varsayılan {MAX_FACTORIAL_ROWS})",
+    )
     parser.add_argument("--weights-file", default=None, help="eksen ağırlıkları JSON dosyası")
     args = parser.parse_args(argv)
+    if args.max_rows < 1:
+        parser.error("--max-rows en az 1 olmalı")
+    if args.seed < 0:
+        parser.error("--seed negatif olamaz")
 
     if args.check:
         path = Path(args.check)
         if not path.is_file():
             print(f"Hata: CSV bulunamadı: {path}")
             return 2
-        text = path.read_text(encoding="utf-8-sig")
-        result = parse_csv(text, default_seed=args.seed)
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            result = parse_csv(text, default_seed=args.seed)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"Hata: {exc}")
+            return 2
         print(
             f"CSV doğrulama: {result.total_rows} veri satırı · geçerli {len(result.rows)} · "
             f"hatalı {len(result.errors)}"
@@ -1185,38 +1301,48 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"  … ve {len(result.errors) - 20} hatalı satır daha")
         return 0 if result.ok else 1
 
-    axes: dict[str, Any] = dict(PRESETS[args.preset]) if args.preset else dict(DEFAULT_AXES)
-    if args.speeds is not None:
-        axes["speeds_kt"] = [float(x.replace(",", ".")) for x in _csv_list(args.speeds)]
-    if args.directions is not None:
-        axes["directions_deg"] = [float(x.replace(",", ".")) for x in _csv_list(args.directions)]
-    if args.mass_fractions is not None:
-        axes["mass_fractions"] = [float(x.replace(",", ".")) for x in _csv_list(args.mass_fractions)]
-    if args.cg_offsets is not None:
-        axes["cg_offsets_m"] = [float(x.replace(",", ".")) for x in _csv_list(args.cg_offsets)]
-    if args.failures is not None:
-        axes["failure_types"] = _csv_list(args.failures)
-    if args.severities is not None:
-        axes["severities"] = [float(x.replace(",", ".")) for x in _csv_list(args.severities)]
-    if args.phases:
-        axes["onset_phases"] = _csv_list(args.phases)
-    elif args.phases == "":
-        axes["onset_phases"] = None
-    weights = None
-    if args.weights_file:
-        weights = json.loads(Path(args.weights_file).read_text(encoding="utf-8"))
+    mode = args.mode
+    count = args.count
+    if args.weighted is not None:
+        if count is not None and count != args.weighted:
+            parser.error("--weighted ile --count farklı verilemez (aynı değeri kullanın)")
+        mode = "weighted"
+        count = args.weighted
+
     try:
-        estimate = count_combinations(axes, mode=args.mode, count=args.count)
+        axes: dict[str, Any] = dict(PRESETS[args.preset]) if args.preset else dict(DEFAULT_AXES)
+        if args.speeds is not None:
+            axes["speeds_kt"] = [float(x.replace(",", ".")) for x in _csv_list(args.speeds)]
+        if args.directions is not None:
+            axes["directions_deg"] = [float(x.replace(",", ".")) for x in _csv_list(args.directions)]
+        if args.mass_fractions is not None:
+            axes["mass_fractions"] = [
+                float(x.replace(",", ".")) for x in _csv_list(args.mass_fractions)
+            ]
+        if args.cg_offsets is not None:
+            axes["cg_offsets_m"] = [float(x.replace(",", ".")) for x in _csv_list(args.cg_offsets)]
+        if args.failures is not None:
+            axes["failure_types"] = _csv_list(args.failures)
+        if args.severities is not None:
+            axes["severities"] = [float(x.replace(",", ".")) for x in _csv_list(args.severities)]
+        if args.phases:
+            axes["onset_phases"] = _csv_list(args.phases)
+        elif args.phases == "":
+            axes["onset_phases"] = None
+        weights = None
+        if args.weights_file:
+            weights = json.loads(Path(args.weights_file).read_text(encoding="utf-8"))
+        estimate = count_combinations(axes, mode=mode, count=count)
         rows = generate_batch(
-            axes, mode=args.mode, count=args.count, seed=args.seed,
+            axes, mode=mode, count=count, seed=args.seed,
             weights=weights, max_rows=args.max_rows,
         )
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, OSError) as exc:
         print(f"Hata: {exc}")
         return 2
     total_prob = sum(r.probability or 0.0 for r in rows)
     print(
-        f"Senaryo partisi: mod={args.mode} · satır={len(rows)} (tahmin {estimate['total']}) · "
+        f"Senaryo partisi: mod={mode} · satır={len(rows)} (tahmin {estimate['total']}) · "
         f"seed={args.seed} · olasılık toplamı={total_prob:.6g}"
     )
     print(
@@ -1234,9 +1360,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if args.out:
         out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(csv_bytes(rows))
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(csv_bytes(rows))
+        except OSError as exc:
+            print(f"Hata: {exc}")
+            return 2
         print(f"  yazıldı: {out} ({len(rows)} satır, UTF-8 BOM'lu)")
+    else:
+        print("Uyarı: dosya yazılmadı (--out verin)")
     return 0
 
 

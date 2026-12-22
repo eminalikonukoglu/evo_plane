@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 
+import admin.server as server_module
 from admin.server import AdminApp, create_server
 from engine.store import QueueStore
 from engine.worker import safe_name
@@ -1732,3 +1733,627 @@ def test_new_endpoints_require_token(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+# ================================================================== W7 (A2) uçları
+
+
+def _ok_summary(job: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "scenario_id": job["scenario_id"],
+        "tier": 1,
+        "outcome": "full_success",
+        "max_g": 2.0,
+        "failure_reasons": [],
+        "tailstrike": False,
+    }
+
+
+def test_telemetry_csv_download_plain_gzip_and_errors(admin: dict[str, Any]) -> None:
+    """``?format=csv``: ham CSV + başlıklar; ``.csv.gz`` açılmış döner; 404/400 JSON."""
+    base = admin["base"]
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate", {"label": "tel-csv", "axes": _TINY, "seed": 44}
+    )
+    bid = created["batch_id"]
+    ids = _complete_jobs_with_fake_results(admin, bid)
+    job_id = next(iter(ids.values()))
+    sid = next(key for key, value in ids.items() if value == job_id)
+
+    status, _, raw, headers = _req(base, "GET", f"/api/jobs/{job_id}/telemetry?format=csv")
+    assert status == 200
+    assert headers["content-type"].startswith("text/csv")
+    assert headers["content-disposition"] == (
+        f'attachment; filename="telemetri_{safe_name(sid)}.csv"'
+    )
+    assert headers["x-row-count"] == "12"
+    text = raw.decode("utf-8")
+    assert text.splitlines()[0] == "t_s,phase,alt_ft,nz" and len(text.splitlines()) == 13
+    assert "content-encoding" not in headers
+    # format=json / boş format JSON davranışını korur.
+    status, tel, _, _ = _req(base, "GET", f"/api/jobs/{job_id}/telemetry?format=json")
+    assert status == 200 and tel["total"] == 12 and tel["compressed"] is False
+    status, err, _, _ = _req(base, "GET", f"/api/jobs/{job_id}/telemetry?format=xml")
+    assert status == 400 and "format" in err["error"]
+
+    # .csv.gz varsa açılmış CSV döner (Content-Encoding yok, gzip yok).
+    tel_dir = admin["runs"] / safe_name(bid) / "telemetry"
+    (tel_dir / f"{safe_name(sid)}.csv").unlink()
+    lines = "t_s,alt_ft\n0.0,100\n0.5,110\n"
+    with gzip.open(tel_dir / f"{safe_name(sid)}.csv.gz", "wt", encoding="utf-8", newline="") as h:
+        h.write(lines)
+    status, _, raw, headers = _req(base, "GET", f"/api/jobs/{job_id}/telemetry?format=csv")
+    assert status == 200 and raw.decode("utf-8") == lines
+    assert headers["x-row-count"] == "2" and "content-encoding" not in headers
+
+    # Dosya yoksa / iş yoksa 404 JSON.
+    (tel_dir / f"{safe_name(sid)}.csv.gz").unlink()
+    status, err, _, _ = _req(base, "GET", f"/api/jobs/{job_id}/telemetry?format=csv")
+    assert status == 404 and "telemetri dosyası yok" in err["error"]
+    status, err, _, _ = _req(base, "GET", f"/api/jobs/{job_id}/telemetry")
+    assert status == 404
+    status, err, _, _ = _req(base, "GET", "/api/jobs/999999/telemetry?format=csv")
+    assert status == 404 and "iş bulunamadı" in err["error"]
+
+
+def test_telemetry_corrupt_gzip_utf8_and_size_limit_json(
+    admin: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H23: bozuk gzip/kesik akış/UTF-8 dışı → Türkçe 422 JSON; bayt sınırı → 413."""
+    base = admin["base"]
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate", {"label": "bozuk-tel", "axes": _TINY, "seed": 45}
+    )
+    bid = created["batch_id"]
+    with QueueStore(admin["queue"]) as store:
+        jobs = store.claim(limit=100, worker_id="w-bad", lease_s=60.0)
+    run_dir = admin["runs"] / safe_name(bid)
+    tel_dir = run_dir / "telemetry"
+    tel_dir.mkdir(parents=True, exist_ok=True)
+    with QueueStore(admin["queue"]) as store:
+        for job in jobs:
+            assert store.complete(
+                job["id"], lease_token=job["lease_token"], summary=_ok_summary(job),
+                run_dir=str(run_dir),
+            )
+    job0, job1, job2 = jobs[0], jobs[1], jobs[2]
+    # Bozuk gzip içeriği.
+    bad_gz = tel_dir / f"{safe_name(job0['scenario_id'])}.csv.gz"
+    bad_gz.write_bytes(b"bu bir gzip dosyasi degil")
+    for query in ("", "?format=csv"):
+        status, err, _, _ = _req(base, "GET", f"/api/jobs/{job0['id']}/telemetry{query}")
+        assert status == 422, query
+        assert "bozuk" in err["error"] or "okunamadı" in err["error"]
+    # UTF-8 dışı baytlar.
+    (tel_dir / f"{safe_name(job1['scenario_id'])}.csv").write_bytes(b"t_s,alt_ft\n0.0,\xff\xfe\n")
+    status, err, _, _ = _req(base, "GET", f"/api/jobs/{job1['id']}/telemetry")
+    assert status == 422 and "UTF-8" in err["error"]
+    status, err, _, _ = _req(base, "GET", f"/api/jobs/{job1['id']}/telemetry?format=csv")
+    assert status == 422 and "UTF-8" in err["error"]
+    # Geçerli başlık, kesik gzip akışı.
+    (tel_dir / f"{safe_name(job2['scenario_id'])}.csv.gz").write_bytes(
+        gzip.compress(b"t_s,alt_ft\n0.0,100\n0.1,101\n" * 50)[:24]
+    )
+    status, err, _, _ = _req(base, "GET", f"/api/jobs/{job2['id']}/telemetry")
+    assert status == 422 and err["error"]
+    # Bayt sınırı aşımı → 413 JSON.
+    bad_gz.unlink()
+    (tel_dir / f"{safe_name(job0['scenario_id'])}.csv").write_text(
+        "t_s,alt_ft\n" + "0.0,100\n" * 20, encoding="utf-8"
+    )
+    monkeypatch.setattr(server_module, "MAX_TELEMETRY_BYTES", 10)
+    status, err, _, _ = _req(base, "GET", f"/api/jobs/{job0['id']}/telemetry")
+    assert status == 413 and "sınırını aşıyor" in err["error"]
+    status, err, _, _ = _req(base, "GET", f"/api/jobs/{job0['id']}/telemetry?format=csv")
+    assert status == 413
+    # Sunucu ayakta.
+    status, health, _, _ = _req(base, "GET", "/api/health")
+    assert status == 200 and health["ok"] is True
+
+
+def test_telemetry_run_dir_outside_runs_root_rejected(admin: dict[str, Any]) -> None:
+    """H39: DB'deki ``run_dir`` runs_root dışındaysa telemetri okunmaz (404, sızıntı yok)."""
+    base = admin["base"]
+    runs_root = admin["runs"]
+    outside_dir = runs_root.parent / "disarida"
+    (outside_dir / "telemetry").mkdir(parents=True, exist_ok=True)
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate", {"label": "run-disi", "axes": _TINY, "seed": 51}
+    )
+    bid = created["batch_id"]
+    with QueueStore(admin["queue"]) as store:
+        jobs = store.claim(limit=100, worker_id="w-out", lease_s=60.0)
+    for job in jobs:
+        (outside_dir / "telemetry" / f"{safe_name(job['scenario_id'])}.csv").write_text(
+            "t_s,alt_ft\n0.0,100\n0.5,101\n", encoding="utf-8"
+        )
+    with QueueStore(admin["queue"]) as store:
+        for job in jobs:
+            assert store.complete(
+                job["id"], lease_token=job["lease_token"], summary=_ok_summary(job),
+                run_dir=str(outside_dir),
+            )
+    status, err, _, _ = _req(base, "GET", f"/api/jobs/{jobs[0]['id']}/telemetry")
+    assert status == 404 and "telemetri" in err["error"]
+    status, err, raw, _ = _req(base, "GET", f"/api/jobs/{jobs[0]['id']}/telemetry?format=csv")
+    assert status == 404 and b"0.5,101" not in raw
+    # runs_root yapılandırılmamışsa run_dir hiç kullanılmaz → 404.
+    no_runs = AdminApp(admin["queue"])
+    status, raw, _, _ = no_runs.handle("GET", f"/api/jobs/{jobs[0]['id']}/telemetry")
+    assert status == 404
+    # Aynı iş için runs_root altında gerçek dosya varsa yine o okunur (mevcut davranış).
+    valid_dir = runs_root / safe_name(bid) / "telemetry"
+    valid_dir.mkdir(parents=True, exist_ok=True)
+    (valid_dir / f"{safe_name(jobs[0]['scenario_id'])}.csv").write_text(
+        "t_s,alt_ft\n0.0,200\n", encoding="utf-8"
+    )
+    status, tel, _, _ = _req(base, "GET", f"/api/jobs/{jobs[0]['id']}/telemetry")
+    assert status == 200 and tel["total"] == 1
+    # DB'deki run_dir dışarıda olsa da yalnız runs_root altındaki dosya döner.
+    assert tel["rows"][0][1] == pytest.approx(200.0)
+
+
+def test_batch_notes_update_and_audit(admin: dict[str, Any]) -> None:
+    """``POST /api/batches/<id>/notes``: günceller, boş not temizler, audit ``batch.notes``."""
+    base = admin["base"]
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "notlu", "axes": _TINY, "seed": 61, "notes": "ilk not"},
+    )
+    bid = created["batch_id"]
+    new_notes = "yeni not: rüzgâr 30 kt"
+    status, res, _, _ = _req(
+        base, "POST", f"/api/batches/{bid}/notes", {"notes": new_notes},
+        extra_headers={"X-Admin-Actor": "not-ajani"},
+    )
+    assert status == 200 and res == {"ok": True, "batch_id": bid, "notes": new_notes}
+    status, state, _, _ = _req(base, "GET", "/api/state")
+    batch = next(item for item in state["batches"] if item["batch_id"] == bid)
+    assert batch["notes"] == new_notes
+    status, audit, _, _ = _req(base, "GET", "/api/audit?action=batch.notes")
+    assert status == 200 and len(audit["entries"]) == 1
+    entry = audit["entries"][0]
+    assert entry["actor"] == "not-ajani" and entry["target"] == bid
+    assert entry["detail"] == f"{len(new_notes)} karakter"
+
+    status, res, _, _ = _req(base, "POST", f"/api/batches/{bid}/notes", {"notes": ""})
+    assert status == 200 and res["notes"] == ""
+    for payload, expected in (
+        ({}, "notes"),
+        ({"notes": 5}, "metin"),
+        ({"notes": "x" * 2001}, "2000"),
+    ):
+        status, err, _, _ = _req(base, "POST", f"/api/batches/{bid}/notes", payload)
+        assert status == 400 and expected in err["error"], payload
+    status, err, _, _ = _req(base, "POST", "/api/batches/yok_boyle/notes", {"notes": "x"})
+    assert status == 404 and "bulunamadı" in err["error"]
+
+
+def test_retry_failed_status_filter_and_audit(admin: dict[str, Any]) -> None:
+    """``retry-failed``: opsiyonel ``status`` failed/canceled/both; geçersiz 400; audit korunur."""
+    base = admin["base"]
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "retry-durum", "axes": _SIX, "seed": 71},
+    )
+    bid = created["batch_id"]
+    with QueueStore(admin["queue"]) as store:
+        pending_jobs = store.list_jobs(batch_id=bid, status="pending", order="asc")
+    assert len(pending_jobs) == 6
+    with QueueStore(admin["queue"]) as store:
+        assert store.request_cancel(pending_jobs[0]["id"]) == "canceled"
+        assert store.request_cancel(pending_jobs[1]["id"]) == "canceled"
+        claimed = store.claim(limit=3, worker_id="w-rf", lease_s=60.0)
+        assert len(claimed) == 3
+        assert store.complete(
+            claimed[0]["id"], lease_token=claimed[0]["lease_token"],
+            summary=_ok_summary(claimed[0]),
+        )
+        assert store.fail(
+            claimed[1]["id"], lease_token=claimed[1]["lease_token"], error="patladı",
+            retry=False,
+        ) == "failed"
+        assert store.fail(
+            claimed[2]["id"], lease_token=claimed[2]["lease_token"], error="patladı 2",
+            retry=False,
+        ) == "failed"
+    status, state, _, _ = _req(base, "GET", "/api/state")
+    counts = next(b for b in state["batches"] if b["batch_id"] == bid)["counts"]
+    assert counts["failed"] == 2 and counts["canceled"] == 2 and counts["done"] == 1
+    assert counts["pending"] == 1
+
+    # Geçersiz status → 400, audit yazılmaz, işler değişmez.
+    for bad in ({"status": "hepsi"}, {"status": 5}, {"status": ["failed"]}):
+        status, err, _, _ = _req(base, "POST", f"/api/batches/{bid}/retry-failed", bad)
+        assert status == 400 and "status" in err["error"], bad
+    status, audit, _, _ = _req(base, "GET", "/api/audit?action=batch.retry-failed")
+    assert audit["entries"] == []
+
+    # Yalnız failed → 2 iş.
+    status, res, _, _ = _req(
+        base, "POST", f"/api/batches/{bid}/retry-failed", {"status": "failed"},
+        extra_headers={"X-Admin-Actor": "retry-ajani"},
+    )
+    assert status == 200 and res == {"retried": 2}
+    status, state, _, _ = _req(base, "GET", "/api/state")
+    counts = next(b for b in state["batches"] if b["batch_id"] == bid)["counts"]
+    assert counts["failed"] == 0 and counts["canceled"] == 2 and counts["pending"] == 3
+    # Yalnız canceled → 2 iş.
+    status, res, _, _ = _req(
+        base, "POST", f"/api/batches/{bid}/retry-failed", {"status": "canceled"},
+        extra_headers={"X-Admin-Actor": "retry-ajani"},
+    )
+    assert status == 200 and res == {"retried": 2}
+    status, state, _, _ = _req(base, "GET", "/api/state")
+    counts = next(b for b in state["batches"] if b["batch_id"] == bid)["counts"]
+    assert counts["canceled"] == 0 and counts["pending"] == 5
+    status, audit, _, _ = _req(base, "GET", "/api/audit?action=batch.retry-failed")
+    assert [e["detail"] for e in audit["entries"]] == ["2 iş", "2 iş"]
+    assert all(e["actor"] == "retry-ajani" and e["target"] == bid for e in audit["entries"])
+
+    # Karışık failed + canceled: gövdesiz varsayılan both → ikisini birlikte.
+    with QueueStore(admin["queue"]) as store:
+        claimed = store.claim(limit=1, worker_id="w-rf2", lease_s=60.0)
+        assert len(claimed) == 1
+        assert store.fail(
+            claimed[0]["id"], lease_token=claimed[0]["lease_token"], error="yeniden",
+            retry=False,
+        ) == "failed"
+    status, res, _, _ = _req(base, "POST", f"/api/batches/{bid}/cancel", {})
+    assert status == 200 and res["canceled"] == 4
+    status, state, _, _ = _req(base, "GET", "/api/state")
+    counts = next(b for b in state["batches"] if b["batch_id"] == bid)["counts"]
+    assert counts["failed"] == 1 and counts["canceled"] == 4
+    status, res, _, _ = _req(base, "POST", f"/api/batches/{bid}/retry-failed")
+    assert status == 200 and res == {"retried": 5}
+    status, res, _, _ = _req(
+        base, "POST", f"/api/batches/{bid}/retry-failed", {"status": "both"}
+    )
+    assert status == 200 and res == {"retried": 0}
+    status, audit, _, _ = _req(base, "GET", "/api/audit?action=batch.retry-failed")
+    assert [e["detail"] for e in audit["entries"]] == ["0 iş", "5 iş", "2 iş", "2 iş"]
+
+
+def test_jobs_infra_failure_and_reused_filters(admin: dict[str, Any]) -> None:
+    """``infra_failure=0|1`` ve ``reused=0|1`` /api/jobs ve parti işlerinde; geçersiz → 400."""
+    base = admin["base"]
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "filtre", "axes": _TINY, "seed": 81, "reuse": False},
+    )
+    bid = created["batch_id"]
+    with QueueStore(admin["queue"]) as store:
+        jobs = store.claim(limit=100, worker_id="w-filtre", lease_s=60.0)
+    assert len(jobs) == 4
+    with QueueStore(admin["queue"]) as store:
+        summary_infra = {
+            "scenario_id": jobs[0]["scenario_id"], "tier": 1, "outcome": "failure",
+            "max_g": 0.0, "failure_reasons": [], "tailstrike": False,
+        }
+        assert store.complete(
+            jobs[0]["id"], lease_token=jobs[0]["lease_token"], summary=summary_infra,
+            run_dir=str(admin["runs"] / safe_name(bid)), infra_failure=True,
+        )
+        assert store.complete(
+            jobs[1]["id"], lease_token=jobs[1]["lease_token"], summary=_ok_summary(jobs[1]),
+            run_dir=str(admin["runs"] / safe_name(bid)),
+        )
+        assert store.complete(
+            jobs[2]["id"], lease_token=jobs[2]["lease_token"], summary=_ok_summary(jobs[2]),
+            run_dir=str(admin["runs"] / safe_name(bid)),
+        )
+        assert store.fail(
+            jobs[3]["id"], lease_token=jobs[3]["lease_token"], error="patladı", retry=False,
+        ) == "failed"
+    infra_id, ok_id_one, ok_id_two, failed_id = [job["id"] for job in jobs]
+
+    status, res, _, _ = _req(base, "GET", "/api/jobs?infra_failure=1")
+    assert status == 200 and res["total"] == 1 and [j["id"] for j in res["jobs"]] == [infra_id]
+    status, res, _, _ = _req(base, "GET", "/api/jobs?infra_failure=0")
+    assert status == 200 and res["total"] == 3 and infra_id not in [j["id"] for j in res["jobs"]]
+    status, res, _, _ = _req(base, "GET", "/api/jobs?infra_failure=true&reused=false")
+    assert status == 200 and res["total"] == 1 and res["jobs"][0]["id"] == infra_id
+    status, res, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?infra_failure=1")
+    assert status == 200 and res["total"] == 1 and res["jobs"][0]["id"] == infra_id
+    status, res, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?reused=1")
+    assert status == 200 and res["total"] == 0 and res["jobs"] == []
+    for query in ("infra_failure=2", "infra_failure=abc", "reused=evet", "reused=-1"):
+        status, err, _, _ = _req(base, "GET", f"/api/jobs?{query}")
+        assert status == 400 and err["error"], query
+        status, err, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?{query}")
+        assert status == 400 and err["error"], query
+
+    # Reuse: aynı eksen+seed ikinci parti → done işler (infra_failure hariç) kopyalanır.
+    status, second, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "filtre-reuse", "axes": _TINY, "seed": 81, "reuse": True},
+    )
+    assert status == 200 and second["reused"] == 2 and second["pending"] == 2
+    bid2 = second["batch_id"]
+    status, res, _, _ = _req(base, "GET", f"/api/jobs?batch_id={bid2}&reused=1")
+    assert status == 200 and res["total"] == 2 and len(res["jobs"]) == 2
+    assert all(job["reused"] is True and job["status"] == "done" for job in res["jobs"])
+    status, res, _, _ = _req(base, "GET", f"/api/batches/{bid2}/jobs?reused=0")
+    assert status == 200 and res["total"] == 2 and len(res["jobs"]) == 2
+    assert all(job["reused"] is False and job["status"] == "pending" for job in res["jobs"])
+    assert {job["id"] for job in res["jobs"]}.isdisjoint({ok_id_one, ok_id_two, failed_id})
+
+
+def test_delete_job_terminal_only_and_audit(admin: dict[str, Any]) -> None:
+    """``DELETE /api/jobs/<id>``: yalnız terminal işler; 409 pending; 404 yok; audit job.delete."""
+    base = admin["base"]
+    status, _, _, _ = _req(
+        base, "POST", "/api/batches/generate", {"label": "silme", "axes": _TINY, "seed": 91}
+    )
+    assert status == 200
+    with QueueStore(admin["queue"]) as store:
+        jobs = store.claim(limit=100, worker_id="w-del", lease_s=60.0)
+    done_id, failed_id, canceled_id, pending_id = [job["id"] for job in jobs]
+    with QueueStore(admin["queue"]) as store:
+        assert store.complete(
+            jobs[0]["id"], lease_token=jobs[0]["lease_token"], summary=_ok_summary(jobs[0])
+        )
+        assert store.fail(
+            jobs[1]["id"], lease_token=jobs[1]["lease_token"], error="patladı", retry=False
+        ) == "failed"
+        # jobs[2] sahiplenilmiş (running) → silinemez; jobs[3] de running.
+    with QueueStore(admin["queue"]) as store:
+        assert store.request_cancel(canceled_id) == "cancel_requested"
+    # Terminal olmayan (running / cancel_requested) → 409.
+    for job_id in (canceled_id, pending_id):
+        status, err, _, _ = _req(base, "DELETE", f"/api/jobs/{job_id}")
+        assert status == 409 and "terminal" in err["error"], job_id
+    # done / failed → 200 + audit.
+    headers = {"X-Admin-Actor": "sil-ajani"}
+    for job_id, expected_status in ((done_id, "done"), (failed_id, "failed")):
+        status, res, _, _ = _req(
+            base, "DELETE", f"/api/jobs/{job_id}", extra_headers=headers
+        )
+        assert status == 200 and res == {"deleted": True, "job_id": job_id}
+        status, err, _, _ = _req(base, "GET", f"/api/jobs/{job_id}")
+        assert status == 404
+        status, err, _, _ = _req(base, "DELETE", f"/api/jobs/{job_id}")
+        assert status == 404
+        status, audit, _, _ = _req(base, "GET", "/api/audit?action=job.delete&limit=1")
+        entry = audit["entries"][0]
+        assert entry["actor"] == "sil-ajani" and entry["target"] == f"iş #{job_id}"
+        assert entry["detail"] == f"durum: {expected_status}"
+    # canceled iş de silinebilir: ayrı partide bekleyen işi iptal et.
+    status, created2, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "silme-2", "axes": _TINY, "seed": 92, "reuse": False},
+    )
+    status, jr, _, _ = _req(base, "GET", f"/api/jobs?batch_id={created2['batch_id']}")
+    cancel_id = jr["jobs"][0]["id"]
+    status, res, _, _ = _req(base, "POST", f"/api/jobs/{cancel_id}/cancel", {})
+    assert status == 200 and res["status"] == "canceled"
+    status, res, _, _ = _req(base, "DELETE", f"/api/jobs/{cancel_id}")
+    assert status == 200 and res == {"deleted": True, "job_id": cancel_id}
+    status, err, _, _ = _req(base, "DELETE", "/api/jobs/999999")
+    assert status == 404 and "bulunamadı" in err["error"]
+
+
+def test_storage_and_telemetry_prune(admin: dict[str, Any]) -> None:
+    """``/api/storage`` sayımı; ``/api/telemetry/prune`` dry-run/gerçek + audit + 400'ler."""
+    import os
+    import time as time_mod
+
+    base = admin["base"]
+    runs = admin["runs"]
+    tel1 = runs / "b1" / "telemetry"
+    tel1.mkdir(parents=True, exist_ok=True)
+    (tel1 / "a.csv").write_bytes(b"x" * 10)
+    (tel1 / "b.csv.gz").write_bytes(b"y" * 20)
+    (tel1 / "c.flight_result.json").write_bytes(b"z" * 30)
+    (tel1 / "ignore.txt").write_bytes(b"q" * 99)
+    tel2 = runs / "b2" / "telemetry"
+    tel2.mkdir(parents=True, exist_ok=True)
+    (tel2 / "d.csv").write_bytes(b"w" * 5)
+    (runs / "b1" / "summary.json").write_bytes(b"k" * 50)
+    status, st, _, _ = _req(base, "GET", "/api/storage")
+    assert status == 200
+    assert st == {"runs_root": str(runs), "telemetry_files": 4, "telemetry_bytes": 65}
+
+    # runs_root yok / dizin yok → sıfırlar.
+    no_runs = AdminApp(admin["queue"], runs_root=None)
+    status, raw, _, _ = no_runs.handle("GET", "/api/storage")
+    assert status == 200
+    assert json.loads(raw.decode("utf-8")) == {
+        "runs_root": None, "telemetry_files": 0, "telemetry_bytes": 0,
+    }
+    missing_root = AdminApp(admin["queue"], runs_root=runs.parent / "yok-boyle-dizin")
+    status, raw, _, _ = missing_root.handle("GET", "/api/storage")
+    payload = json.loads(raw.decode("utf-8"))
+    assert payload["telemetry_files"] == 0 and payload["telemetry_bytes"] == 0
+    assert payload["runs_root"] == str(runs.parent / "yok-boyle-dizin")
+
+    # Prune: eski dosyayı yaşlandır.
+    old_file = tel1 / "old.csv"
+    old_file.write_text("t_s,alt_ft\n0.0,100\n", encoding="utf-8")
+    old_time = time_mod.time() - 10 * 86400
+    os.utime(old_file, (old_time, old_time))
+    fresh_time = time_mod.time()
+    for fresh in (tel1 / "a.csv", tel1 / "b.csv.gz"):
+        os.utime(fresh, (fresh_time, fresh_time))
+
+    status, res, _, _ = _req(
+        base, "POST", "/api/telemetry/prune", {"older_than_days": 7, "dry_run": True},
+        extra_headers={"X-Admin-Actor": "budama-ajani"},
+    )
+    assert status == 200
+    assert res["dry_run"] is True and res["deleted"] == []
+    assert len(res["candidates"]) == 1 and res["candidates"][0].endswith("old.csv")
+    assert res["freed_bytes"] >= 4 and old_file.exists()
+    status, audit, _, _ = _req(base, "GET", "/api/audit?action=telemetry.prune")
+    entry = audit["entries"][0]
+    assert entry["actor"] == "budama-ajani" and entry["target"] == "-"
+    assert entry["detail"] == "7.0 gün · dry_run=True · 1 aday"
+
+    status, res, _, _ = _req(
+        base, "POST", "/api/telemetry/prune", {"older_than_days": 7, "dry_run": False}
+    )
+    assert status == 200 and res["dry_run"] is False
+    assert len(res["deleted"]) == 1 and res["deleted"][0].endswith("old.csv")
+    assert not old_file.exists()
+    assert (tel1 / "a.csv").exists() and (tel1 / "b.csv.gz").exists()
+    status, audit, _, _ = _req(base, "GET", "/api/audit?action=telemetry.prune&limit=1")
+    assert audit["entries"][0]["detail"] == "7.0 gün · dry_run=False · 1 aday"
+
+    # Artık aday yok.
+    status, res, _, _ = _req(
+        base, "POST", "/api/telemetry/prune", {"older_than_days": 7, "dry_run": True}
+    )
+    assert status == 200 and res["candidates"] == [] and res["deleted"] == []
+
+    # Geçersiz gövdeler → 400.
+    for payload in (
+        {"older_than_days": -1},
+        {"older_than_days": "inf"},
+        {"older_than_days": True},
+        {"older_than_days": [7]},
+        {"older_than_days": 1e400},
+        {"dry_run": "false"},
+        {"dry_run": 1},
+        {"dry_run": "evet"},
+    ):
+        status, err, _, _ = _req(base, "POST", "/api/telemetry/prune", payload)
+        assert status == 400 and err["error"], payload
+    for raw in (
+        b'{"older_than_days": 1e400, "dry_run": true}',
+        b'{"older_than_days": Infinity}',
+        b'{"older_than_days": NaN}',
+    ):
+        status, err, _, _ = _req(base, "POST", "/api/telemetry/prune", raw_body=raw)
+        assert status == 400 and err["error"], raw
+    status, audit, _, _ = _req(base, "GET", "/api/audit?action=telemetry.prune")
+    assert len(audit["entries"]) == 3  # yalnız başarılı 3 çağrı audit'e yazıldı
+
+    # runs_root yapılandırılmamış / var olmayan dizin → 400.
+    body = b'{"older_than_days": 1, "dry_run": true}'
+    status, raw, _, _ = no_runs.handle(
+        "POST", "/api/telemetry/prune", body, {"Content-Type": "application/json"}
+    )
+    assert status == 400 and "runs_root" in json.loads(raw.decode("utf-8"))["error"]
+    status, raw, _, _ = missing_root.handle(
+        "POST", "/api/telemetry/prune", body, {"Content-Type": "application/json"}
+    )
+    assert status == 400 and "runs_root" in json.loads(raw.decode("utf-8"))["error"]
+
+
+def test_audit_action_and_actor_filters(admin: dict[str, Any]) -> None:
+    """H37: ``/api/audit?action=&actor=`` süzülür; limit süzgeç sonrası uygulanır."""
+    base = admin["base"]
+    with QueueStore(admin["queue"]) as store:
+        store.add_audit("ayse", "test.seed", target="1", detail="a1", now=1001.0)
+        store.add_audit("veli", "test.seed", target="2", detail="v1", now=1002.0)
+        store.add_audit("ayse", "test.other", target="3", detail="a2", now=1003.0)
+        store.add_audit("ayse", "test.seed", target="4", detail="a3", now=1004.0)
+        store.add_audit("veli", "test.other", target="5", detail="v2", now=1005.0)
+    status, res, _, _ = _req(base, "GET", "/api/audit?action=test.seed")
+    assert status == 200
+    assert [e["target"] for e in res["entries"]] == ["4", "2", "1"]
+    assert all(e["action"] == "test.seed" for e in res["entries"])
+    status, res, _, _ = _req(base, "GET", "/api/audit?actor=veli")
+    assert [e["target"] for e in res["entries"]] == ["5", "2"]
+    assert all(e["actor"] == "veli" for e in res["entries"])
+    status, res, _, _ = _req(base, "GET", "/api/audit?action=test.seed&actor=ayse")
+    assert [e["target"] for e in res["entries"]] == ["4", "1"]
+    status, res, _, _ = _req(base, "GET", "/api/audit?action=test.seed&actor=ayse&limit=1")
+    assert [e["target"] for e in res["entries"]] == ["4"]
+    status, res, _, _ = _req(base, "GET", "/api/audit?action=test.seed&actor=kimse")
+    assert res["entries"] == []
+    status, res, _, _ = _req(base, "GET", "/api/audit?action=bilinmeyen.eylem")
+    assert status == 200 and res["entries"] == []
+    # Boş filtre parametreleri süzgeç sayılmaz.
+    status, res, _, _ = _req(base, "GET", "/api/audit?action=&actor=")
+    assert status == 200 and len(res["entries"]) == 5
+    # Üretim sonrası action filtresi yalnız o eylemi döndürür.
+    status, _, _, _ = _req(base, "POST", "/api/batches/generate", {"axes": _TINY, "seed": 3})
+    assert status == 200
+    status, res, _, _ = _req(base, "GET", "/api/audit?action=batch.generate")
+    assert len(res["entries"]) == 1 and res["entries"][0]["action"] == "batch.generate"
+
+
+def test_def_discovery_skips_hidden_caches_and_stops_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H26: gizli dizinler atlanır; keşif TTL önbellekli; erken kesme sınırı uygulanır."""
+    defs_root = tmp_path / "defs"
+
+    def write_preset(rel: str, name: str) -> None:
+        folder = defs_root / rel
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "autopilot_def.json").write_text(
+            json.dumps({"name": name, "generation": 1, "gains": {"kp": 1.0}}),
+            encoding="utf-8",
+        )
+
+    write_preset("gen1_run", "ap-gen1")
+    write_preset(".gizli_run", "ap-gizli")
+    write_preset(".gizli/alt_run", "ap-gizli2")
+    write_preset("normal/.sakli_run", "ap-sakli")
+    app = AdminApp(tmp_path / "q.sqlite3", defs_root=defs_root)
+    server_module._clear_discovery_cache()
+    try:
+        yielded = [
+            path.relative_to(defs_root).as_posix()
+            for path in server_module._iter_autopilot_def_files(defs_root)
+        ]
+        assert yielded == ["gen1_run/autopilot_def.json"]
+
+        presets = app.discover_def_bundles()
+        assert [preset["def_key"] for preset in presets] == ["__default__", "gen1_run"]
+
+        # TTL içinde yeni dosya eklenmesi önbellekten görünmez.
+        write_preset("gen2_run", "ap-gen2")
+        assert [p["def_key"] for p in app.discover_def_bundles()] == ["__default__", "gen1_run"]
+        monkeypatch.setattr(server_module, "_DISCOVERY_TTL_S", 0.0)
+        assert [p["def_key"] for p in app.discover_def_bundles()] == [
+            "__default__", "gen1_run", "gen2_run",
+        ]
+
+        # Erken kesme: en çok DEF_DISCOVERY_MAX_PRESETS kadar keşfedilir.
+        write_preset("gen3_run", "ap-gen3")
+        write_preset("gen4_run", "ap-gen4")
+        monkeypatch.setattr(server_module, "DEF_DISCOVERY_MAX_PRESETS", 2)
+        server_module._clear_discovery_cache()
+        limited = app.discover_def_bundles()
+        assert [p["def_key"] for p in limited] == ["__default__", "gen1_run", "gen2_run"]
+
+        # /api/defaults uçtan uca aynı önbelleği kullanır (gizli preset yok).
+        status, raw, _, _ = app.handle("GET", "/api/defaults")
+        assert status == 200
+        keys = [p["def_key"] for p in json.loads(raw.decode("utf-8"))["def_presets"]]
+        assert "__default__" in keys and all("gizli" not in key and "sakli" not in key
+                                             for key in keys)
+    finally:
+        server_module._clear_discovery_cache()
+
+
+def test_import_row_limit_returns_413(
+    admin: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H26: CSV satır sayısı ``MAX_IMPORT_ROWS`` üstünde → 413 (ayrıştırmadan önce)."""
+    from scenarios.batch import generate_batch, rows_to_csv
+
+    base = admin["base"]
+    monkeypatch.setattr(server_module, "MAX_IMPORT_ROWS", 3)
+    rows = generate_batch(_TINY, seed=5)
+    assert len(rows) == 4
+    status, err, _, _ = _req(base, "POST", "/api/batches/import", {"csv": rows_to_csv(rows)})
+    assert status == 413
+    assert "en çok 3 satır" in err["error"] and err["max_rows"] == 3 and err["rows"] == 4
+    status, state, _, _ = _req(base, "GET", "/api/state")
+    assert state["batches"] == []
+    # Satırlar bozuk olsa bile satır sayısı sınırı önce reddeder.
+    bad_lines = (
+        "wind_speed_kt,wind_direction_deg,mass_kg,failure_type\n"
+        + "x,0,9000,engine\n" * 5
+    )
+    status, err, _, _ = _req(base, "POST", "/api/batches/import", {"csv": bad_lines})
+    assert status == 413
+    # Tam sınır (3 satır) kabul edilir.
+    status, res, _, _ = _req(
+        base, "POST", "/api/batches/import", {"csv": rows_to_csv(rows[:3]), "seed": 5}
+    )
+    assert status == 200 and res["count"] == 3
