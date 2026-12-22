@@ -434,7 +434,7 @@ gibi alanlar da bulunur; `--json` makine okur tam çıktıyı verir. `jobs` süz
 | Denetim | `PY -m engine.tools audit [--limit N --action X --actor Y --export F --older-than-days N --yes]` |
 | Yedek / bakım | `PY -m engine.tools backup --queue Q --out DIR` · `vacuum --queue Q --yes` · `purge ... --yes` · `prune-telemetry ... --yes` |
 | Demo / A/B betikleri | `PY scripts/w6_demo.py` · `PY scripts/w63_demo.py` · `PY scripts/w7_batch.py --label ... --compare-with-batch ID` |
-| Zamanlanmış gece koşusu | `PY -m orchestrator.cli run-gens --n 5 --count 20 --seed 43 --root <yeni-dizin>` (bkz. aşağıdaki not) |
+| Zamanlanmış gece koşusu | `PY -m orchestrator.cli run-gens --n 30 --count 20 --seed 43 --root <yeni-dizin> --max-minutes 180 --no-early-stop` (bkz. aşağıdaki not); süreler `<root>/epoch_times.json` |
 
 ### Zamanlanmış / gece koşusu notu (G13)
 
@@ -450,3 +450,13 @@ $root = "artifacts/night_$(Get-Date -Format 'yyyyMMdd')"
 Kaldığı yerden sürdürme (`--resume`) `orchestrator.multigen` durum saklamadığı için
 **ertelendi**; mevcut bir `--root` üzerinde ikinci kez `run-gens` çalıştırmak gen_000
 paketlerinin üzerine yazar ve CLI bunun için uyarı basar.
+
+**W8 notları:** (a) `run-gens` tabanı (gen_000) artık varsayılan olarak twin-real
+koşar (evrilmiş nesillerle aynı mod); eski fallback tabanı için `--base-fallback`.
+(b) Plateau erken duruşu varsayılan açıktır; `--no-early-stop` ile planlanan `--n`
+neslin tamamı koşturulur. (c) Her neslin duvar süresi `<root>/epoch_times.json`
+dosyasına her turda yazılır (`epochs[].wall_s`, `run_wall_s`, `gradient_wall_s`,
+`total_wall_s`); zincir sonunda `<root>/run_generations_report.json` düşer ve CLI
+`Nesil süreleri` satırını basar. (d) HTML oynatıcı: `python -m timelapse.build
+--from-run <root>/artifacts/gen0_run --from-run ... --from-run <root>/artifacts/genN_run --out artifacts/preview_w8`
+— etiket `Gen g · s · süre X,X sn` biçiminde süreyi gösterir.

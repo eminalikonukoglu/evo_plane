@@ -231,6 +231,7 @@ pip install -e ".[sim]"    # px4_twin, runner_jsbsim, airframe tam gücünü kul
 
 python -m orchestrator.cli run-gen0 --count 3          # Gen 0 taban çizgisi
 python -m orchestrator.cli run-gens --n 5 --seed 43    # 5 nesillik evrim zinciri (yeni zincir için ayrı --root)
+python -m orchestrator.cli run-gens --n 30 --count 20 --seed 43 --root artifacts/w8_chain --max-minutes 180 --no-early-stop  # W8: 30 epok; süreler <root>/epoch_times.json
 
 # W6: tek kuyruk + motor işçisi + yönetim paneli (ayrı süreçler)
 python -m engine.tools doctor --json                                    # W7: tanı çıktısı (makine okur)

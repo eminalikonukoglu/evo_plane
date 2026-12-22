@@ -20,6 +20,11 @@ oynatıcı çevrimdışı çalışır.
 | 3 · Temsili Görev Karşılaştırması | alt sol | X=mesafe, Y=irtifa; aktif nesil turuncu, tüm nesiller gri | `champion_flight.jsonl` (`.parquet`: Faz 1) |
 | 4 · Performans ve Risk Eğrisi | alt sağ | X=nesil; yeşil tam başarı, kırmızı max G p99 (ters eksen), dikey imleç | `metrics.json` |
 
+**Nesil süresi (W8):** kök zincirinde `epoch_times.json` (veya
+`run_generations_report.json`) varsa her neslin duvar süresi oynatıcıya gömülür ve
+slider etiketi `Gen 5 · 6/30 · süre 71,2 sn` biçiminde gösterilir; dosya yoksa
+oynatıcı süre olmadan çalışır.
+
 Alttaki **Generation Slider** (`input[type=range]`) ve **Oynat/Duraklat**
 düğmesi (`setInterval`, ~1.2 s) dört paneli senkron sürer; ok tuşları da
 nesil değiştirir.

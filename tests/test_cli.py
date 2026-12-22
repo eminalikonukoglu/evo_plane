@@ -66,6 +66,7 @@ def test_parser_traces_every_subcommand() -> None:
     assert (bare_gens.n, bare_gens.count, bare_gens.seed) == (2, 3, 43)
     assert bare_gens.max_minutes == 30.0 and bare_gens.dry_run is False
     assert bare_gens.root == "."
+    assert bare_gens.no_early_stop is False and bare_gens.base_fallback is False
     bare_run0 = parser.parse_args(["run-gen0"])
     assert (bare_run0.count, bare_run0.seed, bare_run0.evolve) == (3, 42, False)
 
@@ -159,6 +160,69 @@ def test_run_gens_warns_when_previous_state_exists(
     captured2 = capsys.readouterr()
     assert code2 == cli.EXIT_OK
     assert "Uyarı:" not in captured2.err
+
+
+def test_run_gens_passes_early_stop_and_base_twin_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--no-early-stop`` ve ``--base-fallback`` run_generations'a aktarılır; süreler basılır."""
+    from orchestrator import multigen
+
+    calls: list[dict[str, object]] = []
+
+    def fake_run_generations(**kwargs: object) -> dict[str, object]:
+        calls.append(kwargs)
+        return {
+            "n_planned": 2,
+            "completed": 2,
+            "failed": 0,
+            "generations": [],
+            "champion": None,
+            "errors": [],
+            "plateau": {"status": "plateau", "note": "durgun"},
+            "stopped_reason": "completed",
+            "wall_s": 12.5,
+            "events_path": str(tmp_path / "artifacts" / "gen_events.jsonl"),
+            "epoch_times": [
+                {"generation": 0, "wall_s": 6.2},
+                {"generation": 1, "wall_s": 5.9},
+            ],
+            "epoch_times_path": str(tmp_path / "epoch_times.json"),
+            "report_path": str(tmp_path / "run_generations_report.json"),
+        }
+
+    monkeypatch.setattr(multigen, "run_generations", fake_run_generations)
+
+    code = cli.main(
+        [
+            "run-gens", "--n", "2", "--count", "1", "--root", str(tmp_path),
+            "--no-early-stop", "--base-fallback",
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_OK
+    assert calls and calls[0]["early_stop"] is False
+    assert calls[0]["base_use_twin"] is False
+    assert "Nesil süreleri   : gen_000 6.2sn · gen_001 5.9sn" in out
+    assert str(tmp_path / "epoch_times.json") in out
+    assert str(tmp_path / "run_generations_report.json") in out
+
+    # Bayraksız varsayılan: early_stop=True, base_use_twin=True
+    code2 = cli.main(["run-gens", "--n", "2", "--count", "1", "--root", str(tmp_path)])
+    assert code2 == cli.EXIT_OK
+    assert calls[1]["early_stop"] is True and calls[1]["base_use_twin"] is True
+
+    # Kuru koşum bayrakları gösterir
+    code3 = cli.main(
+        ["run-gens", "--n", "3", "--dry-run", "--no-early-stop", "--base-fallback"]
+    )
+    dry_out = capsys.readouterr().out
+    assert code3 == cli.EXIT_OK
+    assert "Twin modu        : gen_000 fallback" in dry_out
+    assert "erken duruş kapalı" in dry_out
 
 
 def test_status_without_state_prints_no_run_message(

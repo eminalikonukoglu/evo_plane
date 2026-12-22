@@ -1029,8 +1029,12 @@ APP_JS = r"""(function () {
   function setIndex(i) {
     idx = Math.max(0, Math.min(N - 1, i));
     slider.value = String(idx);
+    var wallNote = "";
+    if (typeof GEN[idx].wall_s === "number" && isFinite(GEN[idx].wall_s)) {
+      wallNote = " · süre " + GEN[idx].wall_s.toFixed(1).replace(".", ",") + " sn";
+    }
     label.textContent = "Gen " + GEN[idx].generation +
-      " · " + (idx + 1) + "/" + N;
+      " · " + (idx + 1) + "/" + N + wallNote;
     var badgeMesh = document.getElementById("badge-mesh");
     var badgeGraph = document.getElementById("badge-graph");
     if (badgeMesh) badgeMesh.hidden = !GEN[idx].mesh_placeholder;
@@ -1535,6 +1539,12 @@ class PlayerBuilder:
                     "graph_placeholder": graph_placeholder,
                 }
             )
+        wall_times = _load_epoch_wall_times(run_dir)
+        if wall_times:
+            for payload in payloads:
+                wall = wall_times.get(int(payload["generation"]))
+                if wall is not None:
+                    payload["wall_s"] = float(wall)
         return payloads
 
     def _read_run_metrics(
@@ -1609,6 +1619,52 @@ class PlayerBuilder:
 
 
 # --------------------------------------------------------------------- yardımcı
+
+
+def _load_epoch_wall_times(run_dir: Path) -> dict[int, float]:
+    """Zincir kökündeki süre kaydından ``nesil → duvar süresi (sn)`` haritası.
+
+    ``run_generations`` her nesil sonunda ``<out_root>/epoch_times.json``
+    (``epochs[].wall_s``) ve zincir sonunda ``<out_root>/run_generations_report.json``
+    yazar. Bir koşum kökü ``<out_root>/artifacts/genN_run`` olduğundan zincir
+    kökü ``run_dir.parent.parent``'dır; geriye uyum için ``run_dir.parent`` ve
+    ``run_dir`` da denenir. Dosya yoksa/bozuksa boş harita döner (oynatıcı
+    süre olmadan normal çalışır).
+    """
+    for base in (run_dir.parent.parent, run_dir.parent, run_dir):
+        for name in ("epoch_times.json", "run_generations_report.json"):
+            path = base / name
+            if not path.is_file():
+                continue
+            data = _safe_json(path)
+            if not isinstance(data, dict):
+                continue
+            entries: Any = None
+            for key in ("epochs", "epoch_times", "generations"):
+                candidate = data.get(key)
+                if isinstance(candidate, list):
+                    entries = candidate
+                    break
+            if not isinstance(entries, list):
+                continue
+            out: dict[int, float] = {}
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                gen = item.get("generation")
+                wall = item.get("wall_s")
+                if (
+                    isinstance(gen, int)
+                    and not isinstance(gen, bool)
+                    and isinstance(wall, (int, float))
+                    and not isinstance(wall, bool)
+                    and math.isfinite(float(wall))
+                    and float(wall) >= 0.0
+                ):
+                    out[int(gen)] = float(wall)
+            if out:
+                return out
+    return {}
 
 
 def _dir_number(gen_dir: Path) -> int:

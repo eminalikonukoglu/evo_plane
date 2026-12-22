@@ -533,3 +533,106 @@ def test_base_generation_failure_stops_chain_honestly(
     complete = _events_by_name(events, MULTIGEN_COMPLETE_EVENT)[-1]
     assert complete["stopped_reason"] == STOP_BASE_FAILED
     assert "champion_generation" not in complete  # dürüst rapor: şampiyon yok
+
+
+# --------------------------------------------------- W8: süre kaydı + bayraklar
+
+
+def test_epoch_times_and_report_are_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Her nesil süresi ``epoch_times.json``'a yazılır; tam rapor diske düşer."""
+    _install_stubs(
+        monkeypatch,
+        {
+            101: ((FULL, 1.2), (FAIL, 1.2)),
+            102: ((FULL, 1.2), (FULL, 1.2)),
+        },
+    )
+
+    report = run_generations(n_generations=2, count=2, base_seed=101, out_root=tmp_path)
+
+    times_path = tmp_path / "epoch_times.json"
+    assert times_path.is_file()
+    assert report["epoch_times_path"] == str(times_path)
+    data = json.loads(times_path.read_text(encoding="utf-8"))
+    assert data["n_planned"] == 2 and data["completed_epochs"] == 2
+    epochs = data["epochs"]
+    assert [item["generation"] for item in epochs] == [0, 1]
+    assert [item["mode"] for item in epochs] == ["base", "evolve"]
+    assert all(item["status"] == "ok" for item in epochs)
+    assert all(isinstance(item["wall_s"], float) and item["wall_s"] >= 0.0 for item in epochs)
+    assert all("run_wall_s" in item for item in epochs)
+    assert data["total_wall_s"] >= epochs[-1]["wall_s"]
+    assert report["epoch_times"] == epochs
+
+    report_file = tmp_path / "run_generations_report.json"
+    assert report_file.is_file()
+    assert report["report_path"] == str(report_file)
+    saved = json.loads(report_file.read_text(encoding="utf-8"))
+    assert saved["completed"] == 2 and saved["n_planned"] == 2
+    assert saved["epoch_times"] == epochs
+    assert saved["early_stop"] is True and saved["base_use_twin"] is True
+
+
+def test_base_generation_uses_twin_real_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gen 0 tabanı varsayılan olarak twin-real koşar (evrilmiş nesillerle aynı mod)."""
+    runners = _install_stubs(
+        monkeypatch,
+        {
+            60: ((FULL, 1.2),),
+            61: ((FULL, 1.0),),
+        },
+    )
+
+    run_generations(n_generations=2, count=1, base_seed=60, out_root=tmp_path)
+
+    calls = [call for runner in runners for call in runner.calls]
+    assert any(call["seed"] == 60 and call["twin"] is True for call in calls)
+    assert all(call["twin"] is True for call in calls)
+
+
+def test_base_fallback_flag_restores_old_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``base_use_twin=False`` gen 0'ı fallback, evrilmiş nesilleri twin-real koşar."""
+    runners = _install_stubs(
+        monkeypatch,
+        {
+            70: ((FULL, 1.2),),
+            71: ((FULL, 1.0),),
+        },
+    )
+
+    report = run_generations(
+        n_generations=2, count=1, base_seed=70, out_root=tmp_path, base_use_twin=False
+    )
+
+    calls = [call for runner in runners for call in runner.calls]
+    assert any(call["seed"] == 70 and call["twin"] is False for call in calls)
+    assert any(call["seed"] == 71 and call["twin"] is True for call in calls)
+    assert report["base_use_twin"] is False
+
+
+def test_no_early_stop_runs_all_planned_generations_on_plateau(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``early_stop=False``: tavan boost'ta durgunluk sürse de planlanan nesil sayısı koşulur."""
+    stagnant_script: dict[int, tuple[tuple[str, float], ...]] = {
+        seed: ((FULL, 1.2), (FAIL, 1.2)) for seed in range(140, 146)
+    }
+    _install_stubs(monkeypatch, stagnant_script)
+
+    report = run_generations(
+        n_generations=6, count=2, base_seed=140, out_root=tmp_path, early_stop=False
+    )
+
+    assert report["completed"] == 6 and report["failed"] == 0
+    assert report["n_planned"] == 6
+    assert report["stopped_reason"] == STOP_COMPLETED
+    assert report["plateau"]["detected"] is True
+    assert len(report["epoch_times"]) == 6
+    saved = json.loads((tmp_path / "epoch_times.json").read_text(encoding="utf-8"))
+    assert saved["completed_epochs"] == 6 and len(saved["epochs"]) == 6

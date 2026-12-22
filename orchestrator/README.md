@@ -284,8 +284,10 @@ seçim kararı (A5) → defter + plateau denetimi. Orkestrasyon
 `orchestrator/multigen.py` içindedir;
 A2/A4/A5/A7/A8 kodları değiştirilmez, yalnızca import edilir (plan.md §14.2):
 
-1. **Taban** — `run_generation(generation=0, seed=base_seed)`: gen_000
-   GERÇEK koşumu (`artifacts/gen0_run/gen_000`) ve İLK ŞAMPİYON.
+1. **Taban** — `run_generation(generation=0, seed=base_seed, use_twin_commands=True)`:
+   gen_000 GERÇEK koşumu (`artifacts/gen0_run/gen_000`) ve İLK ŞAMPİYON. Taban
+   varsayılan olarak evrilmiş nesillerle AYNI modda (twin-real) koşar; eski
+   fallback taban davranışı için `--base-fallback` (`base_use_twin=False`).
 2. **Evrim turu** — `evolve_generation(şampiyon paketi, seed=base_seed+g,
    target_generation=g)`: RCA → aksiyon → evrilmiş tanım/otopilotla
    GERÇEK koşum (twin real) → `artifacts/genN_run/` paketi. Tur numarası
@@ -303,6 +305,9 @@ A2/A4/A5/A7/A8 kodları değiştirilmez, yalnızca import edilir (plan.md §14.2
    merdiveni devreye girer; yalnız tavan adımdan (×4) sonra da durgunluk
    sürerse ERKEN DURAR. Pencere dolmadıysa karar `insufficient`'tir ve
    koşum SÜRER — yetersiz veri plateau sayılmaz, varsayım YOKTUR.
+   `--no-early-stop` (`early_stop=False`) erken duruşu kapatır: tavan
+   boost'ta durgunluk sürse de planlanan `--n` neslin tamamı koşulur
+   (`stopped_reason="completed"`; süre bütçesi yine geçerlidir).
 5. **Süre bütçesi** — `--max-minutes` aşıldığında YENİ nesil başlatılmaz
    (yumuşak sınır: denetim nesil sınırlarında yapılır, koşan nesil
    kesilmez).
@@ -313,6 +318,13 @@ A2/A4/A5/A7/A8 kodları değiştirilmez, yalnızca import edilir (plan.md §14.2
    `gen_failed` / `promotion` / `multigen_complete` satırları ekler;
    koşum katmanının kendi olayları (`gen0_run_complete`, `gen_evolved`,
    `gen_evolve_failed`) aynen sürer.
+8. **Nesil süreleri** — her nesil turu bitince `<root>/epoch_times.json`
+   güncellenir (`epochs[i] = {generation, seed, status, mode, wall_s,
+   run_wall_s, gradient_wall_s?}` + `total_wall_s`); zincir sonunda tam
+   rapor `<root>/run_generations_report.json` dosyasına yazılır ve CLI
+   `Nesil süreleri` satırını basar. `timelapse.build` bu kayıttan
+   nesil süresini okuyup oynatıcı etiketinde (`Gen 5 · süre 71,2 sn`)
+   gösterir.
 
 Tohum politikası: nesil g, `seed = base_seed + g` havuzuyla koşar; ardışık
 nesiller farklı havuzlarla koştığı için nesiller arası oran kıyası

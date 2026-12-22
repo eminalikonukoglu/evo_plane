@@ -233,6 +233,23 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     gens_cmd.add_argument(
+        "--no-early-stop",
+        action="store_true",
+        help=(
+            "Plateau erken duruşunu kapatır: tavan boost adımında durgunluk sürse "
+            "de planlanan --n neslin tamamı koşulur (süre bütçesi yine geçerli)."
+        ),
+    )
+    gens_cmd.add_argument(
+        "--base-fallback",
+        action="store_true",
+        help=(
+            "Gen 0 tabanını twin-real yerine fallback (use_twin_commands=False) ile "
+            "koşturur — eski (v0.11–v0.16) zincir davranışı; evrilmiş nesillerle "
+            "aynı mod için varsayılan twin-real'dır."
+        ),
+    )
+    gens_cmd.add_argument(
         "--root",
         default=".",
         help="Çıktı kökü; artifacts/genN_run/ ve olay günlüğü bunun altına yazılır.",
@@ -623,6 +640,8 @@ def _run_gens_command(args: argparse.Namespace) -> int:
     base_seed = int(args.seed)
     max_minutes = float(args.max_minutes)
     root = Path(args.root)
+    early_stop = not bool(getattr(args, "no_early_stop", False))
+    base_use_twin = not bool(getattr(args, "base_fallback", False))
 
     if args.dry_run:
         from metrics.engine import PLATEAU_THRESHOLD_PCT, PLATEAU_WINDOW
@@ -633,6 +652,14 @@ def _run_gens_command(args: argparse.Namespace) -> int:
         print(f"Nesil başına uçuş: {count}")
         print(f"Tohumlar         : {seeds} (taban {base_seed}; nesil g → seed+g)")
         print(f"Süre bütçesi     : {max_minutes:g} dk (yumuşak; nesil ortasında kesilmez)")
+        print(
+            f"Twin modu        : gen_000 {'twin-real' if base_use_twin else 'fallback'} · "
+            f"evrilmiş nesiller twin-real · erken duruş {'açık' if early_stop else 'kapalı'}"
+        )
+        print(
+            "Süre kaydı       : her nesil sonunda <root>/epoch_times.json güncellenir "
+            "(epochs[].wall_s); zincir sonunda <root>/run_generations_report.json"
+        )
         print(
             f"Plateau kuralı   : son {PLATEAU_WINDOW} turda şampiyon bileşik "
             f"skoru net iyileşme < %{PLATEAU_THRESHOLD_PCT:g} → A7 boost "
@@ -667,6 +694,8 @@ def _run_gens_command(args: argparse.Namespace) -> int:
             base_seed=base_seed,
             max_minutes=max_minutes,
             out_root=root,
+            early_stop=early_stop,
+            base_use_twin=base_use_twin,
         )
     except Exception as exc:  # noqa: BLE001 — Türkçe hata + çıkış 2 (olay yazıldı)
         print(f"Hata: {exc}")
@@ -699,6 +728,17 @@ def _run_gens_command(args: argparse.Namespace) -> int:
     reason = str(report["stopped_reason"])
     print(f"Durma nedeni     : {reason} ({_STOP_REASON_LABELS.get(reason, '-')})")
     print(f"Toplam süre      : {report['wall_s']:.2f} sn (bütçe: {max_minutes:g} dk)")
+    epochs = report.get("epoch_times") or []
+    if epochs:
+        print(
+            "Nesil süreleri   : "
+            + " · ".join(
+                f"gen_{int(item['generation']):03d} {float(item['wall_s']):.1f}sn"
+                for item in epochs
+            )
+        )
+        print(f"Süre kaydı       : {report.get('epoch_times_path', '-')}")
+    print(f"Rapor dosyası    : {report.get('report_path', '-')}")
     print(f"Olay günlüğü     : {report['events_path']}")
     return EXIT_ERROR if reason == STOP_BASE_FAILED else EXIT_OK
 

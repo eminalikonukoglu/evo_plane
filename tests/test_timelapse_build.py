@@ -20,6 +20,7 @@ koşum kanıtı; ham log dışarıda).
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from timelapse.build import (
@@ -105,3 +106,58 @@ def test_mmd_explicit_marker_and_degenerate_text_badged() -> None:
     marked = "\n".join([f"N{index} --> N{index + 1}" for index in range(6)])
     assert marked.count("-->") == 6 >= _GRAPH_MIN_EDGES
     assert _mmd_is_placeholder(marked + " (yer tutucu)") is True
+
+
+def test_epoch_wall_times_loaded_from_chain_root(tmp_path: Path) -> None:
+    """Zincir kökündeki ``epoch_times.json`` → nesil süresi haritası (oynatıcı etiketi)."""
+    import json
+
+    from timelapse.build import _load_epoch_wall_times
+
+    chain = tmp_path / "chain"
+    run_dir = chain / "artifacts" / "gen0_run"
+    run_dir.mkdir(parents=True)
+    (chain / "epoch_times.json").write_text(
+        json.dumps(
+            {
+                "n_planned": 2,
+                "epochs": [
+                    {"generation": 0, "wall_s": 86.8},
+                    {"generation": 1, "wall_s": 71.25},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _load_epoch_wall_times(run_dir) == {0: 86.8, 1: 71.25}
+    # Bozuk/eksik kayıt oynatıcıyı düşürmez
+    assert _load_epoch_wall_times(tmp_path / "yalniz") == {}
+
+
+def test_epoch_wall_times_fallback_to_report_file(tmp_path: Path) -> None:
+    """``run_generations_report.json`` (epoch_times/generations) yedeği okunur."""
+    import json
+
+    from timelapse.build import _load_epoch_wall_times
+
+    chain = tmp_path / "chain2"
+    run_dir = chain / "artifacts" / "gen1_run"
+    run_dir.mkdir(parents=True)
+    (chain / "run_generations_report.json").write_text(
+        json.dumps(
+            {
+                "epoch_times": [{"generation": 1, "wall_s": 64.0}],
+                "generations": [{"generation": 0, "wall_s": 70.0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _load_epoch_wall_times(run_dir) == {1: 64.0}
+
+
+def test_player_js_shows_epoch_duration_when_present() -> None:
+    """Oynatıcı JS'i ``wall_s`` varsa nesil etiketine süre ekler."""
+    from timelapse.build import APP_JS
+
+    assert "wall_s" in APP_JS
+    assert "sn" in APP_JS and "süre" in APP_JS

@@ -73,6 +73,8 @@ Kod sahipliği: A1 (plan.md §14.2) — ``orchestrator/`` dışına KOD yazılma
 
 from __future__ import annotations
 
+import json
+import os
 import time
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -464,12 +466,50 @@ def _strategy_input(
     )
 
 
+EPOCH_TIMES_FILENAME = "epoch_times.json"
+#: Nesil (epok) süre kaydı: ``<out_root>/epoch_times.json`` — her nesil
+#: tamamlandıkça güncellenir (``epochs[i]["wall_s"]`` = o turun toplam duvar
+#: süresi; ``total_wall_s`` = zincir başlangıcından bu yana geçen süre).
+
+RUN_REPORT_FILENAME = "run_generations_report.json"
+#: Tam zincir raporu (``run_generations`` dönüşünün JSON'u): nesil kayıtları,
+#: şampiyon, plateau, durma nedeni, süre kayıtları. Zincir bitince yazılır.
+
+
+def _write_epoch_times(
+    path: Path,
+    epochs: list[dict[str, Any]],
+    *,
+    n_planned: int,
+    total_wall_s: float,
+) -> None:
+    """``epoch_times.json`` dosyasını atomik yazar (hata zinciri düşürmez)."""
+    payload = {
+        "n_planned": int(n_planned),
+        "completed_epochs": len(epochs),
+        "total_wall_s": round(float(total_wall_s), 3),
+        "epochs": list(epochs),
+    }
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        os.replace(tmp, path)
+    except OSError:
+        return  # süre kaydı yazılamazsa zincir kendi hata katmanıyla sürer
+
+
 def run_generations(
     n_generations: int = DEFAULT_N_GENERATIONS,
     count: int = DEFAULT_COUNT,
     base_seed: int = DEFAULT_BASE_SEED,
     max_minutes: float = DEFAULT_MAX_MINUTES,
     out_root: Path | None = None,
+    *,
+    early_stop: bool = True,
+    base_use_twin: bool = True,
 ) -> dict[str, Any]:
     """Çok-nesilli otomatik koşu zincirini yürütür ve sürücü raporunu döndürür.
 
@@ -549,6 +589,20 @@ def run_generations(
     events_path = root / "artifacts" / EVENTS_FILENAME
     t0 = time.perf_counter()
 
+    epoch_times: list[dict[str, Any]] = []
+    epoch_times_path = root / EPOCH_TIMES_FILENAME
+    report_path = root / RUN_REPORT_FILENAME
+
+    def _record_epoch(record: dict[str, Any]) -> None:
+        """Bir nesil turunun süresini listeye ekler ve diske yazar (her turda)."""
+        epoch_times.append(record)
+        _write_epoch_times(
+            epoch_times_path,
+            epoch_times,
+            n_planned=n_generations,
+            total_wall_s=time.perf_counter() - t0,
+        )
+
     generations: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     produced_roots: list[Path] = []
@@ -579,7 +633,13 @@ def run_generations(
     base_ok = False
     base: dict[str, Any] = {}
     try:
-        base = run_generation(count=count, seed=base_seed, out_root=root, generation=0)
+        base = run_generation(
+            count=count,
+            seed=base_seed,
+            out_root=root,
+            generation=0,
+            use_twin_commands=base_use_twin,
+        )
         base_ok = True
     except Exception as exc:  # noqa: BLE001 — hata rapora yazılır; olay katmanı yazdı
         generations.append(
@@ -588,6 +648,18 @@ def run_generations(
         errors.append(_error_brief(0, exc))
         stopped_reason = STOP_BASE_FAILED
         append_event(events_path, GEN_FAILED_EVENT, _failed_payload(0, exc))
+
+    base_epoch: dict[str, Any] = {
+        "generation": 0,
+        "seed": int(base_seed),
+        "status": _STATUS_OK if base_ok else _STATUS_ERROR,
+        "mode": "base",
+        "wall_s": round(time.perf_counter() - gen_t0, 3),
+        "use_twin_commands": bool(base_use_twin),
+    }
+    if base_ok:
+        base_epoch["run_wall_s"] = float(base.get("wall_s", 0.0))
+    _record_epoch(base_epoch)
 
     if base_ok:
         produced_roots.append(Path(base["run_dir"]))
@@ -647,7 +719,28 @@ def run_generations(
                 )
                 errors.append(_error_brief(generation, exc))
                 append_event(events_path, GEN_FAILED_EVENT, _failed_payload(generation, exc))
+                _record_epoch(
+                    {
+                        "generation": int(generation),
+                        "seed": int(seed),
+                        "status": _STATUS_ERROR,
+                        "mode": "evolve",
+                        "wall_s": round(time.perf_counter() - gen_t0, 3),
+                    }
+                )
                 continue
+            epoch_record: dict[str, Any] = {
+                "generation": int(generation),
+                "seed": int(seed),
+                "status": _STATUS_OK,
+                "mode": "evolve",
+                "wall_s": round(time.perf_counter() - gen_t0, 3),
+                "run_wall_s": float(summary.get("wall_s", 0.0)),
+            }
+            gradient_epoch_wall = summary.get("gradient_wall_s")
+            if gradient_epoch_wall is not None:
+                epoch_record["gradient_wall_s"] = float(gradient_epoch_wall)
+            _record_epoch(epoch_record)
             produced_roots.append(Path(summary["run_dir"]))
             # A5 şampiyon kuralı: aday bileşik skorla şampiyona kıyaslanır.
             candidate_score = score(summary)
@@ -702,11 +795,15 @@ def run_generations(
                 if isinstance(strategy_block, dict)
                 else 0
             )
-            if verdict.detected is True and stagnant_used >= BOOST_TOP_STAGNANT:
+            if (
+                early_stop
+                and verdict.detected is True
+                and stagnant_used >= BOOST_TOP_STAGNANT
+            ):
                 stopped_reason = STOP_PLATEAU
                 break
 
-    if stopped_reason == STOP_COMPLETED and verdict.detected is True:
+    if early_stop and stopped_reason == STOP_COMPLETED and verdict.detected is True:
         # Plan tükendi ama durgunluk sürüyor: kapanış nedeni dürüstçe
         # plateau (merdiven tavana ulaşamadıysa bile son durum plateau).
         stopped_reason = STOP_PLATEAU
@@ -733,12 +830,16 @@ def run_generations(
         complete_payload["champion_generation"] = f"{champion['generation']:03d}"
         complete_payload["champion_score"] = f"{champion['score']:.6f}"
     append_event(events_path, MULTIGEN_COMPLETE_EVENT, complete_payload)
-    return {
+    report: dict[str, Any] = {
         "n_planned": int(n_generations),
         "count": int(count),
         "base_seed": int(base_seed),
         "max_minutes": float(max_minutes),
+        "early_stop": bool(early_stop),
+        "base_use_twin": bool(base_use_twin),
         "generations": generations,
+        "epoch_times": epoch_times,
+        "epoch_times_path": str(epoch_times_path),
         "errors": errors,
         "completed": completed,
         "failed": failed,
@@ -747,4 +848,13 @@ def run_generations(
         "stopped_reason": stopped_reason,
         "wall_s": wall_total,
         "events_path": str(events_path),
+        "report_path": str(report_path),
     }
+    try:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+    except OSError:
+        pass  # rapor dosyası yazılamazsa dönüş sözlüğü yine tamdır
+    return report
