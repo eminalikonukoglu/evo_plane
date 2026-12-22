@@ -1,4 +1,11 @@
-# W8 — 30 Epokluk Evrim Koşusu: Bağımsız Analiz (2026-12-22)
+# W8 - 30 Epokluk Evrim Koşusu: Bağımsız Analiz (2026-12-22)
+
+> **W9 düzeltme durumu (2026-12-22):** Bu analizdeki 10 mantık hatası 5 ajanla (B1–B5, `b4a93c6`) kapatıldı;
+> ilk W9 koşusunun ortaya çıkardığı iki kök neden (760 sn sabit görev sonu + camber morf adımı) düzeltildi
+> (`c6c88f5`) ve 30 epokluk W9b koşusu yapıldı (`artifacts/w9b_chain`): 30/30 benzersiz tanım, 1 promosyon
+> (gen_002 %75→%90 full, eşleştirilmiş 0,5063→0,5617), gradyan kanat bacağı 6 kez canlı, morf genleri
+> şampiyonda. Kapanış tablosu ve dürüst sınırlar: **`docs/w9_evolution_report.md`**. Aşağıdaki metin
+> W8 anının tarihsel kaydıdır.
 
 Kaynak: `artifacts/w8_chain/` (30 epok, `run_generations_report.json`, `epoch_times.json`, her `genN_run/` altında `aircraft_def.json`, `autopilot_def.json`, `profile.json`, `evolution_diff.json`, `gen_NNN/metrics.json`, `flight_summaries.json`, `aircraft_mesh.json`) + kod (`orchestrator/run0.py`, `orchestrator/multigen.py`, `orchestrator/selection.py`, `metrics/strategy.py`, `px4_twin/evolve.py`, `runner_jsbsim/flight.py`, `runner_jsbsim/runner.py`, `airframe/xml_export.py`, `airframe/optimizer.py`, `airframe/morphology.py`).
 
