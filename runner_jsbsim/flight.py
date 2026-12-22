@@ -164,6 +164,19 @@ CRASH_SINK_MS: float = 6.0
 RUNWAY_HALF_WIDTH_M: float = 200.0
 TAILSTRIKE_THETA_DEG: float = 12.0
 
+LANDING_GRACE_S: float = 30.0
+#: İniş ek süresi (sn): görev sim süresi (MISSION_END_S = 760 sn) dolduğunda
+#: uçak hâlâ son fazda (INIS), kısa finâlde ve alçalmaktaysa temasına en fazla
+#: bu kadar ek süre tanınır (W9 kök neden: stok f16 760 sn'lik görevde 758,9
+#: sn'de temas ediyordu — 1 sn pay; örnek tanım varyantı 760 sn'de 94 ft
+#: AGL'de 12 ft/s alçalıyordu, ~8 sn sonra temas edecekti ve haksız
+#: ``no_touchdown_float`` alıyordu). Temas eden/kalkan uçuşlarda (t < 760)
+#: davranış bayt-bayt aynıdır; go-around penceresi (GA) etkilenmez.
+
+LANDING_GRACE_MAX_AGL_FT: float = 500.0
+#: İniş ek süresinin açık kalabileceği en yüksek AGL (ft): üstündeki uçak
+#: "kısa finâlde" sayılmaz, görev MISSION_END_S'de normal biter.
+
 GO_AROUND_DURATION_S: float = 60.0
 #: Go-around güvenli tırmanış penceresi (sn). KABA kural: tırmanış→devre→
 #: yeniden yaklaşma YOKTUR — yalnız güvenli tırmanış ve görev bitişi
@@ -1739,6 +1752,33 @@ class _TelemetryWriter:
         self._fh.close()
 
 
+def _landing_grace_active(
+    m: dict[str, Any], last_s: dict[str, float] | None, t: float
+) -> bool:
+    """Görev sonu (``MISSION_END_S``) sonrasında iniş ek süresi açık mı?
+
+    W9 düzeltmesi: görev sim süresi 760 sn'de sabit bitiyordu ve stok f16
+    teması 758,9 sn'ye sıkışmıştı. Varyant tanımla uçak 760 sn'de hâlâ kısa
+    finâlde (ör. 94 ft AGL, 12 ft/s alçalma) ise ~8 sn sonra güvenle temas
+    edecekken ``no_touchdown_float`` alıyordu. Ek süre yalnız şu koşullarda
+    açıktır: ``t < MISSION_END_S + LANDING_GRACE_S``, son faz (INIS) aktif,
+    go-around / temas / kaza yok, son ölçülen durumda AGL ≤
+    ``LANDING_GRACE_MAX_AGL_FT`` ve alçalma (``hdot < 0``). Aksi hâlde görev
+    eskisi gibi ``MISSION_END_S``'de biter; ``t < MISSION_END_S`` olan tüm
+    uçuşlar bayt-bayt değişmez.
+    """
+    return (
+        t < MISSION_END_S + LANDING_GRACE_S - 1e-9
+        and m["phase_idx"] == N_PHASES - 1
+        and not m["go_around"]
+        and not m["touched"]
+        and not m["crashed"]
+        and last_s is not None
+        and last_s["agl"] <= LANDING_GRACE_MAX_AGL_FT
+        and last_s["hdot"] < 0.0
+    )
+
+
 def run_flight(
     scenario: dict[str, Any],
     autopilot_def: dict[str, Any] | None = None,
@@ -1956,7 +1996,7 @@ def run_flight(
     if telemetry_path is not None:
         writer = _TelemetryWriter(telemetry_path)
 
-    n_steps = int((MISSION_END_S + GO_AROUND_DURATION_S) / DT) + 1
+    n_steps = int((MISSION_END_S + LANDING_GRACE_S + GO_AROUND_DURATION_S) / DT) + 1
     # üst sınır; sıkıştırmada erken tamamlanır, go-around penceresine pay
     # verilir (normal uçusta zamandan erken break: adım dizisi birebir aynı)
     end_t = MISSION_END_S
@@ -1971,14 +2011,17 @@ def run_flight(
                     end_t = ga_end_t  # go-around penceresi doldu: güvenli bitiş
                     break
             elif t >= MISSION_END_S - 1e-9:
-                break  # sıkıştırma: görev sim süresi doldu — normal bitiş
+                if _landing_grace_active(m, last_s, t):
+                    end_t = t  # iniş ek süresi: faz 5'te kalınır, tempo aynı
+                else:
+                    break  # sıkıştırma: görev sim süresi doldu — normal bitiş
             s = _read_state(fdm, scenario["failure"], rng)
             dn = (s["lat"] - lat0) * M_PER_DEG_LAT
             de = (s["lon"] - lon0) * M_PER_DEG_LAT * math.cos(math.radians(lat0))
             s["cross"] = de * math.cos(psi0) - dn * math.sin(psi0)
             m["cross_max"] = max(m["cross_max"], abs(s["cross"]))
             while (
-                m["phase_idx"] < N_PHASES
+                m["phase_idx"] < N_PHASES - 1
                 and not m["go_around"]  # go-around: faz ilerlemez (INIS'te kalınır)
                 and t >= PHASE_START[m["phase_idx"] + 1]
             ):

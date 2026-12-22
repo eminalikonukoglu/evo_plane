@@ -74,6 +74,8 @@ __all__ = [
     "FUSELAGE_LENGTH_M",
     "LIFTING_GROUPS",
     "MORPH_GENE_KEYS",
+    "MORPH_PROPOSALS",
+    "MORPH_PROPOSAL_CYCLE",
     "MORPH_SCHEMA",
     "MORPH_STEP_METHOD",
     "PLANFORM_BOUNDS",
@@ -92,6 +94,7 @@ __all__ = [
     "layout_from_geometry",
     "map_panel_cp_to_quads",
     "morph_aero_effects",
+    "morph_proposal_for_round",
     "morph_step",
     "naca4_coordinates",
     "optimize_airfoil_round",
@@ -286,6 +289,35 @@ MORPH_STEP_METHOD: str = (
     "camber_pos) + planform VLM trim CDi + μ·bend_index (taper, tip_twist_deg); "
     "deterministik tohum sabit (rastgelelik yok)"
 )
+
+MORPH_PROPOSALS: frozenset[str] = frozenset({"auto", "planform", "airfoil"})
+#: ``morph_step(..., proposal=...)`` öneri türleri: ``auto`` = tam adım (airfoil +
+#: planform; varsayılan, eski davranış birebir), ``planform`` = yalnız planform
+#: (taper/burulma; airfoil genleri sabit), ``airfoil`` = yalnız airfoil
+#: (camber/kalınlık; planform genleri sabit).
+
+MORPH_PROPOSAL_CYCLE: tuple[str, ...] = ("planform", "planform", "auto")
+#: W9 morf öneri döngüsü (durgun tur → öneri). Gerekçe (ölçüm, ``gen0_run``
+#: 8 senaryo): ``auto`` ilk adımı camber 0→0,01 (ΔCL0≈+0,12) + taper 0,9 +
+#: twist −1,2° birden uygular; yalnız camber artışı uçağın süzülmesini
+#: uzatıp 6/8 full → 2 failure + 6 partial ``no_touchdown_float`` yaparken
+#: yalnız planform (taper 0,9 + twist −1,2°) 6/8 → **7/8 full** verir (temas
+#: 744,9–761,9 sn). Sabit ``auto`` her turda camber'i zorladığı için adaylar
+#: %100 kalıyordu; döngü planformu öne alır, ``auto`` her 3 turda bir keşif
+#: olarak kalır (durgun tur 0/1 → planform, 2 → auto, 3/4 → planform, ...).
+
+
+def morph_proposal_for_round(round_index: int) -> str:
+    """Durgun tur indeksinden deterministik morf önerisini seçer (W9).
+
+    ``round_index`` negatif olmayan tam sayıdır (tam sayı olmayan/bool →
+    ``ValueError``); öneri ``MORPH_PROPOSAL_CYCLE[round_index % 3]``.
+    """
+    if isinstance(round_index, bool) or not isinstance(round_index, int):
+        raise TypeError(f"morph_proposal_for_round: tam sayı olmalı: {round_index!r}")
+    if round_index < 0:
+        raise ValueError(f"morph_proposal_for_round: negatif olamaz: {round_index}")
+    return MORPH_PROPOSAL_CYCLE[round_index % len(MORPH_PROPOSAL_CYCLE)]
 
 
 def genes_to_plain(genes: MorphGenes) -> dict[str, float]:
@@ -1759,6 +1791,7 @@ def morph_step(
     definition: AircraftDefinition,
     *,
     budget: int = 6,
+    proposal: str = "auto",
 ) -> tuple[AircraftDefinition, dict[str, Any]]:
     """Tek nesil morfoloji adımı: küçük, deterministik, güvenli koordinat inişi.
 
@@ -1780,23 +1813,39 @@ def morph_step(
     yoktur (aynı girdi → aynı yeni tanım ve aynı rapor; yalnız ``wall_s``
     ölçülen süredir).
 
+    ``proposal`` (W9, varsayılan ``"auto"`` = eski davranış birebir):
+
+    * ``"auto"`` — airfoil + planform birlikte (yukarıdaki tam adım).
+    * ``"planform"`` — yalnız planform (taper/uç burulma); airfoil genleri
+      (camber dâhil) sabit kalır. Gerekçe: ölçümde camber 0→0,01 (ΔCL0≈+0,12)
+      sabit görev profilinde uçağı süzülmeye zorluyor; yalnız planform adımı
+      (taper 0,9 + twist −1,2°) 8 senaryoda 6/8 → 7/8 full veriyor.
+    * ``"airfoil"`` — yalnız airfoil; planform genleri sabit kalır.
+
     Args:
         definition: ``AircraftDefinition`` (``morph_genes`` opsiyonel).
         budget: Aday değerlendirme tavanı (≥ 1).
+        proposal: Morf önerisi (``"auto"`` | ``"planform"`` | ``"airfoil"``).
 
     Returns:
         ``(yeni_tanim, rapor)`` — ``yeni_tanim`` ``dataclasses.replace`` ile
         üretilir (diğer alanlar aynı; ``morph_genes`` kanonik 5-gen sözlüğü).
         Rapor: ``before``, ``after``, ``delta``, ``wall_s``, ``method``,
-        ``changed_genes``, ``budget``, ``evaluations``, ``airfoil``, ``planform``.
+        ``changed_genes``, ``budget``, ``evaluations``, ``airfoil``, ``planform``,
+        ``proposal``.
 
     Raises:
         TypeError: ``definition`` gerekli alanları taşımıyorsa.
-        ValueError: ``budget`` pozitif tam sayı değilse ya da gen doğrulaması
-            başarısızsa.
+        ValueError: ``budget`` pozitif tam sayı değilse, ``proposal`` geçerli
+            değilse ya da gen doğrulaması başarısızsa.
     """
     if budget is None or isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
         raise ValueError(f"morph_step: budget pozitif tam sayı olmalı: {budget!r}")
+    if not isinstance(proposal, str) or proposal not in MORPH_PROPOSALS:
+        raise ValueError(
+            f"morph_step: proposal geçersiz: {proposal!r} "
+            f"(geçerli: {sorted(MORPH_PROPOSALS)})"
+        )
     if not hasattr(definition, "geometry") or not hasattr(definition, "morph_genes"):
         raise TypeError("morph_step: AircraftDefinition bekleniyor")
     started = time.perf_counter()
@@ -1813,38 +1862,47 @@ def morph_step(
     best_af_genes = genes_before
     best_af_ld = float(af_before["L_over_D"])
     af_evals = 0
-    af_candidates: list[MorphGenes] = []
-    lo_m, hi_m = AIRFOIL_BOUNDS["m"]
-    lo_p, hi_p = AIRFOIL_BOUNDS["p"]
-    lo_t, hi_t = AIRFOIL_BOUNDS["t"]
-    camber_next = round(_clip(genes_before.camber + 0.01, lo_m, hi_m), 4)
-    cand = _safe_genes(genes_before, camber=camber_next) if genes_before.camber < hi_m else None
-    if cand is not None:
-        af_candidates.append(cand)
-    thickness_next = round(_clip(genes_before.thickness - 0.01, lo_t, hi_t), 4)
-    cand = (
-        _safe_genes(genes_before, thickness=thickness_next)
-        if genes_before.thickness > lo_t
-        else None
-    )
-    if cand is not None:
-        af_candidates.append(cand)
-    if genes_before.camber > 0.0005 and genes_before.camber_pos > lo_p:
-        pos_next = round(_clip(genes_before.camber_pos - 0.05, lo_p, hi_p), 4)
-        cand = _safe_genes(genes_before, camber_pos=pos_next)
+    af_fallback: tuple[float, MorphGenes] | None = None
+    if proposal != "planform":  # "auto" / "airfoil"
+        af_candidates: list[MorphGenes] = []
+        lo_m, hi_m = AIRFOIL_BOUNDS["m"]
+        lo_p, hi_p = AIRFOIL_BOUNDS["p"]
+        lo_t, hi_t = AIRFOIL_BOUNDS["t"]
+        camber_next = round(_clip(genes_before.camber + 0.01, lo_m, hi_m), 4)
+        cand = (
+            _safe_genes(genes_before, camber=camber_next)
+            if genes_before.camber < hi_m
+            else None
+        )
         if cand is not None:
             af_candidates.append(cand)
-    af_fallback: tuple[float, MorphGenes] | None = None
-    for cand in af_candidates[:airfoil_trials]:
-        evaluation = airfoil_eval(cand, cl_target=CL_TARGET)
-        af_evals += 1
-        value = float(evaluation["L_over_D"])
-        if af_fallback is None or value > af_fallback[0]:
-            af_fallback = (value, cand)
-        if value > best_af_ld + 1e-9:
-            best_af_ld = value
-            best_af_genes = cand
-    af_after = airfoil_eval(best_af_genes, cl_target=CL_TARGET)
+        thickness_next = round(_clip(genes_before.thickness - 0.01, lo_t, hi_t), 4)
+        cand = (
+            _safe_genes(genes_before, thickness=thickness_next)
+            if genes_before.thickness > lo_t
+            else None
+        )
+        if cand is not None:
+            af_candidates.append(cand)
+        if genes_before.camber > 0.0005 and genes_before.camber_pos > lo_p:
+            pos_next = round(_clip(genes_before.camber_pos - 0.05, lo_p, hi_p), 4)
+            cand = _safe_genes(genes_before, camber_pos=pos_next)
+            if cand is not None:
+                af_candidates.append(cand)
+        for cand in af_candidates[:airfoil_trials]:
+            evaluation = airfoil_eval(cand, cl_target=CL_TARGET)
+            af_evals += 1
+            value = float(evaluation["L_over_D"])
+            if af_fallback is None or value > af_fallback[0]:
+                af_fallback = (value, cand)
+            if value > best_af_ld + 1e-9:
+                best_af_ld = value
+                best_af_genes = cand
+    af_after = (
+        af_before
+        if best_af_genes == genes_before
+        else airfoil_eval(best_af_genes, cl_target=CL_TARGET)
+    )
 
     # --- 2) Planform: VLM trim CDi + μ·bend_index ---------------------------
     layout = layout_from_geometry(geometry, best_af_genes)
@@ -1861,40 +1919,41 @@ def morph_step(
     best_j = j_before
     best_cdi = cdi_before
     pf_evals = 0
-    lo_tp, hi_tp = PLANFORM_BOUNDS["taper"]
-    lo_tw, hi_tw = PLANFORM_BOUNDS["tip_twist_deg"]
-    dt = PLANFORM_ROUND_STEP["taper"]
-    dw = PLANFORM_ROUND_STEP["tip_twist_deg"]
-    taper_next = round(_clip(pl_base.taper - dt, lo_tp, hi_tp), 4)
-    twist_next = round(_clip(pl_base.tip_twist_deg - dw, lo_tw, hi_tw), 4)
-    pf_candidates: list[tuple[float, MorphGenes]] = []
-    seen: list[tuple[float, float]] = [(pl_base.taper, pl_base.tip_twist_deg)]
-
-    def add_candidate(taper: float, twist: float) -> None:
-        key = (round(taper, 4), round(twist, 3))
-        if key in seen:
-            return
-        cand_pf = _safe_genes(pl_base, taper=taper, tip_twist_deg=twist)
-        if cand_pf is not None:
-            seen.append(key)
-            pf_candidates.append((taper, cand_pf))
-
-    if pl_base.taper > lo_tp:
-        add_candidate(taper_next, pl_base.tip_twist_deg)
-    if pl_base.tip_twist_deg > lo_tw:
-        add_candidate(pl_base.taper, twist_next)
-    if pl_base.taper > lo_tp and pl_base.tip_twist_deg > lo_tw:
-        add_candidate(taper_next, twist_next)
     pf_fallback: tuple[float, float, MorphGenes] | None = None
-    for taper_c, cand_pf in pf_candidates[:planform_trials]:
-        cand_j, cand_cdi = objective(cand_pf.taper, cand_pf.tip_twist_deg)
-        pf_evals += 1
-        if pf_fallback is None or cand_j < pf_fallback[0]:
-            pf_fallback = (cand_j, cand_cdi, cand_pf)
-        if cand_j < best_j - 1e-12:
-            best_j = cand_j
-            best_cdi = cand_cdi
-            best_pf_genes = cand_pf
+    if proposal != "airfoil":  # "auto" / "planform"
+        lo_tp, hi_tp = PLANFORM_BOUNDS["taper"]
+        lo_tw, hi_tw = PLANFORM_BOUNDS["tip_twist_deg"]
+        dt = PLANFORM_ROUND_STEP["taper"]
+        dw = PLANFORM_ROUND_STEP["tip_twist_deg"]
+        taper_next = round(_clip(pl_base.taper - dt, lo_tp, hi_tp), 4)
+        twist_next = round(_clip(pl_base.tip_twist_deg - dw, lo_tw, hi_tw), 4)
+        pf_candidates: list[tuple[float, MorphGenes]] = []
+        seen: list[tuple[float, float]] = [(pl_base.taper, pl_base.tip_twist_deg)]
+
+        def add_candidate(taper: float, twist: float) -> None:
+            key = (round(taper, 4), round(twist, 3))
+            if key in seen:
+                return
+            cand_pf = _safe_genes(pl_base, taper=taper, tip_twist_deg=twist)
+            if cand_pf is not None:
+                seen.append(key)
+                pf_candidates.append((taper, cand_pf))
+
+        if pl_base.taper > lo_tp:
+            add_candidate(taper_next, pl_base.tip_twist_deg)
+        if pl_base.tip_twist_deg > lo_tw:
+            add_candidate(pl_base.taper, twist_next)
+        if pl_base.taper > lo_tp and pl_base.tip_twist_deg > lo_tw:
+            add_candidate(taper_next, twist_next)
+        for taper_c, cand_pf in pf_candidates[:planform_trials]:
+            cand_j, cand_cdi = objective(cand_pf.taper, cand_pf.tip_twist_deg)
+            pf_evals += 1
+            if pf_fallback is None or cand_j < pf_fallback[0]:
+                pf_fallback = (cand_j, cand_cdi, cand_pf)
+            if cand_j < best_j - 1e-12:
+                best_j = cand_j
+                best_cdi = cand_cdi
+                best_pf_genes = cand_pf
     genes_after = best_pf_genes
     used_fallback = ""
 
@@ -1929,6 +1988,7 @@ def morph_step(
         "delta": delta,
         "wall_s": round(float(elapsed), 4),
         "method": MORPH_STEP_METHOD,
+        "proposal": proposal,
         "changed_genes": changed,
         "budget": int(budget),
         "evaluations": {

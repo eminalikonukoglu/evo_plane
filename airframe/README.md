@@ -1116,6 +1116,54 @@ Import her zaman `airframe._lazy.require_aerosandbox()` / `require_casadi()`
 üzerinden yapılır; modül düzeyinde aerosandbox/casadi importu yasaktır
 (kural 4).
 
+## W9-A: morf öneri döngüsü (`morph_step(..., proposal=...)`)
+
+W9 zincirinde her aday aynı `morph_step` adımını (camber 0→0,01 + taper 0,9 +
+twist −1,2°) alıyordu; ölçüm (gen0, 8 senaryo, iniş ek süresi dâhil) hangi
+genin etkili olduğunu ayırdı:
+
+| Gen değişimi | 8 senaryo sonucu | Temas t aralığı |
+|---|---|---|
+| morph yok (taban) | 6 full / 2 partial | 758,3–775,8 sn |
+| **yalnız planform** (taper 0,9 + twist −1,2°) | **7 full / 1 partial** | 744,9–761,9 sn |
+| yalnız camber 0,01 (ΔCL0≈+0,12) | 6 partial / 2 failure (temas yok) | — |
+| yalnız twist −1,2° | 3 full / 1 partial / 4 failure | — |
+| yalnız taper 0,9 | 6 full / 2 partial | 758,2–774,8 sn |
+| tam `auto` (camber + planform) | 6 partial / 2 failure (temas yok) | — |
+
+Camber 0,01 sabit görev çizelgesinde uçağı fazla süzüyor (760 sn'de 3.434 ft
+AGL); planform adımı ise inişi iyileştiriyor. Bu yüzden `morph_step` artık
+`proposal: str = "auto"` alır (varsayılan **auto = eski davranış birebir**):
+
+- `"auto"` — airfoil (NeuralFoil L/D) + planform (VLM J), eski tam adım.
+- `"planform"` — yalnız planform (taper −0,10, twist −1,2°); airfoil genleri
+  sabit.
+- `"airfoil"` — yalnız airfoil (camber +0,01 / kalınlık); planform sabit.
+- Rapor `"proposal"` alanını taşır; geçersiz öneri `ValueError`.
+
+`MORPH_PROPOSAL_CYCLE = ("planform", "planform", "auto")` ve
+`morph_proposal_for_round(round_index)` → `evolve_generation` morf turunu
+`target_generation − 1` ile seçer (gen_001 planform, gen_002 planform,
+gen_003 auto, ...). W9b probe: gen_001 (planform) %100 full ile şampiyon
+oldu; taper 0,8 (ikinci planform adımı) ve camber'li adaylar daha kötü
+çıktı (3/8 full) ve korundu → morf evrimi tek adımda optimumu bulur, sonraki
+adımlar keşif olarak denenir.
+
+## W9-B2 notu: `apply_actions(step_scale=)` ve gradyan bacağı
+
+- `apply_actions(definition, actions, *, limit_box=..., step_scale=1.0)`:
+  `signed_step = yön × weight × step_fraction × step_scale`; `step_scale`
+  bandı `[0.25, 4.0]`, adım tavanı ±%40 (dışı `ValueError`).
+- `GRADIENT_WING_TARGETS = {"wing.area", "wing.structural_margin"}`:
+  `evolve_generation` bu hedeflerden biri gelince `optimize_wing` gradyan
+  bacağını çağırır (`wing.structural_margin` → `impose_structural=True`);
+  sonuç `fate="applied_gradient"` olarak raporlanır, `actions_gradient`
+  sayacı ve `airframe_changed_fields` güncellenir. `apply_actions` doğrudan
+  yazmadığı `wing.structural_margin` için `coverage_table` satırı "apply
+  (gradyan yolu)" der; `payload.margin_kg` pending'dir.
+- `apply_actions` `fate` alanı `applied` / `clamped` / `skipped` /
+  `applied_gradient` değerlerini alır.
+
 ## Sahiplik
 
 - Yazma hakkı: yalnızca A2 (plan.md §14.2, `contracts/OWNERSHIP.toml` → `a2 = ["airframe/*"]`).

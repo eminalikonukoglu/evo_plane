@@ -718,3 +718,44 @@ snake_case'tir (`load_model`, `load_ic(ad, True)`, `run_ic`, `run`).
 Kurulu değilken `require_jsbsim()` Türkçe `ImportError`, `worker_entry`
 Türkçe `RuntimeError` fırlatır; buna karşılık paket importu
 (`import runner_jsbsim`) ve tüm saf yardımcılar jsbsim'e ihtiyaç duymaz.
+
+---
+
+## W9 düzeltmesi: iniş ek süresi (`LANDING_GRACE_S = 30 sn`)
+
+W9 taban koşusunda `gen_000` (tanım varyantı) 20 senaryonun 14'ünde
+`no_touchdown_float` aldı; kök neden adım adım ölçüldü:
+
+- Stok f16 görev sonuna (760 sn) 1 sn kala temas ediyordu: `m43-000000`
+  teması **758,92 sn**. Yani 760 sn'lik sabit görev çizelgesi stok uçak için
+  bile tavana yapışıktı.
+- Varyant tanım aynı senaryoda 760 sn'de **94 ft AGL**, `hdot −12 ft/s`,
+  `vc 204 kt`, `theta −1,6°` durumundaydı → ~8 sn sonra güvenle temas
+  edecekken görev bitiyordu.
+- 3 senaryoluk ayrıştırma (varyant/stok × VC açık/kapalı): varyant 2/3
+  partial `no_touchdown_float`, stok 3/3 full; VC bayrağı sonucu
+  değiştirmiyor → suçlu kontrol yasası değil, **sabit zaman çizelgesi**.
+
+Düzeltme (`runner_jsbsim/flight.py`):
+
+- `LANDING_GRACE_S = 30.0`, `LANDING_GRACE_MAX_AGL_FT = 500.0`.
+- `_landing_grace_active(m, last_s, t)`: `MISSION_END_S ≤ t < MISSION_END_S +
+  LANDING_GRACE_S`, son faz (INIS) aktif, go-around / temas / kaza yok, son
+  ölçülen durumda `agl ≤ 500 ft` ve `hdot < 0` (alçalma) ise ek süre açık
+  kalır; faz 5'te kalınır (`phase_idx` 6'ya ilerlemez), tempo aynıdır.
+- `n_steps` üst sınırı ek süre + go-around penceresini kapsar
+  (`760 + 30 + 60 = 850 sn`); `t < 760` olan tüm uçuşlar **bayt-bayt aynı**.
+- Kısa finâl dışı (`agl > 500 ft`) veya alçalmayan uçak ek süre almaz —
+  gerçek "float" hâlâ `no_touchdown_float`'tır.
+
+Ölçüm (`w9_chain` gen_000 20 senaryo, `use_twin_commands=True`):
+
+| Durum | full | partial | failure | temas t aralığı |
+|---|---|---|---|---|
+| varyant, ek süre öncesi | 6/20 | 14/20 (`no_touchdown_float`) | 0 | 758,3–759,7 sn (10 senaryoda hiç yok) |
+| varyant, ek süre sonrası | **15/20** | 4/20 (`no_touchdown_float`) | 1/20 (`hard_landing`) | 756,3–775,8 sn (10 temas 760+ sn) |
+| stok f16, ek süre sonrası | 19/20 | 1/20 (`goaround_abort`) | 0 | 745,8–758,9 sn (değişmedi) |
+
+Kalan 4 float (m43-000004/000007/000012/000018) 790 sn'de hâlâ temas
+etmeyen (flap_gear/engine/sensor_noise) senaryolardır; bunlar gerçek
+float'tır ve evrimin çözeceği işlerdir.

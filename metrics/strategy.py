@@ -94,7 +94,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .actions import Direction, EvolutionAction, recommend
+from .actions import ActionType, Direction, EvolutionAction, recommend
 from .engine import (
     RCA_LATE_FLARE,
     RCA_RUDDER_SATURATION_CROSSWIND,
@@ -108,6 +108,10 @@ __all__ = [
     "CRUISE_TILT_DOWN",
     "DIVERSITY_FLIP_START_ROUND",
     "DOMINANCE_MASS_SHARE",
+    "EXPLORATION_CAUSE",
+    "EXPLORATION_POOL",
+    "EXPLORATION_START_GENERATION",
+    "EXPLORATION_WEIGHTS",
     "LANDING_TILT_UP",
     "MAX_G_LIMIT",
     "MAX_STEP_SCALE",
@@ -121,6 +125,7 @@ __all__ = [
     "StrategyInput",
     "adapt_actions",
     "boost_factor",
+    "exploration_actions",
     "next_objective_focus",
     "stagnant_rounds",
 ]
@@ -163,6 +168,61 @@ DIVERSITY_FLIP_START_ROUND: int = 2
 #: Çeşitlendirme (yön ters çevirme) bu durgun tur sayısından itibaren başlar:
 #: 1. durgun tur boost'u büyütür (yön korunur), 2+ turlarda her turda bir
 #: aksiyonun yönü döngüsel olarak ters çevrilir.
+
+EXPLORATION_START_GENERATION: int = 2
+#: Hedef rotasyonlu keşif bu evrim neslinden (``target_generation``) itibaren
+#: her turda bir slot ilerler (slot = nesil − 2: gen_002 → 0, gen_003 → 1, ...).
+#: Gerekçe (W9-C2): (1) W9 koşusunda 4 aksiyonluk yön-çevirme döngüsü durgunluk
+#: 4+ turda periyoda giriyordu (gen_008..gen_016 = gen_004..007 kopyası;
+#: ``duplicate_of``) ve canlı kazançların 4'ü (yaw/roll/heading/flare) ile gövde
+#: gradyan hedefi hiç denenmiyordu; (2) durgunluk sinyali (``stagnant_rounds``)
+#: aday başarı oranları seed havuzuna göre dalgalandığında sıfırlanabiliyor —
+#: W9b probe: 37,5→62,5→12,5→62,5 oranları durgunluğu hep 0/1 tuttu ve keşif hiç
+#: tetiklenmedi. Bu yüzden keşif rotasyonu gürültülü durgunluk sayacına değil,
+#: deterministik nesil sayacına bağlanır (her tur farklı canlı hedef).
+
+EXPLORATION_CAUSE: str = "exploration_rotation"
+#: Keşif aksiyonlarının ``source_cause`` etiketi (RCA tablosundan bağımsız).
+
+EXPLORATION_WEIGHTS: tuple[float, ...] = (0.35, 0.55, 0.75)
+#: Keşif aksiyonunun ağırlık döngüsü. Boost tavanı ×4 ile kazanç adımı en çok
+#: 0,75×%10×4 = %30'dur (apply katmanı güvenlik tavanı ±%40'ın altında).
+
+EXPLORATION_POOL: tuple[tuple[ActionType, str, str], ...] = (
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "yaw_pid.kp",
+        "yaw-rate sönümleme kazancı (controller fw_yaw_rate_kp; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "roll_pid.kp",
+        "iç döngü yan kanal kazancı (controller fw_roll_rate_kp; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "heading_pid.kp",
+        "dış döngü rota→bank kazancı (controller fw_roll_head_kp; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "flare_pid.kp",
+        "dikey hız geri besleme kazancı (controller fw_pitch_vs_kp; canlı)",
+    ),
+    (
+        ActionType.AIRFRAME_GEOMETRY,
+        "wing.area",
+        "kanat alanı (varyant <metrics> + aero ölçekleme + optimize_wing gradyan bacağı)",
+    ),
+    (
+        ActionType.AIRFRAME_GEOMETRY,
+        "landing_gear.height",
+        "iniş takımı boyu (varyant ground_reactions oran ölçeği; canlı)",
+    ),
+)
+#: Keşif hedef havuzu (W9): RCA tablosunun önermediği ama controller/varyant
+#: tarafında GERÇEK karşılığı olan (``controller._gain`` / XML yaması) hedefler.
+#: Sıra sabittir; rotasyon deterministiktir (rastgelelik yok).
 
 LANDING_TILT_UP: float = 1.25
 #: İniş-lehine hedeflerin baskınlık eğimi (kütleyi iniş güvencesine kaydırır).
@@ -562,6 +622,64 @@ def adapt_actions(
         notes=notes,
         step_scale=step_scale,
         diversity_flips=tuple(diversity_flips),
+    )
+
+
+def exploration_actions(
+    slot: int,
+    existing_targets: Sequence[str] = (),
+) -> tuple[EvolutionAction, ...]:
+    """Rotasyonlu keşif aksiyonu üretir (W9; deterministik, slot tabanlı).
+
+    ``slot < 0`` → boş demet (keşif yok). ``slot = 0, 1, 2, ...`` her evrim
+    turunda bir ilerler (zincirde ``slot = nesil − EXPLORATION_START_GENERATION``;
+    gen_002 → 0, gen_003 → 1, ...):
+
+    * hedef = ``EXPLORATION_POOL[(slot + offset) % n]`` — sıradaki hedef o tur
+      zaten ``existing_targets`` içindeyse atlanır (çakışan hedef yazılmaz;
+      hepsi doluysa keşif eklenmez);
+    * ``visit = slot // n`` — ziyaret sayısı: çift → ``INCREASE``, tek →
+      ``DECREASE`` (her hedef zamanla iki yönde de denenir);
+    * ağırlık = ``EXPLORATION_WEIGHTS[visit % 3]`` (0.35 / 0.55 / 0.75).
+
+    Havuz n=6, ağırlık döngüsü 3, yön 2 → aynı (hedef, yön, ağırlık) ancak
+    36 slot sonra tekrarlanır; 29 evrim turunda her aday tanımı farklıdır.
+    ``source_cause`` ``EXPLORATION_CAUSE``'tır; rastgelelik yoktur.
+
+    Raises:
+        TypeError: ``slot`` tam sayı değilse.
+    """
+    if isinstance(slot, bool) or not isinstance(slot, int):
+        raise TypeError(f"slot tam sayı olmalı: {slot!r}")
+    if slot < 0:
+        return ()
+    k = slot
+    pool = EXPLORATION_POOL
+    n = len(pool)
+    skip = {str(target) for target in existing_targets}
+    chosen: tuple[ActionType, str, str] | None = None
+    for offset in range(n):
+        entry = pool[(k + offset) % n]
+        if entry[1] not in skip:
+            chosen = entry
+            break
+    if chosen is None:
+        return ()
+    action_type, target, rationale = chosen
+    visit = k // n
+    direction = Direction.INCREASE if visit % 2 == 0 else Direction.DECREASE
+    weight = EXPLORATION_WEIGHTS[visit % len(EXPLORATION_WEIGHTS)]
+    return (
+        EvolutionAction(
+            action_type=action_type,
+            target_param=target,
+            direction=direction,
+            weight=weight,
+            rationale=(
+                f"W9 keşif rotasyonu (slot {slot}, ziyaret {visit + 1}): {rationale}"
+            ),
+            source_cause=EXPLORATION_CAUSE,
+        ),
     )
 
 

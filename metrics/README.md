@@ -434,3 +434,31 @@ python -c "from metrics.actions import recommend; print(recommend({'root_causes'
   Faz 2/3'te dönüşüm kanıta (uçuş telemetrisi, aksiyon başına kader
   kaydı) bağlanacak ve `cruise*` hedefleri çok-amaçlı J ile tabloya
   girecektir.
+
+## W9-C2: keşif rotasyonu (`exploration_actions`)
+
+W9 zincirinde 4 aksiyonluk yön-çevirme döngüsü durgunluk 4+ turda periyoda
+giriyordu (`gen_008..gen_016` = `gen_004..007` kopyası; `duplicate_of` ile
+eşleştirilmiş uçuş atlandı) ve canlı kazançların 4'ü (yaw/roll/heading/flare)
+ile gövde hedefleri hiç denenmiyordu. Durgunluk sinyali (`stagnant_rounds`)
+aday başarı oranları seed havuzuna göre dalgalandığında sıfırlanabildiği için
+(W9b probe: %37,5 → %62,5 → %12,5 → %62,5 durgunluğu 0/1 tuttu) keşif
+**gürültülü durgunluk sayacına değil, deterministik nesil slotuna** bağlandı:
+
+| Öğe | Değer |
+|---|---|
+| `EXPLORATION_START_GENERATION` | `2` — zincirde `slot = nesil − 2` (gen_002 → 0, gen_003 → 1, ...) |
+| `exploration_actions(slot, existing_targets)` | slot < 0 → boş; değilse havuzdan sıradaki hedef (çakışan hedef atlanır) |
+| `EXPLORATION_POOL` (6 hedef) | `yaw_pid.kp`, `roll_pid.kp`, `heading_pid.kp`, `flare_pid.kp` (controller `_gain`: `fw_yaw_rate_kp`, `fw_roll_rate_kp`, `fw_roll_head_kp`, `fw_pitch_vs_kp`), `wing.area` (gradyan bacağı dâhil), `landing_gear.height` (`ground_reactions` oran ölçeği) |
+| Yön / ağırlık | `visit = slot // 6`: çift → INCREASE, tek → DECREASE; ağırlık `(0.35, 0.55, 0.75)[visit % 3]` |
+| Periyot | 6 hedef × 2 yön × 3 ağırlık = **36 slot** (29 evrim turunda her aday tanımı farklı) |
+| Determinizm | Rastgelelik yok; aynı slot + aynı mevcut hedefler → aynı aksiyon (`source_cause = exploration_rotation`) |
+
+`evolve_generation` keşif aksiyonunu `adapt_actions` sonrası listeye ekler
+(`strategy_block["exploration"]`, `strategy_applied.exploration` olayı,
+`action_weights` hafızasına dâhil). `multigen.run_generations` her evrim
+turunda `exploration_round = nesil − EXPLORATION_START_GENERATION` geçirir;
+`exploration_round` verilmezse slot `stagnant_rounds − 2`'dir (tek turluk
+çağrılar). W9b 6 nesillik probe: gen_001 (morf planform adımı) %87,5 → %100
+full ile şampiyon oldu; gen_002..005 adayları sırasıyla yaw/roll/heading/
+flare keşif aksiyonlarıyla **farklı tanımlar** üretti (tekrar yok).

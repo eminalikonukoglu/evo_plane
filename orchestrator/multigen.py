@@ -113,7 +113,7 @@ import time
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from metrics.strategy import StrategyInput
+from metrics.strategy import EXPLORATION_START_GENERATION, StrategyInput
 from orchestrator.run0 import (
     AIRCRAFT_DEF_FILENAME,
     AUTOPILOT_DEF_FILENAME,
@@ -1099,6 +1099,9 @@ def run_generations(
                     use_gradient=True,  # kanat hedefi varsa optimize_wing bacağı devrede
                     strategy_input=strategy_si,
                     target_generation=generation,
+                    # W9 keşif rotasyonu: gen_002'den itibaren her turda
+                    # havuzdan sıradaki canlı hedef (slot = nesil − 2).
+                    exploration_round=int(generation) - EXPLORATION_START_GENERATION,
                 )
                 # W9-B3 tekrar tespiti: aday tanımının kanonik parmak izi.
                 # Aynı şampiyon döneminde daha önce değerlendirilmiş tanım

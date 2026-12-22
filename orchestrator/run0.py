@@ -109,7 +109,13 @@ from airframe.limit_box import DEFAULT_LIMIT_BOX
 from airframe.optimizer import ApplyOptimizedResult, apply_optimized, optimize_wing
 from metrics.actions import ActionType, EvolutionAction, explain, recommend
 from metrics.engine import evaluate
-from metrics.strategy import AdaptiveActions, StrategyInput, adapt_actions
+from metrics.strategy import (
+    EXPLORATION_START_GENERATION,
+    AdaptiveActions,
+    StrategyInput,
+    adapt_actions,
+    exploration_actions,
+)
 from orchestrator.gen0 import Gen0Plan, build_plan, to_json, validate_plan
 from orchestrator.state import EVENTS_FILENAME, append_event
 from px4_twin.evolve import GainApplyResult, apply_gain_actions
@@ -1175,26 +1181,48 @@ def _apply_strategy(
 
 def _morph_leg(
     definition: AircraftDefinition,
+    round_index: int = 0,
 ) -> tuple[AircraftDefinition, dict[str, Any]]:
     """W5 morf gen aktarımı: ``airframe.morphology.morph_step`` (tembel; W9-B2).
 
     ``morph_step`` B5 tarafından eklenir
-    (``morph_step(definition, *, budget=6) -> (AircraftDefinition, dict)``;
-    deterministik, ``definition.morph_genes`` alanını günceller, rapor
-    ``before/after/delta/wall_s/yontem`` taşır). Modül/fonksiyon henüz yoksa
-    tur çökmez: tanım değişmeden ``{"ran": False, "reason": "morph_step yok"}``
-    döner (dürüst rapor). Fonksiyon hata verirse yine güvenli: tanım korunur,
-    hata raporlanır.
+    (``morph_step(definition, *, budget=6, proposal="auto")
+    -> (AircraftDefinition, dict)``; deterministik, ``definition.morph_genes``
+    alanını günceller, rapor ``before/after/delta/wall_s/yontem/proposal``
+    taşır). Modül/fonksiyon henüz yoksa tur çökmez: tanım değişmeden
+    ``{"ran": False, "reason": "morph_step yok"}`` döner (dürüst rapor).
+    Fonksiyon hata verirse yine güvenli: tanım korunur, hata raporlanır.
+
+    W9 morf öneri döngüsü: ``round_index`` (durgun tur) →
+    ``morph_proposal_for_round`` → ``proposal`` (planform/planform/auto).
+    Eski imzalı (``proposal`` kabul etmeyen) ``morph_step`` varsa varsayılan
+    çağrıya düşülür (geriye uyum).
     """
+    proposal = "auto"
+    morph_proposal_for_round: Any = None
     try:
-        from airframe.morphology import morph_step  # tembel import (B5 sözleşmesi)
+        from airframe.morphology import morph_proposal_for_round, morph_step
     except ImportError:
-        return definition, {"ran": False, "reason": "morph_step yok"}
+        try:
+            from airframe.morphology import morph_step
+        except ImportError:
+            return definition, {"ran": False, "reason": "morph_step yok"}
     if not callable(morph_step):
         return definition, {"ran": False, "reason": "morph_step yok"}
+    if callable(morph_proposal_for_round):
+        try:
+            proposal = str(morph_proposal_for_round(int(round_index)))
+        except (TypeError, ValueError):
+            proposal = "auto"
     t0 = time.perf_counter()
     try:
-        evolved, report = morph_step(definition)
+        try:
+            evolved, report = morph_step(definition, proposal=proposal)
+        except TypeError as exc:
+            if "proposal" not in str(exc):
+                raise
+            proposal = "auto"
+            evolved, report = morph_step(definition)
     except Exception as exc:  # noqa: BLE001 — morf hatası turu düşürmez, raporlanır
         return definition, {
             "ran": False,
@@ -1215,6 +1243,7 @@ def _morph_leg(
         "report": report
     }
     payload.setdefault("ran", True)
+    payload.setdefault("proposal", proposal)
     return evolved, payload
 
 
@@ -1483,6 +1512,7 @@ def evolve_generation(
     strategy_input: StrategyInput | None = None,
     target_generation: int | None = None,
     use_morph: bool = True,
+    exploration_round: int | None = None,
 ) -> dict[str, Any]:
     """Kaynak neslin gerçek sonuçlarından bir sonraki nesli üretir (evrim turu).
 
@@ -1614,6 +1644,44 @@ def evolve_generation(
         strategy_block: dict[str, Any] | None = None
         if strategy_input is not None:
             actions, strategy_block = _apply_strategy(actions, strategy_input)
+            # W9-C2 keşif rotasyonu: durgunlukta (>= EXPLORATION_START_ROUND)
+            # aynı 4 aksiyonun yön döngüsü periyoda giriyordu (birebir kopya
+            # adaylar). Her durgun turda havuzdan sıradaki canlı hedef eklenir
+            # (yaw/roll/heading/flare kazançları, wing.area, landing_gear.height);
+            # ağırlık/yön ziyaretle değişir → aday tanımları tekrar etmez.
+            explore_slot = (
+                int(exploration_round)
+                if exploration_round is not None
+                else int(strategy_block["stagnant_rounds"]) - EXPLORATION_START_GENERATION
+            )
+            explore = exploration_actions(
+                explore_slot,
+                [action.target_param for action in actions],
+            )
+            if explore:
+                actions = [*actions, *explore]
+                for action in explore:
+                    strategy_block["action_weights"][action.target_param] = float(
+                        action.weight
+                    )
+                strategy_block["notes"].append(
+                    "keşif rotasyonu: "
+                    + ", ".join(
+                        f"{action.target_param} ({action.direction}, "
+                        f"w={action.weight:.2f})"
+                        for action in explore
+                    )
+                )
+            strategy_block["exploration"] = [
+                {
+                    "target_param": action.target_param,
+                    "action_type": str(action.action_type),
+                    "direction": str(action.direction),
+                    "weight": float(action.weight),
+                    "source_cause": action.source_cause,
+                }
+                for action in explore
+            ]
             try:
                 append_event(
                     events_path,
@@ -1629,6 +1697,9 @@ def evolve_generation(
                         "rescale_factor": f"{strategy_block['rescale_factor']:.4f}",
                         "rescaled_actions": str(strategy_block["rescaled_actions"]),
                         "diversity_flips": ",".join(strategy_block["diversity_flips"]) or "-",
+                        "exploration": (
+                            ",".join(action.target_param for action in explore) or "-"
+                        ),
                         "weights": _weights_line(strategy_block["action_weights"]),
                         "notes": " | ".join(strategy_block["notes"]),
                     },
@@ -1718,7 +1789,12 @@ def evolve_generation(
         # morph_genes alanı güncellenir; yoksa tanım değişmez ve rapor dürüst
         # "ran: False, reason: morph_step yok" taşır (çökme yok).
         if use_morph:
-            evolved_aircraft, morph_report = _morph_leg(evolved_aircraft)
+            # W9 morf öneri döngüsü nesil sayacına bağlıdır (deterministik):
+            # gen_001 → planform, gen_002 → planform, gen_003 → auto, ...
+            morph_round = max(0, int(target_generation) - 1)
+            evolved_aircraft, morph_report = _morph_leg(
+                evolved_aircraft, round_index=morph_round
+            )
         else:
             morph_report = {"ran": False, "reason": "use_morph=False"}
         ap_result = apply_gain_actions(

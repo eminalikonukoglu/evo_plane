@@ -659,3 +659,24 @@ Kısıtlar: `tier2_validations <= tier1_scenarios`, oranlar 0-1 aralığında,
 
 - Python 3.11+, yalnızca standart kütüphane; dış bağımlılık yok.
 - Satır uzunluğu ≤ 100 (ruff); tam tip ipuçları + Türkçe docstring'ler.
+
+## W9 kapanış notları (keşif rotasyonu, morf önerisi, iniş ek süresi)
+
+- **Keşif rotasyonu:** `multigen.run_generations` her evrim turunda
+  `evolve_generation(..., exploration_round=nesil − EXPLORATION_START_GENERATION)`
+  geçirir (`metrics.strategy.EXPLORATION_START_GENERATION = 2`). gen_001
+  yalnız RCA aksiyonları + morf; gen_002'den itibaren her turda havuzdan
+  sıradaki canlı hedef (yaw/roll/heading/flare kazançları, `wing.area`,
+  `landing_gear.height`) eklenir → aday tanımları periyoda girmez
+  (`duplicate_of` yalnız güvenlik ağıdır). `evolve_generation` doğrudan
+  çağrıldığında `exploration_round=None` ise slot `stagnant_rounds − 2`'dir.
+- **Morf öneri döngüsü:** `evolve_generation` morf turunu `target_generation − 1`
+  ile seçer (`airframe.morphology.morph_proposal_for_round`: planform,
+  planform, auto). `morph_optimizer.proposal` raporda görünür.
+- **İniş ek süresi:** `runner_jsbsim.flight` 760 sn görev sonunda kısa
+  finâlde alçalan uçağa `LANDING_GRACE_S = 30 sn` ek süre tanır (ayrıntı:
+  `runner_jsbsim/README.md`).
+- **W9b kısa probe (6 nesil × 8 senaryo):** gen_000 %87,5 full → gen_001
+  (morf planform adımı) %100 full, eşleştirilmiş skor 0,5435 → 0,6062
+  **promoted**; gen_002..005 keşif hedefleriyle farklı adaylar üretti,
+  hiçbiri tekrar değil, şampiyon gen_001 korundu.

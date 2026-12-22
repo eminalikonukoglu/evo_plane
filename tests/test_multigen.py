@@ -907,7 +907,16 @@ def test_duplicate_candidate_definition_is_held_without_paired_flight(
     türetilir: tanım parmak izi birebir aynıdır (ad/kimlik/nesil hariç).
     gen_003'te aday kendi script'inde kazanacak kadar iyi olsa bile eşleştirilmiş
     uçuş çağrısı yapılmaz; tur ``held`` + ``duplicate_of=2`` kaydedilir.
+    W9 keşif rotasyonu (her evrim turunda farklı canlı hedef → her aday farklı
+    tanım) bu senaryoda kapatılır: tekrar tespiti güvenlik ağı izole sınanır.
     """
+    import orchestrator.multigen as multigen_mod
+
+    monkeypatch.setattr(multigen_mod, "EXPLORATION_START_GENERATION", 99)
+    # Morf öneri döngüsü de (planform/planform/auto) sabitlenir: aksi hâlde
+    # gen_002 (planform) ve gen_003 (auto) farklı morph_genes üretir.
+    morphology_mod = pytest.importorskip("airframe.morphology")
+    monkeypatch.setattr(morphology_mod, "morph_proposal_for_round", lambda _i: "planform")
     one_full = ((FULL, 1.2), (FAIL, 1.2), (FAIL, 1.2), (FAIL, 1.2))  # %25
     two_full = ((FULL, 1.2), (FULL, 1.2), (FAIL, 1.2), (FAIL, 1.2))  # %50
     three_full = ((FULL, 1.2), (FULL, 1.2), (FULL, 1.2), (FAIL, 1.2))  # %75
