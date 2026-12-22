@@ -33,8 +33,10 @@ gust genliği hız marjına karşı küçük kalır).
 Profil evrimi (``apply_profile_actions``): A7 kök neden aksiyonlarından
 ``mission_profile`` türündekiler bu modülde uygulanabilir hale gelmiştir —
 ``approach.speed_margin_kt`` ve ``profile.approach_speed`` hedefleri YAKLAŞMA
-fazının hedef hızına aynı kuralla uygulanır (adım = yön × ağırlık × 5 kt;
-mutlak hız bandı 40-200 kt, gerekçeler fonksiyon docstring'inde). Fazlar
+fazının hedef hızına aynı kuralla uygulanır (adım = yön × ağırlık × 5 kt ×
+``step_scale``; mutlak hız bandı 40-200 kt, gerekçeler fonksiyon
+docstring'inde). ``step_scale`` (varsayılan 1.0 — geriye uyum) durgunluk
+boost merdivenini (×1/×2/×3/×4) profile taşır (W9-B2). Fazlar
 donmuş dataclass olduğundan değişim ``dataclasses.replace`` ile kopya
 üzerinde yapılır; ``FULL_MISSION`` asla değiştirilmez. Sahiplik dışı türler
 (gövde → A2, otopilot → A5, kütle → A2/A1) gerekçeyle ``skipped`` listesine
@@ -46,6 +48,7 @@ Sahiplik: A3 (plan.md §14.1); yazma hakkı yalnızca ``scenarios/`` klasöründ
 from __future__ import annotations
 
 import argparse
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -293,6 +296,16 @@ APPROACH_SPEED_MAX_KT: float = 200.0
 #: aşan istenen değer sınıra kırpılır (``bound`` alanıyla şeffaf); kırpım
 #: sıfır hareket üretirse aksiyon gerekçeyle atlanır.
 
+PROFILE_MIN_STEP_SCALE: float = 0.25
+#: Etkin adım çarpanı alt sınırı (metrics.strategy.MIN_STEP_SCALE ile aynı).
+
+PROFILE_MAX_STEP_SCALE: float = 4.0
+#: Etkin adım çarpanı üst sınırı: durgunluk boost tavanı ×4.
+
+MAX_APPROACH_STEP_KT: float = SPEED_MARGIN_STEP_KT * PROFILE_MAX_STEP_SCALE
+#: Tek aksiyonun hız adımı tavanı (20 kt = 5 kt × ×4): weight ≤ 1 ve
+#: step_scale ≤ 4 ile istenen adım bunu aşamaz (aşım ValueError).
+
 APPROACH_SPEED_MARGIN_TARGET: str = "approach.speed_margin_kt"
 #: A7 ``wind_shear_energy_mgmt`` hedefi (A7 ACTION_TABLE): YAKLAŞMA fazı
 #: hızına rüzgâr kesmesi payı ekler/azaltır.
@@ -489,9 +502,26 @@ def phases_to_schema(profile: Sequence[MissionPhase] | None = None) -> list[dict
     ]
 
 
+def _validate_step_scale(value: Any, label: str = "step_scale") -> float:
+    """Etkin adım çarpanını [PROFILE_MIN_STEP_SCALE, PROFILE_MAX_STEP_SCALE] bandında doğrular."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{label} sayısal olmalı; gelen: {value!r}")
+    scale = float(value)
+    if not math.isfinite(scale):
+        raise ValueError(f"{label} sonlu olmalı; gelen: {value!r}")
+    if not PROFILE_MIN_STEP_SCALE <= scale <= PROFILE_MAX_STEP_SCALE:
+        raise ValueError(
+            f"{label} [{PROFILE_MIN_STEP_SCALE}, {PROFILE_MAX_STEP_SCALE}] dışında: {scale} "
+            "(durgunluk boost'u ×1/×2/×3/×4 adım çarpanıdır)"
+        )
+    return scale
+
+
 def apply_profile_actions(
     actions: Sequence[EvolutionAction],
     profile: Sequence[MissionPhase] | None = None,
+    *,
+    step_scale: float = 1.0,
 ) -> ProfileActionResult:
     """A7 evrim aksiyonlarını görev profiline uygular (mission_profile bacağı).
 
@@ -510,11 +540,15 @@ def apply_profile_actions(
       → bu modülde uygulama alanı yok; gerekçeyle ``skipped`` (gerekçe iki
       bilinen hedefi listeler).
 
-    Adım boyu (gerekçe): ``signed_step_kt = yön × ağırlık × 5.0 kt``.
-    Havacılık pratiğinde hız tamponları 5 kt kademeleriyle konuşulur
-    (Vref+5); shear enerji marjı tek nesilde bu kademiyi aşmamalıdır.
-    Ağırlık (0-1) RCA önceliğini payın büyüklüğüne çevirir: birincil 0.90 →
-    4.5 kt, destekleyici 0.60 → 3.0 kt, yardımcı 0.40 → 2.0 kt.
+    Adım boyu (gerekçe): ``signed_step_kt = yön × ağırlık × 5.0 kt ×
+    step_scale``. Havacılık pratiğinde hız tamponları 5 kt kademeleriyle
+    konuşulur (Vref+5); shear enerji marjı tek nesilde bu kademiyi
+    aşmamalıdır. Ağırlık (0-1) RCA önceliğini payın büyüklüğüne çevirir:
+    birincil 0.90 → 4.5 kt, destekleyici 0.60 → 3.0 kt, yardımcı 0.40 → 2.0 kt
+    (step_scale=1.0). Durgunluk boost'u ``step_scale`` ×1/×2/×3/×4 ile adımı
+    büyütür (0.90 × 5 kt × ×2 = 9.0 kt ... ×4 = 18.0 kt; güvenlik tavanı
+    ``MAX_APPROACH_STEP_KT`` = 20 kt, bant [0.25, 4.0] dışı ``ValueError``);
+    mutlak hız bandı kırpımı yine her adımda uygulanır.
 
     Mutlak limitler: YAKLAŞMA hızı ``[APPROACH_SPEED_MIN_KT,
     APPROACH_SPEED_MAX_KT]`` = ``[40.0, 200.0]`` kt bandında tutulur. Alt
@@ -536,6 +570,10 @@ def apply_profile_actions(
     Args:
         actions: A7 ``recommend`` çıktısı gibi ``EvolutionAction`` listesi.
         profile: Uygulama tabanı profil demeti; ``None`` → ``FULL_MISSION``.
+        step_scale: Etkin adım çarpanı (varsayılan 1.0 — geriye uyum);
+            durgunluk boost merdiveni ×1/×2/×3/×4'ü apply katmanına taşır.
+            ``[PROFILE_MIN_STEP_SCALE, PROFILE_MAX_STEP_SCALE]`` dışı
+            ``ValueError``; adım ``MAX_APPROACH_STEP_KT`` tavanını aşamaz.
 
     Returns:
         ``ProfileActionResult``: uygulanan/atlanan kayıtlar, değişen fazlar
@@ -550,6 +588,7 @@ def apply_profile_actions(
     for item in actions:
         if not isinstance(item, EvolutionAction):
             raise TypeError(f"aksiyon EvolutionAction olmalı: {item!r}")
+    scale = _validate_step_scale(step_scale)
     base = _as_profile_tuple(FULL_MISSION if profile is None else profile, "profile")
     approach_index = next(
         index for index, phase in enumerate(base) if phase.name == APPROACH_PHASE_NAME
@@ -605,7 +644,14 @@ def apply_profile_actions(
         phase = phases[approach_index]
         before = phase.speed_kt
         sign = 1.0 if action.direction == Direction.INCREASE else -1.0
-        step = round(sign * action.weight * SPEED_MARGIN_STEP_KT, 1)
+        raw_step = sign * action.weight * SPEED_MARGIN_STEP_KT * scale
+        if abs(raw_step) > MAX_APPROACH_STEP_KT + 1e-9:
+            raise ValueError(
+                f"{action.target_param}: hız adımı {raw_step:+.2f} kt güvenlik tavanı "
+                f"±{MAX_APPROACH_STEP_KT:.0f} kt'yi aşıyor (weight={action.weight}, "
+                f"step_scale={scale})"
+            )
+        step = round(raw_step, 1)
         requested = round(before + step, 1)
         clamped = round(
             min(max(requested, APPROACH_SPEED_MIN_KT), APPROACH_SPEED_MAX_KT), 1

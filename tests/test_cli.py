@@ -67,6 +67,9 @@ def test_parser_traces_every_subcommand() -> None:
     assert bare_gens.max_minutes == 30.0 and bare_gens.dry_run is False
     assert bare_gens.root == "."
     assert bare_gens.no_early_stop is False and bare_gens.base_fallback is False
+    assert bare_gens.no_paired is False  # W9-B3: eşleştirilmiş değerlendirme varsayılan açık
+    unpaired = parser.parse_args(["run-gens", "--no-paired"])
+    assert unpaired.no_paired is True
     bare_run0 = parser.parse_args(["run-gen0"])
     assert (bare_run0.count, bare_run0.seed, bare_run0.evolve) == (3, 42, False)
 
@@ -178,7 +181,28 @@ def test_run_gens_passes_early_stop_and_base_twin_flags(
             "n_planned": 2,
             "completed": 2,
             "failed": 0,
-            "generations": [],
+            "paired": bool(kwargs.get("paired", True)),
+            "generations": [
+                {
+                    "generation": 1,
+                    "status": "ok",
+                    "seed": 102,
+                    "success_rate": 1.0,
+                    "max_g_p99": 3.586,
+                    "max_g_robust": 2.6,
+                    "score": 0.519294,
+                    "wall_s": 5.1,
+                    "actions_applied": 4,
+                    "actions_skipped": 1,
+                    "promotion": {
+                        "decision": "promoted",
+                        "candidate_score": 0.519294,
+                        "incumbent_score": 0.505294,
+                        "paired": True,
+                        "incumbent_seed": 102,
+                    },
+                }
+            ],
             "champion": None,
             "errors": [],
             "plateau": {"status": "plateau", "note": "durgun"},
@@ -206,16 +230,32 @@ def test_run_gens_passes_early_stop_and_base_twin_flags(
     assert code == cli.EXIT_OK
     assert calls and calls[0]["early_stop"] is False
     assert calls[0]["base_use_twin"] is False
+    assert calls[0]["paired"] is True  # varsayılan: eşleştirilmiş açık
     assert "Nesil süreleri   : gen_000 6.2sn · gen_001 5.9sn" in out
     assert str(tmp_path / "epoch_times.json") in out
     assert str(tmp_path / "run_generations_report.json") in out
+    # Özet çıktısı eşleştirilmiş skorları + sağlam G'yi gösterir.
+    assert "Eşleştirilmiş değ.: açık" in out
+    assert "g_robust=2.600" in out
+    assert "(eşleştirilmiş)" in out
+    assert "aday 0.5193 vs şampiyon 0.5053" in out
 
-    # Bayraksız varsayılan: early_stop=True, base_use_twin=True
+    # Bayraksız varsayılan: early_stop=True, base_use_twin=True, paired=True
     code2 = cli.main(["run-gens", "--n", "2", "--count", "1", "--root", str(tmp_path)])
     assert code2 == cli.EXIT_OK
     assert calls[1]["early_stop"] is True and calls[1]["base_use_twin"] is True
+    assert calls[1]["paired"] is True
 
-    # Kuru koşum bayrakları gösterir
+    # --no-paired: run_generations'a paired=False geçer; özet kapalıyı basar.
+    code4 = cli.main(
+        ["run-gens", "--n", "2", "--count", "1", "--root", str(tmp_path), "--no-paired"]
+    )
+    out4 = capsys.readouterr().out
+    assert code4 == cli.EXIT_OK
+    assert calls[2]["paired"] is False
+    assert "Eşleştirilmiş değ.: kapalı (--no-paired)" in out4
+
+    # Kuru koşum bayrakları ve W9-B3 kurallarını gösterir
     code3 = cli.main(
         ["run-gens", "--n", "3", "--dry-run", "--no-early-stop", "--base-fallback"]
     )
@@ -223,6 +263,14 @@ def test_run_gens_passes_early_stop_and_base_twin_flags(
     assert code3 == cli.EXIT_OK
     assert "Twin modu        : gen_000 fallback" in dry_out
     assert "erken duruş kapalı" in dry_out
+    assert "Eşleştirilmiş değ.: açık" in dry_out
+    assert "×0.2" in dry_out and "üst-2 ort." in dry_out
+    assert "Tekrar tespiti" in dry_out
+
+    code5 = cli.main(["run-gens", "--n", "2", "--dry-run", "--no-paired"])
+    dry_out2 = capsys.readouterr().out
+    assert code5 == cli.EXIT_OK
+    assert "Eşleştirilmiş değ.: kapalı (--no-paired)" in dry_out2
 
 
 def test_status_without_state_prints_no_run_message(

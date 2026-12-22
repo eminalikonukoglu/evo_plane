@@ -1031,6 +1031,7 @@ def _ok_entry(
     use_twin_commands: bool = False,
     cruise_speedup: float = 1.0,
     cancel_dir: Any = None,
+    aircraft_def: Any = None,
 ) -> list[dict[str, Any]]:
     """Saf-Python sahte havuz girişi: ters sırada özet döndürür (eşleme sırayı korumalı)."""
     return [_fake_summary(s) for s in reversed(list(scenarios))]
@@ -1121,14 +1122,14 @@ def test_persistent_pool_reused_across_runs_and_closed(tmp_path: Path,
     assert [s["scenario_id"] for s in out2] == [s["scenario_id"] for s in reversed(scenarios)]
     assert all(s["outcome"] == "full_success" for s in out1 + out2)
     # apply_async çağrı biçimi: (entry, (chunk, xml, autopilot_def, telemetry_dir, twin,
-    # speedup, cancel_dir))
+    # speedup, cancel_dir, aircraft_def))
     func0, args0 = fake_pool.calls[0]
     assert func0 is _ok_entry and args0[1] == "f16.xml" and args0[2] == autopilot_def
     assert args0[3] is None and args0[4] is False and args0[5] == 1.0
-    assert len(args0) == 7 and args0[6] is None
+    assert len(args0) == 8 and args0[6] is None and args0[7] is None
     func3, args3 = fake_pool.calls[3]
     assert func3 is _ok_entry and args3[3] == tel_dir and args3[4] is True and args3[5] == 1.5
-    assert args3[6] is None
+    assert args3[6] is None and args3[7] is None
     assert all(isinstance(a[0], list) for _, a in fake_pool.calls)
     assert [len(a[0]) for _, a in fake_pool.calls] == [2, 2, 2, 2, 2, 2]
     assert fake_pool.timeouts == [5.0] * 6
@@ -1136,7 +1137,12 @@ def test_persistent_pool_reused_across_runs_and_closed(tmp_path: Path,
     cancel_dir = tmp_path / "cancel"
     out3 = runner.run(scenarios, "f16.xml", autopilot_def, cancel_dir=cancel_dir)
     assert [s["scenario_id"] for s in out3] == [s["scenario_id"] for s in scenarios]
-    assert all(call[1][6] == cancel_dir for call in fake_pool.calls[6:])
+    assert all(call[1][6] == cancel_dir and call[1][7] is None for call in fake_pool.calls[6:])
+    # aircraft_def 8. konumsal argüman olarak havuza geçer.
+    aircraft_def = {"aircraft_id": "jet_test", "generation": 1}
+    out4 = runner.run(scenarios, "f16.xml", autopilot_def, aircraft_def=aircraft_def)
+    assert [s["scenario_id"] for s in out4] == [s["scenario_id"] for s in scenarios]
+    assert all(call[1][7] == aircraft_def for call in fake_pool.calls[9:])
     # run() sonrası havuz AÇIK kalır.
     assert fake_pool.closed == 0 and fake_pool.terminated == 0 and fake_pool.joined == 0
     # close(): close + join; idempotent.
@@ -1208,11 +1214,12 @@ def test_persistent_pool_entry_exception_drops_chunk_summaries() -> None:
         use_twin_commands: bool = False,
         cruise_speedup: float = 1.0,
         cancel_dir: Any = None,
+        aircraft_def: Any = None,
     ) -> list[dict[str, Any]]:
         if any(s["scenario_id"] == "s03" for s in batch):
             raise RuntimeError("zehir senaryo havuzda patladı")
         return _ok_entry(batch, aircraft_xml_path, autopilot_def, telemetry_dir,
-                         use_twin_commands, cruise_speedup, cancel_dir)
+                         use_twin_commands, cruise_speedup, cancel_dir, aircraft_def)
 
     def action(index: int, _args: tuple[Any, ...]) -> tuple[str, Any]:
         if index == 0:
@@ -1629,3 +1636,134 @@ def test_worker_runner_without_cancel_dir_param_is_not_passed_it(tmp_path: Path)
         assert result["jobs_done"] == 1 and result["jobs_canceled"] == 1
         assert store.get_job(int(target["id"]))["status"] == "canceled"
         assert not (tmp_path / "runs" / "IL" / "cancel").exists()
+
+
+# ---------------------------------------- B1: tanım-bazlı model (aircraft_def)
+
+
+def test_persistent_pool_legacy_seven_arg_entry_gets_seven_args() -> None:
+    """8. argümanı kabul etmeyen eski 7 parametreli giriş eski 7'li biçimle çağrılır."""
+
+    def legacy_entry(
+        batch: list[dict[str, Any]],
+        aircraft_xml_path: str,
+        autopilot_def: dict[str, Any],
+        telemetry_dir: Any = None,
+        use_twin_commands: bool = False,
+        cruise_speedup: float = 1.0,
+        cancel_dir: Any = None,
+    ) -> list[dict[str, Any]]:
+        return [_fake_summary(s) for s in batch]
+
+    fake_pool = _FakePool()
+    runner = _PersistentPoolRunner(1, batch_size=2, timeout_s=2.0, pool=fake_pool,
+                                   entry=legacy_entry)
+    out = runner.run(_fake_scenarios(2), "f16.xml", {"name": "ap"},
+                     aircraft_def={"aircraft_id": "jet_x"})
+    assert [s["scenario_id"] for s in out] == ["s00", "s01"]
+    assert len(fake_pool.calls) == 2  # plan_batches(2) → 2 dilim × 1 senaryo
+    assert all(len(call[1]) == 7 for call in fake_pool.calls)
+    # 8 parametreli giriş (worker_entry gibi) 8. argümanı alır.
+    fake_pool2 = _FakePool()
+    runner2 = _PersistentPoolRunner(1, batch_size=2, timeout_s=2.0, pool=fake_pool2,
+                                    entry=_ok_entry)
+    aircraft_def = {"aircraft_id": "jet_y"}
+    runner2.run(_fake_scenarios(2), "f16.xml", {"name": "ap"}, aircraft_def=aircraft_def)
+    assert all(len(call[1]) == 8 and call[1][7] == aircraft_def for call in fake_pool2.calls)
+
+
+def test_run_isolated_forwards_aircraft_def_only_when_given() -> None:
+    """``_run_isolated`` ``aircraft_def`` verilince runner'a anahtar sözcükle geçirir."""
+
+    class DefRunner(FakeRunner):
+        def run(
+            self,
+            scenarios: list[dict[str, Any]],
+            aircraft_xml_path: str,
+            autopilot_def: dict[str, Any],
+            *,
+            telemetry_dir: Path | None = None,
+            use_twin_commands: bool = False,
+            cruise_speedup: float = 1.0,
+            cancel_dir: Path | None = None,
+            aircraft_def: dict[str, Any] | None = None,
+        ) -> list[dict[str, Any]]:
+            self.calls.append({"aircraft_def": aircraft_def})
+            return [_fake_summary(s) for s in scenarios]
+
+    rows = [{"scenario_id": "s0", "failure": {"type": "none"}}]
+    ad = {"aircraft_id": "jet_z", "generation": 2}
+    runner = DefRunner()
+    summaries, errors = _run_isolated(runner, rows, "", {"name": "ap"}, aircraft_def=ad)
+    assert errors == {} and [s["scenario_id"] for s in summaries] == ["s0"]
+    assert runner.calls == [{"aircraft_def": ad}]
+    _run_isolated(runner, rows, "", {"name": "ap"})
+    assert runner.calls[-1] == {"aircraft_def": None}
+
+
+def test_process_group_passes_bundle_aircraft_def_to_accepting_runner(
+    tmp_path: Path,
+) -> None:
+    """``_process_group`` bundle'daki ``aircraft_def``'i kabul eden runner'a geçirir."""
+
+    class AcceptingRunner:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def run(self, scenarios, aircraft_xml_path, autopilot_def, *, telemetry_dir=None,
+                use_twin_commands=False, cruise_speedup=1.0, cancel_dir=None,
+                aircraft_def=None):
+            self.calls.append({"aircraft_def": copy.deepcopy(aircraft_def)})
+            return [_fake_summary(s) for s in scenarios]
+
+    class KwargsRunner:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def run(self, scenarios, aircraft_xml_path, autopilot_def, **kwargs):
+            self.calls.append(dict(kwargs))
+            return [_fake_summary(s) for s in scenarios]
+
+    bundle = _bundle()
+    for index, (runner, check) in enumerate(
+        (
+            (AcceptingRunner(), lambda call: call["aircraft_def"]),
+            (KwargsRunner(), lambda call: call["aircraft_def"]),
+        )
+    ):
+        with QueueStore(tmp_path / f"q{index}.sqlite3") as store:
+            rows = generate_batch(_AXES5, seed=40 + index)[:2]
+            store.create_batch(rows, def_bundle=bundle, batch_id=f"AD{index}", now=1.0,
+                               reuse=False)
+            jobs = store.claim(limit=10, worker_id="w", lease_s=60.0, now=1.0)
+            batch = store.get_batch(f"AD{index}")
+            assert batch is not None
+            result = _process_group(
+                store, runner=runner, worker_id="w", jobs=jobs, batch=batch,
+                runs_root=tmp_path / f"runs{index}", telemetry=False, lease_s=60.0,
+                retry_delay_s=0.0, clock=time.time,
+            )
+            assert result["done"] == 2 and result["error"] is None
+            assert len(runner.calls) == 1
+            assert check(runner.calls[0]) == bundle["aircraft_def"]
+
+
+def test_process_group_does_not_pass_aircraft_def_to_legacy_runner(tmp_path: Path) -> None:
+    """``aircraft_def`` kabul etmeyen eski runner imzası bozulmaz (gönderilmez)."""
+    with QueueStore(tmp_path / "q.sqlite3") as store:
+        rows = generate_batch(_AXES5, seed=45)[:2]
+        store.create_batch(rows, def_bundle=_bundle(), batch_id="LG", now=1.0, reuse=False)
+        jobs = store.claim(limit=10, worker_id="w", lease_s=60.0, now=1.0)
+        batch = store.get_batch("LG")
+        assert batch is not None
+        fake = FakeRunner()
+        result = _process_group(
+            store, runner=fake, worker_id="w", jobs=jobs, batch=batch,
+            runs_root=tmp_path / "runs", telemetry=False, lease_s=60.0,
+            retry_delay_s=0.0, clock=time.time,
+        )
+        assert result["done"] == 2 and result["error"] is None
+        assert len(fake.calls) == 1
+        assert "aircraft_def" not in fake.calls[0]  # eski imzaya ekstra kwarg gitmedi
+        assert worker_mod._runner_accepts_aircraft_def(fake) is False
+        assert worker_mod._runner_accepts_param(fake, "cancel_dir") is True

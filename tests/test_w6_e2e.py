@@ -66,6 +66,7 @@ class FakeRunner:
         use_twin_commands: bool = False,
         cruise_speedup: float = 1.0,
         cancel_dir: Path | None = None,
+        aircraft_def: dict[str, Any] | None = None,
         **extra: Any,
     ) -> list[dict[str, Any]]:
         with self._lock:
@@ -78,6 +79,11 @@ class FakeRunner:
                     "use_twin_commands": use_twin_commands,
                     "cruise_speedup": cruise_speedup,
                     "cancel_dir": None if cancel_dir is None else str(cancel_dir),
+                    "aircraft_def_id": (
+                        aircraft_def.get("aircraft_id")
+                        if isinstance(aircraft_def, dict)
+                        else None
+                    ),
                     "extra": extra,
                 }
             )
@@ -295,6 +301,8 @@ def test_two_workers_drain_shared_queue_and_evaluate(admin: dict[str, Any]) -> N
     assert set(all_ids) == {r["scenario_id"] for r in rows}
     assert all(call["aircraft_xml_path"] == "" for call in calls)
     assert all(call["extra"] == {} for call in calls)
+    # W9: bundle'daki aircraft_def tanım-bazlı JSBSim varyantı için runner'a geçirilir.
+    assert all(call["aircraft_def_id"] for call in calls)
     # W6.3: parça-içi iptal gözcüsü varsayılan açık (cancel_poll_s=1.0) → runner'a
     # koşu dizini altındaki `cancel` klasörü geçirilir; parça sonunda temizlenir.
     assert all(

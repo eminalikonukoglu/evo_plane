@@ -21,6 +21,13 @@ karar 25). ``jsbsim`` içe aktarımı yalnızca ``_lazy.require_jsbsim``
 ``<cancel_dir>/<safe_name(scenario_id)>.cancel`` işareti varsa senaryo uçuş
 koşulmadan atlanır (özet/telemetri üretilmez).
 
+Tanım-bazlı model (B1): ``worker_entry``/``Tier1Runner.run`` opsiyonel
+``aircraft_def`` alır (``worker_entry``'de 8. konumsal argüman, havuz
+``apply_async`` argüman listesinin 8. elemanı; ``Tier1Runner.run``'da
+keyword-only, varsayılan ``None``). ``None`` → stok paket-içi ``f16``
+(v1 davranışı birebir). Sözlük → ``run_flight`` tanım-bazlı JSBSim
+varyantını üretir/önbellekten yükler (``flight.prepare_aircraft_variant``).
+
 Sahiplik: A4 (plan.md §14.2) — yazma hakkı yalnızca ``runner_jsbsim/``
 klasöründedir; koşum çıktıları ``artifacts/`` altında yayınlanır.
 """
@@ -210,6 +217,7 @@ class Tier1Runner:
         use_twin_commands: bool = False,
         cruise_speedup: float = 1.0,
         cancel_dir: Path | None = None,
+        aircraft_def: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Tier-1 toplu koşumu yürütür (plan.md §11 Faz 1; §14.1 A4).
 
@@ -238,9 +246,9 @@ class Tier1Runner:
 
         Args:
             scenarios: scenario sözleşmesi kayıtları.
-            aircraft_xml_path: Gövde tanım yolu; Tier-1 jsbsim paket-içi
-                ``f16`` kullandığından bugün bilgi amaçlıdır (Tier-2 için
-                sözleşmede tutulur).
+            aircraft_xml_path: Gövde XML yolu (sözleşme alanı; Tier-1 uçuşu
+                artık modeli ``aircraft_def``'ten üretir — bu parametre
+                Tier-2/geriye uyum için bilgi amaçlı taşınır, uçuşu değiştirmez).
             autopilot_def: autopilot_def sözleşme sözlüğü (ikiz kurulumu).
             telemetry_dir: 100 Hz telemetri CSV + flight_result yazım
                 dizini; None ise telemetri üretilmez.
@@ -253,6 +261,12 @@ class Tier1Runner:
                 varsayılan ``None``); ``worker_entry``'e (sıralı yolda anahtar
                 sözcükle, havuz yolunda 7. konumsal argüman olarak) iletilir.
                 İşareti bulunan senaryolar atlanır ve dönen listede yer almaz.
+            aircraft_def: Parametrik gövde tanımı (``aircraft_def`` sözleşme
+                sözlüğü; keyword-only, varsayılan ``None``). ``None`` → stok
+                paket-içi ``f16`` (v1 davranışı birebir). Verilirse
+                ``run_flight`` tanım-bazlı JSBSim varyantını üretip yükler
+                (``worker_entry``'e sıralı yolda anahtar sözcükle, havuz
+                yolunda 8. konumsal argüman olarak iletilir).
 
         Returns:
             ``flight_summary`` sözlükleri; havuz sırasıyla (atlanan senaryolar
@@ -278,6 +292,7 @@ class Tier1Runner:
                     use_twin_commands=use_twin_commands,
                     cruise_speedup=cruise_speedup,
                     cancel_dir=cancel_dir,
+                    aircraft_def=aircraft_def,
                 ):
                     summaries[summary["scenario_id"]] = summary
         else:
@@ -296,6 +311,7 @@ class Tier1Runner:
                                 use_twin_commands,
                                 cruise_speedup,
                                 cancel_dir,
+                                aircraft_def,
                             ),
                         ),
                     )
@@ -342,6 +358,7 @@ def worker_entry(
     use_twin_commands: bool = False,
     cruise_speedup: float = 1.0,
     cancel_dir: Path | None = None,
+    aircraft_def: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Tek işçi sürecinin giriş noktası — ``Pool`` görev hedefi.
 
@@ -354,13 +371,20 @@ def worker_entry(
     tüketir (``twin_mode="real"``); False Gen-0 tabanı sürdürür
     (``fallback``, v1 davranışı). ``cruise_speedup`` SEYIR fazı sim-süre
     sıkıştırmasıdır (1.0 = kapalı). ``aircraft_xml_path`` Tier-1'de bilgi
-    amaçlıdır (jsbsim paket-içi f16; bkz. ``Tier1Runner.run``).
+    amaçlıdır (sözleşme alanı; model kaynağı artık ``aircraft_def``'tir;
+    bkz. ``Tier1Runner.run``).
 
     ``cancel_dir`` (7. konumsal argüman, varsayılan ``None``): verilmişse her
     senaryodan ÖNCE ``<cancel_dir>/<safe_name(scenario_id)>.cancel`` dosyası
     aranır (ad kuralı ``_cancel_name`` = ``engine.worker.safe_name``); dosya
     varsa senaryo uçuş koşulmadan ATLANIR — özet üretilmez, telemetri
     yazılmaz. Bu, motor işçisinin parça-içi kooperatif iptalidir.
+
+    ``aircraft_def`` (8. konumsal argüman, varsayılan ``None``): parametrik
+    gövde tanımı; ``run_flight``'a anahtar sözcükle geçirilir. ``None`` →
+    stok paket-içi ``f16`` (v1 davranışı birebir); sözlük → tanım-bazlı
+    JSBSim varyantı (üretim/önbellek ``flight.prepare_aircraft_variant``;
+    hata stok modele düşmez, porsiyon istisnası olarak yüzeye çıkar).
 
     Dosya adları ``safe_name`` (``_cancel_name``) ile güvenlidir: telemetri
     ``<safe_name(scenario_id)>.csv``, flight_result
@@ -392,6 +416,7 @@ def worker_entry(
             telemetry_path=telemetry_path,
             use_twin_commands=use_twin_commands,
             cruise_speedup=cruise_speedup,
+            aircraft_def=aircraft_def,
         )
         if telemetry_dir is not None and "flight_result" in metrics:
             result_path = telemetry_dir / f"{base_name}.flight_result.json"

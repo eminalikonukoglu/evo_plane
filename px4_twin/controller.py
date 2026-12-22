@@ -132,6 +132,36 @@ _RATE_FILTER_TAU: float = 0.12
 #: ediyor; 0.12 sn gecikme/filtre dengesi flare takibini kurtarır
 #: (diag_after3 kanıtı: 150 ft geçişinde +1.2 m/s pencere batışı).
 
+_RATE_NOISE_TAU: float = 0.35
+#: Gürültü modu tutum ön-süzgeci zaman sabiti (sn; W9-B4). W7 sonrası
+#: kalan >3 g işlerin 13/14'ü ``sensor_noise`` idi: ``_read_state`` theta/phi
+#: açılarına σ=0.01 rad (psi 0.008) beyaz gürültü ekler; sonlu fark bunu
+#: q_raw std ≈ √2·σ/dt ≈ 1.7 rad/s'ye büyütür, ``_RATE_FILTER_TAU``=0.12
+#: yalnız ~0.31 rad/s'ye indirir ve yüksek dinamik basınçta elevator/pitch
+#: döngüsüne 3-4 g yük sıçraması taşır. Çözüm gürültü-farkındalıklı ön
+#: süzgeçtir: ikinci fark (jitter) EMA'sı eşiği aşınca HAM RATE değil HAM
+#: TUTUM AÇISI 1. derece alçak geçirilir, sonra farkı alınır (std
+#: σ/(tau+dt) ≈ 0.028 rad/s → mevcut 0.12 LPF ile ~0.005 rad/s). Temiz
+#: uçuşta (jitter eşiği altında) ön-süzgeç KAPALIDIR: çıktı bayt-bayt eski
+#: yoldur (W7/C1 kazanımları korunur). ``0.0`` (monkeypatch) filtreyi
+#: tümüyle kapatır → eski davranış birebir. 0.35 seçimi W7-90
+#: ``sensor_noise`` 18'lik setinde tau taramasıyla (0.15/0.20/0.25/0.35:
+#: tepe max G 2.935/2.843/3.307/2.704, tümü 0 kaza) belirlendi; 0.25'te
+#: g42-000078 iniş zıplaması 3.307 g'ye çıkıyordu.
+_NOISE_D2_TAU: float = 0.05
+#: Jitter (ikinci fark) EMA zaman sabiti (sn): gürültü başlangıcında
+#: ~0.05-0.1 sn içinde tam aktivasyon (hızlı ama tek örneklik darbe
+#: tetiklemez).
+_NOISE_D2_MIN: float = 0.0015
+#: Gürültü skoru taban eşiği (rad; EMA |ikinci fark|). Bunun altında ön
+#: süzgeç kapalıdır. Temiz uçuşta |d2| ≈ θ''·dt² ~ 1e-5..7e-4 rad
+#: (θ'' ≤ 10 rad/s² için); sensor_noise σ=0.01 rad'da E|d2| ≈ 0.0195 rad —
+#: arada ~4-20× ayrım vardır.
+_NOISE_D2_FULL: float = 0.005
+#: Tam aktivasyon eşiği (rad): taban→tam arası doğrusal ağırlık w∈[0,1]
+#: ön-süzgeç zaman sabitini ``w·_RATE_NOISE_TAU`` yapar (kısmi şiddetli
+#: gürültüde kısmi süzgeç).
+
 _SLEW_RATES: dict[str, float] = {
     "fcs/throttle-cmd-norm": 3.0,
     "fcs/elevator-cmd-norm": 6.0,
@@ -279,61 +309,57 @@ _THETA_SLEW_RATE_FLARE: float = 0.144
 _THETA_FLARE_AGL_FT: float = 60.0
 #: Flare hızlandırma yükseklik eşiği (ft AGL).
 #:
-#: Yaklaşma-hız yasası sabitleri (plan §2b Değişiklik 1; W3-C kanıtı):
-#: flare penceresinde ikiz 204–216 kt ile gelip 5,6 ft eşiğinde takımı
-#: sıkıştırıyor, batış sıfıra çöküyor ve görev süresi temassız bitiyordu
-#: (m44-000001 havada min AGL 5,607 ft; m47-000002 5,71 ft). Yasa üç
-#: parçadır: (1) rampalı yaklaşma-hız referansı (taban = ``DEFAULT_GAINS
-#: ["fw_approach_speed_kt"]`` = 150 kt — A7 ``fw.approach_speed_kt``
-#: hedefinin canlı uygulama yolu); (2) referansın pitch kaskadına sınırlı
-#: burun-yukarı hız boşaltma (``_VC_BLEED_*``); (3) gaz PI'ı ve speedbrake
-#: kıskacının eski faz hedefiyle bayt-bayt aynı kalması (GA penceresinde
-#: hız devri yok: fazlar 0-3 etkilenmez, yetersiz hızda boşaltma 0'dır —
-#: yasa asla hız kazanmak için dalış istemez); (4) boşaltmanın AGL taban
-#: kapısı (``_VC_BLEED_FLOOR_AGL_FT``): kapı altında pitch taban yasaya
-#: döner, son çöküş hızı ve temas penceresi korunur.
+#: Yaklaşma-hız yasası sabitleri (plan §2b Değişiklik 1; W3-C kanıtı;
+#: W9-B4 yeniden tasarımı). Tarihçe: W3-C'de flare penceresine 204-216 kt
+#: ile gelip 5,6 ft eşiğinde takımı sıkıştırma (temassız bitiş) için üç
+#: parçalı bir yasa yazıldı: rampalı referans + pitch'e sınırlı burun-yukarı
+#: boşaltma (``_VC_BLEED_*``, kapı üstü) + kapı-altı burun-aşağı glide
+#: düzeltmesi (``_VC_GLIDE_*``); gaz PI'ı ve speedbrake kıskacı eski faz
+#: hedeflerinde (180/140 kt) kalmıştı. Zincir 5'te real-twin nesilleri
+#: 66/80 kaza üretti (temas 232-266 kt, batış 4,0-11,3 m/s): gaz PI'ı eski
+#: faz hedefini tuttuğundan uçak YAVAŞLAYAMIYOR, kapı-altı pitch-down
+#: yalnız süzülmeyi dikleştiriyordu → yasa W4-rev2'de kapatıldı
+#: (``_VC_LAW_ENABLED=False``, bkz. docs/w4_closing_report.md).
 #:
-#: W4-rev2 KARARI (zincir 5 kanıtı, 2026-12-21): yasa bu haliyle DEVRE
-#: DIŞI (``False``). Zincir 5'te real-twin nesilleri (gen_001-004) 66/80
-#: crash üretti: tüm çakılmalar aynı imzayla geldi (temas 232-266 kt,
-#: batış 4,0-11,3 m/s) — hızlı varışta kapı-altı pitch-down (``_VC_GLIDE_KP``)
-#: yaklaşmayı dikleştirirken gaz PI'ı eski faz hedefini tuttuğundan yasa
-#: uçağı YAVAŞLATAMIYOR, yalnız batışı derinleştiriyordu. Açık anahtar
-#: W3-C twin davranışını birebir geri verir;
-#: hız yasası gaz hedefi uyumu + kapı-altı terim düzeltmesiyle yeniden
-#: açılacak (bkz. CHANGELOG 0.10.0 / docs/w4_closing_report.md).
-_VC_LAW_ENABLED: bool = False
+#: W9-B4 tasarımı — TECS-benzeri hız/irtifa ayrımı (iki hedef çatışmaz):
+#:   (1) PITCH = irtifa/glide yolu: ``_pitch_setpoint`` hız geri beslemesi
+#:       TAŞIMAZ; kapı-altı pitch-down ve kapı-üstü bleed terimleri
+#:       KALDIRILDI (pitch yalnız alt-hatası + hdot + faz kıskacı + mush/
+#:       stall korumaları; flare penceresi zaten taban otopilot flare
+#:       servosunda).
+#:   (2) GAZ PI'ı + speedbrake kıskacı = hız: faz 4 (YAKLAŞMA) ve 5 (İNİŞ)'te,
+#:       ``set_targets(speed_fps=...)`` override'ı yokken, hız hedefi
+#:       rampalı yaklaşma-hız referansıdır (``_approach_speed_ref``:
+#:       ``fw_approach_speed_kt`` kazancı — A7 ``fw.approach_speed_kt``
+#:       hedefinin canlı yolu, ``_VC_REF_SLEW_KTPS`` 5 kt/sn rampa,
+#:       [_VC_REF_MIN_KT, _VC_REF_MAX_KT] = [90, 200] kt kıskacı). Uçak
+#:       böylece gerçekten ``fw_approach_speed_kt``'ye (varsayılan 150 kt)
+#:       yavaşlar; speedbrake eşiği (hedef + 15 kt) aynı kazancın
+#:       kıskanmış/tabanlı durağan hedefini izler (``_approach_speed_target_fps``;
+#:       rampa yalnız gaz PI'ının faz-4 giriş adımını yumuşatır — rampalı
+#:       referansla frenin 2-3 sn geri çekilmesi W7-90'da 5 outcome bozuyordu).
+#:   (3) ALT GÜVENLİK TABANI ``_VC_SPEED_FLOOR_KT`` (140 kt): gaz/speedbrake
+#:       hedefi bu tabanın altına inmez — GA düşük-hız eşiği 130 kt'nin
+#:       (``runner_jsbsim.flight.GA_MIN_SPEED_KT``) 10 kt üstünde; evrim
+#:       kazancı aşağı çekse bile uçak yavaş-hız go-around'una / stall'a
+#:       itilmez. Rampa referansı (gözlem: ``approach_speed_ref_kt``) kendi
+#:       [90, 200] kıskacını korur.
+#:   (4) Faz 0-3 ve açık ``speed_fps`` override'ı BAYT-BAYT eski davranıştadır
+#:       (GA penceresi: go-around'da taban otopilot yetkiyi alır; faz ≤3'te
+#:       referans hiç üretilmez). ``_VC_LAW_ENABLED=False`` (monkeypatch)
+#:       eski yolu birebir geri verir (A/B ölçümü ve testler için).
+_VC_LAW_ENABLED: bool = True
 _VC_REF_SLEW_KTPS: float = 5.0
 #: Yaklaşma-hız referansının rampa hızı (kt/sn). Faz 3→4 sınırında referans
 #: ölçülen hızdan başlar ve bu hızla tabana iner — adım sıçraması değil
 #: sürüklenmiş rampadır (doğrulama R vakası: monoton, sıçramasız).
-_VC_BLEED_KP: float = 0.0006
-#: Hız boşaltma kazancı (rad burun-yukarı per fps hız taşması). Ölçü:
-#: flare girişinde ~60 kt taşma → +0.061 rad tavana oturur (~3,5° burun
-#: yukarı pay); deep-dive kıskacına (-0.30) karşı dengeleyici değil,
-#: yalnızca hafifletici etki eder.
-_VC_BLEED_MAX_RAD: float = 0.06
-#: Hız boşaltma katkısının burun-yukarı tavanı (rad ~3,4°). Balloon
-#: üretmemek için sınırlandırılmıştır; tavan aşıldığında katkı sabit kalır.
-_VC_BLEED_FLOOR_AGL_FT: float = 150.0
-#: Hız boşaltmanın AGL taban kapısı (ft). Kapının altında burun-yukarı
-#: boşaltma KAPALIDIR; yerine hız-uyumlu glide düzeltmesi geçer (bkz.
-#: ``_VC_GLIDE_KP``): faz-4 çekiliş + üst yaklaşmada enerji kesilir, kapı
-#: altı bandında ([45, kapı]) zaman çizelgesi korunur. Kanıt: süresiz
-#: boşaltma son yaklaşmada çöküşü ~%25 yavaşlatıp 760 sn görev duvarına
-#: karşı kapıyı ~12 sn kaydırıyor (m44-000001 kapı-AGL taraması); kapı
-#: ≥200 ft ise faz-4 çekiliş bozulup GA penceresi tetikleniyor.
-_VC_GLIDE_KP: float = 0.0003
-#: Kapı-altı hız-uyumlu glide düzeltme kazancı (rad burun-aşağı per fps hız
-#: taşması). Kapı ile kapı-arası bantta (45 ft - ``_VC_BLEED_FLOOR_AGL_FT``)
-#: hız taşması varken glide açısı taşmayla orantılı keskinleştirilir: yavaş
-#: gelen uçak (m44-000001 kapıda ~205 kt) taban yasasının ~8 fps'lik
-#: glide'ıyla 760 sn duvarına takılmadan planına döner; hızlı gelen uçakta
-#: (m47-000002 kapıda ~226-243 kt) temas batışı derinleşir. ``vc < 160 kt``
-#: stall-dalış koruması bu terimi doğal tabanında kıskar (temas güvenliği).
-_VC_GLIDE_MAX_RAD: float = 0.04
-#: Kapı-altı glide düzeltmesinin burun-aşağı tavanı (rad ~2,3°); faz-5
-#: kıskacı (lo5) ayrıca sınırlar.
+_VC_REF_MIN_KT: float = 90.0
+_VC_REF_MAX_KT: float = 200.0
+#: Yaklaşma-hız referansının fiziksel kıskacı (kt): bozuk/sıfır kazanç
+#: yasayı kilitlemesin.
+_VC_SPEED_FLOOR_KT: float = 140.0
+#: Gaz PI'ı ve speedbrake kıskacının alt güvenlik tabanı (kt) — bkz. üstteki
+#: (3); GA düşük-hız eşiği 130 kt'nin 10 kt üstü.
 _PHASE5_GEAR_UP_SINK_BIAS_FPS: float = 24.0
 #: Faz 5 (INIS) pitch yasasına takım YUKARIYKEN eklenen batış ön-yükü (ft/s,
 #: aşağı pozitif; ``raw -= fw_pitch_vs_kp * ön_yük``). Opsiyonel durum anahtarı
@@ -505,7 +531,25 @@ class PX4Twin:
     _vc_ref: float | None = field(default=None, init=False, repr=False, compare=False)
     #: Yaklaşma-hız referansının sürüklenmiş değeri (fps); yalnız faz 4-5'te
     #: doludur (bkz. ``_approach_speed_ref``). Soğuk başlangıçta ölçülen
-    #: hızdan başlar — faz sınırında adım sıçraması üretmez.
+    #: hızdan başlar — faz sınırında adım sıçraması üretmez. Gaz PI'ı ve
+    #: speedbrake kıskacının hız hedefini besler (W9-B4).
+    _noise_ema: dict[str, float] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    #: Kanal başına jitter skoru (EMA |ikinci fark|, rad) — gürültü tanılayıcı
+    #: (bkz. ``_update_rate_estimate``, ``_NOISE_D2_*``).
+    _att_filt: dict[str, float] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    #: Kanal başına kontrol amaçlı tutum açısı: temiz uçuşta ham açıya
+    #: BİREBİR eşit; gürültü modunda adaptif ön-süzgeçli açı (farkı alınıp
+    #: rate tahminine ve tutum hatalarına girer).
+    _prev_diff: dict[str, float] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    #: Önceki adımın ham açı farkları (sarmalanmış; ikinci fark için).
+    _prev_dt: float | None = field(default=None, init=False, repr=False, compare=False)
+    #: Önceki adımın gerçek süresi (sn; değişken dt'de ikinci farkı ölçekler).
 
     def __post_init__(self) -> None:
         """Şemanın temel kısıtlarını doğrular ve koşum durumunu sıfırlar.
@@ -649,6 +693,10 @@ class PX4Twin:
         self._cross_prev_t = None
         self._cross_rate = 0.0
         self._vc_ref = None
+        self._noise_ema.clear()
+        self._att_filt.clear()
+        self._prev_diff.clear()
+        self._prev_dt = None
 
     def set_targets(
         self,
@@ -762,6 +810,21 @@ class PX4Twin:
         self._integrals[key] = integral
         return u
 
+    def _reset_rate_memory(self, phi: float, theta: float, psi: float, t: float) -> None:
+        """Rate tahmini ve gürültü süzgeci belleğini sıfırdan başlatır.
+
+        İlk adım ve zaman sıçraması (t geriye gider ya da 0.5 sn'yi aşar)
+        ortak yolu: tahmin 0.0, önceki tutum ham açı, ön-süzgeç ham açıya
+        eşit, jitter EMA'sı 0, önceki fark yok.
+        """
+        self._rate_est = {"p": 0.0, "q": 0.0, "r": 0.0}
+        self._prev_att = {"phi": phi, "theta": theta, "psi": psi}
+        self._att_filt = {"phi": phi, "theta": theta, "psi": psi}
+        self._prev_diff = {}
+        self._noise_ema = {"phi": 0.0, "theta": 0.0, "psi": 0.0}
+        self._prev_dt = None
+        self._prev_t = t
+
     def _update_rate_estimate(self, phi: float, theta: float, psi: float, t: float) -> None:
         """Tutum açılarının filtreli sonlu farkıyla gövde hızlarını tahmin eder.
 
@@ -772,41 +835,106 @@ class PX4Twin:
         derece alçak geçirenden geçirilir (``_RATE_FILTER_TAU``); ilk adımda
         ve zaman sıçramasında (t geriye gider ya da 0.5 sn'yi aşar) tahmin
         0.0'dan yeniden başlar. psi sarmalaması kısa yol farkıyla çözülür.
+
+        Gürültü-farkındalıklı ön-süzgeç (W9-B4): ham açıların ikinci farkı
+        (jitter) kanal başına EMA ile izlenir (``_NOISE_D2_TAU``). Skor
+        ``_NOISE_D2_MIN`` altındaysa ağırlık w=0'dır ve yol BAYT-BAYT
+        eskisidir (temiz uçuş: ön-süzgeç yok, ``_att_filt`` = ham açı).
+        Gürültüde w∈(0,1] ölçekli 1. derece ön-süzgeç HAM AÇIYA uygulanır
+        (zaman sabiti ``w·_RATE_NOISE_TAU``), fark ön-süzgeçli açıdan alınır
+        ve mevcut ``_RATE_FILTER_TAU`` LPF'sine girer: q_raw gürültüsü
+        √2·σ/dt ≈ 1.7 rad/s yerine σ/(tau+dt) ≈ 0.04 rad/s mertebesine
+        iner (∼100×). ``_att_filt`` temiz yolda ham açıya birebir eşittir;
+        ``step`` tutum hatalarında bu kanalı kullanır (gürültüde theta
+        ölçüm gürültüsü de süzülür, temizde bit-eşit).
         """
         prev_t = self._prev_t
         if prev_t is None or not self._prev_att:
-            self._rate_est = {"p": 0.0, "q": 0.0, "r": 0.0}
-            self._prev_att = {"phi": phi, "theta": theta, "psi": psi}
-            self._prev_t = t
+            self._reset_rate_memory(phi, theta, psi, t)
             return
         dt_true = t - prev_t
         if dt_true <= 0.0 or dt_true > 0.5:
-            self._rate_est = {"p": 0.0, "q": 0.0, "r": 0.0}
-            self._prev_att = {"phi": phi, "theta": theta, "psi": psi}
-            self._prev_t = t
+            self._reset_rate_memory(phi, theta, psi, t)
             return
-        p_raw = (phi - self._prev_att["phi"]) / dt_true
-        q_raw = (theta - self._prev_att["theta"]) / dt_true
-        r_raw = _wrap_pi(psi - self._prev_att["psi"]) / dt_true
+        raw = {"phi": phi, "theta": theta, "psi": psi}
+        diffs = {
+            "phi": _wrap_pi(phi - self._prev_att["phi"]),
+            "theta": theta - self._prev_att["theta"],
+            "psi": _wrap_pi(psi - self._prev_att["psi"]),
+        }
+        # 1) Jitter tanılayıcı: ikinci fark (değişken dt'de ölçekli) EMA'sı.
+        #    Temiz uçuşta d2 ≈ θ''·dt² (~1e-5..7e-4 rad) eşiğin altında;
+        #    sigma=0.01 rad beyaz gürültüde E|d2| ≈ 0.0195 rad (w=1).
+        prev_dt = self._prev_dt
+        if prev_dt is not None and prev_dt > 0.0 and self._prev_diff:
+            ratio = dt_true / prev_dt
+            a_noise = dt_true / (_NOISE_D2_TAU + dt_true)
+            for key, d1 in diffs.items():
+                if key not in self._prev_diff:
+                    continue
+                d2 = abs(d1 - self._prev_diff[key] * ratio)
+                ema = self._noise_ema.get(key, 0.0)
+                self._noise_ema[key] = ema + a_noise * (d2 - ema)
+        # 2) Adaptif tutum ön-süzgeci + ham rate (temiz yolda bayt-bayt eski).
+        raw_rates: dict[str, float] = {}
+        for key, channel in (("phi", "p"), ("theta", "q"), ("psi", "r")):
+            ema = self._noise_ema.get(key, 0.0)
+            if _RATE_NOISE_TAU <= 0.0 or ema <= _NOISE_D2_MIN:
+                # Temiz yol: ön-süzgeç kapalı — eski sonlu fark birebir.
+                self._att_filt[key] = raw[key]
+                raw_rates[channel] = diffs[key] / dt_true
+                continue
+            weight = saturation(
+                (ema - _NOISE_D2_MIN) / (_NOISE_D2_FULL - _NOISE_D2_MIN), 0.0, 1.0
+            )
+            prev_filt = self._att_filt.get(key, self._prev_att[key])
+            innovation = _wrap_pi(raw[key] - prev_filt)
+            tau_eff = weight * _RATE_NOISE_TAU
+            a_att = dt_true / (tau_eff + dt_true)
+            self._att_filt[key] = prev_filt + a_att * innovation
+            raw_rates[channel] = a_att * innovation / dt_true
         alpha = dt_true / (_RATE_FILTER_TAU + dt_true)
-        self._rate_est["p"] += alpha * (p_raw - self._rate_est["p"])
-        self._rate_est["q"] += alpha * (q_raw - self._rate_est["q"])
-        self._rate_est["r"] += alpha * (r_raw - self._rate_est["r"])
-        self._prev_att = {"phi": phi, "theta": theta, "psi": psi}
+        self._rate_est["p"] += alpha * (raw_rates["p"] - self._rate_est["p"])
+        self._rate_est["q"] += alpha * (raw_rates["q"] - self._rate_est["q"])
+        self._rate_est["r"] += alpha * (raw_rates["r"] - self._rate_est["r"])
+        self._prev_diff = diffs
+        self._prev_dt = dt_true
+        self._prev_att = raw
         self._prev_t = t
 
+    def _approach_speed_target_fps(self) -> float:
+        """Kıskanmış ve tabanlı yaklaşma hızı hedefi (fps) — speedbrake kıskacı.
+
+        ``fw_approach_speed_kt`` kazancının [_VC_REF_MIN_KT, _VC_REF_MAX_KT]
+        kıskacı ve ``_VC_SPEED_FLOOR_KT`` alt güvenlik tabanı uygulanmış hali:
+        ``_approach_speed_ref`` rampasının durağan (kararlı) hedefiyle aynı
+        sayı; rampa yalnız gaz PI'ının faz-4 girişindeki adımını yumuşatır.
+        Speedbrake kıskacı bu durağan hedefi kullanır: rampalı ``vc_ref``
+        kullanılsaydı faz-4 girişinde referans ölçülen hıza eşit başladığı
+        için fren 2-3 sn geri çekilir, 40 kt rüzgârlı dalışta hız profili
+        kayar ve W7-90'da 5 senaryonun outcome'u bozulurdu (W9-B4 ölçümü;
+        düz referans deneyi bu 5 senaryoyu birebir W7 sonucuna döndürdü).
+        """
+        raw_kt = saturation(
+            self._gain("fw_approach_speed_kt"), _VC_REF_MIN_KT, _VC_REF_MAX_KT
+        )
+        return max(raw_kt, _VC_SPEED_FLOOR_KT) * KT2FPS
+
     def _approach_speed_ref(self, vc: float, dt_f: float) -> float:
-        """Yaklaşma/flare hız boşaltma referansını rampalı üretir (plan §2b).
+        """Yaklaşma hız referansını rampalı üretir (plan §2b; W9-B4).
 
         Ham referans ``fw_approach_speed_kt`` kazancıdır (kt; A7'nin
         ``fw.approach_speed_kt`` hedefinin canlı uygulama yolu): sözleşmede
         yoksa Gen-0 varsayılanı 150.0 kullanılır; fiziksel kıskaca
-        [90, 200] kt alınır (bozuk/sıfır kazanç yasayı kilitlemesin).
-        Referans belleği boşsa (faz 4'e ilk giriş) ölçülen hızdan başlar:
-        faz sınırında sıfır hata, adım sıçraması yok; sonrasında
-        ``_VC_REF_SLEW_KTPS`` hızına kıskanılır. Referans yalnız pitch
-        boşaltmasının girdisidir — gaz PI'ı ve speedbrake eski faz
-        hedefiyle çalışır.
+        [_VC_REF_MIN_KT, _VC_REF_MAX_KT] = [90, 200] kt alınır (bozuk/sıfır
+        kazanç yasayı kilitlemesin). Referans belleği boşsa (faz 4'e ilk
+        giriş) ölçülen hızdan başlar: faz sınırında sıfır hata, adım
+        sıçraması yok; sonrasında ``_VC_REF_SLEW_KTPS`` (5 kt/sn) hızına
+        kıskanılır. W9-B4'ten itibaren referans gaz PI'ının hız hedefidir
+        (TECS-benzeri hız/irtifa ayrımı: pitch irtifa/glide yolu, gaz hız);
+        alt güvenlik tabanı ``_VC_SPEED_FLOOR_KT`` step içinde hedefe
+        uygulanır. Speedbrake kıskacı aynı kazancın kıskanmış/tabanlı durağan
+        hedefini kullanır (``_approach_speed_target_fps``).
 
         Args:
             vc: Ölçülen kalibre hız (fps).
@@ -815,7 +943,9 @@ class PX4Twin:
         Returns:
             float: Sürüklenmiş hız referansı (fps); ``_vc_ref`` slotuna yazılır.
         """
-        raw_kt = saturation(self._gain("fw_approach_speed_kt"), 90.0, 200.0)
+        raw_kt = saturation(
+            self._gain("fw_approach_speed_kt"), _VC_REF_MIN_KT, _VC_REF_MAX_KT
+        )
         raw = raw_kt * KT2FPS
         ref = self._vc_ref
         if ref is None:
@@ -836,7 +966,6 @@ class PX4Twin:
         vc: float,
         hdot: float,
         on_ground: bool,
-        speed_ref: float | None = None,
         gear_up: bool = False,
     ) -> float:
         """Position_ctrl pitch setpoint'ini üretir (faz profili + korumalar).
@@ -847,16 +976,18 @@ class PX4Twin:
         ve mush/stall korumaları Gen-0 taban yasasıyla aynıdır. Faz 1 sabit
         zamanlı başlar: uçak hâlâ yerdeyse/200 ft altındaysa kalkış yasası
         sürer, 200→600 ft bandında tırmanış yasasına doğrusal harmanlanır
-        (W7-C1 bumpless kalkış→tırmanış devri). Faz 4-5'te ``speed_ref``
-        (yaklaşma-hız boşaltma referansı) geldiyse hız taşması sınırlı
-        burun-yukarı boşaltma katkısı üretir (TECS-benzeri hız-irtifa
-        ayrımı): taşma yoksa katkı 0'dır — yetersiz hızda dalış istemez
-        (GA penceresinde hız devri yok koruması). Katkı yalnız
-        ``_VC_BLEED_FLOOR_AGL_FT`` üstünde etkindir: kapı altında yasa taban
-        davranışa döner ve son çöküş hızı korunur (temas penceresi). Faz 5'te
-        opsiyonel ``gear_up`` (takım yukarı kilidi) alt-hatası yasasının asılı
-        kalmasını kesen batış ön-yükü ve daha dik dalış tabanı devreye alır
-        (normal inişte ``gear_up=False`` → yasa değişmez).
+        (W7-C1 bumpless kalkış→tırmanış devri).
+
+        W9-B4: pitch yasası HIZ GERİ BESLEMESİ TAŞIMAZ (TECS-benzeri
+        hız/irtifa ayrımı — hız gaz PI'ı + speedbrake'tedir). Eski yaklaşma-
+        hız yasasının kapı-üstü burun-yukarı bleed (``_VC_BLEED_*``) ve
+        kapı-altı burun-aşağı glide (``_VC_GLIDE_*``) terimleri kaldırıldı:
+        ikisi de pitch'e hız hedefi enjekte edip irtifa/glide hedefiyle
+        çatışıyordu; kapı-altı terim zincir 5'te 66/80 kazanın kaynağıydı
+        (gaz eski hedefi tutarken pitch-down süzülmeyi dikleştiriyordu).
+        Faz 5'te opsiyonel ``gear_up`` (takım yukarı kilidi) alt-hatası
+        yasasının asılı kalmasını kesen batış ön-yükü ve daha dik dalış
+        tabanı devreye alır (normal inişte ``gear_up=False`` → yasa değişmez).
         """
         pitch_override = self._override.get("pitch_rad")
         if pitch_override is not None:
@@ -875,28 +1006,6 @@ class PX4Twin:
             # hedefindeki asılı kalmayı kesen batış ön-yükü (normal iniş
             # gear_up=0 iken bu dal hiç çalışmaz).
             raw -= self._gain("fw_pitch_vs_kp") * _PHASE5_GEAR_UP_SINK_BIAS_FPS
-        if (
-            phase >= 4
-            and speed_ref is not None
-            and not on_ground
-            and agl > _VC_BLEED_FLOOR_AGL_FT
-        ):
-            # Kapı üstü: fazla hız -> sınırlı burun-yukarı boşaltma (decel).
-            excess_fps = vc - speed_ref
-            if excess_fps > 0.0:
-                raw += min(_VC_BLEED_KP * excess_fps, _VC_BLEED_MAX_RAD)
-        elif (
-            phase >= 4
-            and speed_ref is not None
-            and not on_ground
-            and agl > 0.0
-        ):
-            # Kapı altı: fazla hız -> hız-uyumlu glide düzeltmesi (burun
-            # aşağı, kıskaca kadar). Zaman çizelgesi koruması: yavaş varışta
-            # plan süresine döner; yetersiz hızda (excess <= 0) terim 0'dır.
-            excess_fps = vc - speed_ref
-            if excess_fps > 0.0:
-                raw -= min(_VC_GLIDE_KP * excess_fps, _VC_GLIDE_MAX_RAD)
         lo, hi = _THETA_CLAMP[phase]
         if phase == 5 and gear_up:
             lo = min(lo, _PHASE5_GEAR_UP_THETA_MIN_RAD)
@@ -1301,6 +1410,12 @@ class PX4Twin:
         p_est = self._rate_est["p"]
         q_est = self._rate_est["q"]
         r_est = self._rate_est["r"]
+        # W9-B4: gürültü modunda ``_att_filt`` ön-süzgeçli açıyı taşır
+        # (jitter eşiği altında ham açıya BİREBİR eşittir → temiz uçuşta
+        # aşağıdaki tüm kullanımlar bayt-bayt eski davranıştadır).
+        phi_ctrl = self._att_filt.get("phi", phi)
+        theta_ctrl = self._att_filt.get("theta", theta)
+        psi_ctrl = self._att_filt.get("psi", psi)
 
         heading_override = self._override.get("heading_rad")
         if heading_override is not None:
@@ -1310,26 +1425,30 @@ class PX4Twin:
             self._psi_ref = psi_ref
         else:
             psi_ref = self._psi_ref
-        psi_err = _wrap_pi(psi_ref - psi)
+        psi_err = _wrap_pi(psi_ref - psi_ctrl)
 
         override_spd = self._override.get("spd_fps")
-        speed_target = override_spd if override_spd is not None else (
-            _SPD_TARGETS_KT[phase] * KT2FPS
-        )
-        # Yaklaşma-hız referansı (plan §2b): YALNIZ pitch kaskadına hız
-        # boşaltma olarak girer; gaz PI'ı ve speedbrake kıskacı eski faz
-        # hedefiyle bayt-bayt aynı kalır (GA penceresi / yatay kanal /
-        # rölanti-gaz devri korumaları — bkz. modül docstring).
         vc_ref: float | None = None
         if _VC_LAW_ENABLED and phase >= 4 and override_spd is None:
             vc_ref = self._approach_speed_ref(vc, dt_f)
         else:
             self._vc_ref = None
+        if override_spd is not None:
+            speed_target = override_spd
+        elif vc_ref is not None:
+            # W9-B4 TECS-benzeri hız/irtifa ayrımı: gaz PI'ı ve speedbrake
+            # kıskacı rampalı yaklaşma-hız referansını izler; alt güvenlik
+            # tabanı (_VC_SPEED_FLOOR_KT) hedefi GA düşük-hız eşiğinin
+            # (130 kt) üstünde tutar. Faz ≤3 / override / _VC_LAW_ENABLED=
+            # False yolları eski _SPD_TARGETS_KT davranışındadır.
+            speed_target = max(vc_ref, _VC_SPEED_FLOOR_KT * KT2FPS)
+        else:
+            speed_target = _SPD_TARGETS_KT[phase] * KT2FPS
         cross_m = self._read_cross_m(state)
         cross_rate = self._cross_rate_update(cross_m, t) if cross_m is not None else 0.0
         psi_err_filt = self._filter("psi_err", psi_err, dt_f, _ERR_FILTER_TAU)
         theta_sp = self._pitch_setpoint(
-            phase, alt, agl, vc, hdot, on_ground, vc_ref, self._read_gear_up(state)
+            phase, alt, agl, vc, hdot, on_ground, self._read_gear_up(state)
         )
         # Pitch setpoint sürüklemesi: taban otopilotun kanıtlanmış theta_s
         # yumuşatması (faz/flare mikro-geçişlerinde ani burun komutunu keser;
@@ -1351,7 +1470,7 @@ class PX4Twin:
         )
 
         # --- attitude_ctrl: tutum hatası → rate setpoint (koşullu integral) ---
-        att_err = phi_sp - phi
+        att_err = phi_sp - phi_ctrl
         att_err_filt = self._filter("att_err", att_err, dt_f, _ERR_FILTER_TAU)
         kp_att = self._gain("fw_roll_att_kp")
         ki_att = self._gain("fw_roll_att_ki")
@@ -1372,7 +1491,7 @@ class PX4Twin:
             self._pid(
                 "pitch_att",
                 theta_sp,
-                theta,
+                theta_ctrl,
                 self._gain("fw_pitch_att_kp"),
                 self._gain("fw_pitch_att_ki"),
                 dt_f,
@@ -1516,10 +1635,15 @@ class PX4Twin:
             )
             throttle = saturation(throttle_base + throttle_pi, 0.0, _THR_MIL)
 
-        # Speedbrake kıskacı eski faz hedefiyle sabit kalır: yaklaşma-hız
-        # referansı fren programını KAYDIRMAZ (W3-C kanıt penceresinde fren
-        # programı davranış değişmez; yalnız hız boşaltma yenidir).
-        sb_target = self._speedbrake_target(phase, vc, on_ground, speed_target)
+        # Speedbrake kıskacı gaz PI'ıyla AYNI yaklaşma hızı hedefini izler
+        # (W9-B4): faz 4-5'te kazancın kıskanmış/tabanlı durağan hedefi
+        # (rampalı vc_ref değil — faz-4 girişinde freni geri çekmemesi için,
+        # bkz. _approach_speed_target_fps); diğer yollarda eski
+        # _SPD_TARGETS_KT / override hedefi bayt-bayt korunur.
+        sb_speed_target = (
+            self._approach_speed_target_fps() if vc_ref is not None else speed_target
+        )
+        sb_target = self._speedbrake_target(phase, vc, on_ground, sb_speed_target)
         rudder = 0.0 if on_ground else rudder_air
         steer_out = steer if on_ground else 0.0
 

@@ -1,4 +1,4 @@
-"""Uyarlanabilir strateji: adım boost'u ve öncelik eğimi — A7 (Metrik & RCA), Faz 3.
+"""Uyarlanabilir strateji: adım boost'u (step_scale), çeşitlendirme ve öncelik eğimi — A7.
 
 18 Aralık 2026 gece koşusunun dürüst bulgusu (``gen_events.jsonl`` +
 ``artifacts/gen{0,1,2}_run``)::
@@ -14,16 +14,28 @@ adım boyu aynı küçük bantta kaldı ve arama komşuluğu genişleyemedi. Bu 
 iki mekanizmayı ekler (plan.md §7-§8: hedef başarı oranı, durgunlukta adım
 büyüme; §2 karar 16: %99 görev başarısı + max G ≤ 3.0; karar 17: plateau):
 
-1. **Adım-boyu boost'u** — durgunlukta ağırlıklar çarpanla büyür. Yeni bir
-   ``step_fraction`` alanı EKLENMEZ: ``EvolutionAction`` donmuştur ve adımı
-   zaten ağırlık taşır — apply katmanları ``signed_step = yön × weight ×
-   adım sabiti`` hesaplar (A2 ``airframe.evolve``: wing ±%2·weight,
-   gear/tail/rudder ±%5·weight; A5 ``px4_twin.evolve``: kazanç ±%10·weight).
-   Boost ağırlık üzerinden adımı büyütür. Ağırlık alanı (0, 1] zorunludur
-   (A2/A5 aşımda ``ValueError`` fırlatır); çarpan sonrası göreli öncelikler
-   korunarak yeniden ölçeklenir (en güçlü aksiyon tam 1.0'a oturur).
+1. **Adım-boyu boost'u** — durgunlukta adım boyu ``step_scale`` çarpanıyla
+   büyür (W9-B2 düzeltmesi). ``EvolutionAction`` donmuştur (ağırlık alanı
+   (0, 1] göreli önceliktir; apply katmanları ``signed_step = yön × weight ×
+   adım sabiti × step_scale`` hesaplar). Eski tasarımda boost ağırlığa
+   çarpılıp tavan 1.0'a normalize edildiğinden göreli ağırlıklar değişmiyor
+   ve boost etkisiz kalıyordu (W8: gen_002'den sonra ağırlıklar dondu).
+   Artık ağırlık = taban (durgunken ``current_action_weights``) × eğim,
+   (0, 1] bandına yeniden ölçeklenir; boost ise ``AdaptiveActions.step_scale``
+   alanıyla apply katmanlarına geçer (A2 ``apply_actions(..., step_scale=)``,
+   A5 ``apply_gain_actions(..., step_scale=)``, A3
+   ``apply_profile_actions(..., step_scale=)``; varsayılan 1.0 geriye uyumlu).
+   Boost ×1/×2/×3/×4 adımı gerçekten büyütür (ör. kazanç ±%10·weight·boost).
 
-2. **Öncelik eğimi** — ``hard_landing``/``runway_exit`` kaynaklı kök nedenler
+2. **Çeşitlendirme (deterministik)** — durgun tur ≥ 2 olduğunda (boost
+   artarken) aynı aksiyon listesinin birebir tekrarı kırılır: ağırlık sırasına
+   göre en zayıf aksiyondan başlayarak her durgun turda BİR aksiyonun yönü
+   döngüsel olarak ters çevrilir (``stagnant 2 → sonuncu``, ``stagnant 3 →
+   sondan ikinci``, ...). Rastgelelik yoktur; seçim yalnız durgun tur sayısı
+   ve aksiyon sırasına bağlıdır (replay-edilebilir). Aday yine kaynak
+   şampiyondan türetilir; gerileme şampiyona taşınmaz (seçim A5/B3 kuralı).
+
+3. **Öncelik eğimi** — ``hard_landing``/``runway_exit`` kaynaklı kök nedenler
    (engine kural 1: ``rudder_saturation_crosswind``; kural 3/3′:
    ``wind_shear_energy_mgmt`` / ``late_flare``) ağırlık kütlesinde baskınken
    iniş-lehine hedeflerin (``landing_gear.*``, ``approach.*``, ``flare*``)
@@ -82,7 +94,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .actions import EvolutionAction, recommend
+from .actions import Direction, EvolutionAction, recommend
 from .engine import (
     RCA_LATE_FLARE,
     RCA_RUDDER_SATURATION_CROSSWIND,
@@ -94,9 +106,12 @@ __all__ = [
     "BOOST_FIRST",
     "BOOST_SECOND",
     "CRUISE_TILT_DOWN",
+    "DIVERSITY_FLIP_START_ROUND",
     "DOMINANCE_MASS_SHARE",
     "LANDING_TILT_UP",
     "MAX_G_LIMIT",
+    "MAX_STEP_SCALE",
+    "MIN_STEP_SCALE",
     "PLATEAU_STATUS_EVOLVING",
     "PLATEAU_STATUS_INSUFFICIENT",
     "PLATEAU_STATUS_PLATEAU",
@@ -136,6 +151,18 @@ BOOST_SECOND: float = 3.0
 
 BOOST_CEILING: float = 4.0
 #: ≥3 durgun tur → ×4 tavan; daha büyük çarpan patolojik adım üretir.
+
+MIN_STEP_SCALE: float = 0.25
+#: Etkin adım çarpanının alt sınırı (apply katmanları da aynı bandı doğrular).
+
+MAX_STEP_SCALE: float = BOOST_CEILING
+#: Etkin adım çarpanının üst sınırı: boost tavanı ×4; apply katmanları bu
+#: bandı ve adım üst sınırını (±%40) doğrular — taşma/negatiflik imkânsız.
+
+DIVERSITY_FLIP_START_ROUND: int = 2
+#: Çeşitlendirme (yön ters çevirme) bu durgun tur sayısından itibaren başlar:
+#: 1. durgun tur boost'u büyütür (yön korunur), 2+ turlarda her turda bir
+#: aksiyonun yönü döngüsel olarak ters çevrilir.
 
 LANDING_TILT_UP: float = 1.25
 #: İniş-lehine hedeflerin baskınlık eğimi (kütleyi iniş güvencesine kaydırır).
@@ -225,9 +252,17 @@ class AdaptiveActions:
         stagnant_rounds: Sondan geriye ardışık durgun tur sayısı.
         landing_dominant: İniş-kritik kök neden baskınlığı (eğim koşulu).
         rescale_factor: Ağırlık alanına (0, 1] oturtma katsayısı; 1.0 = gerek
-            yok. Etkin çarpan varken en güçlü ham ağırlık 1.0'ı aşarsa tüm
-            ağırlıklar bu katsayıyla ölçeklenir (göreli öncelik korunur).
+            yok. Eğim sonrası en güçlü ham ağırlık 1.0'ı aşarsa tüm ağırlıklar
+            bu katsayıyla ölçeklenir (göreli öncelik korunur; boost ağırlıkta
+            DEĞİL ``step_scale``'dedir — normalize boost'u iptal etmez).
         notes: Türkçe uygulama notları (A1 nesil raporuna aynen girer).
+        step_scale: Apply katmanlarına geçen etkin adım çarpanı (W9-B2):
+            boost merdiveni ×1/×2/×3/×4 → ``apply_gain_actions`` /
+            ``apply_profile_actions`` / ``apply_actions`` adımını bu çarpanla
+            büyütür. Varsayılan 1.0 (geriye uyum).
+        diversity_flips: Çeşitlendirme katmanının yönünü ters çevirdiği hedef
+            parametreler (deterministik; durgun tur ≥ 2'de her turda bir
+            aksiyon, en zayıftan başlayarak döngüsel). Boş = müdahale yok.
     """
 
     actions: tuple[EvolutionAction, ...]
@@ -236,6 +271,8 @@ class AdaptiveActions:
     landing_dominant: bool
     rescale_factor: float
     notes: tuple[str, ...]
+    step_scale: float = 1.0
+    diversity_flips: tuple[str, ...] = ()
 
 
 def _validate_weight(value: Any, label: str) -> float:
@@ -382,24 +419,42 @@ def _tilt_factor(target_param: str, dominant: bool) -> float:
     return 1.0
 
 
+def _opposite_direction(direction: Direction) -> Direction:
+    """Yönü ters çevirir (çeşitlendirme katmanı; bilinmeyen yön ValueError)."""
+    if direction is Direction.INCREASE:
+        return Direction.DECREASE
+    if direction is Direction.DECREASE:
+        return Direction.INCREASE
+    raise ValueError(f"bilinmeyen yön: {direction!r}")
+
+
+def _action_sort_key(action: EvolutionAction) -> tuple[float, str, str]:
+    """``recommend`` sıralama anahtarı: ağırlık ↓, tür ↑, hedef ↑."""
+    return (-action.weight, str(action.action_type), action.target_param)
+
+
 def adapt_actions(
     actions: Sequence[EvolutionAction],
     strategy_input: StrategyInput,
 ) -> AdaptiveActions:
     """Aksiyon ağırlıklarını nesil durumuna göre uyarlar (donmuş sözleşme korunur).
 
-    Boru hattı: (1) temel ağırlık = ``current_action_weights`` (durgunken)
-    ya da aksiyonun tablo ağırlığı; (2) etkin çarpan = boost × eğim;
-    (3) ham ağırlık = temel × etkin çarpan; tavan 1.0'ı aşarsa TÜM ağırlıklar
-    ``1 / ham_tavan`` ile ölçeklenir (göreli öncelikler korunur, en güçlü
-    aksiyon tam 1.0 — A2/A5 (0, 1] bandını zorunlu kılar); (4) boosting
-    etkinken ``recommend`` anahtarıyla yeniden sıralama. Boost ve eğim
-    etkin DEĞİLSE çıktı girdinin aynısıdır (geri adım; replay-edilebilir).
+    Boru hattı (W9-B2): (1) temel ağırlık = ``current_action_weights``
+    (durgunken) ya da aksiyonun tablo ağırlığı; (2) ağırlık = temel × eğim;
+    eğim sonrası tavan 1.0'ı aşarsa TÜM ağırlıklar ``1 / ham_tavan`` ile
+    ölçeklenir (göreli öncelikler korunur — A2/A5 (0, 1] bandını zorunlu
+    kılar); (3) etkin adım çarpanı ``step_scale = boost`` (boost ağırlığa
+    KARIŞMAZ; tavan normalizasyonu boost'u iptal etmez); (4) durgun tur ≥
+    ``DIVERSITY_FLIP_START_ROUND`` ise deterministik çeşitlendirme: ağırlık
+    sırasına göre en zayıf aksiyondan başlayarak her durgun turda BİR
+    aksiyonun yönü döngüsel ters çevrilir; (5) boosting etkinken ``recommend``
+    anahtarıyla yeniden sıralama. Boost ve eğim etkin DEĞİLSE çıktı girdinin
+    aynısıdır (geri adım; replay-edilebilir).
 
-    Adım etkisi: weight apply katmanında adım çarpanıdır — ör. ``wing.area``
-    ±%2·weight (A2) ve kazançlar ±%10·weight (A5); ×2 boost 0.40 yardımcı
-    ağırlığı 0.80'e taşıyarak adımını iki katına çıkarır, 0.90 birincili
-    bant tavanına (weight 1.0) oturtur.
+    Adım etkisi: apply katmanları ``signed_step = yön × weight × adım sabiti ×
+    step_scale`` hesaplar — ör. kazanç ±%10·weight·step_scale, profil
+    ±5 kt·weight·step_scale, ``wing.area`` ±%2·weight·step_scale. Boost ×2
+    birincil kazanç ağırlığı 0.90'ı 1.0'a taşımaz; adımı %9 → %18 büyütür.
 
     Args:
         actions: ``recommend`` çıktısı ``EvolutionAction`` listesi (boş
@@ -407,7 +462,8 @@ def adapt_actions(
         strategy_input: Nesil durumu girdisi.
 
     Returns:
-        ``AdaptiveActions``: uyarlanmış aksiyonlar + Türkçe uygulama notları.
+        ``AdaptiveActions``: uyarlanmış aksiyonlar, ``step_scale``,
+        ``diversity_flips`` ve Türkçe uygulama notları.
 
     Raises:
         TypeError: Girdi tipleri sözleşme dışıysa.
@@ -441,6 +497,8 @@ def adapt_actions(
                     "ağırlıklar tablo değerlerinde aynen korundu — geri adım"
                 ),
             ),
+            step_scale=1.0,
+            diversity_flips=(),
         )
 
     weights: list[float] = []
@@ -453,7 +511,9 @@ def adapt_actions(
             )
         else:
             base = action.weight  # eğim tek başına devrede: tablo ağırlığı temel
-        weights.append(base * boost * _tilt_factor(action.target_param, dominant))
+        # Boost ağırlığa çarpılmaz: ağırlık (0, 1] göreli öncelik kalır, adım
+        # büyüklüğü step_scale ile apply katmanına taşınır (W9-B2).
+        weights.append(base * _tilt_factor(action.target_param, dominant))
 
     rescale = 1.0
     peak = max(weights, default=0.0)
@@ -465,9 +525,33 @@ def adapt_actions(
         replace(action, weight=round(weight, 6))
         for action, weight in zip(action_list, weights, strict=True)
     ]
-    adapted.sort(key=lambda item: (-item.weight, str(item.action_type), item.target_param))
+
+    # Deterministik çeşitlendirme: plateau kararının zorladığı 1 tur da
+    # "1. durgun tur" sayılır (boost ×2); yön çevirme 2. durgun turdan başlar.
+    effective_stagnant = max(stagnant, 1) if boost > 1.0 else stagnant
+    diversity_flips: list[str] = []
+    if effective_stagnant >= DIVERSITY_FLIP_START_ROUND and adapted:
+        order = sorted(range(len(adapted)), key=lambda index: _action_sort_key(adapted[index]))
+        step = effective_stagnant - DIVERSITY_FLIP_START_ROUND
+        # En zayıf aksiyondan (listenin sonu) başlayıp döngüsel ilerle.
+        chosen_index = order[len(order) - 1 - (step % len(order))]
+        chosen = adapted[chosen_index]
+        adapted[chosen_index] = replace(
+            chosen, direction=_opposite_direction(chosen.direction)
+        )
+        diversity_flips.append(chosen.target_param)
+
+    adapted.sort(key=_action_sort_key)
+    step_scale = boost
     notes = _adaptation_notes(
-        boost, stagnant, strategy_input.plateau_state, share, dominant, rescale
+        boost,
+        stagnant,
+        strategy_input.plateau_state,
+        share,
+        dominant,
+        rescale,
+        step_scale,
+        diversity_flips,
     )
     return AdaptiveActions(
         actions=tuple(adapted),
@@ -476,6 +560,8 @@ def adapt_actions(
         landing_dominant=dominant,
         rescale_factor=rescale,
         notes=notes,
+        step_scale=step_scale,
+        diversity_flips=tuple(diversity_flips),
     )
 
 
@@ -486,12 +572,16 @@ def _adaptation_notes(
     share: float,
     dominant: bool,
     rescale: float,
+    step_scale: float = 1.0,
+    diversity_flips: Sequence[str] = (),
 ) -> tuple[str, ...]:
     """Uygulama kararlarının Türkçe gerekçelerini kurar (A1 rapor kanıtı)."""
     notes = [
         (
-            f"plateau_state={plateau_state!r}, durgun tur {stagnant} → boost ×{boost:.1f} "
-            "(merdiven: 1 tur ×2, 2 tur ×3, ≥3 tur ×4 tavan)"
+            f"plateau_state={plateau_state!r}, durgun tur {stagnant} → boost ×{boost:.1f}; "
+            f"etkin adım çarpanı step_scale={step_scale:.1f} "
+            "(merdiven: 1 tur ×2, 2 tur ×3, ≥3 tur ×4 tavan; boost ağırlığa değil "
+            "adıma uygulanır)"
         ),
         (
             f"iniş-kritik kök neden ağırlık payı %{share * 100:.1f} "
@@ -506,7 +596,13 @@ def _adaptation_notes(
     if rescale != 1.0:
         notes.append(
             f"ağırlık alanı (0, 1] için yeniden ölçekleme ×{rescale:.4f} "
-            "(tavan aksiyon tam 1.0; göreli öncelikler korundu)"
+            "(eğim sonrası tavan 1.0; göreli öncelikler korundu; boost step_scale'de)"
+        )
+    if diversity_flips:
+        notes.append(
+            f"çeşitlendirme: durgun tur {stagnant} → yönü ters çevrilen aksiyon(lar): "
+            f"{', '.join(diversity_flips)} (deterministik döngü; aday kaynak şampiyondan "
+            "türetilir, gerileme şampiyona taşınmaz)"
         )
     return tuple(notes)
 
@@ -623,17 +719,21 @@ if __name__ == "__main__":  # pragma: no cover — gerçek-zincir doğrulama ko�
         print(
             f"\n== adapt_actions — gen_{source.generation:03d} kanıtı, {count} oran "
             f"(streak {result.stagnant_rounds} → boost ×{result.boost_factor:.1f}, "
-            f"state={state!r}) =="
+            f"step_scale={result.step_scale:.1f}, state={state!r}) =="
         )
-        print(f"  {'hedef':<26} {'temel':>6} {'boost':>5} {'eğim':>5} {'sonra':>7} {'Δ':>7}")
+        print(
+            f"  {'hedef':<26} {'temel':>6} {'boost':>5} {'step':>5} {'eğim':>5} "
+            f"{'sonra':>7} {'Δ':>7}"
+        )
         for action in result.actions:
             before = base_weights[action.target_param]
-            denominator = before * result.boost_factor * result.rescale_factor
+            denominator = before * result.rescale_factor
             tilt = action.weight / denominator if denominator > 0 else 1.0
             delta = action.weight - before
             print(
                 f"  {action.target_param:<26} {before:>6.2f} {result.boost_factor:>5.1f} "
-                f"{tilt:>5.2f} {action.weight:>7.3f} {delta:>+7.3f}"
+                f"{result.step_scale:>5.1f} {tilt:>5.2f} {action.weight:>7.3f} "
+                f"{delta:>+7.3f}"
             )
         for note in result.notes:
             print(f"  not: {note}")

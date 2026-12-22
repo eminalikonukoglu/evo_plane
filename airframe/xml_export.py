@@ -393,6 +393,179 @@ def _lift_alpha_tables(root: ET.Element) -> list[tuple[str, ET.Element]]:
     return found
 
 
+_WING_FIT_CACHE: dict[tuple[float, float, float, float], tuple[float, float, float]] = {}
+#: ``analyze_wing`` fit önbelleği: (açıklık, alan, süpürme, hız) → (CLα, CD0, k).
+#: Aynı geometri (ör. Gen 0 çapası) tekrar tekrar VLM koşturmaz; morph genleri
+#: ayrı önbellekli NeuralFoil/VLM hesabından gelir.
+
+
+def _wing_fit(
+    definition: AircraftDefinition | dict[str, Any], velocity_mps: float
+) -> tuple[float, float, float]:
+    """``designer.analyze_wing`` çekirdek fit'i (CLα, CD0, k) — geometri önbellekli."""
+    # Fonksiyon-düzeyi import: designer → evolve → xml_export zinciri
+    # döngüsel import üretir; xml_export'un modül düzeyinde designer
+    # importu YASAKTIR (ayrıca aerosandbox yalnız çağrı anında yüklenir).
+    from .designer import analyze_wing
+
+    geometry = (
+        definition.geometry if isinstance(definition, AircraftDefinition) else definition["geometry"]
+    )
+    if isinstance(geometry, dict):
+        key = (
+            float(geometry["wingspan_m"]),
+            float(geometry["wing_area_m2"]),
+            float(geometry["sweep_deg"]),
+            float(velocity_mps),
+        )
+    else:
+        key = (
+            float(geometry.wingspan_m),
+            float(geometry.wing_area_m2),
+            float(geometry.sweep_deg),
+            float(velocity_mps),
+        )
+    cached = _WING_FIT_CACHE.get(key)
+    if cached is None:
+        analysis = analyze_wing(definition, velocity_mps=velocity_mps)
+        cached = (
+            float(analysis["cl_alpha_per_rad"]),
+            float(analysis["cd0"]),
+            float(analysis["k_induced"]),
+        )
+        _WING_FIT_CACHE[key] = cached
+    return cached
+
+
+def _finite_round(value: Any, digits: int) -> float | None:
+    """Sonlu sayıyı ``digits`` ondalığa yuvarlar; sonlu değilse ``None`` (JSON güvenli)."""
+    if isinstance(value, bool):
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    rounded = round(number, digits)
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def _round_manifest(value: Any, digits: int) -> Any:
+    """İç içe sözlük/listelerde sonlu sayıları sabit ondalığa yuvarlar (deterministik manifest)."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float)):
+        return _finite_round(value, digits)
+    if isinstance(value, dict):
+        return {str(key): _round_manifest(item, digits) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_round_manifest(item, digits) for item in value]
+    return value
+
+
+def _morph_manifest_block(
+    definition: AircraftDefinition, cl_alpha_geometry_new_rad: float
+) -> tuple[dict[str, Any], dict[str, float]]:
+    """Morfoloji genlerinin aero etkisini gerçek hesapla çıkarır (manifest + deltalar).
+
+    Gerçek kaynaklar (``airframe.morphology``; önbellekli):
+
+    * **NeuralFoil** (profil): kamber/kalınlık → ``ΔCD0``, ``ΔCL0``, ``ΔCLmax``
+      (NACA 0012 tabanına göre aynı Re/Mach).
+    * **VLM** (yalın kanat, planform-profili NACA 0012): taper/uç burulma →
+      ``CLα`` oranı, sıfır-kaldırma açısı kayması ``Δα0``, ``Δk``, ``ΔCDi``.
+
+    Uygulanacak (ham) deltalar:
+
+    * ``cl_alpha_ratio``: planform VLM oranı (geometri oranına çarpan).
+    * ``cd0_offset``: NeuralFoil ``ΔCD0`` (stok VLM CD0 farkına eklenir).
+    * ``k_correction``: VLM ``Δk`` (stok indüklenmiş eğim farkına eklenir).
+    * ``alpha_axis_shift_rad``: ``Δα0_VLM + (−ΔCL0_NF / CLα_toplam)`` —
+      burulma (washout → pozitif) + kamber (pozitif CL0 → negatif) kayması;
+      LIFT/CDDh α düğümlerine toplam kaydırma olarak eklenir.
+
+    Dönüş: ``(manifest bloğu, ham uygulama deltaları)``.
+    """
+    from .morphology import (
+        BASE_GENES,
+        CL_TARGET,
+        MorphGenes,
+        genes_to_plain,
+        morph_aero_effects,
+    )
+
+    if definition.morph_genes is None:  # pragma: no cover — çağıran kapılı
+        raise ValueError("_morph_manifest_block: definition.morph_genes None")
+    genes = MorphGenes(**definition.morph_genes)
+    effects = morph_aero_effects(definition.geometry, genes, cl_target=CL_TARGET)
+    cl_alpha_morph_ratio = float(effects["cl_alpha_ratio"])
+    cl_alpha_total_new = float(cl_alpha_geometry_new_rad) * cl_alpha_morph_ratio
+    if not math.isfinite(cl_alpha_total_new) or cl_alpha_total_new <= 0.0:
+        raise ValueError(
+            f"aero-scaling/morph: toplam CL_α pozitif/sonlu olmalı: {cl_alpha_total_new}"
+        )
+    delta_cl0 = float(effects["delta_cl0"])
+    # Pozitif kamber CL0'ı artırır → sıfır-kaldırma açısı negatife kayar.
+    alpha0_camber_rad = -delta_cl0 / cl_alpha_total_new
+    alpha_axis_shift_rad = float(effects["alpha0_shift_rad"]) + alpha0_camber_rad
+    if not math.isfinite(alpha_axis_shift_rad):
+        raise ValueError(f"aero-scaling/morph: α kayması sonlu değil: {alpha_axis_shift_rad}")
+    airfoil = effects["airfoil"]
+    planform = effects["planform"]
+    block: dict[str, Any] = {
+        "genes": _round_manifest(genes_to_plain(genes), 6),
+        "airfoil_name": genes.airfoil_name,
+        "baseline": "BASE_GENES (NACA 0012, dikdörtgen kanat, uç burulma 0)",
+        "before": {
+            "genes": _round_manifest(genes_to_plain(BASE_GENES), 6),
+            "neuralfoil": _round_manifest(airfoil["before"], 7),
+            "vlm_planform": _round_manifest(planform["before"], 7),
+        },
+        "after": {
+            "genes": _round_manifest(genes_to_plain(genes), 6),
+            "neuralfoil": _round_manifest(airfoil["after"], 7),
+            "vlm_planform": _round_manifest(planform["after"], 7),
+        },
+        "delta": {
+            "cd0_neuralfoil": _finite_round(effects["delta_cd0"], 8),
+            "cl0_neuralfoil": _finite_round(delta_cl0, 8),
+            "cl_max_neuralfoil": _finite_round(effects["delta_cl_max"], 8),
+            "cl_alpha_ratio_vlm": _finite_round(cl_alpha_morph_ratio, 8),
+            "alpha0_shift_deg_vlm": _finite_round(planform["alpha0_shift_deg"], 6),
+            "k_induced_vlm": _finite_round(effects["delta_k_induced"], 8),
+            "cdi_trim_vlm": _finite_round(effects["delta_cdi_trim"], 8),
+            "cm0_vlm": _finite_round(effects["delta_cm0"], 7),
+            "camber_alpha0_shift_deg": _finite_round(math.degrees(alpha0_camber_rad), 6),
+            "alpha_axis_shift_rad": _finite_round(alpha_axis_shift_rad, 8),
+            "alpha_axis_shift_deg": _finite_round(math.degrees(alpha_axis_shift_rad), 6),
+        },
+        "applied": {
+            "cl_alpha_ratio_morph": _finite_round(cl_alpha_morph_ratio, 8),
+            "cd0_offset_morph": _finite_round(effects["delta_cd0"], 8),
+            "k_correction_morph": _finite_round(effects["delta_k_induced"], 8),
+            "alpha_axis_shift_rad": _finite_round(alpha_axis_shift_rad, 8),
+        },
+        "method": (
+            "NeuralFoil (kamber/kalınlık → ΔCD0/ΔCL0/ΔCLmax) + AeroSandbox VLM "
+            "yalın kanat (taper/burulma → CLα oranı, Δα0, Δk, ΔCDi); taban BASE_GENES"
+        ),
+        "notes": [
+            "ΔCD0 NeuralFoil profil ölçümüdür; stok VLM CD0 farkına eklenir",
+            "Δk VLM polar fit farkıdır; CDDh'ye Δk·CL² olarak yazılır",
+            (
+                "Δα0 = VLM burulma kayması + kamber CL0 kayması (−ΔCL0/CLα); "
+                "LIFT ve CDDh α düğümlerine toplam kaydırma olarak eklenir"
+            ),
+            "dürüst sınır: VLM yalın kanat (gövde/kuyruk yok), NeuralFoil 2B profil",
+        ],
+    }
+    applied: dict[str, float] = {
+        "cl_alpha_ratio": cl_alpha_morph_ratio,
+        "cd0_offset": float(effects["delta_cd0"]),
+        "k_correction": float(effects["delta_k_induced"]),
+        "alpha_axis_shift_rad": float(alpha_axis_shift_rad),
+    }
+    return block, applied
+
+
 def _patch_aero_scaling(
     root: ET.Element, definition: AircraftDefinition
 ) -> dict[str, Any]:
@@ -416,6 +589,14 @@ def _patch_aero_scaling(
        (``CDDlef``/``CDDsb``/``CDgear``/flap sabiti), rotary DRAG türevleri
        (``CDq``/``CDq_Dlef``), LIFT dışı eksenler, FCS, tanklar, ataletler.
 
+    **Morfoloji geri beslemesi (``definition.morph_genes`` doluysa):** yukarıdaki
+    geometri ölçeklemesine ek olarak NeuralFoil (kamber/kalınlık → ΔCD0, ΔCL0,
+    ΔCLmax) ve VLM (taper/burulma → CLα oranı, Δα0, Δk, ΔCDi) deltaları eklenir:
+    ``cl_alpha_ratio`` çarpılır, ``cd0_offset``/``k_correction`` toplanır ve α
+    düğümleri ``α × (1/cl_alpha_ratio) + Δα0`` ile kaydırılır. ``morph_genes``
+    ``None`` ise bu dal hiç çalışmaz — mevcut davranış (kimlik kısa devresi
+    dâhil) bayt-bayt aynıdır.
+
     Katsayılar manifest'e (rapora) tam sayılarla yazılır; ``CL_pair`` eş
     tablosundan gelmezse beklenmedik şablon ``ValueError`` ile yalanlanır.
 
@@ -424,15 +605,8 @@ def _patch_aero_scaling(
             import; ``pip install -e '.[sim]'`` ipucuyla).
         ValueError: Beklenmedik stok şablonu ya da dejenere ölçek oranı.
     """
-    # Fonksiyon-düzeyi import: designer → evolve → xml_export zinciri
-    # döngüsel import üretir; xml_export'un modül düzeyinde designer
-    # importu YASAKTIR (ayrıca aerosandbox yalnız çağrı anında yüklenir).
-    from .designer import analyze_wing
-
-    analysis = analyze_wing(definition, velocity_mps=_AERO_SCALING_VELOCITY_MPS)
-    reference = analyze_wing(F16_GEN0_SOURCE, velocity_mps=_AERO_SCALING_VELOCITY_MPS)
-    cl_alpha_new = float(analysis["cl_alpha_per_rad"])
-    cl_alpha_ref = float(reference["cl_alpha_per_rad"])
+    cl_alpha_new, cd0_new, k_new = _wing_fit(definition, _AERO_SCALING_VELOCITY_MPS)
+    cl_alpha_ref, cd0_ref, k_ref = _wing_fit(F16_GEN0_SOURCE, _AERO_SCALING_VELOCITY_MPS)
     if not (math.isfinite(cl_alpha_new) and math.isfinite(cl_alpha_ref)):
         raise ValueError("aero-scaling: VLM CL_α sonluluk dışı")
     if cl_alpha_ref <= 0.0 or cl_alpha_new <= 0.0:
@@ -441,9 +615,19 @@ def _patch_aero_scaling(
             f"referans={cl_alpha_ref})"
         )
     cl_alpha_ratio = cl_alpha_new / cl_alpha_ref
+    cd0_offset = cd0_new - cd0_ref
+    k_correction = k_new - k_ref
+    alpha_axis_shift_rad = 0.0
+    morph_block: dict[str, Any] | None = None
+    if definition.morph_genes is not None:
+        morph_block, morph_applied = _morph_manifest_block(definition, cl_alpha_new)
+        cl_alpha_ratio *= morph_applied["cl_alpha_ratio"]
+        cd0_offset += morph_applied["cd0_offset"]
+        k_correction += morph_applied["k_correction"]
+        alpha_axis_shift_rad = morph_applied["alpha_axis_shift_rad"]
+        if cl_alpha_ratio <= 0.0 or not math.isfinite(cl_alpha_ratio):
+            raise ValueError(f"aero-scaling: morph sonrası CL_α oranı geçersiz: {cl_alpha_ratio}")
     alpha_axis_multiplier = 1.0 / cl_alpha_ratio
-    cd0_offset = float(analysis["cd0"]) - float(reference["cd0"])
-    k_correction = float(analysis["k_induced"]) - float(reference["k_induced"])
 
     stock_fit = _stock_polar_fit(root)
 
@@ -454,8 +638,9 @@ def _patch_aero_scaling(
         abs(cl_alpha_ratio - 1.0) <= 1e-12
         and abs(cd0_offset) <= 1e-12
         and abs(k_correction) <= 1e-12
+        and abs(alpha_axis_shift_rad) <= 1e-12
     ):
-        return {
+        identity: dict[str, Any] = {
             "enabled": True,
             "identity": True,
             "velocity_mps": _AERO_SCALING_VELOCITY_MPS,
@@ -463,13 +648,13 @@ def _patch_aero_scaling(
             "reference_source": _AERO_REF_SOURCE,
             "vlm_new": {
                 "cl_alpha_per_rad": cl_alpha_new,
-                "cd0": float(analysis["cd0"]),
-                "k_induced": float(analysis["k_induced"]),
+                "cd0": cd0_new,
+                "k_induced": k_new,
             },
             "vlm_reference": {
                 "cl_alpha_per_rad": cl_alpha_ref,
-                "cd0": float(reference["cd0"]),
-                "k_induced": float(reference["k_induced"]),
+                "cd0": cd0_ref,
+                "k_induced": k_ref,
             },
             "stock_table_fit": stock_fit,
             "scale_factors": {
@@ -492,6 +677,14 @@ def _patch_aero_scaling(
                 ),
             ],
         }
+        if morph_block is not None:
+            identity["scale_factors"]["alpha_axis_shift_rad"] = alpha_axis_shift_rad
+            identity["morph_genes"] = morph_block
+            identity["notes"].append(
+                "morph_genes taban (BASE_GENES) değerlerinde: morph deltaları "
+                "0'a çöktü, tablolara dokunulmadı"
+            )
+        return identity
 
     cl_cols, cl_rows = _parse_table_data(
         _find_function_table(root, _AERO_CL_POLAR_FUNCTION),
@@ -504,8 +697,11 @@ def _patch_aero_scaling(
     def _scale_rows(
         rows: list[tuple[float, tuple[float, ...]]],
     ) -> list[tuple[float, tuple[float, ...]]]:
-        """α düğüm noktalarını ölçekler ve düğüm benzersizliğini denetler."""
-        scaled = [(header * alpha_axis_multiplier, values) for header, values in rows]
+        """α düğüm noktalarını ölçekler (+morph α kayması) ve benzersizliği denetler."""
+        scaled = [
+            (header * alpha_axis_multiplier + alpha_axis_shift_rad, values)
+            for header, values in rows
+        ]
         headers = [round(header, _AERO_KNOT_DIGITS) for header, _ in scaled]
         if any(b <= a for a, b in pairwise(headers)):
             raise ValueError(
@@ -571,7 +767,7 @@ def _patch_aero_scaling(
             value + cd0_offset + k_correction * cl_values[col] ** 2
             for col, value in enumerate(values)
         )
-        cd_scaled.append((header * alpha_axis_multiplier, corrected))
+        cd_scaled.append((header * alpha_axis_multiplier + alpha_axis_shift_rad, corrected))
         if row_index == mid_index:
             cd_samples = {
                 "row_index": mid_index,
@@ -596,28 +792,46 @@ def _patch_aero_scaling(
         cd_samples,
     )
 
-    return {
+    scale_factors: dict[str, float] = {
+        "cl_alpha_ratio": cl_alpha_ratio,
+        "alpha_axis_multiplier": alpha_axis_multiplier,
+        "cd0_offset": cd0_offset,
+        "k_correction": k_correction,
+    }
+    notes: list[str] = [
+        (
+            "Faz 3 devam notu: 41 aero fonksiyonunun tamamı VLM'le "
+            "yeniden yazılmaz — LIFT α-eksenli tablolar ve polar tablo "
+            "(CDDh) GEOMETRİYLE ölçeklenir; kalan tablolar korunur"
+        ),
+        (
+            "dürüst sınır: VLM yalın kanattır; düzeltmeler Gen 0 çapa "
+            "geometrisine göre FARK (delta) olarak uygulanır — sistematik "
+            "solver yanlılığı oranda sönümlenir"
+        ),
+        (
+            "determinizm: aynı tanım + aynı kwargs → birebir aynı baytlar "
+            "(VLM deterministiktir; biçim sabit, zaman ölçümleri XML'e "
+            "yazılmaz)"
+        ),
+    ]
+    result: dict[str, Any] = {
         "enabled": True,
         "velocity_mps": _AERO_SCALING_VELOCITY_MPS,
         "anchors_deg": list(_AERO_SCALING_ANCHORS_DEG),
         "reference_source": _AERO_REF_SOURCE,
         "vlm_new": {
             "cl_alpha_per_rad": cl_alpha_new,
-            "cd0": float(analysis["cd0"]),
-            "k_induced": float(analysis["k_induced"]),
+            "cd0": cd0_new,
+            "k_induced": k_new,
         },
         "vlm_reference": {
             "cl_alpha_per_rad": cl_alpha_ref,
-            "cd0": float(reference["cd0"]),
-            "k_induced": float(reference["k_induced"]),
+            "cd0": cd0_ref,
+            "k_induced": k_ref,
         },
         "stock_table_fit": stock_fit,
-        "scale_factors": {
-            "cl_alpha_ratio": cl_alpha_ratio,
-            "alpha_axis_multiplier": alpha_axis_multiplier,
-            "cd0_offset": cd0_offset,
-            "k_correction": k_correction,
-        },
+        "scale_factors": scale_factors,
         "tables": table_records,
         "kept": [
             "CDmach (Mach etkisi korunur)",
@@ -625,24 +839,17 @@ def _patch_aero_scaling(
             "rotary türevler: CDq/CDq_Dlef",
             "LIFT dışı eksenler (SIDE/ROLL/PITCH/YAW), FCS, tanklar, ataletler",
         ],
-        "notes": [
-            (
-                "Faz 3 devam notu: 41 aero fonksiyonunun tamamı VLM'le "
-                "yeniden yazılmaz — LIFT α-eksenli tablolar ve polar tablo "
-                "(CDDh) GEOMETRİYLE ölçeklenir; kalan tablolar korunur"
-            ),
-            (
-                "dürüst sınır: VLM yalın kanattır; düzeltmeler Gen 0 çapa "
-                "geometrisine göre FARK (delta) olarak uygulanır — sistematik "
-                "solver yanlılığı oranda sönümlenir"
-            ),
-            (
-                "determinizm: aynı tanım + aynı kwargs → birebir aynı baytlar "
-                "(VLM deterministiktir; biçim sabit, zaman ölçümleri XML'e "
-                "yazılmaz)"
-            ),
-        ],
+        "notes": notes,
     }
+    if morph_block is not None:
+        scale_factors["alpha_axis_shift_rad"] = alpha_axis_shift_rad
+        result["morph_genes"] = morph_block
+        notes.append(
+            "morph_genes aktif: NeuralFoil profil deltaları (ΔCD0/ΔCL0/ΔCLmax) + "
+            "VLM planform deltaları (CLα oranı, Δα0, Δk) aero tablolara işlendi; "
+            "α düğümleri ×mult + Δα0 kaydırıldı; ayrıntı 'morph_genes' bloğunda"
+        )
+    return result
 
 
 def export_jsbsim_xml(definition: dict[str, Any], out_path: str | Path) -> None:
@@ -1713,11 +1920,16 @@ def export_f16_variant(
     ``aero_scaling`` bloğuna yazılır; ``CDmach`` (Mach etkisi) ve
     konfigürasyon/rotary artıkları korunur. Dürüst sınır: 41 fonksiyonun
     tamamı yeniden yazılmaz — poları taşıyan tablolar GEOMETRİYLE
-    ölçeklenir (Faz 3 devam notu). ``False`` (varsayılan) aero tablolara
-    hiç dokunmaz ve çıktı, bu parametrenin tanımlanmasından önceki
-    davranışla birebir aynıdır (bayt-uyumluluk). VLM deterministiktir ve
-    zaman ölçümleri XML'e sızmaz: aynı tanım + aynı kwargs → birebir aynı
-    baytlar bu modda da geçerlidir.
+    ölçeklenir (Faz 3 devam notu). ``definition.morph_genes`` doluysa
+    NeuralFoil (kamber/kalınlık → ΔCD0/ΔCL0/ΔCLmax) + VLM (taper/burulma →
+    CLα oranı, Δα0, Δk) deltaları eklenir ve α düğümleri
+    ``×mult + Δα0`` kaydırılır; blok ``aero_scaling.morph_genes`` (üst düzey
+    kopya ``report["morph_genes"]``) altına yazılır. ``morph_genes=None``
+    iken bu dal çalışmaz — çıktı bayt-bayt daha önceki davranışla aynıdır.
+    ``False`` (varsayılan) aero tablolara hiç dokunmaz ve çıktı, bu
+    parametrenin tanımlanmasından önceki davranışla birebir aynıdır
+    (bayt-uyumluluk). VLM deterministiktir ve zaman ölçümleri XML'e sızmaz:
+    aynı tanım + aynı kwargs → birebir aynı baytlar bu modda da geçerlidir.
 
     **Motor itki kapısı (``engine_patch=True``):** motor dosyası uçak XML'inde
     değil ``engine/<motor>.xml``'de olduğundan itki kolları o dosyaya yazılır:
@@ -2071,6 +2283,13 @@ def export_f16_variant(
             "aero-scaling aktif: LIFT α-eksenli tablolar + CDDh polar hizalaması "
             "VLM ölçümleriyle ölçeklendi; ayrıntı 'aero_scaling' bloğunda"
         )
+        if "morph_genes" in aero_scaling_info:
+            report["morph_genes"] = aero_scaling_info["morph_genes"]
+            report["notes"].append(
+                "morph-genes aktif: morfoloji genleri (kamber/kalınlık → NeuralFoil, "
+                "taper/burulma → VLM) aero scaling deltalarına ve α kaymasına işlendi; "
+                "ayrıntı 'aero_scaling.morph_genes' (kopya: 'morph_genes') bloğunda"
+            )
     if engine_patch_info is not None:
         report["engine_patch"] = engine_patch_info
         report["notes"].append(

@@ -13,8 +13,8 @@ Durma ve şampiyon kuralları:
   tanımını DOĞRUSAL taşımaz (gerileme koruması yoktu): gen_000 taban
   şampiyonla başlar; her evrim turunun adayı
   ``orchestrator.selection.decide_promotion`` ile bileşik skorla kıyaslanır
-  (tam başarı ×1.0 + yarı başarı ×0.5 + ``max_g_p99`` ters/G cezası ×0.3 +
-  ``tailstrike_rate`` ters ×0.2; aday şampiyonu en az %0.01 pp fazla
+  (tam başarı ×1.0 + yarı başarı ×0.5 + G ters/G cezası ×0.2 + tailstrike
+  cezası ×0.2 yalnız oran > 0 iken; aday şampiyonu en az %0.01 pp fazla
   geçmelidir — tie breaker). Aday eşiği aşarsa şampiyon değişir
   (``promoted``); aşamazsa aday REDDEDİLİR ve sonraki tur ŞAMPİYON
   tanımından TEKRAR türetilir (``held``; tekrar-sarma — son tanımdan değil),
@@ -22,6 +22,38 @@ Durma ve şampiyon kuralları:
   zincir kaydının ``score`` / ``promotion`` alanlarına yazılır; tur
   numarası (paket/dizin/tohum) deneme sırasıdır, şampiyon soyu
   ``source_generation`` ile izlenir.
+* **Eşleştirilmiş (aynı havuz) değerlendirme — CRN (W9-B3)** — W8'de her
+  tur farklı tohum havuzuyla koşuyordu (``seed = base_seed + g``): aday ve
+  şampiyon hiç aynı havuzda kıyaslanmıyordu. Artık her evrim turunda aday
+  ``evolve_generation`` ile üretilip aynı havuzda koşulduktan sonra
+  iktidardaki şampiyon AYNI havuzda (aynı ``seed``, aynı ``count``, aynı
+  ``use_twin_commands=True``) ``run_generation`` ile yeniden koşulur; şampiyon
+  tanımı kendi run dizinindeki ``aircraft_def.json`` / ``autopilot_def.json``
+  / ``profile.json`` izlerinden yüklenir. Çıktı ayrı köke yazılır:
+  ``<out_root>/incumbent_eval/artifacts/genN_run/`` — adayın ``genN_run``
+  paketi ve timelapse kökleri kirlenmez. Karar
+  ``decide_promotion(aday, şampiyon_aynı_havuz)`` ile verilir; HOLD'da bile
+  iktidardaki şampiyonun skoru taze eşleştirilmiş koşudan gelir
+  (``champion_score``). Eşleştirilmiş koşu tur süresine (``wall_s``) ve
+  ``max_minutes`` yumuşak bütçesine dâhildir. ``paired=False``
+  (CLI ``--no-paired``) eski eşleştirilmemiş davranışı geri getirir.
+* **Sağlam G (W9-B3)** — ``max_g_p99`` n=20'de sıralı dizinin maksimumudur
+  (``ceil(0.99·19) = 19``); tek uç uçuş tüm G bileşenini belirlerdi. Terfi,
+  plateau ve kayıt skorlarında her iki tarafın ``flight_summaries.json``
+  ``max_g`` değerlerinden üst-2 ortalaması (``selection.robust_max_g``)
+  hesaplanır ve ölçüm sözlüğüne ``max_g_robust`` olarak konur; ``score``
+  ``max_g_robust`` varsa onu, yoksa geriye uyumla ``max_g_p99``'ı kullanır.
+  Rapor ve olayda iki G değeri de (p99 + sağlam) görünür.
+* **Tekrar tespiti (W9-B3)** — her adayın tanım parmak izi
+  (``aircraft_def`` + ``autopilot_def`` + profil; ``generation``/``name``/
+  ``aircraft_id`` gibi üst verilerden bağımsız kanonik sha256) hesaplanır.
+  Aynı şampiyon nesline (dönem anahtarı = şampiyon nesli) karşı daha önce
+  değerlendirilmiş bir tanımla birebir aynıysa o tur eşleştirilmiş uçuş
+  YAPMADAN ``held`` kaydedilir (``promotion.decision="held"``,
+  ``promotion.duplicate_of=<önceki generation>``, kayıtta ``duplicate_of``,
+  açık ``note``); ``stopped_reason`` bundan etkilenmez, plateau zincirinde
+  tur durgun tur olarak sayılır. Aynı tanım farklı şampiyon döneminde tekrar
+  oluşursa yeni değerlendirme sayılır (dönem anahtarı = şampiyon nesli).
 * **Plateau** (plan.md §2 karar 17, A7 bağlantısıyla) — son
   ``PLATEAU_WINDOW`` (3) turda iktidardaki şampiyonun bileşik skoru
   (``orchestrator.selection.score``) net iyileşmesi
@@ -42,10 +74,11 @@ Durma ve şampiyon kuralları:
   Yalnız taban nesil (gen_000) patlarsa zincir kurulamaz; koşum durur ve
   ``stopped_reason="base_generation_failed"`` raporlanır.
 
-Tohum politikası: her nesil kendi senaryo havuzu tohumuyla koşar
-(``seed = base_seed + generation``); ardışık nesillerin havuzları farklı
-olduğundan nesiller arası oran kıyası göstergeseldir — ``evolve_generation``
-dürüstlük notuyla aynı ilke.
+Tohum politikası: her evrim turu kendi senaryo havuzu tohumuyla koşar
+(``seed = base_seed + generation``); aynı tur içinde aday ve şampiyon AYNI
+havuzda eşleştirilir (CRN), ancak ardışık turların havuzları farklıdır —
+turlar arası şampiyon skoru kıyası (plateau zinciri) bu yüzden hâlâ havuz
+gürültüsünü taşır (dürüstlük notu).
 
 Gradyan kanat bacağı zincirde AKTİFTİR: ``evolve_generation`` varsayılanı
 ``use_gradient=True`` olduğundan kanat hedefi (``wing.area``) taşıyan her
@@ -73,6 +106,7 @@ Kod sahipliği: A1 (plan.md §14.2) — ``orchestrator/`` dışına KOD yazılma
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -80,8 +114,25 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from metrics.strategy import StrategyInput
-from orchestrator.run0 import evolve_generation, gradient_line, run_generation
-from orchestrator.selection import PromotionDecision, decide_promotion, score
+from orchestrator.run0 import (
+    AIRCRAFT_DEF_FILENAME,
+    AUTOPILOT_DEF_FILENAME,
+    PROFILE_TRACE_FILENAME,
+    _load_source_aircraft_def,
+    _load_source_autopilot_def,
+    _load_source_profile,
+    evolve_generation,
+    gradient_line,
+    run_generation,
+)
+from orchestrator.selection import (
+    HOLD,
+    PROMOTION_MARGIN,
+    PromotionDecision,
+    decide_promotion,
+    robust_max_g,
+    score,
+)
 from orchestrator.state import EVENTS_FILENAME, append_event
 from snapshots.ledger import (
     GenerationRow,
@@ -99,6 +150,9 @@ __all__ = [
     "GEN_COMPLETED_EVENT",
     "GEN_FAILED_EVENT",
     "GEN_STARTED_EVENT",
+    "INCUMBENT_EVAL_DIRNAME",
+    "INCUMBENT_EVAL_ERROR_LABEL",
+    "INCUMBENT_EVAL_FAILED_EVENT",
     "MULTIGEN_COMPLETE_EVENT",
     "PROMOTION_EVENT",
     "STOP_BASE_FAILED",
@@ -168,6 +222,28 @@ _STATUS_OK = "ok"
 _STATUS_ERROR = "error"
 #: Zincir kaydı durumu: nesil hata verdi (raporda hata listesine de düşer).
 
+INCUMBENT_EVAL_DIRNAME = "incumbent_eval"
+#: Eşleştirilmiş şampiyon koşularının ayrı çıktı kökü: her evrim turunda
+#: şampiyon adayla AYNI havuzda ``<out_root>/incumbent_eval/artifacts/genN_run``
+#: altına koşulur; adayın ``artifacts/genN_run`` paketi ve timelapse kökleri
+#: kirlenmez.
+
+INCUMBENT_EVAL_FAILED_EVENT = "incumbent_eval_failed"
+#: Eşleştirilmiş şampiyon koşumu hata verirse ``incumbent_eval/gen_events.jsonl``
+#: günlüğüne yazılan olay adı (aday koşumunun olaylarına karışmaz).
+
+INCUMBENT_EVAL_ERROR_LABEL = "Eşleştirilmiş şampiyon koşumu"
+#: Eşleştirilmiş koşum hatalarında ``RuntimeError`` mesaj öneki (Türkçe).
+
+_FINGERPRINT_METADATA: dict[str, tuple[str, ...]] = {
+    "aircraft_def": ("aircraft_id", "generation"),
+    "autopilot_def": ("name", "generation"),
+}
+#: Tanım parmak izinden dışlanan üst veri alanları (dedup W9-B3): aynı
+#: fiziksel/kontrol tanımı farklı nesil kimliği/otopilot adıyla üretilse de
+#: parmak izi aynı kalır; ``generation``/``name``/``aircraft_id`` yalnız
+#: paket etiketidir (W8'de gen_002–gen_014 birebir aynı tanımı taşıyordu).
+
 
 def _started_payload(
     generation: int, seed: int, source: Path | None, count: int
@@ -181,7 +257,11 @@ def _started_payload(
     }
 
 
-def _completed_payload(summary: dict[str, Any], plateau_status: str) -> dict[str, str]:
+def _completed_payload(
+    summary: dict[str, Any],
+    plateau_status: str,
+    max_g_robust: float | None = None,
+) -> dict[str, str]:
     """``gen_completed`` olay yükünü kurar; evrim turunda aksiyon özeti ekler."""
     payload = {
         "generation": f"{int(summary['generation']):03d}",
@@ -191,6 +271,8 @@ def _completed_payload(summary: dict[str, Any], plateau_status: str) -> dict[str
         "snapshot": str(summary["snapshot_dir"]),
         "plateau": plateau_status,
     }
+    if max_g_robust is not None:  # W9-B3: sağlam G (üst-2 ort.) raporda ayrı
+        payload["max_g_robust"] = f"{float(max_g_robust):.3f}"
     if summary.get("mode") == "evolve":
         payload["actions"] = (
             f"{int(summary['actions_applied'])} uygulandı / "
@@ -223,15 +305,43 @@ def _ok_record(
     plateau_status: str,
     score_value: float,
     promotion: dict[str, Any] | None = None,
+    *,
+    max_g_robust: float | None = None,
+    paired: bool | None = None,
+    paired_incumbent_score: float | None = None,
+    paired_max_g_p99: float | None = None,
+    paired_max_g_robust: float | None = None,
+    incumbent_seed: int | None = None,
+    duplicate_of: int | None = None,
+    definition_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """Başarılı neslin zincir kaydını üretir (oranlar + G + şampiyon skoru).
+
+    Mevcut anahtarlar korunur (geriye uyum). W9-B3 ek alanları: adayın
+    ``score``'u kendi ham bileşik skorudur (eşleştirilmiş havuzda ölçülür);
+    ``paired_incumbent_score`` karşılaştırmadaki şampiyon skorudur (eşleştirilmiş
+    koşudan, ``paired=False`` ise şampiyonun kendi son ölçümünden); sağlam G
+    ``max_g_robust`` yanında mevcut ``max_g_p99`` korunur; eşleştirilmiş
+    şampiyonun G değerleri ``paired_incumbent_max_g_p99`` /
+    ``paired_incumbent_max_g_robust`` alanlarındadır; ``duplicate_of``
+    tekrar tespitinde önceki turun neslidir.
 
     Args:
         summary: Koşum/evrim özeti (``run_generation``/``evolve_generation``).
         plateau_status: Şampiyon zinciri üzerinden verilmiş plateau durumu.
-        score_value: Bu neslin bileşik şampiyon skoru (``selection.score``).
+        score_value: Bu neslin (adayın) bileşik skoru (``selection.score``).
         promotion: Evrim turlarında promosyon karar bloğu; taban nesilde
             ``None`` (taban hiç kıyaslanmaz, şampiyon doğar).
+        max_g_robust: Adayın sağlam G göstergesi (üst-2 ortalaması) ya da None.
+        paired: Evrim turunda eşleştirilmiş değerlendirme yapıldı mı (taban
+            nesilde ``None`` → alan yazılmaz).
+        paired_incumbent_score: Karardaki şampiyon skoru (eşleştirilmiş koşu
+            ya da eşleştirilmemiş modda şampiyonun kendi ölçümü).
+        paired_max_g_p99: Eşleştirilmiş şampiyonun p99 G değeri.
+        paired_max_g_robust: Eşleştirilmiş şampiyonun sağlam G göstergesi.
+        incumbent_seed: Eşleştirilmiş koşunun tohumu (``paired=True`` iken).
+        duplicate_of: Aday tanımı tekrar ise önceki değerlendirme nesli.
+        definition_fingerprint: Aday tanımının kanonik sha256 parmak izi.
 
     Returns:
         Zincir kaydı sözlüğü.
@@ -254,8 +364,24 @@ def _ok_record(
         "snapshot_dir": str(summary["snapshot_dir"]),
         "plateau_status": plateau_status,
     }
+    if max_g_robust is not None:
+        record["max_g_robust"] = float(max_g_robust)
+    if definition_fingerprint is not None:
+        record["definition_fingerprint"] = definition_fingerprint
     if promotion is not None:
         record["promotion"] = promotion
+    if paired is not None:
+        record["paired"] = bool(paired)
+    if paired_incumbent_score is not None:
+        record["paired_incumbent_score"] = float(paired_incumbent_score)
+    if paired_max_g_p99 is not None:
+        record["paired_incumbent_max_g_p99"] = float(paired_max_g_p99)
+    if paired_max_g_robust is not None:
+        record["paired_incumbent_max_g_robust"] = float(paired_max_g_robust)
+    if incumbent_seed is not None:
+        record["incumbent_seed"] = int(incumbent_seed)
+    if duplicate_of is not None:
+        record["duplicate_of"] = int(duplicate_of)
     if record["mode"] == "evolve":
         record.update(
             {
@@ -350,18 +476,41 @@ def _incumbent_rows(chain: list[_IncumbentStep]) -> list[GenerationRow]:
 
 
 def _promotion_block(
-    decision: PromotionDecision, champion_generation: int
+    decision: PromotionDecision,
+    champion_generation: int,
+    *,
+    paired: bool = True,
+    incumbent_seed: int | None = None,
+    candidate_max_g_p99: float | None = None,
+    candidate_max_g_robust: float | None = None,
+    incumbent_max_g_p99: float | None = None,
+    incumbent_max_g_robust: float | None = None,
+    duplicate_of: int | None = None,
+    definition_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """Promosyon kararının zincir kaydı bloğunu üretir (karar + skorlar).
+
+    Mevcut anahtarlar korunur; W9-B3 ek alanları: ``paired`` (bu tur
+    eşleştirilmiş değerlendirme yapıldı mı), ``incumbent_seed`` (eşleştirilmiş
+    koşunun tohumu; tekrar turunda ``None``), aday/şampiyonun p99 + sağlam G
+    değerleri, tekrar turunda ``duplicate_of`` ve ``definition_fingerprint``.
 
     Args:
         decision: ``decide_promotion`` kararı.
         champion_generation: Karar SONRASINDA iktidardaki şampiyon nesli.
+        paired: Eşleştirilmiş (aynı havuz) değerlendirme yapıldı mı.
+        incumbent_seed: Eşleştirilmiş koşunun tohumu (yoksa ``None``).
+        candidate_max_g_p99: Adayın p99 G değeri.
+        candidate_max_g_robust: Adayın sağlam G göstergesi (üst-2 ort.).
+        incumbent_max_g_p99: Eşleştirilmiş şampiyonun p99 G değeri.
+        incumbent_max_g_robust: Eşleştirilmiş şampiyonun sağlam G göstergesi.
+        duplicate_of: Aday tanımı tekrar ise önceki değerlendirme nesli.
+        definition_fingerprint: Aday tanımının kanonik sha256 parmak izi.
 
     Returns:
         ``score``/``promotion`` alanlarına gömülecek sözlük.
     """
-    return {
+    block: dict[str, Any] = {
         "decision": decision.decision,
         "candidate_score": decision.candidate_score,
         "incumbent_score": decision.incumbent_score,
@@ -369,14 +518,44 @@ def _promotion_block(
         "threshold": decision.threshold,
         "champion_generation": int(champion_generation),
         "note": decision.note,
+        "paired": bool(paired),
+        "incumbent_seed": None if incumbent_seed is None else int(incumbent_seed),
     }
+    if candidate_max_g_p99 is not None:
+        block["candidate_max_g_p99"] = float(candidate_max_g_p99)
+    if candidate_max_g_robust is not None:
+        block["candidate_max_g_robust"] = float(candidate_max_g_robust)
+    if incumbent_max_g_p99 is not None:
+        block["incumbent_max_g_p99"] = float(incumbent_max_g_p99)
+    if incumbent_max_g_robust is not None:
+        block["incumbent_max_g_robust"] = float(incumbent_max_g_robust)
+    if duplicate_of is not None:
+        block["duplicate_of"] = int(duplicate_of)
+    if definition_fingerprint is not None:
+        block["definition_fingerprint"] = definition_fingerprint
+    return block
+
+
+def _fmt_optional(value: float | None, spec: str) -> str:
+    """İsteğe bağlı sayıyı biçimler; ``None`` için kısa çizgi döner."""
+    return "-" if value is None else format(float(value), spec)
 
 
 def _promotion_payload(
-    generation: int, decision: PromotionDecision, champion_generation: int
+    generation: int,
+    decision: PromotionDecision,
+    champion_generation: int,
+    *,
+    paired: bool = True,
+    incumbent_seed: int | None = None,
+    candidate_max_g_p99: float | None = None,
+    candidate_max_g_robust: float | None = None,
+    incumbent_max_g_p99: float | None = None,
+    incumbent_max_g_robust: float | None = None,
+    duplicate_of: int | None = None,
 ) -> dict[str, str]:
     """``promotion`` olay yükünü kurar (değerler metin; JSONL güvenliği)."""
-    return {
+    payload: dict[str, str] = {
         "generation": f"{generation:03d}",
         "decision": decision.decision,
         "candidate_score": f"{decision.candidate_score:.6f}",
@@ -385,7 +564,155 @@ def _promotion_payload(
         "threshold": f"{decision.threshold:.6f}",
         "champion_generation": f"{champion_generation:03d}",
         "note": decision.note,
+        "paired": "True" if paired else "False",
+        "incumbent_seed": "-" if incumbent_seed is None else str(int(incumbent_seed)),
+        "candidate_max_g_p99": _fmt_optional(candidate_max_g_p99, ".3f"),
+        "candidate_max_g_robust": _fmt_optional(candidate_max_g_robust, ".3f"),
+        "incumbent_max_g_p99": _fmt_optional(incumbent_max_g_p99, ".3f"),
+        "incumbent_max_g_robust": _fmt_optional(incumbent_max_g_robust, ".3f"),
     }
+    if duplicate_of is not None:
+        payload["duplicate_of"] = f"{int(duplicate_of):03d}"
+    return payload
+
+
+def _read_json_file(path: Path) -> Any | None:
+    """JSON dosyasını okur; yoksa/bozuksa ``None`` döner (dedup/güvenli okuma)."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _strip_metadata(payload: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    """Tanım sözlüğünden üst veri (kimlik/nesil/ad) alanlarını çıkarır."""
+    return {key: value for key, value in payload.items() if key not in keys}
+
+
+def _definition_fingerprint(run_dir: str | Path) -> str | None:
+    """Aday tanımının kanonik sha256 parmak izini hesaplar (W9-B3 dedup).
+
+    Parmak izi ``aircraft_def.json`` + ``autopilot_def.json`` + (varsa)
+    ``profile.json`` fazlarından üretilir; ``aircraft_id``/``generation``/
+    ``name`` gibi üst veriler çıkarılır (aynı fiziksel/kontrol tanımı farklı
+    nesil etiketiyle üretilse de aynı izi verir). Kanonik JSON
+    (``sort_keys=True``, ayraçsız) üzerinden sha256 alınır. Zorunlu tanım
+    dosyaları yoksa/bozuksa ``None`` döner — kanıtlanamayan eşitlik tekrar
+    sayılmaz (muhafazakâr: yeni değerlendirme).
+
+    Args:
+        run_dir: Adayın koşum dizini (``artifacts/genN_run``).
+
+    Returns:
+        64 karakter sha256 hex ya da ``None`` (parmak izi çıkarılamadı).
+    """
+    run_path = Path(run_dir)
+    aircraft = _read_json_file(run_path / AIRCRAFT_DEF_FILENAME)
+    autopilot = _read_json_file(run_path / AUTOPILOT_DEF_FILENAME)
+    if not isinstance(aircraft, dict) or not isinstance(autopilot, dict):
+        return None
+    phases: Any = None
+    profile_path = run_path / PROFILE_TRACE_FILENAME
+    if profile_path.is_file():
+        trace = _read_json_file(profile_path)
+        if not isinstance(trace, dict) or not isinstance(trace.get("phases"), list):
+            return None
+        phases = trace["phases"]
+    canonical = {
+        "aircraft_def": _strip_metadata(aircraft, _FINGERPRINT_METADATA["aircraft_def"]),
+        "autopilot_def": _strip_metadata(autopilot, _FINGERPRINT_METADATA["autopilot_def"]),
+        "profile_phases": phases,
+    }
+    blob = json.dumps(canonical, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _duplicate_of(
+    evaluated: dict[tuple[int, str], int],
+    champion_generation: int,
+    fingerprint: str | None,
+) -> int | None:
+    """Aynı şampiyon döneminde (şampiyon nesli) daha önce değerlendirilmiş mi?
+
+    Dönem anahtarı şampiyon neslidir: aynı tanım farklı şampiyona karşı
+    (ör. gen_014'ten sonra) yeniden ortaya çıkarsa yeni değerlendirme sayılır.
+    """
+    if fingerprint is None:
+        return None
+    return evaluated.get((int(champion_generation), fingerprint))
+
+
+def _robust_g_from_run_dir(run_dir: str | Path) -> float | None:
+    """Koşum dizinindeki ``flight_summaries.json``'dan sağlam G üst-2 ort. okur."""
+    payload = _read_json_file(Path(run_dir) / "flight_summaries.json")
+    if not isinstance(payload, list):
+        return None
+    return robust_max_g([item.get("max_g") for item in payload if isinstance(item, dict)])
+
+
+def _with_robust_g(metrics: dict[str, Any], robust_g: float | None) -> dict[str, Any]:
+    """Ölçüm sözlüğünün kopyasına ``max_g_robust`` ekler (None ise dokunmaz)."""
+    enriched = dict(metrics)
+    if robust_g is not None:
+        enriched["max_g_robust"] = float(robust_g)
+    return enriched
+
+
+def _paired_incumbent_summary(
+    incumbent: dict[str, Any],
+    *,
+    generation: int,
+    count: int,
+    seed: int,
+    root: Path,
+) -> dict[str, Any]:
+    """İktidardaki şampiyonu adayla AYNI havuzda yeniden koşar (CRN).
+
+    Şampiyonun tanımı kendi run dizinindeki ``aircraft_def.json`` /
+    ``autopilot_def.json`` / ``profile.json`` izlerinden yüklenir; çıktı ayrı
+    köke (``<root>/incumbent_eval/artifacts/genN_run``) yazılır — adayın
+    paketi ve timelapse kökleri kirlenmez. Aynı ``seed``/``count`` ve
+    ``use_twin_commands=True`` (evrim adayıyla aynı mod) kullanılır.
+    """
+    snapshot_dir = Path(incumbent["snapshot_dir"])
+    aircraft_def, _ = _load_source_aircraft_def(snapshot_dir)
+    autopilot_def, _ = _load_source_autopilot_def(snapshot_dir)
+    profile = _load_source_profile(snapshot_dir)
+    return run_generation(
+        count=count,
+        seed=seed,
+        out_root=root / INCUMBENT_EVAL_DIRNAME,
+        generation=generation,
+        aircraft_def=aircraft_def.to_dict(),
+        autopilot_def=autopilot_def,
+        profile=profile,
+        use_twin_commands=True,
+        complete_event=None,  # eşleştirilmiş koşu sürücü olaylarına karışmaz
+        failed_event=INCUMBENT_EVAL_FAILED_EVENT,
+        error_label=INCUMBENT_EVAL_ERROR_LABEL,
+    )
+
+
+def _duplicate_decision(
+    candidate_score: float,
+    incumbent_score: float,
+    duplicate_of: int,
+    champion_generation: int,
+) -> PromotionDecision:
+    """Tekrar tespitinin kararı: eşleştirilmiş uçuş yok, şampiyon korunur."""
+    note = (
+        f"aday tanımı daha önce gen_{duplicate_of:03d} turunda aynı şampiyona "
+        f"(gen_{champion_generation:03d}) karşı değerlendirildi (parmak izi aynı) → "
+        "eşleştirilmiş uçuş yapılmadı, şampiyon korunur (tekrar tespiti)"
+    )
+    return PromotionDecision(
+        decision=HOLD,
+        candidate_score=candidate_score,
+        incumbent_score=incumbent_score,
+        margin=candidate_score - incumbent_score,
+        threshold=PROMOTION_MARGIN,
+        note=note,
+    )
 
 
 def _merge_ledger(roots: list[Path]) -> list[GenerationRow]:
@@ -510,6 +837,7 @@ def run_generations(
     *,
     early_stop: bool = True,
     base_use_twin: bool = True,
+    paired: bool = True,
 ) -> dict[str, Any]:
     """Çok-nesilli otomatik koşu zincirini yürütür ve sürücü raporunu döndürür.
 
@@ -549,6 +877,31 @@ def run_generations(
     kararı ``promotion`` olayına ve zincir kayıtlarının ``score`` /
     ``promotion`` alanlarına yazılır.
 
+    W9-B3 karar kalitesi (üç mekanizma):
+
+    * **Eşleştirilmiş değerlendirme (CRN, ``paired=True``)** — her evrim
+      turunda aday aynı ``seed``/``count`` havuzunda koşulduktan sonra
+      iktidardaki şampiyon AYNI havuzda ``run_generation`` ile
+      ``<out_root>/incumbent_eval/artifacts/genN_run`` altına koşulur
+      (şampiyon tanımı kendi run dizinindeki iz dosyalarından yüklenir);
+      karar ``decide_promotion(aday, şampiyon_aynı_havuz)`` ile verilir.
+      HOLD'da şampiyonun skoru taze eşleştirilmiş koşudan gelir
+      (``champion_score``); şampiyonun kendi paketi (snapshot yolu) değişmez.
+      Eşleştirilmiş koşu tur süresine (``wall_s``) ve ``max_minutes``
+      yumuşak bütçesine dâhildir. ``paired=False`` (CLI ``--no-paired``)
+      eski eşleştirilmemiş davranışı geri getirir.
+    * **Sağlam G** — aday ve eşleştirilmiş şampiyonun
+      ``flight_summaries.json`` ``max_g`` değerlerinden üst-2 ortalaması
+      (``selection.robust_max_g``) hesaplanır, ölçüm sözlüğüne
+      ``max_g_robust`` konur; ``score`` bunu kullanır (yoksa ``max_g_p99``).
+      P99 ve sağlam G rapor/olayda ayrı ayrı görünür.
+    * **Tekrar tespiti** — aday tanımının kanonik sha256 parmak izi
+      (``aircraft_def`` + ``autopilot_def`` + profil; üst veriler hariç)
+      aynı şampiyon nesline (dönem anahtarı) karşı daha önce
+      değerlendirilmişse tur eşleştirilmiş uçuş yapmadan ``held`` kaydedilir
+      (``promotion.duplicate_of``); şampiyon dönemi değişince aynı tanım
+      yeni değerlendirmedir.
+
     Args:
         n_generations: Toplam nesil sayısı (gen_000 dahil); en az 1.
         count: Nesil başına senaryo (uçuş) sayısı; en az 1.
@@ -556,23 +909,37 @@ def run_generations(
         max_minutes: Toplam duvar süresi bütçesi (dakika); yumuşak sınır —
             denetim nesil sınırlarında yapılır, koşan nesil kesilmez.
         out_root: Çıktı kökü; ``None`` ise geçerli çalışma dizini. Nesiller
-            ``<out_root>/artifacts/genN_run/`` altına, olay günlüğü
-            ``<out_root>/gen_events.jsonl`` yoluna yazılır.
+            ``<out_root>/artifacts/genN_run/`` altına, eşleştirilmiş şampiyon
+            koşuları ``<out_root>/incumbent_eval/artifacts/genN_run/`` altına,
+            olay günlüğü ``<out_root>/artifacts/gen_events.jsonl`` yoluna
+            yazılır.
+        early_stop: ``True`` (varsayılan) plateau tavanında erken duruş;
+            ``False`` tüm planlanan nesilleri koşar.
+        base_use_twin: ``False`` gen_000'ı fallback modda koşar
+            (``--base-fallback``); evrilmiş/eşleştirilmiş koşular twin-real.
+        paired: ``True`` (varsayılan) eşleştirilmiş (aynı havuz/CRN)
+            değerlendirme; ``False`` eski eşleştirilmemiş kıyaslama.
 
     Returns:
         Sürücü raporu: ``n_planned`` / ``count`` / ``base_seed`` /
-        ``max_minutes``, nesil başına ``generations`` zinciri (``success_rate``,
-        ``max_g_p99``, ``max_g_peak``, ``tailstrike_rate``, bileşik ``score``,
-        ``wall_s``, plateau durumu; evrim turlarında aksiyon sayıları,
-        ``gradient_wall_s``, adaptif strateji alanları
+        ``max_minutes`` / ``early_stop`` / ``base_use_twin`` / ``paired``,
+        nesil başına ``generations`` zinciri (``success_rate``,
+        ``max_g_p99``, ``max_g_robust``, ``max_g_peak``, ``tailstrike_rate``,
+        adayın kendi bileşik skoru ``score``, ``wall_s``, plateau durumu;
+        evrim turlarında ``paired``, ``paired_incumbent_score``,
+        ``paired_incumbent_max_g_p99``/``paired_incumbent_max_g_robust``,
+        ``incumbent_seed``, ``duplicate_of``, ``definition_fingerprint``,
+        aksiyon sayıları, ``gradient_wall_s``, adaptif strateji alanları
         ``strategy_boost``/``strategy_stagnant``/``strategy_rescale``
-        /``strategy_rescaled`` ve ``promotion`` karar bloğu), ``errors`` hata
-        listesi, ``completed`` / ``failed`` sayıları, final ``champion``
-        bloğu (``generation``/``score`` — taban patladıysa ``None``), son
-        ``plateau`` kararı (şampiyon zinciri üzerinden), ``stopped_reason``
-        (``completed`` | ``plateau`` | ``time_budget`` |
-        ``base_generation_failed``), toplam ``wall_s`` ve ``events_path``.
-        Taban nesil dışında bir hata koşumu durdurmaz; rapor dürüst kalır.
+        /``strategy_rescaled`` ve ``promotion`` karar bloğu — eşleştirilmiş
+        skorlar, ``paired``, ``incumbent_seed``, iki tarafın p99 + sağlam G
+        değerleri, ``duplicate_of``), ``errors`` hata listesi, ``completed``
+        / ``failed`` sayıları, final ``champion`` bloğu (``generation``/
+        ``score`` — taban patladıysa ``None``), son ``plateau`` kararı
+        (şampiyon zinciri üzerinden), ``stopped_reason`` (``completed`` |
+        ``plateau`` | ``time_budget`` | ``base_generation_failed``), toplam
+        ``wall_s`` ve ``events_path``. Taban nesil dışında bir hata koşumu
+        durdurmaz; rapor dürüst kalır.
 
     Raises:
         ValueError: ``n_generations`` / ``count`` 1'den küçükse veya
@@ -622,6 +989,10 @@ def run_generations(
     champion_score = 0.0
     champion_generation = -1
     incumbent_chain: list[_IncumbentStep] = []
+    # W9-B3 tekrar tespiti: ``(şampiyon nesli, tanım parmak izi) → ilk
+    # değerlendirme turu``. Dönem anahtarı şampiyon neslidir; şampiyon
+    # değişince aynı tanım yeniden ortaya çıksa bile yeni değerlendirmedir.
+    evaluated_fingerprints: dict[tuple[int, str], int] = {}
 
     # ---- gen_000: zincirin tabanı (evrim turlarının kanıt kaynağı) --------
     gen_t0 = time.perf_counter()
@@ -664,18 +1035,32 @@ def run_generations(
     if base_ok:
         produced_roots.append(Path(base["run_dir"]))
         # Şampiyon zinciri başlar: taban (gen_000) ilk şampiyondur; skoru
-        # bileşik kuraldan gelir (selection.score; A5 seçim kuralı).
+        # bileşik kuraldan gelir (selection.score; A5 seçim kuralı). W9-B3:
+        # sağlam G (üst-2 ort.) ölçüme eklenir; flight_summaries yoksa
+        # selection geriye uyumla p99'a düşer.
+        base_robust = _robust_g_from_run_dir(base["run_dir"])
+        base_fingerprint = _definition_fingerprint(base["run_dir"])
         incumbent = base
-        champion_score = score(base)
+        champion_score = score(_with_robust_g(base, base_robust))
         champion_generation = 0
         incumbent_chain.append(
             _IncumbentStep(0, champion_score, Path(base["snapshot_dir"]))
         )
         prev_package = Path(base["snapshot_dir"])
         verdict = plateau_check(_incumbent_rows(incumbent_chain))
-        generations.append(_ok_record(base, verdict.status, champion_score))
+        generations.append(
+            _ok_record(
+                base,
+                verdict.status,
+                champion_score,
+                max_g_robust=base_robust,
+                definition_fingerprint=base_fingerprint,
+            )
+        )
         append_event(
-            events_path, GEN_COMPLETED_EVENT, _completed_payload(base, verdict.status)
+            events_path,
+            GEN_COMPLETED_EVENT,
+            _completed_payload(base, verdict.status, base_robust),
         )
 
         # ---- evrim turları: şampiyon → aday → karar → (tekrar-)sarma ------
@@ -701,6 +1086,10 @@ def run_generations(
                 GEN_STARTED_EVENT,
                 _started_payload(generation, seed, prev_package, count),
             )
+            paired_summary: dict[str, Any] | None = None
+            fingerprint: str | None = None
+            duplicate_of: int | None = None
+            period_generation = champion_generation
             try:
                 summary = evolve_generation(
                     prev_package,
@@ -711,6 +1100,24 @@ def run_generations(
                     strategy_input=strategy_si,
                     target_generation=generation,
                 )
+                # W9-B3 tekrar tespiti: aday tanımının kanonik parmak izi.
+                # Aynı şampiyon döneminde daha önce değerlendirilmiş tanım
+                # ise eşleştirilmiş uçuş yapılmaz (aşağıda held kaydı).
+                fingerprint = _definition_fingerprint(summary["run_dir"])
+                duplicate_of = _duplicate_of(
+                    evaluated_fingerprints, period_generation, fingerprint
+                )
+                if paired and duplicate_of is None:
+                    # W9-B3 eşleştirilmiş değerlendirme (CRN): şampiyon aynı
+                    # seed/count/twin-real havuzunda ayrı kökte yeniden koşulur;
+                    # süre tur süresine (wall_s) dâhildir.
+                    paired_summary = _paired_incumbent_summary(
+                        incumbent,
+                        generation=generation,
+                        count=count,
+                        seed=seed,
+                        root=root,
+                    )
             except Exception as exc:  # noqa: BLE001 — zincir şampiyondan sürer
                 generations.append(
                     _error_record(
@@ -737,19 +1144,69 @@ def run_generations(
                 "wall_s": round(time.perf_counter() - gen_t0, 3),
                 "run_wall_s": float(summary.get("wall_s", 0.0)),
             }
+            if paired_summary is not None:
+                epoch_record["paired"] = True
+                epoch_record["paired_wall_s"] = float(paired_summary.get("wall_s", 0.0))
+            else:
+                epoch_record["paired"] = False
+            if duplicate_of is not None:
+                epoch_record["duplicate_of"] = int(duplicate_of)
             gradient_epoch_wall = summary.get("gradient_wall_s")
             if gradient_epoch_wall is not None:
                 epoch_record["gradient_wall_s"] = float(gradient_epoch_wall)
             _record_epoch(epoch_record)
             produced_roots.append(Path(summary["run_dir"]))
             # A5 şampiyon kuralı: aday bileşik skorla şampiyona kıyaslanır.
-            candidate_score = score(summary)
-            decision = decide_promotion(summary, incumbent)
-            if decision.promoted:
-                # Şampiyon değişir: sonraki tur aday paketinden türetilir.
-                incumbent = summary
-                champion_score = candidate_score
-                champion_generation = generation
+            # W9-B3: G istatistiği sağlam üst-2 ortalamasıdır (flight_summaries
+            # yoksa selection geriye uyumla p99'a düşer).
+            candidate_robust = _robust_g_from_run_dir(summary["run_dir"])
+            candidate_metrics = _with_robust_g(summary, candidate_robust)
+            candidate_max_g_p99 = float(summary["max_g_p99"])
+            paired_now = paired_summary is not None
+            paired_max_g_p99: float | None = None
+            paired_robust: float | None = None
+            incumbent_seed: int | None = None
+            if duplicate_of is not None:
+                # Tekrar tespiti: aday tanımı aynı şampiyona karşı daha önce
+                # değerlendirildi → eşleştirilmiş uçuş yok, held kaydı.
+                candidate_score = score(candidate_metrics)
+                decision = _duplicate_decision(
+                    candidate_score, champion_score, duplicate_of, period_generation
+                )
+            elif paired_now:
+                assert paired_summary is not None
+                paired_robust = _robust_g_from_run_dir(paired_summary["run_dir"])
+                paired_metrics = _with_robust_g(paired_summary, paired_robust)
+                paired_max_g_p99 = float(paired_summary["max_g_p99"])
+                incumbent_seed = int(seed)
+                decision = decide_promotion(candidate_metrics, paired_metrics)
+                candidate_score = decision.candidate_score
+                if decision.promoted:
+                    # Şampiyon değişir: sonraki tur aday paketinden türetilir.
+                    incumbent = summary
+                    champion_score = candidate_score
+                    champion_generation = generation
+                else:
+                    # HOLD: şampiyon tanımı KALIR; skoru taze eşleştirilmiş
+                    # koşudan gelir (champion_score = aynı-havuz skoru).
+                    champion_score = decision.incumbent_score
+                if fingerprint is not None:
+                    evaluated_fingerprints[(period_generation, fingerprint)] = generation
+            else:
+                # --no-paired: eski (eşleştirilmemiş) davranış; şampiyonun
+                # kendi son ölçümüyle kıyaslanır. Sağlam G yine uygulanır.
+                incumbent_robust = _robust_g_from_run_dir(incumbent["run_dir"])
+                incumbent_metrics = _with_robust_g(incumbent, incumbent_robust)
+                paired_max_g_p99 = float(incumbent["max_g_p99"])
+                paired_robust = incumbent_robust
+                decision = decide_promotion(candidate_metrics, incumbent_metrics)
+                candidate_score = decision.candidate_score
+                if decision.promoted:
+                    incumbent = summary
+                    champion_score = candidate_score
+                    champion_generation = generation
+                if fingerprint is not None:
+                    evaluated_fingerprints[(period_generation, fingerprint)] = generation
             # HOLD'da şampiyon KALIR: ``prev_package`` şampiyon paketinde
             # kalır → sonraki tur şampiyon tanımından TEKRAR türetilir
             # (tekrar-sarma; son reddedilen tanımdan değil).
@@ -758,23 +1215,54 @@ def run_generations(
                 _IncumbentStep(generation, champion_score, Path(incumbent["snapshot_dir"]))
             )
             verdict = plateau_check(_incumbent_rows(incumbent_chain))
+            promotion_block = _promotion_block(
+                decision,
+                champion_generation,
+                paired=paired_now,
+                incumbent_seed=incumbent_seed,
+                candidate_max_g_p99=candidate_max_g_p99,
+                candidate_max_g_robust=candidate_robust,
+                incumbent_max_g_p99=paired_max_g_p99,
+                incumbent_max_g_robust=paired_robust,
+                duplicate_of=duplicate_of,
+                definition_fingerprint=fingerprint,
+            )
             generations.append(
                 _ok_record(
                     summary,
                     verdict.status,
                     candidate_score,
-                    _promotion_block(decision, champion_generation),
+                    promotion_block,
+                    max_g_robust=candidate_robust,
+                    paired=paired_now,
+                    paired_incumbent_score=decision.incumbent_score,
+                    paired_max_g_p99=paired_max_g_p99,
+                    paired_max_g_robust=paired_robust,
+                    incumbent_seed=incumbent_seed,
+                    duplicate_of=duplicate_of,
+                    definition_fingerprint=fingerprint,
                 )
             )
             append_event(
                 events_path,
                 GEN_COMPLETED_EVENT,
-                _completed_payload(summary, verdict.status),
+                _completed_payload(summary, verdict.status, candidate_robust),
             )
             append_event(
                 events_path,
                 PROMOTION_EVENT,
-                _promotion_payload(generation, decision, champion_generation),
+                _promotion_payload(
+                    generation,
+                    decision,
+                    champion_generation,
+                    paired=paired_now,
+                    incumbent_seed=incumbent_seed,
+                    candidate_max_g_p99=candidate_max_g_p99,
+                    candidate_max_g_robust=candidate_robust,
+                    incumbent_max_g_p99=paired_max_g_p99,
+                    incumbent_max_g_robust=paired_robust,
+                    duplicate_of=duplicate_of,
+                ),
             )
             # Zincir hafızası: bu turun ETKİN ağırlıkları sonraki turun
             # current_action_weights'i olur (durgunlukta boost birikir,
@@ -837,6 +1325,7 @@ def run_generations(
         "max_minutes": float(max_minutes),
         "early_stop": bool(early_stop),
         "base_use_twin": bool(base_use_twin),
+        "paired": bool(paired),
         "generations": generations,
         "epoch_times": epoch_times,
         "epoch_times_path": str(epoch_times_path),

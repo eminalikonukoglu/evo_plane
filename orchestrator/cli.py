@@ -34,11 +34,15 @@ bu turun önizlemesini basar.
 
 ``run-gens`` (Faz 3) çok-nesilli otomatik koşu sürücüsüdür — gece koşusunun
 kalbi (plan.md §8): gen_000 taban koşumu → döngüde evrim turu → şampiyon
-seçim kararı (A5: bileşik skor, ``promoted``/``held``) → defter + plateau
-denetimi (şampiyon zinciri üzerinden); plateau (3 turda şampiyon skorunda
-<%0.05 pp net iyileşme) veya süre bütçesinde erken durur, tekil nesil
-hatalarında zinciri şampiyon paketten sürdürür. ``--dry-run`` koşulacak
-zincirin planını basar. Her çağrı gen_000'dan başlar; kökte önceki koşum
+seçim kararı (A5: bileşik skor, ``promoted``/``held``; W9-B3: aday ve
+şampiyon aynı havuzda/CRN eşleştirilir, sağlam G üst-2 ortalaması kullanılır,
+tekrar tanımlar eşleştirilmiş uçuş yapmadan ``held`` + ``duplicate_of``
+kaydedilir) → defter + plateau denetimi (şampiyon zinciri üzerinden); plateau
+(3 turda şampiyon skorunda <%0.05 pp net iyileşme) veya süre bütçesinde erken
+durur, tekil nesil hatalarında zinciri şampiyon paketten sürdürür.
+``--no-paired`` eşleştirilmiş değerlendirmeyi kapatır (varsayılan açık).
+``--dry-run`` koşulacak zincirin planını (eşleştirme durumu + skor formülü
+dâhil) basar. Her çağrı gen_000'dan başlar; kökte önceki koşum
 (``gen_state.json`` ya da ``artifacts/gen0_run``) varsa üzerine yazma uyarısı
 basılır — kaldığı yerden sürdürme (``--resume``) multigen durum saklamadığı
 için ertelendi (G13).
@@ -247,6 +251,15 @@ def _build_parser() -> argparse.ArgumentParser:
             "Gen 0 tabanını twin-real yerine fallback (use_twin_commands=False) ile "
             "koşturur — eski (v0.11–v0.16) zincir davranışı; evrilmiş nesillerle "
             "aynı mod için varsayılan twin-real'dır."
+        ),
+    )
+    gens_cmd.add_argument(
+        "--no-paired",
+        action="store_true",
+        help=(
+            "Eşleştirilmiş (aynı havuz/CRN) değerlendirmeyi kapatır: her evrim "
+            "turunda şampiyon adayla aynı seed/count havuzunda yeniden koşulmaz; "
+            "eski eşleştirilmemiş kıyaslama kullanılır (varsayılan: paired açık)."
         ),
     )
     gens_cmd.add_argument(
@@ -553,9 +566,10 @@ def _chain_row(record: dict[str, Any]) -> str:
             (``status="ok"`` ya da ``status="error"``).
 
     Returns:
-        ``gen_NNN tohum=... tam=%.. max_g_p99=.. skor=.. süre=..sn OK``
-        biçiminde satır; evrim turlarında şampiyon kararı ve aksiyon
-        özeti, hata kayıtlarında hata mesajı taşınır.
+        ``gen_NNN tohum=... tam=%.. max_g_p99=.. [g_robust=..] skor=.. süre=..sn OK``
+        biçiminde satır; evrim turlarında şampiyon kararı (eşleştirilmiş skor
+        işareti + tekrar tespitinde ``[tekrar: gen_NNN]``) ve aksiyon özeti,
+        hata kayıtlarında hata mesajı taşınır.
     """
     head = f"gen_{int(record['generation']):03d} tohum={record['seed']}"
     if record.get("status") != "ok":
@@ -563,17 +577,25 @@ def _chain_row(record: dict[str, Any]) -> str:
     line = (
         f"{head}  tam=%{float(record['success_rate']) * 100:.2f}  "
         f"max_g_p99={float(record['max_g_p99']):.3f}  "
+    )
+    if record.get("max_g_robust") is not None:  # W9-B3 sağlam G (üst-2 ort.)
+        line += f"g_robust={float(record['max_g_robust']):.3f}  "
+    line += (
         f"skor={float(record.get('score', 0.0)):.4f}  "
         f"süre={float(record['wall_s']):.1f}sn  OK"
     )
     promotion = record.get("promotion")
     if isinstance(promotion, dict):  # A5 şampiyon kuralının tur kararı
         decision = str(promotion.get("decision", "-"))
+        suffix = " (eşleştirilmiş)" if promotion.get("paired") else ""
         line += (
-            f"  [{_PROMOTION_LABELS.get(decision, decision)}:"
+            f"  [{_PROMOTION_LABELS.get(decision, decision)}{suffix}:"
             f" aday {float(promotion.get('candidate_score', 0.0)):.4f} vs "
             f"şampiyon {float(promotion.get('incumbent_score', 0.0)):.4f}]"
         )
+        duplicate_of = promotion.get("duplicate_of")
+        if duplicate_of is not None:  # W9-B3 tekrar tespiti
+            line += f"  [tekrar: gen_{int(duplicate_of):03d}]"
     if record.get("mode") == "evolve":
         line += (
             f"  (aksiyon: {record['actions_applied']} uygulandı /"
@@ -642,19 +664,34 @@ def _run_gens_command(args: argparse.Namespace) -> int:
     root = Path(args.root)
     early_stop = not bool(getattr(args, "no_early_stop", False))
     base_use_twin = not bool(getattr(args, "base_fallback", False))
+    paired = not bool(getattr(args, "no_paired", False))
 
     if args.dry_run:
         from metrics.engine import PLATEAU_THRESHOLD_PCT, PLATEAU_WINDOW
+        from orchestrator.selection import ROBUST_G_TOP_N
 
         seeds = ", ".join(f"gen_{gen:03d}:{base_seed + gen}" for gen in range(n))
         print("Çok-nesilli koşum planı (koşmaz, dosya yazmaz, olay kaydetmez)")
         print(f"Nesil sayısı     : {n}")
         print(f"Nesil başına uçuş: {count}")
-        print(f"Tohumlar         : {seeds} (taban {base_seed}; nesil g → seed+g)")
+        print(
+            f"Tohumlar         : {seeds} (taban {base_seed}; nesil g → seed+g; "
+            "eşleştirilmiş şampiyon aynı tohumu kullanır)"
+        )
         print(f"Süre bütçesi     : {max_minutes:g} dk (yumuşak; nesil ortasında kesilmez)")
         print(
             f"Twin modu        : gen_000 {'twin-real' if base_use_twin else 'fallback'} · "
             f"evrilmiş nesiller twin-real · erken duruş {'açık' if early_stop else 'kapalı'}"
+        )
+        print(
+            "Eşleştirilmiş değ.: "
+            + (
+                "açık — her evrim turunda şampiyon adayla AYNI havuzda "
+                "(aynı seed/count, twin-real) <root>/incumbent_eval altında "
+                "yeniden koşulur (CRN)"
+                if paired
+                else "kapalı (--no-paired) — şampiyonun kendi son ölçümüyle kıyaslanır"
+            )
         )
         print(
             "Süre kaydı       : her nesil sonunda <root>/epoch_times.json güncellenir "
@@ -668,9 +705,14 @@ def _run_gens_command(args: argparse.Namespace) -> int:
         )
         print(
             "Şampiyon kuralı  : bileşik skor (tam ×1.0 + yarı ×0.5 + G ters "
-            "×0.3 + tailstrike ters ×0.2); aday şampiyonu %0.01 pp aşarsa "
-            "yükselir, aşamazsa şampiyon tanımından tekrar türetilir "
-            "(plan A5 maddesi)"
+            f"×0.2 [sağlam G: üst-{ROBUST_G_TOP_N} ort., yoksa p99] + tailstrike "
+            "cezası ×0.2 yalnız oran > 0 iken); aday şampiyonu %0.01 pp aşarsa "
+            "yükselir (eşleştirilmiş skorlar), aşamazsa şampiyon tanımından "
+            "tekrar türetilir (plan A5 maddesi)"
+        )
+        print(
+            "Tekrar tespiti   : aynı şampiyona karşı aynı aday tanımı (kanonik "
+            "sha256) yeniden eşleştirilmiş uçuş yapmadan held kaydedilir"
         )
         print(
             f"Koşmak için      : python -m orchestrator.cli run-gens "
@@ -696,6 +738,7 @@ def _run_gens_command(args: argparse.Namespace) -> int:
             out_root=root,
             early_stop=early_stop,
             base_use_twin=base_use_twin,
+            paired=paired,
         )
     except Exception as exc:  # noqa: BLE001 — Türkçe hata + çıkış 2 (olay yazıldı)
         print(f"Hata: {exc}")
@@ -707,6 +750,15 @@ def _run_gens_command(args: argparse.Namespace) -> int:
         f"Plan / sonuç     : {report['n_planned']} nesil → "
         f"{report['completed']} tamam, {report['failed']} hata"
     )
+    if "paired" in report:
+        print(
+            "Eşleştirilmiş değ.: "
+            + (
+                "açık (şampiyon her turda adayla aynı havuzda koşuldu)"
+                if report.get("paired")
+                else "kapalı (--no-paired)"
+            )
+        )
     print("Nesil zinciri:")
     for record in report["generations"]:
         print(f"  {_chain_row(record)}")

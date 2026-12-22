@@ -15,6 +15,7 @@ Sahiplik: A2 (plan.md §14.1); yazma hakkı yalnızca ``airframe/`` klasöründe
 from __future__ import annotations
 
 import dataclasses
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +25,49 @@ __all__ = ["AircraftDefinition", "Engine", "Geometry", "Mass"]
 
 _ENGINE_TYPES: tuple[str, ...] = ("turbofan", "turbojet", "piston")
 # Şema enum'u ile birebir: aircraft_def.schema.json → engine.type.
+
+
+def _normalize_morph_genes(raw: Any) -> dict[str, float]:
+    """Opsiyonel ``morph_genes`` sözlüğünü doğrular ve kanonik 5-gen sözlüğüne çevirir.
+
+    Tek doğruluk kaynağı ``airframe.morphology.MorphGenes`` sınırlarıdır (kamber
+    0–0.09, ``camber_pos`` 0.20–0.60, kalınlık 0.05–0.20, taper 0.25–1.0, uç
+    burulma −10..5°). Eksik genler ``MorphGenes`` varsayılanlarıyla tamamlanır;
+    bilinmeyen anahtar, sayısal olmayan/sonsuz değer ya da sınır ihlali
+    ``ValueError`` fırlatır. Import tembel yapılır: ``morph_genes is None``
+    (varsayılan) çekirdek tanımı numpy'ye bağımlı kılmaz.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError(  # noqa: TRY004 — sözleşme: geçersiz morph_genes → ValueError
+            f"morph_genes sözlük ya da None olmalı; gelen: {type(raw).__name__}"
+        )
+    try:
+        from .morphology import MORPH_GENE_KEYS, MorphGenes
+    except ImportError as exc:  # pragma: no cover — numpy/sim bağımlılığı eksikse
+        raise ValueError(f"morph_genes doğrulanamadı (morphology import): {exc}") from exc
+    unknown = sorted(str(key) for key in raw if key not in MORPH_GENE_KEYS)
+    if unknown:
+        raise ValueError(
+            f"morph_genes bilinmeyen anahtar içeriyor: {unknown}; geçerli: {MORPH_GENE_KEYS}"
+        )
+    values: dict[str, float] = {}
+    for key in MORPH_GENE_KEYS:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(  # noqa: TRY004 — sözleşme: geçersiz morph_genes → ValueError
+                f"morph_genes.{key} sayısal olmalı: {value!r}"
+            )
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"morph_genes.{key} sonlu olmalı: {value!r}")
+        values[key] = number
+    try:
+        genes = MorphGenes(**values)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"morph_genes geçersiz: {exc}") from exc
+    return {key: float(getattr(genes, key)) for key in MORPH_GENE_KEYS}
 
 
 @dataclass(slots=True, kw_only=True)
@@ -137,9 +181,18 @@ class AircraftDefinition:
     yeniden-parametreleştirildiği ve motorun evrim kolları, plan.md §4)
     ve ``to_dict`` çıktısına dahil edilmez.
 
+    ``morph_genes`` (opsiyonel, ``None`` = eski davranış): W5 morfoloji genleri
+    (``camber``, ``camber_pos``, ``thickness``, ``taper``, ``tip_twist_deg``;
+    sınırlar ``airframe.morphology.MorphGenes`` kurallarıdır). Şema
+    ``additionalProperties`` kısıtı taşımadığı için ek alan şemayı kırmadan
+    geçer; yalnız ``None`` değilken ``to_dict`` çıktısına yazılır — böylece
+    mevcut varsayılan tanım/örnek/çıktılar bayt-bayt aynı kalır. Verilen
+    anahtarlar ``MorphGenes`` varsayılanlarıyla kanonik 5-gen sözlüğüne
+    tamamlanır (kopya; dış sözlük mutasyonu tanımı etkilemez).
+
     Raises:
         ValueError: Alanlar şema koşullarını (pozitiflik, enum, empty ≤ MTOW)
-            ihlal ederse.
+            ya da ``morph_genes`` kurallarını ihlal ederse.
     """
 
     aircraft_id: str
@@ -148,13 +201,16 @@ class AircraftDefinition:
     mass: Mass
     engine: Engine
     base_model: str = ""
+    morph_genes: dict[str, float] | None = None
 
     def __post_init__(self) -> None:
-        """Kimlik alanlarını doğrular (aircraft_id boş olamaz, generation ≥ 0)."""
+        """Kimlik alanlarını ve opsiyonel morfoloji genlerini doğrular."""
         if not self.aircraft_id:
             raise ValueError("aircraft_id boş olamaz (şema minLength: 1)")
         if self.generation < 0:
             raise ValueError(f"generation 0 veya daha büyük olmalı: {self.generation}")
+        if self.morph_genes is not None:
+            self.morph_genes = _normalize_morph_genes(self.morph_genes)
 
     @classmethod
     def example(cls) -> AircraftDefinition:
@@ -185,8 +241,10 @@ class AircraftDefinition:
 
         ``None`` alanlar dışlanır (jsonschema opsiyonel alan uyumu);
         ``base_model`` sözleşme alanı olmadığı için çıktıda yer almaz.
+        ``morph_genes`` yalnız ``None`` değilken (kanonik 5-gen kopyası olarak)
+        yazılır — ``None`` iken çıktı önceki sürümle bayt-bayt aynıdır.
         """
-        return {
+        payload: dict[str, Any] = {
             "aircraft_id": self.aircraft_id,
             "generation": self.generation,
             "geometry": {
@@ -206,6 +264,9 @@ class AircraftDefinition:
                 "max_thrust_n": self.engine.max_thrust_n,
             },
         }
+        if self.morph_genes is not None:
+            payload["morph_genes"] = dict(self.morph_genes)
+        return payload
 
     def __getitem__(self, key: str) -> Any:
         """Şema sözlüğü tarzı salt-okunur erişim (``d["mass"]["empty_kg"]``).
@@ -230,6 +291,8 @@ class AircraftDefinition:
         Raises:
             KeyError: Zorunlu bir alan eksikse; mesaj alan adını ve şemayı
                 gösteren Türkçe bir açıklamadır.
+            ValueError: Diğer alanlar ya da opsiyonel ``morph_genes``
+                doğrulaması başarısızsa (Türkçe mesaj).
         """
         try:
             geometry_data = data["geometry"]
@@ -266,6 +329,9 @@ class AircraftDefinition:
                 sfc_scale=engine_data.get("sfc_scale"),
             ),
             base_model=data.get("base_model", ""),
+            # Opsiyonel W5 morfoloji genleri: yoksa None (eski davranış);
+            # varsa __post_init__ MorphGenes kurallarıyla doğrular/kanonikleştirir.
+            morph_genes=data.get("morph_genes"),
         )
 
     @staticmethod

@@ -56,6 +56,7 @@ def fake_flight(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         telemetry_path: Path | None = None,
         use_twin_commands: bool = False,
         cruise_speedup: float = 1.0,
+        aircraft_def: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         calls.append(
             {
@@ -63,6 +64,7 @@ def fake_flight(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
                 "telemetry_path": telemetry_path,
                 "use_twin_commands": use_twin_commands,
                 "cruise_speedup": cruise_speedup,
+                "aircraft_def": aircraft_def,
             }
         )
         if telemetry_path is not None:
@@ -222,10 +224,10 @@ class _FakePool:
         self.joined += 1
 
 
-def test_tier1_runner_pool_path_passes_cancel_dir_as_seventh_arg(
+def test_tier1_runner_pool_path_passes_cancel_dir_and_aircraft_def_args(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Havuz yolu ``apply_async`` argümanlarına 7. sırada ``cancel_dir`` ekler (None olabilir)."""
+    """Havuz yolu: 7. ``cancel_dir``, 8. ``aircraft_def`` (None olabilir); args 8'li."""
     scenarios = [_scenario(f"pool{i}") for i in range(6)]
     cancel_dir = tmp_path / "cancel"
     cancel_dir.mkdir()
@@ -238,13 +240,39 @@ def test_tier1_runner_pool_path_passes_cancel_dir_as_seventh_arg(
     assert len(fake_pool.calls) == 3  # plan_batches(6) → 3 dilim × 2 senaryo
     for func, args in fake_pool.calls:
         assert func is worker_entry
-        assert len(args) == 7
+        assert len(args) == 8
         assert args[1] == "f16.xml" and args[2] == {"name": "ap"}
-        assert args[6] == cancel_dir
+        assert args[6] == cancel_dir and args[7] is None
     assert fake_pool.terminated == 1 and fake_pool.joined == 1
     # cancel_dir verilmezse 7. argüman None olur ve tüm senaryolar döner.
     fake_pool.cancel_dir = None
     fake_pool.calls.clear()
     all_summaries = runner.run(scenarios, "f16.xml", {"name": "ap"})
     assert [s["scenario_id"] for s in all_summaries] == [f"pool{i}" for i in range(6)]
-    assert all(len(args) == 7 and args[6] is None for _func, args in fake_pool.calls)
+    assert all(
+        len(args) == 8 and args[6] is None and args[7] is None
+        for _func, args in fake_pool.calls
+    )
+
+
+def test_tier1_runner_forwards_aircraft_def_sequential_and_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_flight: list[dict[str, Any]]
+) -> None:
+    """``aircraft_def`` sıralı yolda run_flight'a, havuz yolunda 8. argümana geçer."""
+    scenario = [_scenario("ad1")]
+    aircraft_def = {"aircraft_id": "jet_test", "geometry": {"wingspan_m": 10.0}}
+    # Sıralı yol: worker_entry → run_flight(aircraft_def=...)
+    Tier1Runner(workers=1).run(scenario, "", {"name": "ap"}, aircraft_def=aircraft_def)
+    assert fake_flight[-1]["aircraft_def"] == aircraft_def
+    # Varsayılan: aircraft_def=None → run_flight'a None.
+    Tier1Runner(workers=1).run(scenario, "", {"name": "ap"})
+    assert fake_flight[-1]["aircraft_def"] is None
+    # Havuz yolu: 8. konumsal argüman aircraft_def.
+    fake_pool = _FakePool()
+    monkeypatch.setattr(runner_mod.multiprocessing, "Pool", lambda processes: fake_pool)
+    Tier1Runner(workers=2, batch_size=512, timeout_s=1.0).run(
+        [_scenario(f"ad{i}") for i in range(6)], "", {"name": "ap"},
+        aircraft_def=aircraft_def,
+    )
+    assert len(fake_pool.calls) == 3
+    assert all(args[7] == aircraft_def for _func, args in fake_pool.calls)

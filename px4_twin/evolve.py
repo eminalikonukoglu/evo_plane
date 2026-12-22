@@ -15,13 +15,18 @@ Kapsam:
 * ``GAIN_TARGET_MAP`` — A7 hedef dizgesi (``EvolutionAction.target_param``)
   → ``autopilot_def.gains`` anahtarı / yapısal blok eşlemesi. A7
   ``ACTION_TABLE``'ındaki otopilot ve görev hedeflerinin **tam kapsamını**
-  taşır: 5 kazanç hedefi bugün uygulanır, 2 yapı hedefi blok adı olarak
-  ``structure.blocks``'a yazılır, 2 görev profili hedefi A3/A1
-  sahipliğindedir (skip). ``coverage_table()`` bu kapsamı makine-okur
-  listeler.
-* ``apply_gain_actions`` — ağırlıkla ölçeklenen **küçük** çarpımsal adımla
-  kazanç güncellemesi (kp başına ±%10 bandı); kazanç pozitifliği korunur,
-  sahiplik dışı aksiyonlar ``GainApplyResult.skipped``'e gerekçesiyle düşer.
+  taşır: 6 kazanç hedefinin tamamı canlıdır (W9-B2: ``yaw_pid.kp`` →
+  ``fw_yaw_rate_kp`` ve ``fw.approach_speed_kt`` → ``fw_approach_speed_kt``
+  dâhil her kazanç anahtarı controller'da ``_gain("<anahtar>")`` ile okunur;
+  ``tests/test_live_actions.py`` bunu kaynak taramasıyla doğrular), 3 yapı
+  hedefi blok adı olarak ``structure.blocks``'a yazılır, 3 görev profili
+  hedefi A3/A1 sahipliğindedir (skip). ``coverage_table()`` bu kapsamı
+  makine-okur listeler.
+* ``apply_gain_actions`` — ağırlıkla ve ``step_scale`` ile ölçeklenen
+  **küçük** çarpımsal adımla kazanç güncellemesi (kp başına ±%10 bandı;
+  durgunluk boost'u ``step_scale`` ×1/×2/×3/×4 → adım ±%40 tavanına kadar
+  büyür); kazanç pozitifliği korunur, sahiplik dışı aksiyonlar
+  ``GainApplyResult.skipped``'e gerekçesiyle düşer.
 * ``roundtrip_def`` — uygulanan sözleşmenin ``from_definition →
   to_definition`` gidiş-dönüş birebirliği + ``validate_mapping`` kanıtı +
   10 adımlık sentetik ``step`` dumanı (NaN yok, komutlar aralığında).
@@ -69,12 +74,20 @@ metrik gürültüsünü maskeleyebilir; (2) PX4 tuner pratiği kaba ayarı büy�
 adımla, ince ayarı %5-10 bandıyla yapar; evrim döngüsü ince-ayar
 rejimindedir; (3) kötü bir adım sonraki nesilde ters yönde küçük adımla
 düzeltilebilir. ``recommend`` birleşmesi aynı hedefi tek aksiyonda
-topladığından etkiler üst üste binmez. Clamp YOK: birincil aksiyonda bile
-etkili adım %9'dur (0.90 × %10), sertifika tavanı gerektirmeyecek kadar
-küçüktür — tavan kararı Faz 2+'ya bırakıldı (README "Stub'lar ve Yol
-Haritası").
+topladığından etkiler üst üste binmez.
 
-Kazanç pozitifliği: pozitif kazanç × (1 ± 0.10) her zaman pozitiftir
+W9-B2 adım çarpanı: ``apply_gain_actions(..., step_scale=...)`` (varsayılan
+1.0 — geriye uyum). A7 ``adapt_actions`` durgunluk boost merdivenini
+(×1/×2/×3/×4) bu çarpanla geçirir: etkili adım
+``signed_step = yön × ağırlık × %10 × step_scale``. ``step_scale``
+``[MIN_STEP_SCALE, MAX_STEP_SCALE]`` = [0.25, 4.0] bandı dışındaysa
+``ValueError``; güvenlik tavanı ``MAX_ABS_SIGNED_STEP`` = ±%40'tır (weight ≤
+1, %10, ×4 → en fazla ±%40; aşım ``ValueError``). Böylece değer her adımda
+pozitif kalır (en kötü 0.60 × kazanç) ve taşma imkânsızdır; pozitiflik iç
+değişmezi yine ``RuntimeError`` ile savunulur. Clamp (değer kırpma) YOK:
+değer bandı yerine adım tavanı doğrulanır.
+
+Kazanç pozitifliği: pozitif kazanç × (1 ± 0.40) her zaman pozitiftir
 (değişmez, ``RuntimeError`` ile savunulur); ``gains``'te 0/negatif gelen
 hedef kazancı DOKUNULMAZ ve ``skipped``'e gerekçeyle düşer — çarpımsal yasa
 sıfır kazancı hareket ettiremez, negatif kazanç ise polarite bozar.
@@ -100,6 +113,9 @@ from .controller import COMMAND_CHANNELS, DEFAULT_GAINS, PX4Twin
 __all__ = [
     "GAIN_STEP_FRACTION",
     "GAIN_TARGET_MAP",
+    "MAX_ABS_SIGNED_STEP",
+    "MAX_STEP_SCALE",
+    "MIN_STEP_SCALE",
     "AppliedBlock",
     "AppliedGain",
     "GainApplyResult",
@@ -110,10 +126,22 @@ __all__ = [
     "roundtrip_def",
 ]
 
-#: Birim ağırlık başına göreli kazanç adımı: signed_step = yön × ağırlık × 0.10.
-#: Birincil aksiyon (0.90) ±%9, yardımcı (0.40) ±%4 etkir; gerekçe modül
+#: Birim ağırlık başına göreli kazanç adımı:
+#: ``signed_step = yön × ağırlık × 0.10 × step_scale``. Birincil aksiyon
+#: (0.90) step_scale=1'de ±%9, yardımcı (0.40) ±%4 etkir; gerekçe modül
 #: docstring'indedir ("küçük adımlar, evrim yakınsaması").
 GAIN_STEP_FRACTION: float = 0.10
+
+MIN_STEP_SCALE: float = 0.25
+#: Etkin adım çarpanı alt sınırı (metrics.strategy.MIN_STEP_SCALE ile aynı).
+
+MAX_STEP_SCALE: float = 4.0
+#: Etkin adım çarpanı üst sınırı: durgunluk boost tavanı ×4.
+
+MAX_ABS_SIGNED_STEP: float = 0.40
+#: Tek aksiyonun işaretli göreli adım tavanı (|signed_step| ≤ 0.40):
+#: weight ≤ 1, GAIN_STEP_FRACTION = 0.10, step_scale ≤ 4 → en fazla ±%40;
+#: pozitif kazanç × (1 − 0.40) = 0.60 × kazanç > 0 — taşma/negatiflik imkânsız.
 
 #: Bu modülün (otopilot tarafının) sahiplik türleri; diğer türler skip'e düşer.
 _OWNED_TYPES: frozenset[ActionType] = frozenset(
@@ -187,7 +215,8 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
         structural_block=None,
         note=(
             "r rate döngüsü (havada yaw damper); DEFAULT_GAINS 0.5 "
-            "(cmd per rad/s)."
+            "(cmd per rad/s). CANLI: controller._gain('fw_yaw_rate_kp') "
+            "yaw-rate kanalını sürer."
         ),
     ),
     "throttle_pid.kp": GainTargetSpec(
@@ -208,7 +237,8 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
         note=(
             "Ayrı flare PID'i yok (Faz-5 glideslope+VS yasası); A7 'oturma "
             "hızı kontrolü' → VS geri besleme kazancı fw_pitch_vs_kp "
-            "(rad/(fps))."
+            "(rad/(fps)). CANLI: controller._gain('fw_pitch_vs_kp') dikey hız "
+            "yasasında (faz 3-5) okunur."
         ),
     ),
     "fw.approach_speed_kt": GainTargetSpec(
@@ -218,9 +248,9 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
         structural_block=None,
         note=(
             "A7 flare_speed_law DECREASE hedefi → yaklaşma-hız referansı "
-            "tabanı (kt); ikiz faz 4-5'te bu kazancı yaklaşma/flare hız "
-            "yasasının tabanı olarak okur (controller._approach_speed_ref). "
-            "DEFAULT_GAINS 150.0 (plan §2b '150 kt taban')."
+            "tabanı (kt); ikiz faz 4-5'te bu kazancı controller._approach_speed_ref "
+            "içinde _gain('fw_approach_speed_kt') ile canlı okur (W9-B4 hız "
+            "yasası). DEFAULT_GAINS 150.0 (plan §2b '150 kt taban')."
         ),
     ),
     # --- Bugün uygulanan yapı hedefleri (blok adı sözleşmeye yazılır) -------
@@ -242,7 +272,9 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
         structural_block="flare_trigger_phase_gate",
         note=(
             "Flare tetik irtifası faz kapısı bloğu olarak structure.blocks'a "
-            "yazılır; 'phase' yapısal belirteçlidir → validate_mapping temiz."
+            "yazılır; 'phase' yapısal belirteçlidir → validate_mapping temiz. "
+            "DEFAULT_GAINS'te karşılık gelen sayısal anahtar YOK (uydurulmadı); "
+            "blok adı sözleşme taşıyıcısıdır, davranışı ikizde henüz bağlanmadı."
         ),
     ),
     "flare.speed_law_block": GainTargetSpec(
@@ -302,12 +334,14 @@ class AppliedGain:
         action_type: Aksiyon türü (A7 ``ActionType``; AUTOPILOT_GAIN).
         direction: Uygulanan yön (A7 ``Direction``).
         weight: Aksiyon ağırlığı (0-1).
-        signed_step: Etkili işaretli göreli adım (yön × ağırlık × %10).
+        signed_step: Etkili işaretli göreli adım
+            (yön × ağırlık × %10 × ``step_scale``).
         before: Uygulama öncesi kazanç (anahtar yoksa DEFAULT_GAINS değeri).
         after: Uygulama sonrası kazanç (pozitif; clamp yok).
         from_default: Kazanç anahtarı sözleşmede yoktu ve DEFAULT_GAINS
             değerinden türetildi mi? (True ise uygulama anahtarı
             *malzemeler*: evrim izi sözleşmeye yazılır.)
+        step_scale: Uygulamada kullanılan etkin adım çarpanı (varsayılan 1.0).
     """
 
     target_param: str
@@ -319,6 +353,7 @@ class AppliedGain:
     before: float
     after: float
     from_default: bool
+    step_scale: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -453,9 +488,26 @@ def _validate_map() -> None:
             )
 
 
+def _validate_step_scale(value: Any, label: str = "step_scale") -> float:
+    """Etkin adım çarpanını [MIN_STEP_SCALE, MAX_STEP_SCALE] bandında doğrular."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{label} sayısal olmalı; gelen: {value!r}")
+    scale = float(value)
+    if not math.isfinite(scale):
+        raise ValueError(f"{label} sonlu olmalı; gelen: {value!r}")
+    if not MIN_STEP_SCALE <= scale <= MAX_STEP_SCALE:
+        raise ValueError(
+            f"{label} [{MIN_STEP_SCALE}, {MAX_STEP_SCALE}] dışında: {scale} "
+            "(durgunluk boost'u ×1/×2/×3/×4 adım çarpanıdır)"
+        )
+    return scale
+
+
 def apply_gain_actions(
     definition: PX4Twin | dict[str, Any],
     actions: Sequence[EvolutionAction],
+    *,
+    step_scale: float = 1.0,
 ) -> GainApplyResult:
     """Evrim aksiyonlarını otopilot sözleşmesine uygular (plan.md §4 Adım 6, A5).
 
@@ -492,6 +544,10 @@ def apply_gain_actions(
             ile doğrulanıp kanonik biçime çevrilir.
         actions: A7 aksiyon listesi (genelde ``metrics.actions.recommend``
             çıktısı); ``EvolutionAction`` dışı öğe reddedilir.
+        step_scale: Etkin adım çarpanı (varsayılan 1.0 — geriye uyum);
+            durgunluk boost merdiveni ×1/×2/×3/×4'ü apply katmanına taşır.
+            ``[MIN_STEP_SCALE, MAX_STEP_SCALE]`` dışı ``ValueError``; etkili
+            adım ``MAX_ABS_SIGNED_STEP`` (±%40) tavanını aşamaz.
 
     Returns:
         GainApplyResult: ``applied_gains``/``applied_blocks``/``skipped``
@@ -510,6 +566,7 @@ def apply_gain_actions(
     base = _as_contract(definition, "definition")
     if isinstance(actions, (str, bytes)) or not isinstance(actions, Sequence):
         raise TypeError(f"actions liste/demet olmalı; gelen: {type(actions).__name__}")
+    scale = _validate_step_scale(step_scale)
 
     gains: dict[str, float] = dict(base["gains"])
     blocks: list[str] = list(base.get("structure", {}).get("blocks", []))
@@ -572,10 +629,16 @@ def apply_gain_actions(
                 )
                 continue
             sign = 1.0 if action.direction is Direction.INCREASE else -1.0
-            signed_step = sign * action.weight * GAIN_STEP_FRACTION
+            signed_step = sign * action.weight * GAIN_STEP_FRACTION * scale
+            if abs(signed_step) > MAX_ABS_SIGNED_STEP + 1e-12:
+                raise ValueError(
+                    f"{action.target_param}: etkili adım ±%{MAX_ABS_SIGNED_STEP * 100:.0f} "
+                    f"tavanını aşıyor: {signed_step:.4f} (weight={action.weight}, "
+                    f"step_scale={scale})"
+                )
             after = current * (1.0 + signed_step)
             if not math.isfinite(after) or after <= 0.0:
-                raise RuntimeError(  # iç değişmez: pozitif × (1 ± 0.1) her zaman pozitif
+                raise RuntimeError(  # iç değişmez: pozitif × (1 ± 0.4) her zaman pozitif
                     f"pozitiflik değişmezi ihlali: {spec.gain_key} {current!r} → {after!r}"
                 )
             gains[spec.gain_key] = after
@@ -590,6 +653,7 @@ def apply_gain_actions(
                     before=current,
                     after=after,
                     from_default=from_default,
+                    step_scale=scale,
                 )
             )
             continue
@@ -834,7 +898,10 @@ def coverage_table() -> list[dict[str, Any]]:
             if spec is not None and owned:
                 if spec.gain_key is not None:
                     status = "apply"
-                    detail = f"gains.{spec.gain_key} ±{GAIN_STEP_FRACTION:.0%}/ağırlık"
+                    detail = (
+                        f"gains.{spec.gain_key} ±{GAIN_STEP_FRACTION:.0%}/ağırlık "
+                        "×step_scale (controller._gain canlı okur)"
+                    )
                 else:
                     status = "apply"
                     detail = f"structure.blocks += {spec.structural_block}"

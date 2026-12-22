@@ -13,7 +13,7 @@ panel / CLI ──► [SQLite kuyruk: artifacts/w6_queue/queue.sqlite3] ◄─�
 | Dosya | İçerik |
 |-------|--------|
 | `store.py` | `QueueStore`: `meta`, `batches`, `jobs`, `workers`, `audit` tabloları. `create_batch` (reuse: `scenario_hash + def_hash`), atomik `claim` (`aging_s=3600.0` ile yaşlanmalı öncelik: `priority + MAX(0.0, now - created_at) / aging_s`; `aging_s <= 0` → eski `priority DESC, id ASC`; `attempts+1`, lease token/süre; `cancel_requested=1` işleri almaz), süresi dolan lease kurtarma, `renew_lease`, `complete` (`infra_failure=`), `fail` (gecikmeli retry), `retry_job`/`retry_failed` (bayrakları sıfırlar), `cancel_job`/`cancel_batch`, kooperatif iptal (`request_cancel` → `"canceled"`/`"cancel_requested"`/`None`, `cancel_running(job_id, lease_token=…)`, `is_cancel_requested`), `delete_batch` (running engeli), denetim kaydı (`add_audit(actor, action, *, target="", detail="", now=None) -> id`; `list_audit(*, limit=50, action=None)` — en yeni önce `at DESC, id DESC`, alanlar `id, at, actor, action, target, detail`; `limit < 1` → `ValueError`, `limit > 500` → 500'e kırpılır, `AUDIT_LIST_MAX_LIMIT = 500`; `action` süzgeci eylem adına bakar), `count_jobs(*, batch_id=None, status=None, outcome=None, search=None)` (`list_jobs` ile aynı süzgeç anlamı, aynı `status` enum doğrulaması), `stats` (`infra_failures`), `list_batches`, `list_jobs`, `get_job` (`cancel_requested`, `infra_failure`), `evaluation_inputs`, W6.3 SQL tarafı değerlendirme agregasyonu: `evaluation_aggregates(batch_id)` (parti yoksa `None`; `counts`, `outcomes` yalnız `done`, `infra_failures`, `done`, `crash` (`json_each` ile `"crash"`), `tailstrikes` (`json_extract(summary_json,'$.tailstrike') = 1`), `max_g` `{min,max,mean,p99,count}` ya da `None` — p99 `metrics.engine._percentile` tavan indeks kuralı, `probability_mass_done`, `probability_mass_all`, `weighted` `{success,partial,failure,max_g_sum,max_g_mass}`), `breakdown_aggregates(batch_id, *, mtow_kg=12000.0)` (parti yoksa `None`; `admin.evaluation` ile birebir 5 boyut/kovalar, sabit sıra hız/yön/kütle, `(-n, key)` arıza türü/faz; kova alanları `key, n, evaluated, full_success, partial_success, failure, max_g_sum, max_g_count, probability_sum, weighted_done_mass, weighted_success`; boş kova yok), `done_summaries(batch_id)` (`id ASC` çözülmüş `done` özetleri), `scenario_map(batch_id)` (`scenario_id → scenario`, tüm işler), `failure_reason_counts(batch_id, *, limit=20)` (`failure_reasons_json` geçerli JSON dizisi olan işlerde `json_each` ile sebep sayımı; bozuk JSON/dizi olmayan satırlar ve dizi/nesne öğeleri atlanır, skalerler eski `str(reason)` karşılığına çevrilir; sıra sayı azalan, eşitlikte ilk görülme `MIN(id * 1000000 + öğe sırası)` artan; `limit < 1` → `[]`, bilinmeyen parti → `[]`; dönen kayıtlar `{reason, count}`), işçi kaydı/kalp atışı (`register_worker`, `heartbeat_worker`, `touch_worker` — yalnız kalp atışı/durum/güncel iş, `stop_worker`, `list_workers`). Şema sürümü `meta.schema_version = "w6_queue/3"`; `w6_queue/1` ve `w6_queue/2` dosyaları açılışta otomatik yükseltilir: eksik `jobs` kolonları (`cancel_requested`, `infra_failure`, varsayılan 0) `PRAGMA table_info(jobs)` kontrolüyle `ALTER TABLE jobs ADD COLUMN` ile eklenir, `audit` tablosu + `idx_audit_action` indeksi `CREATE ... IF NOT EXISTS` ile kurulur; bilinmeyen sürüm açık hatayla (`ValueError`) reddedilir. |
-| `worker.py` | `run_worker(...)` + CLI. Kuyruktan parça (`--chunk`) çeker, partiye göre gruplar, `runner.run(scenarios, "", autopilot_def, telemetry_dir=…, use_twin_commands=…, cruise_speedup=…)` çağırır. Varsayılan runner çözümü `pool_mode` ile belirlenir: `auto` (varsayılan) `workers > 1` iken **`_PersistentPoolRunner`** (tek kalıcı `spawn` havuzu; parça başına yeni `Pool` yok), `workers == 1` iken süreç içi seri `Tier1Runner(workers=1)`; `persistent` kalıcı havuzu, `per_chunk` eski `Tier1Runner(workers)` davranışını zorlar; `runner=`/`runner_factory=` enjekte edilmişse o kullanılır ve `pool_mode` yok sayılır. Uzun runner çağrısında daemon kalp atışı thread'i (`heartbeat_interval_s`, varsayılan 10 sn; `<=0` kapalı) `QueueStore(store.path)` ile `touch_worker` çağırır. Her iş için `runs/<batch_id>/summaries/<scenario_id>.json` yazılır; `cancel_requested=1` işler runner öncesi/sonrası `cancel_running` ile `canceled` olur (özet yazılmaz; telemetri dosyası her kiplinde silinir). `outcome="failure"` + boş `failure_reasons` + `max_g=0.0` → `complete(infra_failure=True)`. Üstel geri çekilme (iş başına) ve chunk-içi bisect retry aşağıda. W6.3: parça-içi kooperatif iptal gözcüsü (`cancel_poll_s=1.0` → `runs/<batch>/cancel/<safe_name(scenario_id)>.cancel` işaretleri; `cancel_poll_s<=0` kapalı) ve otomatik telemetri yaş politikası (`telemetry_retention_days=0.0` kapalı; `telemetry_retention_interval_s=3600.0`, `<=0` yalnız başlangıç). |
+| `worker.py` | `run_worker(...)` + CLI. Kuyruktan parça (`--chunk`) çeker, partiye göre gruplar, `runner.run(scenarios, "", autopilot_def, telemetry_dir=…, use_twin_commands=…, cruise_speedup=…, aircraft_def=…)` çağırır (B1: `aircraft_def` yalnız bu parametreyi/`**kwargs` kabul eden runner'a geçir; `_PersistentPoolRunner` havuz `apply_async` argümanı 8. eleman olarak `aircraft_def`). Varsayılan runner çözümü `pool_mode` ile belirlenir: `auto` (varsayılan) `workers > 1` iken **`_PersistentPoolRunner`** (tek kalıcı `spawn` havuzu; parça başına yeni `Pool` yok), `workers == 1` iken süreç içi seri `Tier1Runner(workers=1)`; `persistent` kalıcı havuzu, `per_chunk` eski `Tier1Runner(workers)` davranışını zorlar; `runner=`/`runner_factory=` enjekte edilmişse o kullanılır ve `pool_mode` yok sayılır. Uzun runner çağrısında daemon kalp atışı thread'i (`heartbeat_interval_s`, varsayılan 10 sn; `<=0` kapalı) `QueueStore(store.path)` ile `touch_worker` çağırır. Her iş için `runs/<batch_id>/summaries/<scenario_id>.json` yazılır; `cancel_requested=1` işler runner öncesi/sonrası `cancel_running` ile `canceled` olur (özet yazılmaz; telemetri dosyası her kiplinde silinir). `outcome="failure"` + boş `failure_reasons` + `max_g=0.0` → `complete(infra_failure=True)`. Üstel geri çekilme (iş başına) ve chunk-içi bisect retry aşağıda. W6.3: parça-içi kooperatif iptal gözcüsü (`cancel_poll_s=1.0` → `runs/<batch>/cancel/<safe_name(scenario_id)>.cancel` işaretleri; `cancel_poll_s<=0` kapalı) ve otomatik telemetri yaş politikası (`telemetry_retention_days=0.0` kapalı; `telemetry_retention_interval_s=3600.0`, `<=0` yalnız başlangıç). |
 
 ## W7 — kuyruk sözleşmesi ve panelsiz araçlar
 
@@ -185,9 +185,11 @@ yazılır. `run_worker` çıkışında (try/finally) runner'ın `close` metodu v
   (terminate=True → `terminate()` + `join()`), idempotent. Görevler
   `plan_batches` + `chunked(..., batch_size)` dilimleridir; her dilim
   `pool.apply_async(entry, (chunk, aircraft_xml_path, autopilot_def,
-  telemetry_dir, use_twin_commands, cruise_speedup, cancel_dir))` ile gönderilir
-  (7. argüman `cancel_dir`; varsayılan `None`) ve `async_result.get(timeout=timeout_s)`
-  ile beklenir. `TimeoutError` ya da başka
+  telemetry_dir, use_twin_commands, cruise_speedup, cancel_dir, aircraft_def))`
+  ile gönderilir (7. argüman `cancel_dir`, 8. argüman `aircraft_def`; ikisi de
+  varsayılan `None`; 8. argümanı kabul etmeyen eski 7 parametreli girişlere
+  imza bir kez okunarak eski 7'li biçim gönderilir) ve
+  `async_result.get(timeout=timeout_s)` ile beklenir. `TimeoutError` ya da başka
   istisna → o dilimdeki senaryolar için `summarize(scenario, "failure", 0.0)`
   (düşürülmüş özet: `failure`, `failure_reasons=[]`, `max_g=0.0`); özet
   dönmeyen senaryolar da aynı şekilde kapatılır; sonuçlar `scenario_id` ile
@@ -214,7 +216,8 @@ yazılır. `run_worker` çıkışında (try/finally) runner'ın `close` metodu v
   `replace`) yazar. Runner'a `cancel_dir=` anahtar sözcüğü YALNIZ imzasında
   `cancel_dir` parametresi ya da `**kwargs` varsa geçirilir
   (`inspect.signature` ile bir kez). `runner_jsbsim.runner.worker_entry`
-  (7. konumsal argüman) ve `Tier1Runner.run(..., cancel_dir=None)` her
+  (7. konumsal argüman; 8. argüman `aircraft_def`) ve
+  `Tier1Runner.run(..., cancel_dir=None)` her
   senaryodan önce işareti `_cancel_name` (= `engine.worker.safe_name`) ile
   arar; işaretli senaryo uçuş koşulmadan atlanır (özet/telemetri yok, dönen
   listede yer almaz). Atlanan iş `is_cancel_requested` kontrolüyle `canceled`
@@ -245,10 +248,33 @@ yazılır. `run_worker` çıkışında (try/finally) runner'ın `close` metodu v
   kapalıyken parçadaki tüm işler aynı yolla denenir. Özet dönmeyen iş aynı yolla
   denenir; geçersiz `flight_summary` (ör. bilinmeyen `outcome`) retry'sız
   `failed` olur.
-- **Tanım paketi:** `{aircraft_def, autopilot_def, options}`; `options`
+- **Tanım paketi (B1):** `{aircraft_def, autopilot_def, options}`; `options`
   `use_twin_commands` (varsayılan `true`) ve `cruise_speedup` (varsayılan `1.0`).
-  Tier-1 uçuşu paket-içi f16 modelini kullanır (`aircraft_def` uçuş fiziğini
-  değiştirmez; `autopilot_def` + `options` etki eder).
+  `_process_group` `normalize_def_bundle(batch["def_bundle"])` içindeki
+  `aircraft_def`'i YALNIZ `run` imzası `aircraft_def` parametresi ya da
+  `**kwargs` kabul eden runner'a `aircraft_def=` anahtar sözcüğüyle geçirir
+  (`_runner_accepts_param`; eski sahte runner imzaları bozulmaz, `_run_isolated`
+  özyinelemeli bisect çağrılarına da aynı kwarg'ı taşır).
+  `worker_entry` (8. konumsal argüman) ve `_PersistentPoolRunner` (havuz
+  `apply_async` 8. argüman, sahte/özel 7 parametreli girişlerde eski 7'li
+  biçim) bunu `Tier1Runner.run` → `run_flight(aircraft_def=...)` zinciriyle
+  gerçek Tier-1 uçuşuna ulaştırır: `aircraft_def` verilmişse JSBSim paket-içi
+  stok `f16` yerine tanım-bazlı parametrik varyant modeli
+  (`export_f16_variant`: geometri/kütle/CG/iniş takımı + VLM aero ölçekleme +
+  uygulanabilirse motor yaması; önbellek `EVO_VARIANT_CACHE` ya da
+  `artifacts/w6_variants/<sha256>/`) yüklenir; işçi süreçleri aynı önbelleği
+  paylaşır (atomik tmp→rename, yarış-güvenli). Varyantta toplam uçak kütlesi
+  senaryo `mass_kg`'a eşitlenir: boş ağırlık JSBSim'den (`inertia/weight-lbs`,
+  `load_ic` sonrası/`run_ic` öncesi; tanımın `mass.empty_kg` değeriyle
+  çapraz kontrollü) okunur, yakıt `clamp(mass_kg·2.20462 − empty_lbs, 3000,
+  12954)` ile tanklara yüklenir; tank tavanı/alt sınır kırpımı
+  `aircraft_variant.mass` (`clamped`, `clamp`, `mass_actual_kg`,
+  `mass_delta_kg`) alanında açıkça raporlanır, `mass_real_kg` gerçek toplam
+  kütledir. Stok yol (`aircraft_def=None`) `DRY_LBS=17630 lb` sabitiyle
+  değişmeden kalır. Export/şema/yükleme hatası
+  stok `f16`'ya DÜŞMEZ: açık Türkçe `ValueError`/`RuntimeError` porsiyon
+  hatası olarak yüzeye çıkar (izolasyon açıkken iş retry'a düşer). Ayrıntı:
+  `runner_jsbsim/README.md` "Tanım-bazlı JSBSim modeli (B1)".
 - **`wall_s`:** `flight_summary` duvar süresi taşımaz; iş kaydına yalnız tek
   işlik parçada (parça süresi) ya da özette sayısal `wall_s` varsa yazılır.
 - **Telemetri dosya adı:** `telemetry/<safe_name(scenario_id)>.csv` (veya `.csv.gz`).

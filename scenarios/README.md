@@ -282,16 +282,24 @@ from metrics.actions import recommend
 from scenarios.mission import apply_profile_actions, gen_mission_scenarios
 
 actions = recommend({"root_causes": ["wind_shear"]})
-result = apply_profile_actions(actions)            # taban: FULL_MISSION
+result = apply_profile_actions(actions)            # taban: FULL_MISSION, step_scale=1.0
+boosted = apply_profile_actions(actions, step_scale=3.0)  # durgunluk boost ×3 (W9-B2)
 pool = gen_mission_scenarios(3, profile=result.profile)  # evrilmiş profille
 ```
+
+`step_scale` (anahtar sözcük, varsayılan 1.0) `metrics.strategy.adapt_actions`
+çıktısının `step_scale` alanından gelir; `evolve_generation` profil bacağına
+aynı çarpanı geçirir (W9-B2). Kırpım yine her adımda uygulanır: ör.
+`180 kt`, `profile.approach_speed` ağırlık 0.90 ile ×4'te `162.0 kt` olur;
+üst/alt bantta istek sınıra kırpılır ve `bound` raporlanır.
 
 ### Kurallar
 
 | Kural | Değer |
 |---|---|
 | Uygulanan hedefler | `approach.speed_margin_kt` ve `profile.approach_speed` → YAKLAŞMA fazının `speed_kt`'si (iki ad da aynı faza aynı kuralla uygulanır; uygulanan ad `ProfileAppliedAction.target_param`'da korunur) |
-| Adım | `yön × ağırlık × 5 kt` (birincil 0.90→4.5, destek 0.60→3.0, yardımcı 0.40→2.0) |
+| Adım | `yön × ağırlık × 5 kt × step_scale` (step_scale=1.0: birincil 0.90→4.5, destek 0.60→3.0, yardımcı 0.40→2.0) |
+| Adım çarpanı (`step_scale`, W9-B2) | Varsayılan 1.0 (geriye uyum); durgunluk boost merdiveni ×1/×2/×3/×4 → birincil aksiyon 0.90 için -4.5 / -9.0 / -13.5 / -18.0 kt (kesin artan). Bant `[PROFILE_MIN_STEP_SCALE, PROFILE_MAX_STEP_SCALE] = [0.25, 4.0]` dışı `ValueError`; adım güvenlik tavanı `MAX_APPROACH_STEP_KT = 20 kt` (aşım `ValueError`; weight ≤ 1 ve ×4 ile zaten en fazla 20 kt) |
 | Mutlak bant | `[40, 200] kt` — alt: havuzun 0-40 kt rüzgâr bandıyla tutarlılık (en güçlü havuz rüzgârı yaklaşma hızına erişemez); üst: 200 kt tavan (taban 180 + 20 kt pay) |
 | Kırpım | Bant dışı istek sınıra kırpılır (`bound`="low"/"high", istenen≠uygulanan şeffaf); kırpım sıfır hareket üretirse aksiyon gerekçeyle `skipped` |
 | Donmuşluk | Fazlar `dataclasses.replace` ile KOPYA üzerinde değişir; `FULL_MISSION` asla değiştirilmez |

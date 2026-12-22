@@ -244,34 +244,34 @@ def test_apply_actions_accepts_dict_input_and_keeps_identity() -> None:
 
 
 def test_coverage_table_lists_full_scope_with_statuses() -> None:
-    """28 satır; 5 apply / 3 pending / 20 foreign; owner etiketleri doğru."""
+    """28 satır; 7 apply (5 alan + 2 gradyan) / 1 pending / 20 foreign."""
     rows = coverage_table()
 
     assert len(rows) == 28
     assert Counter(row["status"] for row in rows) == {
-        "apply": 5,
-        "pending": 3,
+        "apply": 7,
+        "pending": 1,
         "foreign": 20,
     }
 
     apply_rows = [row for row in rows if row["status"] == "apply"]
     assert all(row["owner"] == "a2-airframe" for row in apply_rows)
-    assert all(str(row["detail"]).startswith("geometry.") for row in apply_rows)
-    assert {row["target_param"] for row in apply_rows} == {
+    field_rows = [row for row in apply_rows if str(row["detail"]).startswith("geometry.")]
+    gradient_rows = [row for row in apply_rows if not str(row["detail"]).startswith("geometry.")]
+    assert {row["target_param"] for row in field_rows} == {
         "wing.area",
         "landing_gear.height",
         "tail.volume_ratio",
         "rudder.area",
     }
+    # W9-B2: wing.structural_margin artık canlı — gradyan bacağı yoluyla.
+    assert {row["target_param"] for row in gradient_rows} == {"wing.structural_margin"}
+    assert all("gradyan" in str(row["detail"]) for row in gradient_rows)
+    assert all("impose_structural=True" in str(row["detail"]) for row in gradient_rows)
 
     pending = [row for row in rows if row["status"] == "pending"]
-    assert {row["target_param"] for row in pending} == {
-        "payload.margin_kg",
-        "wing.structural_margin",
-    }
-    pending_owner = {row["target_param"]: row["owner"] for row in pending}
-    assert pending_owner["payload.margin_kg"] == "a2-a1-budget"
-    assert pending_owner["wing.structural_margin"] == "a2-airframe"
+    assert {row["target_param"] for row in pending} == {"payload.margin_kg"}
+    assert pending[0]["owner"] == "a2-a1-budget"
 
     foreign = [row for row in rows if row["status"] == "foreign"]
     assert {row["owner"] for row in foreign} == {"a5-autopilot", "a3-mission"}

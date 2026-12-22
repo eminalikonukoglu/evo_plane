@@ -12,9 +12,14 @@ Akış (her döngü):
    ``priority + max(0, now - created_at) / aging_s`` (``aging_s <= 0`` → eski
    ``priority DESC, id ASC``).
 2. İşler partiye (``batch_id``) göre gruplanır; parti tanım paketi (``aircraft_def``
-   + ``autopilot_def`` + ``options``) önbellekten alınır.
+   + ``autopilot_def`` + ``options``) önbellekten alınır. ``aircraft_def`` (B1)
+   yalnız ``run`` imzası ``aircraft_def`` parametresi ya da ``**kwargs`` kabul
+   eden runner'a ``aircraft_def=`` ile geçirilir (eski sahte runner'lar
+   etkilenmez); ``runner_jsbsim`` tarafında tanım-bazlı JSBSim varyantına
+   dönüşür (``flight.prepare_aircraft_variant``; export/şema/yükleme hatası
+   stok f16'ya düşmez, porsiyon hatası olarak yüzeye çıkar).
 3. ``runner.run(scenarios, "", autopilot_def, telemetry_dir=…,
-   use_twin_commands=…, cruise_speedup=…)`` çağrılır. Varsayılan runner
+   use_twin_commands=…, cruise_speedup=…, aircraft_def=…)`` çağrılır. Varsayılan runner
    ``pool_mode`` ile belirlenir (madde 8): ``workers > 1`` iken
    ``_PersistentPoolRunner`` (gerçek giriş ``runner_jsbsim.runner.worker_entry``;
    tembel import), ``workers == 1`` iken ``runner_jsbsim.runner.Tier1Runner``
@@ -251,6 +256,7 @@ def _run_isolated(
     use_twin_commands: bool = False,
     cruise_speedup: float = 1.0,
     cancel_dir: Path | None = None,
+    aircraft_def: dict[str, Any] | None = None,
     isolate: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Runner'ı çağırır; hata durumunda senaryo grubunu bisect ederek izole eder.
@@ -263,6 +269,10 @@ def _run_isolated(
         cancel_dir: Verilmişse (``None`` değilse) runner'a ``cancel_dir=``
             anahtar sözcüğü olarak geçirilir; ``None`` ise hiç gönderilmez
             (``cancel_dir`` kabul etmeyen eski runner'lar etkilenmez).
+        aircraft_def: Verilmişse (``None`` değilse) runner'a ``aircraft_def=``
+            anahtar sözcüğü olarak geçirilir (``_process_group`` yalnız
+            imzasında bu parametre/``**kwargs`` olan runner'a gönderir);
+            ``None`` ise hiç gönderilmez (eski runner'lar etkilenmez).
         isolate: ``True`` (varsayılan) → runner istisna fırlatırsa grup > 1 ise
             ikiye bölünüp yarılar özyinelemeli çağrılır; tekil senaryoda istisna
             ``errors[scenario_id] = "<Tür>: <mesaj>"`` olur. ``False`` → istisna
@@ -282,6 +292,8 @@ def _run_isolated(
     }
     if cancel_dir is not None:
         kwargs["cancel_dir"] = cancel_dir
+    if aircraft_def is not None:
+        kwargs["aircraft_def"] = aircraft_def
     try:
         raw = runner.run(items, aircraft_xml_path, autopilot_def, **kwargs)
     except Exception as exc:
@@ -305,14 +317,42 @@ def _run_isolated(
     return [], {}
 
 
+def _accepts_positional_aircraft_def(entry: Any) -> bool:
+    """Havuz girişi 8. konumsal argümanı (``aircraft_def``) kabul ediyor mu?
+
+    ``worker_entry`` 8 parametrelidir (8. = ``aircraft_def``). Eski 7
+    parametreli sahte/özel girişler (``*args`` yok) etkilenmesin diye imza
+    bir kez okunur: 8 konumsal parametre ya da ``*args`` varsa 8'li argüman
+    gönderilir, değilse eski 7'li biçim korunur. İmza okunamayan
+    çağrılabilirlerde güvenli taraf eski 7'li biçimdir.
+    """
+    try:
+        signature = inspect.signature(entry)
+    except (TypeError, ValueError):  # pragma: no cover — imzası okunamayan giriş
+        return False
+    positional = 0
+    for parameter in signature.parameters.values():
+        if parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if parameter.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return positional >= 8
+
+
 class _PersistentPoolRunner:
     """Kalıcı işçi havuzu koşumcusu: parça başına yeni ``Pool`` yerine bir kez açılır.
 
     ``run()`` senaryoları ``runner_jsbsim.runner.plan_batches`` +
     ``chunked(..., batch_size)`` ile görev dilimlerine böler; her dilim
     ``pool.apply_async(entry, (chunk, aircraft_xml_path, autopilot_def,
-    telemetry_dir, use_twin_commands, cruise_speedup, cancel_dir))`` ile
-    havuza gider (7. argüman ``cancel_dir``; ``None`` olabilir).
+    telemetry_dir, use_twin_commands, cruise_speedup, cancel_dir,
+    aircraft_def))`` ile havuza gider (7. argüman ``cancel_dir``, 8. argüman
+    ``aircraft_def``; ikisi de ``None`` olabilir). 8. argümanı kabul etmeyen
+    eski 7 parametreli girişlere eski 7'li biçim gönderilir (imza bir kez
+    okunur, ``_accepts_positional_aircraft_def``).
     Sonuçlar ``async_result.get(timeout=timeout_s)`` ile beklenir; zaman aşımı
     ya da başka bir istisna o dilimdeki senaryolar için düşürülmüş
     ``summarize(scenario, "failure", 0.0)`` özeti üretir (Tier1Runner'daki
@@ -426,13 +466,16 @@ class _PersistentPoolRunner:
         use_twin_commands: bool = False,
         cruise_speedup: float = 1.0,
         cancel_dir: Path | None = None,
+        aircraft_def: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Senaryoları kalıcı havuza dilimler hâlinde dağıtır; sıra korunur.
 
         ``cancel_dir`` havuza gönderilen her dilimin 7. konumsal argümanıdır
-        (``worker_entry`` her senaryodan önce işaret dosyasını kontrol eder).
-        Zaman aşımı/``apply_async`` hatasında havuz terminate+join edilir,
-        bekleyen dilimler düşürülür ve sonraki ``run()`` için havuz sıfırlanır.
+        (``worker_entry`` her senaryodan önce işaret dosyasını kontrol eder);
+        ``aircraft_def`` 8. konumsal argümandır (parametrik gövde tanımı;
+        ``None`` → stok f16). Zaman aşımı/``apply_async`` hatasında havuz
+        terminate+join edilir, bekleyen dilimler düşürülür ve sonraki
+        ``run()`` için havuz sıfırlanır.
         """
         if not scenarios:
             return []
@@ -449,6 +492,16 @@ class _PersistentPoolRunner:
             for chunk in chunked(batch, batch_size)
         ]
         by_id: dict[str, dict[str, Any]] = {}
+        entry_args: tuple[Any, ...] = (
+            aircraft_xml_path,
+            autopilot_def,
+            telemetry_dir,
+            use_twin_commands,
+            cruise_speedup,
+            cancel_dir,
+        )
+        if _accepts_positional_aircraft_def(entry):
+            entry_args = (*entry_args, aircraft_def)
 
         def _drop(chunk: Sequence[dict[str, Any]]) -> None:
             for scenario in chunk:
@@ -463,15 +516,7 @@ class _PersistentPoolRunner:
             try:
                 async_result = pool.apply_async(
                     entry,
-                    (
-                        chunk,
-                        aircraft_xml_path,
-                        autopilot_def,
-                        telemetry_dir,
-                        use_twin_commands,
-                        cruise_speedup,
-                        cancel_dir,
-                    ),
+                    (chunk, *entry_args),
                 )
             except Exception:  # noqa: BLE001 — dilim hatası düşürülür, havuz asla kilitlenmez
                 _drop(chunk)
@@ -786,11 +831,11 @@ def _worker_lease_renew(
         thread.join()
 
 
-def _runner_accepts_cancel_dir(runner: Any) -> bool:
-    """``runner.run`` imzası ``cancel_dir`` parametresi ya da ``**kwargs`` kabul ediyor mu?
+def _runner_accepts_param(runner: Any, name: str) -> bool:
+    """``runner.run`` imzası ``name`` parametresini ya da ``**kwargs`` kabul ediyor mu?
 
     Eski sahte runner'ların imzasına dokunmamak için bir kez kontrol edilir:
-    yalnız kabul eden runner'a ``cancel_dir=`` gönderilir.
+    yalnız kabul eden runner'a ``name=`` anahtar sözcüğü gönderilir.
     """
     run_fn = getattr(runner, "run", None)
     if not callable(run_fn):
@@ -799,12 +844,31 @@ def _runner_accepts_cancel_dir(runner: Any) -> bool:
         signature = inspect.signature(run_fn)
     except (TypeError, ValueError):  # pragma: no cover — imza okunamayan çağrılabilir
         return False
-    if "cancel_dir" in signature.parameters:
+    if name in signature.parameters:
         return True
     return any(
         parameter.kind is inspect.Parameter.VAR_KEYWORD
         for parameter in signature.parameters.values()
     )
+
+
+def _runner_accepts_cancel_dir(runner: Any) -> bool:
+    """``runner.run`` imzası ``cancel_dir`` parametresi ya da ``**kwargs`` kabul ediyor mu?
+
+    Eski sahte runner'ların imzasına dokunmamak için bir kez kontrol edilir:
+    yalnız kabul eden runner'a ``cancel_dir=`` gönderilir.
+    """
+    return _runner_accepts_param(runner, "cancel_dir")
+
+
+def _runner_accepts_aircraft_def(runner: Any) -> bool:
+    """``runner.run`` imzası ``aircraft_def`` parametresi ya da ``**kwargs`` kabul ediyor mu?
+
+    Eski (``aircraft_def`` tanımayan) sahte runner'lara gönderilmez; kabul
+    eden runner'a ``_process_group`` partinin ``def_bundle.aircraft_def``
+    değerini ``aircraft_def=`` anahtar sözcüğüyle geçirir.
+    """
+    return _runner_accepts_param(runner, "aircraft_def")
 
 
 def _write_cancel_marker(cancel_dir: Path, scenario_id: str) -> Path:
@@ -1056,6 +1120,11 @@ def _process_group(
     run_cancel_dir = (
         cancel_dir if cancel_dir is not None and _runner_accepts_cancel_dir(runner) else None
     )
+    # Tanım-bazlı model (B1): bundle'daki aircraft_def yalnız kabul eden
+    # runner'a geçer (eski sahte runner imzaları bozulmaz).
+    run_aircraft_def = (
+        bundle["aircraft_def"] if _runner_accepts_aircraft_def(runner) else None
+    )
     cancel_targets = {int(job["id"]): str(job["scenario_id"]) for job in active_jobs}
     try:
         try:
@@ -1097,6 +1166,7 @@ def _process_group(
                     use_twin_commands=bool(options["use_twin_commands"]),
                     cruise_speedup=float(options["cruise_speedup"]),
                     cancel_dir=run_cancel_dir,
+                    aircraft_def=run_aircraft_def,
                     isolate=bool(isolate_runner_errors),
                 )
         finally:

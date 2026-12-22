@@ -48,7 +48,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from dataclasses import dataclass, fields, replace
-from math import isclose
+from math import isclose, isfinite
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +78,10 @@ from .xml_export import (
 __all__ = [
     "ACTION_TARGET_MAP",
     "ENGINE_TARGET_MAP",
+    "GRADIENT_WING_TARGETS",
+    "MAX_ABS_SIGNED_STEP",
+    "MAX_STEP_SCALE",
+    "MIN_STEP_SCALE",
     "AppliedAction",
     "ApplyResult",
     "ClampedAction",
@@ -87,6 +91,22 @@ __all__ = [
     "coverage_table",
     "roundtrip_verify",
 ]
+
+#: Etkin adım çarpanı bandı ve güvenlik tavanı (W9-B2). Varsayılan 1.0
+#: geriye uyumludur; durgunluk boost merdiveni (×1/×2/×3/×4) apply katmanına
+#: ``step_scale`` ile geçer: ``signed_step = yön × ağırlık × adım_boyu ×
+#: step_scale``. En büyük adım boyu ±%5, weight ≤ 1, step_scale ≤ 4 →
+#: |signed_step| ≤ 0.20 < 0.40 (taşma/negatiflik imkânsız).
+MIN_STEP_SCALE: float = 0.25
+MAX_STEP_SCALE: float = 4.0
+MAX_ABS_SIGNED_STEP: float = 0.40
+
+#: Gradyan kanat bacağını (``optimize_wing`` → ``apply_optimized``) tetikleyen
+#: A7 hedefleri (W9-B2): ``wing.area`` küçük-adım + gradyanla yönetilir;
+#: ``wing.structural_margin`` sözleşme alanı değildir (apply_actions doğrudan
+#: yazmaz) — canlı yolu evolve_generation gradyan bacağıdır
+#: (``run0._wing_gradient_leg``; ``impose_structural=True``).
+GRADIENT_WING_TARGETS: frozenset[str] = frozenset({"wing.area", "wing.structural_margin"})
 
 #: xml_export ile aynı birim sabitleri (JSBSim İngiliz birimleri ↔ sözleşme SI).
 #: Burada yerel tutulur; xml_export'un özel (alt çizgili) adları import edilmez.
@@ -159,7 +179,8 @@ ACTION_TARGET_MAP: dict[str, TargetSpec] = {
         step_fraction=0.02,
         note=(
             "Kanat alanı ±%2/nesil (limit kutusu 20-40 m²); XML'de "
-            "metrics/wingarea (FT2) olarak görünür."
+            "metrics/wingarea (FT2) olarak görünür. W9-B2: GRADIENT_WING_TARGETS "
+            "üyesi → evolve_generation'da optimize_wing gradyan bacağı da devreye girer."
         ),
     ),
     "landing_gear.height": TargetSpec(
@@ -211,10 +232,11 @@ ACTION_TARGET_MAP: dict[str, TargetSpec] = {
         step_fraction=0.0,
         note=(
             "Yapısal marj sözleşme alanı değildir (donmuş sözleşmeye alan "
-            "eklenmez — plan.md §14.3); CANLI A2 yolu AirframeDesigner.optimize: "
-            "RCA etiketi (shear_energy_mgmt/heavy_shear_crash) → ağırlık seti → "
-            "optimizer.optimize_wing(impose_structural=True) → apply_optimized. "
-            "apply_actions aksiyon katmanı için pending."
+            "eklenmez — plan.md §14.3); CANLI A2 yolu evolve_generation gradyan "
+            "bacağıdır (W9-B2): GRADIENT_WING_TARGETS → run0._wing_gradient_leg → "
+            "optimizer.optimize_wing(impose_structural=True) → apply_optimized "
+            "(fate='applied_gradient', yapısal alan deltaları airframe_changed_fields'e "
+            "girer). apply_actions doğrudan yazmaz (sözleşmede sayısal alan yok)."
         ),
     ),
     # --- A5 (PX4 ikizi) sahipliğindeki hedefler -----------------------------
@@ -590,10 +612,27 @@ def _lookup_target(target_param: str) -> TargetSpec | None:
     return spec if spec is not None else ENGINE_TARGET_MAP.get(target_param)
 
 
+def _validate_step_scale(value: Any, label: str = "step_scale") -> float:
+    """Etkin adım çarpanını [MIN_STEP_SCALE, MAX_STEP_SCALE] bandında doğrular."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{label} sayısal olmalı; gelen: {value!r}")
+    scale = float(value)
+    if not isfinite(scale):
+        raise ValueError(f"{label} sonlu olmalı; gelen: {value!r}")
+    if not MIN_STEP_SCALE <= scale <= MAX_STEP_SCALE:
+        raise ValueError(
+            f"{label} [{MIN_STEP_SCALE}, {MAX_STEP_SCALE}] dışında: {scale} "
+            "(durgunluk boost'u ×1/×2/×3/×4 adım çarpanıdır)"
+        )
+    return scale
+
+
 def apply_actions(
     definition: AircraftDefinition | dict[str, Any],
     actions: Sequence[EvolutionAction],
     limit_box: LimitBox | None = None,
+    *,
+    step_scale: float = 1.0,
 ) -> ApplyResult:
     """Evrim aksiyonlarını gövde tanımına uygular (plan.md §4 Adım 6, A2 tarafı).
 
@@ -632,6 +671,10 @@ def apply_actions(
             çıktısı); ``EvolutionAction`` dışı öğe reddedilir.
         limit_box: Uygulanacak kutu; ``None`` ise ``DEFAULT_LIMIT_BOX``
             (plan.md §2 karar 15: kutu nesiller arası sabittir).
+        step_scale: Etkin adım çarpanı (varsayılan 1.0 — geriye uyum);
+            durgunluk boost merdiveni ×1/×2/×3/×4'ü apply katmanına taşır.
+            ``[MIN_STEP_SCALE, MAX_STEP_SCALE]`` dışı ``ValueError``; etkili
+            adım ``MAX_ABS_SIGNED_STEP`` (±%40) tavanını aşamaz.
 
     Returns:
         ``ApplyResult``: ``applied``/``clamped``/``skipped`` kayıt demetleri ve
@@ -649,6 +692,7 @@ def apply_actions(
     base = _as_definition(definition, "definition")
     if isinstance(actions, (str, bytes)) or not isinstance(actions, Sequence):
         raise TypeError(f"actions liste/demet olmalı; gelen: {type(actions).__name__}")
+    scale = _validate_step_scale(step_scale)
     box = limit_box if limit_box is not None else DEFAULT_LIMIT_BOX
     if not isinstance(box, LimitBox):
         raise TypeError(f"limit_box LimitBox olmalı; gelen: {type(box).__name__}")
@@ -721,7 +765,13 @@ def apply_actions(
             current = baseline
 
         sign = 1.0 if action.direction is Direction.INCREASE else -1.0
-        signed_step = sign * action.weight * spec.step_fraction
+        signed_step = sign * action.weight * spec.step_fraction * scale
+        if abs(signed_step) > MAX_ABS_SIGNED_STEP + 1e-12:
+            raise ValueError(
+                f"{action.target_param}: etkili adım ±%{MAX_ABS_SIGNED_STEP * 100:.0f} "
+                f"tavanını aşıyor: {signed_step:.4f} (weight={action.weight}, "
+                f"step_scale={scale})"
+            )
         requested = current * (1.0 + signed_step)
         final_value = requested
         bound: str | None = None
@@ -1296,6 +1346,13 @@ def coverage_table(*, include_engine: bool = False) -> list[dict[str, Any]]:
             owned = action.action_type in _AIRFRAME_OWNED_TYPES
             if owned and spec.field_path is not None:
                 status, detail = "apply", spec.field_path
+            elif owned and action.target_param in GRADIENT_WING_TARGETS:
+                status = "apply"
+                detail = (
+                    "gradyan: optimizer.optimize_wing(impose_structural=True) → "
+                    "apply_optimized (run0._wing_gradient_leg); apply_actions doğrudan "
+                    "yazmaz (sözleşme alanı değil)"
+                )
             elif not owned:
                 status, detail = "foreign", _FOREIGN_REASONS[action.action_type]
             else:

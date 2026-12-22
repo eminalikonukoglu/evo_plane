@@ -12,7 +12,9 @@ yüksek sadakatli Python ikiziyle (A5) birlikte JSBSim'de headless uçurulur;
   `contracts/schemas/flight_result.schema.json`) ve `flight_summary`
   kayıtları (`contracts/schemas/flight_summary.schema.json`; alanlar
   `summarize` ile birebir üretilir, `tier="tier1"`).
-- **Tüketir:** `aircraft.xml` (A2), senaryo kayıtları /
+- **Tüketir:** `aircraft_def.json` (A2; parametrik gövde tanımı → Tier-1
+  JSBSim varyantı, B1), `aircraft.xml` (A2; sözleşme alanı, Tier-1'de bilgi
+  amaçlı), senaryo kayıtları /
   `scenario_pool.parquet` (A3, `contracts/schemas/scenario.schema.json`),
   `autopilot_def.json` (A5 PX4 ikizi kazançları).
 - **Sahiplik:** yalnızca `runner_jsbsim/` klasörü (plan.md §14.2). Koşum
@@ -28,7 +30,7 @@ yüksek sadakatli Python ikiziyle (A5) birlikte JSBSim'de headless uçurulur;
 | Dosya | İçerik |
 |---|---|
 | `runner.py` | `Tier1Runner` (`workers=5`, `batch_size=512`, `timeout_s=120.0`), `chunked`, `plan_batches`, `summarize`, `worker_entry`, `main` (CLI: `--smoke-gen --twin real|fallback`) |
-| `flight.py` | `run_flight` — gerçek tek-uçuş JSBSim koşumu (120 Hz fizik + ikiz mod-ayrıklı: `fallback` 100 Hz prob / `real` komut tüketimi + Gen-0 taban yedeği + `cruise_speedup` seyir sıkıştırması), `DEFAULT_AUTOPILOT_DEF`, `DRIVABLE_FCS_CHANNELS` |
+| `flight.py` | `run_flight` — gerçek tek-uçuş JSBSim koşumu (120 Hz fizik + ikiz mod-ayrıklı: `fallback` 100 Hz prob / `real` komut tüketimi + Gen-0 taban yedeği + `cruise_speedup` seyir sıkıştırması + opsiyonel `aircraft_def` tanım-bazlı varyant modeli), `prepare_aircraft_variant`, `variant_cache_key`, `variant_cache_root`, `VARIANT_CACHE_ENV`, `DEFAULT_AUTOPILOT_DEF`, `DRIVABLE_FCS_CHANNELS` |
 | `smoke.py` | `run_smoke` (f16 + reset00 yönetimsiz smoke koşumu), `Tier1CostEstimate`, CLI — Faz 1 hız ölçümü (plan.md §11) |
 | `profile.py` | `run_scaling_profile` (bütçe-farkındalıklı gerçek paralel ölçekleme eğrisi), `extrapolate` (1M saat + iyileşme % + doygunluk), CLI — plan.md §10 kalibrasyonu |
 | `_lazy.py` | `require_jsbsim()` — tembel import; jsbsim yoksa Türkçe `ImportError` |
@@ -89,6 +91,145 @@ yakıt tanklarıyla enjekte edilir (taban 3.000 lb; yakıt=0 → itki=0
   süreleri. Sonuç eşleme: kaza → `failure(crash)`; temas yok →
   `partial_success`; iniş G > 3.0 → `hard_landing`; temas sonrası sapma
   > 200 m → `runway_exit`.
+
+## Tanım-bazlı JSBSim modeli (B1 — `aircraft_def` parametrik varyant)
+
+W8 analizi kök nedeni: Tier-1 uçuşu `aircraft_def`'i hiç kullanmıyordu
+(`FGFDMExec(None); load_model("f16"); load_ic("reset00", True)`); geometri/
+airframe evrimi uçuşu değiştiremiyordu. B1 bunu bağlar:
+
+- **API (geriye uyumlu):**
+  `run_flight(scenario, autopilot_def=None, *, telemetry_path=None,
+  use_twin_commands=False, cruise_speedup=1.0, aircraft_def=None)`.
+  `Tier1Runner.run(..., *, telemetry_dir=None, use_twin_commands=False,
+  cruise_speedup=1.0, cancel_dir=None, aircraft_def=None)` (keyword-only;
+  `cancel_dir` 7. konumsal argüman olarak kalır).
+  `worker_entry(batch, aircraft_xml_path, autopilot_def, telemetry_dir=None,
+  use_twin_commands=False, cruise_speedup=1.0, cancel_dir=None,
+  aircraft_def=None)` — 8. konumsal argüman `aircraft_def`; havuz
+  `apply_async` argüman listesinin 8. elemanı (7 parametreli eski sahte
+  girişler etkilenmez; giriş imzası bir kez okunur).
+  `engine.worker._process_group` `normalize_def_bundle` sonucundaki
+  `aircraft_def`'i YALNIZ `run` imzası `aircraft_def` ya da `**kwargs` kabul
+  eden runner'a `aircraft_def=` ile geçirir (`_runner_accepts_param`;
+  eski sahte runner'lar etkilenmez). `aircraft_xml_path` hâlâ bilgi
+  amaçlıdır (Tier-2/geriye uyum); Tier-1 modelinin kaynağı `aircraft_def`'tir.
+- **`aircraft_def=None` (varsayılan):** eski stok davranış birebir —
+  paket-içi `f16` + `reset00`; `prepare_aircraft_variant` çağrılmaz,
+  `result["aircraft_id"] == "f16"`, `aircraft_variant` bloğu yoktur.
+- **`aircraft_def` sözlük:** `AircraftDefinition.from_dict` (şema
+  doğrulaması; eksik/geçersiz alan → Türkçe `ValueError`) →
+  `prepare_aircraft_variant` → `export_f16_variant(definition, tmp_dir,
+  reset_name=jsbsim_model_name(definition), aero_scaling=True,
+  engine_patch=<uygulanabilir>)` + `verify_variant` self-check →
+  `manifest.json` → atomik rename. Yükleme:
+  `fdm.set_root_dir(jsbsim paketi)` + `fdm.set_aircraft_path(<varyant
+  dizini>)` + `fdm.load_model(<model>, False)` +
+  `fdm.load_ic("reset_<model>", True)` (varyant reset dosyası yoksa stok
+  `reset00` adına düşülür; model dosyası yoksa/`load_model` False → Türkçe
+  `RuntimeError`). Varyant dizini self-contained'dır (uçak XML + reset +
+  `engine/` + `Systems/`).
+- **Motor yaması kapısı (açık kayıt):** `export_f16_variant(engine_patch=True)`
+  motor kollarını `xml_export` evrim bantlarına karşı doğrular (itki ölçeği
+  0.7-1.3 × Gen 0 129 kN, spool 1.6-2.6 sn, sfc 0.7-1.4; yalnız turbofan).
+  Sözleşme örneği `AircraftDefinition.example()` (W8 `gen_000` tabanı:
+  2×76000 N) bant dışıdır (0.589). Bu tanımda **yalnız motor dosyası yaması
+  atlanır**: varyant yine tanım-bazlı üretilir (geometri/kütle/CG/gear +
+  VLM aero ölçekleme), `manifest.variant_cache.engine_patch_applied=false`
+  + `engine_patch_skip_reason` ve dönen `aircraft_variant`
+  `engine_patch=false` + `engine_patch_skip_reason` bunu açıkça yazar; stok
+  f16'ya dönüş YOKTUR. Bant içi itki (ör. 129000-167700 N) motor dosyasını
+  yamalar (`milthrust`/`maxthrust`, `tsfc`/`atsfc`, `bypassratio`) ve
+  manifest `engine_patch` bloğu kanıtlanır.
+- **Hata felsefesi:** `aircraft_def is None` dışında stok `f16`'ya fallback
+  YOKTUR. Export hatası (VLM/AeroSandbox yok, şablon bozuk, bağımlılık
+  eksik), doğrulama hatası veya yükleme hatası açık Türkçe
+  `ValueError`/`RuntimeError` fırlatır; havuz/watchdog bunu porsiyon
+  düşmesi olarak görür (sessiz yanlış modelle uçuş olmaz).
+- **Önbellek:** kök `EVO_VARIANT_CACHE` ortam değişkeni ya da
+  `<repo>/artifacts/w6_variants/` (gitignored). Anahtar
+  `variant_cache_key(aircraft_def, engine_patch=...)`:
+  `sha256(canonical_json({cache_schema, export={aero_scaling, engine_patch},
+  exporter_sha256 (airframe/xml_export.py), aircraft_def}))` — tanımın TAM
+  sözlüğü (içsel `engine.spool_tau_s`/`sfc_scale` dâhil), export seçenekleri
+  ve export kodu imzası dâhil. Dizin `<kök>/<hash>/` (`<model>.xml`,
+  `reset_<model>.xml`, `engine/`, `Systems/`, `manifest.json`). Yazım
+  yarış-güvenlidir: export geçici `.tmp-<hash>-*` dizinine yapılır,
+  doğrulanır, `os.rename` ile atomik yayınlanır; aynı anda export eden
+  ikinci süreç `OSError` alır, hedef geçerliyse kendi tmp dizinini silip
+  hazır dizini kullanır (`race_lost=True`), artık tmp dizin bırakmaz.
+  İkinci çağrıda export/verify tekrarlanmaz (`from_cache=True`,
+  `export_s=0.0`; ölçüm ~0.0007-0.0009 sn, ilk export ~0.05-0.13 sn sıcak /
+  ~1.0-2.5 sn AeroSandbox ilk yükleme dâhil).
+- **Varyant kütle/yakıt hesabı (toplam kütle = senaryo `mass_kg`; stok yol
+  DEĞİŞMEZ):** stok yolda (`aircraft_def=None`) yakıt hâlâ
+  `clamp(mass_kg·2.20462 − DRY_LBS=17630, MIN_FUEL_LBS=3000, TANK_INT+TANK_EXT=12954)`
+  ve `mass_real = (DRY_LBS+fuel)·0.45359237` formülüyle birebir eskisi gibi
+  hesaplanır (ek `run_ic` yok). Varyantta boş ağırlık JSBSim'den ölçülür:
+  `load_ic` sonrası, `run_ic` ÖNCESİ `inertia/weight-lbs` (JSBSim 1.3.3'te
+  tank yakıtı `run_ic`'e kadar ağırlığa katılmaz; değer boş gövde + varsa
+  pointmass'lerdir: örnek 6400 kg → 14109.5848 lb, çapa 7900 kg →
+  17416.5187 lb) ve tanımın `mass.empty_kg` değeriyle (`/0.45359237`;
+  tolerans `max(1 lb, %1)`) çapraz kontrol edilir; çelişki açık Türkçe
+  `RuntimeError`'dır. (Tankları sıfırlayıp `run_ic()` çağırmak da aynı boş
+  ağırlığı verir; ancak ikinci bir `run_ic` JSBSim'in özellik kataloğunda
+  görünmeyen iç durumunu kaydırdığından aynı kütleyle farklı yörünge üretir
+  — ölçüm: tek `run_ic` G 3.7407 vs çift `run_ic` G 3.6126, aynı 11903 kg —
+  bu yüzden kurulum stokla aynı tek `run_ic` akışındadır.) Yakıt:
+  `fuel = clamp(mass_kg·2.20462 − empty_lbs, 3000, 12954)`, tank dağıtımı
+  aynı (int 6972 / ext 5982, ikişer tank); `run_ic` sonrası toplam ağırlık
+  JSBSim'den (`inertia/weight-lbs`) okunur ve `empty_lbs + fuel` ile
+  tutarlılığı denetlenir. Tank tavanı/alt sınır hedefe yetmezse kırpım
+  `aircraft_variant.mass` bloğunda açıkça yazılır: `empty_mass_kg`,
+  `empty_mass_lbs`, `fuel_lbs`, `target_mass_kg`, `mass_actual_kg`,
+  `mass_delta_kg`, `clamped`, `clamp` (`"min_fuel"` | `"max_tank"` | `null`).
+  Ham dönüşte `mass_real_kg` varyantta artık gerçek toplam kütledir;
+  `fuel_end_lbs` = uçuş sonu ağırlık − varyantın ölçülen boş ağırlığı (stokta
+  − `DRY_LBS`). `flight_result` şemasına yeni alan EKLENMEZ (şema dosyasında
+  `additionalProperties` kısıtı yok; yine de kütle ayrıntısı yalnız ham
+  dönüşteki `aircraft_variant.mass` + `mass_real_kg`/`fuel_end_lbs` ile
+  taşınır).
+- **Sonuç alanları (mevcut alanlar kırılmaz, `flight_summary` şeması
+  DEĞİŞMEZ):** ham dönüşte `aircraft_id` (stok `"f16"`, varyant
+  `definition.aircraft_id`) ve varyantta `aircraft_variant`
+  (`model`, `cache_key`, `out_dir`, `reset_ic`, `from_cache`, `export_s`,
+  `engine_patch`, `engine_patch_skip_reason`, `aero_scaling`,
+  `engine_patch_manifest`, `mass`). `flight_result` (telemetri istendiğinde):
+  `aircraft_id` serbest metin (şemada `minLength: 1`, enum yok) stokta
+  `"f16"`, varyantta `definition.aircraft_id`; varyantta ek olarak
+  `aircraft_model` + `aircraft_def_hash`. Telemetri CSV başlığı/meta satırı
+  ve `summarize` özeti değişmez.
+- **XML/metrics notu (dürüst sınır):** `aircraft_def` geometrisi (örnek
+  taban 9.96 m / 27.87 m²) stok `f16.xml` `<metrics>` değerlerinden farklıdır
+  (stok `wingspan=30 ft=9.144 m`, `chord=11.32 ft`, `wingarea=300 ft²`);
+  export `Pilot` pointmass'ını kaldırır (stock 17630 lb → tanım
+  `mass.empty_kg`). Bu yüzden "kimlik çapası" tanımı bile (aero ölçek 1,
+  motor bayt-özdeş) stokla birebir aynı uçmaz — ölçüm §"B1 ölçümü".
+- **B1 ölçümü (4 senaryo `g42-000000..3`: rüzgâr 0/20 kt, yön 90°,
+  none/engine; 12 t; fallback; kütle düzeltmesi sonrası):** stok 4/4
+  beklendiği gibi (`partial/full/partial/full`, G 3.08/3.06/3.10/3.01, temas
+  batışı 0/0.014/0/0.031 m/s). Varyantlarda toplam kütle artık 12000 kg'a
+  sabitlendi (örnek: boş 6400 kg + 12345.9 lb yakıt; çapa: 7900 kg +
+  9038.9 lb; ikisi de ±1 kg içinde 12000 kg, kırpım yok). Buna rağmen
+  varyantlar stoktan belirgin farklı iniş üretiyor: çapa `g42-000001`
+  `full_success` G 3.612 / batış 2.302 m/s / vc 201.9 kt, `g42-000002`
+  `failure(crash)` batış 7.893 m/s, `g42-000003` `failure(hard_landing)`
+  G 6.184 / batış 4.693 m/s; örnek `AircraftDefinition.example()` 4/4
+  `failure` (`crash`/`hard_landing`/`crash`/`hard_landing`, G 3.88-7.40,
+  batış 2.37-5.65 m/s; motor yaması bant dışı → atlandı). Kütle düzeltmesi
+  örnek varyantın toplamını ~10403 → 12000 kg'a taşıdı (g42-000001
+  `hard_landing` G 8.537→7.404, batış 4.998→5.655 m/s): kütle farkı hesabı
+  düzeltmiştir, ancak varyant-stok iniş farkının ana kaynağı kütle değil
+  `<metrics>` patch'idir (chord 11.32→9.18 ft = ~−%19 pitch moment ölçeği,
+  wingspan 30→32.68 ft) — bu `airframe/xml_export` patch kapsamının dürüst
+  sınırıdır. VLM ölçekli geometri varyantı (+%15 alan, +%10 açıklık)
+  çapaya göre `g42-000003`'ü `full_success`'e (G 3.534, batış 0.996 m/s,
+  vc 193.1 kt), `g42-000002`'yi `partial_success`'e (go-around, sapma
+  143.6 m) taşır; motor +%5 varyantı (129→135.45 kN,
+  `engine_patch.identity=false`, milthrust 17800→18690) çapadan farklı
+  sonuç verir (g42-000001 `hard_landing` G 5.016 / batış 3.173 m/s;
+  g42-000003 `full_success` batış 2.262 m/s). Ayrıntılı 4 senaryo tablosu:
+  W9 B1 raporu + `tests/test_flight_variant.py`.
 
 ## Go-around = yarı başarı politikası (plan.md §2 karar 9, 2026-12-18)
 

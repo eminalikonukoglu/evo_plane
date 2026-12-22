@@ -98,6 +98,7 @@ class _StubRunner:
         tag: str,
         autopilot_def: dict,
         use_twin_commands: bool = False,
+        aircraft_def: dict | None = None,
     ) -> list[dict]:
         """Koşum çağrısını kaydeder; senaryo sırasına göre özet üretir."""
         self.calls.append(
@@ -106,6 +107,7 @@ class _StubRunner:
                 "tag": tag,
                 "workers": self.workers,
                 "autopilot": dict(autopilot_def),
+                "aircraft_def": None if aircraft_def is None else dict(aircraft_def),
                 "twin": bool(use_twin_commands),
             }
         )
@@ -124,11 +126,13 @@ def _stub_run_flight(calls: list[dict[str, Any]]) -> Any:
         *,
         telemetry_path: Path | None = None,
         use_twin_commands: bool = False,
+        aircraft_def: dict | None = None,
     ) -> dict[str, Any]:
         calls.append(
             {
                 "scenario_id": str(scenario["scenario_id"]),
                 "autopilot": dict(autopilot_def),
+                "aircraft_def": None if aircraft_def is None else dict(aircraft_def),
                 "twin": bool(use_twin_commands),
             }
         )
@@ -263,6 +267,11 @@ def test_evolve_generation_full_turn_numbers_event_and_package(
     assert flight_call["scenario_id"] == "m43-000000"
     assert flight_call["twin"] is True
     assert flight_call["autopilot"]["name"] == "gen001-evolved"
+    # W9-B2/B1: evrilmiş aircraft_def (dict) hem toplu koşuma hem şampiyon
+    # telemetri uçuşuna geçirilir; snapshot iziyle aynı kimliği taşır.
+    assert runner_call["aircraft_def"]["aircraft_id"] == "jet_f16class_g001"
+    assert runner_call["aircraft_def"]["generation"] == 1
+    assert flight_call["aircraft_def"]["aircraft_id"] == "jet_f16class_g001"
 
     # Ölçü deltaları: kaynak kanıtı %25 → hedef stub koşumu (tek senaryo) %100.
     assert summary["source_success_rate"] == pytest.approx(0.25)
@@ -338,12 +347,20 @@ def test_evolve_generation_writes_ledger_and_diff_artifacts(
     diff = _read_json(run_dir / "evolution_diff.json")
     assert diff["mode"] == "evolve"
     assert len(diff["actions"]) == 14
-    assert diff["airframe_changed_fields"] == [
+    # wing.area hedefi gradyan bacağını tetikler (optimizer bu ortamda
+    # koşabildiyse wingspan_m + wing_area_m2 gradyan deltası da eklenir;
+    # bağımlılık yoksa düşüş modu yalnız küçük-adım alanlarını bırakır).
+    expected_fields = {
         "geometry.control_surface_scale",
         "geometry.gear_height_m",
         "geometry.tail_volume_ratio",
         "geometry.wing_area_m2",
-    ]
+    }
+    assert expected_fields <= set(diff["airframe_changed_fields"])
+    assert set(diff["airframe_changed_fields"]) <= expected_fields | {"geometry.wingspan_m"}
+    if "gradient_optimizer" in diff:
+        assert diff["gradient_optimizer"]["impose_structural"] is True
+        assert "morph_optimizer" in diff
     assert set(diff["gains_delta"]) == {
         "fw_roll_rate_kp",
         "fw_roll_head_kp",
@@ -361,7 +378,9 @@ def test_evolve_generation_writes_ledger_and_diff_artifacts(
     assert diff["plateau"]["status"] == "insufficient"
     assert diff["plateau"]["detected"] is None
     assert "Tier-1" in diff["tier1_note"]
+    assert "aircraft_def" in diff["tier1_note"]
     assert "göstergesel" in diff["scenario_pool"]["note"]
+    assert "morph_optimizer" in diff
 
 
 # --------------------------------------------------------------- hata yolları
@@ -491,3 +510,139 @@ def test_corrupt_source_aircraft_def_trace_fails_loudly(
     assert isinstance(info.value.__cause__, ValueError)
     assert "aircraft_def" in str(info.value.__cause__)
     assert not (out_root / "artifacts" / "gen1_run").exists()
+
+
+# ------------------------------------------- W9-B2/B5: morph_step aktarımı
+
+
+def _empty_rca_source(out_root: Path) -> Path:
+    """Aksiyonsuz kaynak (RCA boş): yalnız morph entegrasyonunu izole eder."""
+    return _write_source(
+        out_root,
+        payload={
+            "generation": 0,
+            "full_success_rate": 0.5,
+            "partial_success_rate": 0.0,
+            "crash_rate": 0.0,
+            "max_g_p99": 2.5,
+            "rca": {"physical": [], "control": []},
+        },
+    )
+
+
+def test_evolve_generation_applies_morph_step_and_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """morph_step varsa tanımı (morph_genes) günceller; rapor özet + diff'e yazılır."""
+    from dataclasses import fields, replace
+
+    morphology = pytest.importorskip("airframe.morphology")
+    runners, flight_calls = _install_stubs(monkeypatch)
+    out_root = tmp_path / "run"
+    source = _empty_rca_source(out_root)
+    calls: list[str] = []
+
+    def fake_morph_step(definition: Any, *, budget: int = 6) -> tuple[Any, dict[str, Any]]:
+        calls.append(definition.aircraft_id)
+        updates: dict[str, Any] = {
+            "geometry": replace(definition.geometry, wing_area_m2=27.95),
+        }
+        if "morph_genes" in {f.name for f in fields(definition)}:
+            updates["morph_genes"] = {
+                "camber": 0.02,
+                "camber_pos": 0.4,
+                "thickness": 0.12,
+                "taper": 0.88,
+                "tip_twist_deg": -1.2,
+            }
+        evolved = replace(definition, **updates)
+        report = {
+            "before": {"wing_area_m2": 27.87},
+            "after": {"wing_area_m2": 27.95},
+            "delta": {"wing_area_m2": 0.08},
+            "wall_s": 0.004,
+            "yontem": "test-stub",
+        }
+        return evolved, report
+
+    monkeypatch.setattr(morphology, "morph_step", fake_morph_step, raising=False)
+
+    summary = evolve_generation(
+        source_run_dir=source, count=1, seed=43, use_twin=True, out_root=out_root
+    )
+
+    assert calls == ["jet_f16class_g001"]  # turda bir kez, evrilmiş tanım üzerinde
+    report = summary["morph_optimizer"]
+    assert report["ran"] is True
+    assert report["yontem"] == "test-stub"
+    assert report["wall_s"] == pytest.approx(0.004)
+    assert report["after"] == {"wing_area_m2": 27.95}
+    run_dir = out_root / "artifacts" / "gen1_run"
+    diff = _read_json(run_dir / "evolution_diff.json")
+    assert diff["morph_optimizer"] == report
+    aircraft_def = _read_json(run_dir / "aircraft_def.json")
+    assert aircraft_def["geometry"]["wing_area_m2"] == pytest.approx(27.95)
+    if "morph_genes" in aircraft_def:
+        genes = aircraft_def["morph_genes"]
+        assert genes["camber"] == pytest.approx(0.02)
+        assert genes["taper"] == pytest.approx(0.88)
+        assert genes["tip_twist_deg"] == pytest.approx(-1.2)
+    # Dönen tanım Tier-1 koşumuna da geçer (B1 zinciri).
+    (runner,) = runners
+    assert runner.calls[0]["aircraft_def"]["geometry"]["wing_area_m2"] == pytest.approx(27.95)
+    assert runner.calls[0]["aircraft_def"].get("morph_genes", {}).get("camber") in (None, 0.02)
+    (flight_call,) = flight_calls
+    assert flight_call["aircraft_def"]["geometry"]["wing_area_m2"] == pytest.approx(27.95)
+
+
+def test_evolve_generation_without_morph_step_skips_honestly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """morph_step yoksa çökmez; rapor {'ran': False, 'reason': 'morph_step yok'}."""
+    morphology = pytest.importorskip("airframe.morphology")
+    monkeypatch.delattr(morphology, "morph_step", raising=False)
+    runners, _ = _install_stubs(monkeypatch)
+    out_root = tmp_path / "run"
+    source = _empty_rca_source(out_root)
+
+    summary = evolve_generation(
+        source_run_dir=source, count=1, seed=43, use_twin=True, out_root=out_root
+    )
+
+    assert summary["morph_optimizer"] == {"ran": False, "reason": "morph_step yok"}
+    run_dir = out_root / "artifacts" / "gen1_run"
+    diff = _read_json(run_dir / "evolution_diff.json")
+    assert diff["morph_optimizer"] == {"ran": False, "reason": "morph_step yok"}
+    aircraft_def = _read_json(run_dir / "aircraft_def.json")
+    assert aircraft_def["geometry"]["wing_area_m2"] == pytest.approx(27.87)
+    (runner,) = runners
+    assert runner.calls[0]["aircraft_def"]["geometry"]["wing_area_m2"] == pytest.approx(27.87)
+
+
+def test_evolve_generation_use_morph_false_skips_with_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """use_morph=False → morph_step çağrılmaz; rapor gerekçeli ran=False."""
+    morphology = pytest.importorskip("airframe.morphology")
+    called: list[Any] = []
+
+    def fake_morph_step(definition: Any, *, budget: int = 6) -> tuple[Any, dict[str, Any]]:
+        called.append(definition)
+        return definition, {"yontem": "should-not-run"}
+
+    monkeypatch.setattr(morphology, "morph_step", fake_morph_step, raising=False)
+    _install_stubs(monkeypatch)
+    out_root = tmp_path / "run"
+    source = _empty_rca_source(out_root)
+
+    summary = evolve_generation(
+        source_run_dir=source,
+        count=1,
+        seed=43,
+        use_twin=True,
+        out_root=out_root,
+        use_morph=False,
+    )
+
+    assert called == []
+    assert summary["morph_optimizer"] == {"ran": False, "reason": "use_morph=False"}

@@ -45,7 +45,8 @@ gerçek tanımlar `metrics.engine` içindedir.
 | `ACTION_TABLE` | sabit tablo | RCA etiketi → 1-3 aksiyon; engine etiketleriyle birebir |
 | `RCA_ALIASES` | sabit harita | Kısaltma takma adları (ör. `tailstrike` → `tailstrike_high_weight`) |
 | `StrategyInput` | frozen dataclass | Uyarlama girdisi: oran geçmişi, G geçmişi, plateau durumu, güncel ağırlıklar |
-| `adapt_actions` | `(actions, StrategyInput) -> AdaptiveActions` | Durgunluk boost'u + iniş önceliği eğimi (ağırlık dönüşümü) |
+| `AdaptiveActions` | frozen dataclass | Uyarlanmış aksiyonlar + `boost_factor`, `step_scale` (×1..×4), `stagnant_rounds`, `landing_dominant`, `rescale_factor`, `diversity_flips`, `notes` |
+| `adapt_actions` | `(actions, StrategyInput) -> AdaptiveActions` | Durgunluk boost'u (`step_scale` adım çarpanı) + iniş önceliği eğimi (ağırlık) + deterministik yön çeşitlendirmesi (`diversity_flips`) |
 | `stagnant_rounds`, `boost_factor`, `landing_mass_share` | saf fonksiyonlar | Durgun tur sayacı, boost merdiveni, iniş kütle payı |
 | `next_objective_focus` | `(metrics) -> str` | İnsan-okur hedef metni: başarı oranı asıl, G ikincil (karar 16) |
 | `PLATEAU_STATUS_*` | sabitler | `plateau_check` durum dizgeleriyle birebir karine |
@@ -269,29 +270,64 @@ Modül iki mekanizmayla yanıt verir ve **donmuş sözleşmeye dokunmaz**
 (`EvolutionAction`'a alan eklenmez; `ACTION_TABLE` ve `recommend` çıktısı
 değişmez — dönüşüm geçicidir ve her turda yeniden hesaplanır):
 
-### 1) Adım-boyu boost'u (plan.md §7-§8)
+### 1) Adım-boyu boost'u (plan.md §7-§8; W9-B2 düzeltmesi)
 
-Adım apply katmanında ağırlıkla ölçeklenir (`signed_step = yön × weight ×
-adım sabiti`; wing ±%2·weight, gear/tail/rudder ±%5·weight, ikiz kazançlar
-±%10·weight) — dolayısıyla boost ağırlık üzerinden verilir. "Durgun tur" =
-ardışık iki neslin tam başarı iyileşmesi **%2 pp**'nin altında
+Adım apply katmanında ağırlık VE **etkin adım çarpanıyla** ölçeklenir
+(`signed_step = yön × weight × adım sabiti × step_scale`; wing ±%2·weight,
+gear/tail/rudder ±%5·weight, ikiz kazançlar ±%10·weight, profil ±5 kt·weight).
+W8'de boost ağırlığa çarpılıp tavan 1.0'a normalize edildiğinden göreli
+ağırlıklar değişmiyor, ×2/×3/×4 adımı büyütmüyordu (gen_002'den sonra
+ağırlıklar dondu). W9-B2 ile:
+
+- **ağırlık** = taban (durgunken `current_action_weights`, iyileşmede tablo
+  ağırlığı) × eğim; (0, 1] bandına yalnız eğim tavanı aşarsa `1/ham_tavan`
+  ile ölçeklenir (göreli öncelik korunur, en güçlü aksiyon 1.0);
+- **boost ağırlığa KARIŞMAZ**: `AdaptiveActions.step_scale = boost` alanıyla
+  apply katmanlarına geçer — `evolve_generation` →
+  `apply_gain_actions(..., step_scale=)`, `apply_profile_actions(...,
+  step_scale=)`, `apply_actions(..., step_scale=)`. Varsayılan
+  `step_scale=1.0` geriye uyumludur (eski çağıranlar/testler değişmez);
+- **güvenlik**: `step_scale` bandı `[MIN_STEP_SCALE, MAX_STEP_SCALE]` =
+  [0.25, 4.0] (dışı `ValueError`); kazanç adımı tavanı
+  `|signed_step| ≤ MAX_ABS_SIGNED_STEP = 0.40` (aşım `ValueError`, weight ≤ 1
+  ve ×4 ile zaten en fazla ±%40); pozitiflik iç değişmezi (`RuntimeError`)
+  korunur; durgunluk sıfırlanınca `step_scale` ×1'e döner.
+
+"Durgun tur" = ardışık iki neslin tam başarı iyileşmesi **%2 pp**'nin altında
 (`STAGNATION_IMPROVEMENT_PCT`).
 
-| ardışık durgun tur | boost | anlam |
-|---|---|---|
-| 0 (iyileşme ≥ %2 pp) | ×1.0 | geri adım: `current_action_weights` yok sayılır, tablo ağırlıkları aynen döner |
-| 1 | ×2.0 | plateau ya da evolving-ama-durgun (ilk yanıt) |
-| 2 | ×3.0 | 2 durgun turdan sonra |
-| ≥3 | ×4.0 | tavan (`BOOST_CEILING`; patolojik adıma karşı) |
+| ardışık durgun tur | boost = step_scale | birincil kazanç adımı (w=0.90) | anlam |
+|---|---|---|---|
+| 0 (iyileşme ≥ %2 pp) | ×1.0 | ±%9 | geri adım: `current_action_weights` yok sayılır, tablo ağırlıkları aynen döner |
+| 1 | ×2.0 | ±%18 | plateau ya da evolving-ama-durgun (ilk yanıt) |
+| 2 | ×3.0 | ±%27 | 2 durgun turdan sonra; yön çeşitlendirmesi başlar |
+| ≥3 | ×4.0 | ±%36 | tavan (`BOOST_CEILING`; patolojik adıma karşı) |
+
+Aynı kaynak tanımdan örnek (`fw_roll_head_kp`, w=0.90): ×1 → 1.09, ×2 → 1.18,
+×3 → 1.27, ×4 → 1.36 — adımlar kesin farklı ve artar.
 
 Kurallar: `plateau_state="plateau"` otoritatiftir (en az 1 durgun tur);
 `"insufficient"` boost'u engellemez — durgunluk sinyali oranlardan
 bağımsız okunur, oran da yoksa boost **verilmez** (varsayım yok).
-Ağırlık alanı apply katmanlarıyla aynıdır, **(0, 1]**: çarpan sonrası ham
-tavan 1.0'ı aşarsa tüm ağırlıklar `1/ham_tavan` ile ölçeklenir — göreli
-öncelikler korunur, en güçlü aksiyon tam 1.0'da kalır.
+Ağırlık alanı apply katmanlarıyla aynıdır, **(0, 1]**; boost tavan
+normalizasyonuna girmediği için artık iptal edilmez.
 
-### 2) Öncelik eğimi (iniş-lehine kaynak kaydırma)
+### 2) Deterministik çeşitlendirme (W9-B2)
+
+Durgun tur `DIVERSITY_FLIP_START_ROUND = 2`'ye ulaştığında (boost artarken)
+aynı aksiyon listesinin birebir tekrarı kırılır: ağırlık sırasına göre
+**en zayıf aksiyondan** başlanarak her durgun turda BİR aksiyonun yönü
+döngüsel olarak ters çevrilir (`stagnant 2 → sonuncu`, `stagnant 3 → sondan
+ikinci`, ...; döngü listenin başına sarar). Ters çevrilen hedefler
+`AdaptiveActions.diversity_flips` alanında, gerekçe `notes` alanında
+raporlanır. Rastgelelik yoktur; seçim yalnız durgun tur sayısı ve
+sıralamaya bağlıdır (replay-edilebilir). Boş aksiyon listesi, boost ×1 ve
+1. durgun tur yön değiştirmez. Aynı kaynak şampiyondan ardışık durgun
+turlar (ör. stagnant 1/2/3 → boost ×2/×3/×4) farklı `gains`/`profile`/
+`aircraft_def` adayları üretir; her aday kaynak şampiyondan türetilir,
+gerileme şampiyona taşınmaz (seçim kuralı B3).
+
+### 3) Öncelik eğimi (iniş-lehine kaynak kaydırma)
 
 Koşul: iniş-kritik kök nedenler (kural 1 `rudder_saturation_crosswind` =
 pistten çıkma; kural 3/3′ `wind_shear_energy_mgmt`/`late_flare` = sert
@@ -334,11 +370,13 @@ print(next_objective_focus(metrics_dict))          # A1 raporu hedef metni
 `current_action_weights` sabit değildir: A1 isterse önceki turun
 uyarlanmış ağırlıklarını geri besler (durgunlukta göreli öncelikler turdan
 tura taşınır); boost 1.0'a düştüğünde harita yok sayılır ve tablo
-ağırlıklarına tam geri adım yapılır (kalıcı şişme birikmez).
+ağırlıklarına tam geri adım yapılır (kalıcı şişme birikmez). Boost her
+durgun turda adımı `step_scale` üzerinden büyütür; `evolve_generation`
+`AdaptiveActions.step_scale` değerini üç apply bacağına da aynı geçirir.
 `adapt_actions` `rationale`/`source_cause` alanlarını değiştirmez;
-`AdaptiveActions.notes` Türkçe gerekçeleri, `boost_factor`/
-`stagnant_rounds`/`landing_dominant`/`rescale_factor` ise karar kanıtını
-taşır.
+`AdaptiveActions.notes` Türkçe gerekçeleri, `boost_factor` /
+`step_scale` / `stagnant_rounds` / `landing_dominant` / `rescale_factor` /
+`diversity_flips` ise karar kanıtını taşır.
 
 ### Örnek (gerçek zincir, `python -m metrics.strategy`)
 
@@ -346,19 +384,21 @@ gen_002 plateau noktasında (3 oran %0.00 → durgun tur 2 → **×3**; iniş
 kütle payı %79.2 → eğim devrede):
 
 ```text
-hedef                       temel boost  eğim   sonra       Δ
-flare_pid.kp                 0.90   3.0  1.25   1.000  +0.100   ← iniş-lehine ↑
-approach.speed_margin_kt     0.90   3.0  1.25   1.000  +0.100   ← iniş-lehine ↑
-tail.volume_ratio            0.90   3.0  1.00   0.800  -0.100
-engine_out.recovery_block    0.90   3.0  1.00   0.800  -0.100
-yaw_pid.kp                   0.80   3.0  1.00   0.711  -0.089
-flare.trigger_altitude_m     0.60   3.0  1.25   0.667  +0.067   ← iniş-lehine ↑
+hedef                       temel boost  step  eğim   sonra       Δ
+flare_pid.kp                 0.90   3.0   3.0  1.25   1.000  +0.100   ← iniş-lehine ↑
+approach.speed_margin_kt     0.90   3.0   3.0  1.25   1.000  +0.100   ← iniş-lehine ↑
+tail.volume_ratio            0.90   3.0   3.0  1.00   0.800  -0.100
+engine_out.recovery_block    0.90   3.0   3.0  1.00   0.800  -0.100
+yaw_pid.kp                   0.80   3.0   3.0  1.00   0.711  -0.089
+flare.trigger_altitude_m     0.60   3.0   3.0  1.25   0.667  +0.067   ← iniş-lehine ↑
 ...
 ```
 
-Uyarlanmış ağırlıklar A2/A5'e aynen geçebilir (bant (0, 1] korunur);
-adım etkisi ör. `flare_pid.kp`: %10×1.00 = **%10/nesil** (tablo ağırlığıyla
-%9 olurdu), `wing.area`: %2×0.356 = %0.71/nesil.
+Uyarlanmış ağırlıklar (0, 1] bandında göreli önceliktir; boost ağırlığa
+değil `step_scale`'e yazılır). Adım etkisi ör. `flare_pid.kp`:
+%10×1.00×3.0 = **%30/nesil** (×1'de %9 olurdu), `wing.area`:
+%2×0.356×3.0 = %2.13/nesil. Bu turda durgun tur 2 olduğundan
+`diversity_flips` ayrıca en zayıf aksiyonun yönünü çevirir.
 
 ## Çalıştırma
 

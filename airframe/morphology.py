@@ -53,12 +53,17 @@ import hashlib
 import json
 import math
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .definition import AircraftDefinition
 
 __all__ = [
     "AIRCRAFT_DEF_FILENAME",
@@ -68,24 +73,31 @@ __all__ = [
     "CL_TARGET",
     "FUSELAGE_LENGTH_M",
     "LIFTING_GROUPS",
+    "MORPH_GENE_KEYS",
     "MORPH_SCHEMA",
+    "MORPH_STEP_METHOD",
     "PLANFORM_BOUNDS",
     "MorphGenes",
     "MorphologyReport",
     "PlanformLayout",
     "airfoil_eval",
     "airfoil_name",
+    "airfoil_polar_summary",
     "analyze_vlm",
     "bend_index",
     "build_asb_airplane",
     "collect_generation_specs",
     "evolve_morphology_series",
+    "genes_to_plain",
     "layout_from_geometry",
     "map_panel_cp_to_quads",
+    "morph_aero_effects",
+    "morph_step",
     "naca4_coordinates",
     "optimize_airfoil_round",
     "optimize_planform_round",
     "tessellate",
+    "wing_planform_metrics",
     "write_morphology_series",
 ]
 
@@ -259,6 +271,26 @@ class MorphGenes:
 
 BASE_GENES: MorphGenes = MorphGenes()
 #: Gen 0 taban genleri: NACA 0012, dikdörtgen kanat, burulma yok (W4 VLM temsili).
+
+MORPH_GENE_KEYS: tuple[str, ...] = (
+    "camber",
+    "camber_pos",
+    "thickness",
+    "taper",
+    "tip_twist_deg",
+)
+#: Kanonik morfoloji gen anahtarları (``MorphGenes`` alanları; sıra sabit).
+
+MORPH_STEP_METHOD: str = (
+    "morph_step/1 — koordinat inişi: airfoil NeuralFoil L/D (camber, thickness, "
+    "camber_pos) + planform VLM trim CDi + μ·bend_index (taper, tip_twist_deg); "
+    "deterministik tohum sabit (rastgelelik yok)"
+)
+
+
+def genes_to_plain(genes: MorphGenes) -> dict[str, float]:
+    """``MorphGenes`` → kanonik 5-gen düz sözlüğü (``AircraftDefinition.morph_genes`` biçimi)."""
+    return {key: float(getattr(genes, key)) for key in MORPH_GENE_KEYS}
 
 AIRFOIL_BOUNDS: dict[str, tuple[float, float]] = {
     "m": (0.0, 0.06),
@@ -1119,6 +1151,99 @@ def airfoil_eval(
     }
 
 
+@lru_cache(maxsize=256)
+def _airfoil_polar_cached(
+    camber: float,
+    camber_pos: float,
+    thickness: float,
+    cl_target: float,
+    re: float,
+    mach: float,
+    n_crit: float,
+) -> tuple[bool, float, float, float, float, float, float, float]:
+    """NeuralFoil polar özeti (önbellekli çekirdek; demet döner).
+
+    Dönüş: ``(ok, cl0, cd0, cl_max, cd_min, cd_at_cl_target, alpha_deg_at_target,
+    confidence)``. ``cl0`` α=0'daki kaldırma; ``cd0`` CL=0 geçişindeki sürükleme
+    (geçiş yoksa minimum CD); ``cl_max``/``cd_min`` ızgara uçları; hedef CL
+    kesişimi yoksa ``ok=False`` ve hedef değerler NaN'dır.
+    """
+    af = _asb_airfoil(camber, camber_pos, thickness)
+    alphas = np.linspace(-4.0, 12.0, 65)
+    aero = af.get_aero_from_neuralfoil(
+        alpha=alphas, Re=float(re), mach=float(mach), n_crit=float(n_crit)
+    )
+    cl = np.asarray(aero["CL"], dtype=float).reshape(-1)
+    cd = np.asarray(aero["CD"], dtype=float).reshape(-1)
+    conf = float(np.asarray(aero["analysis_confidence"], dtype=float).reshape(-1).mean())
+    cl0 = float(np.interp(0.0, alphas, cl))
+    zero_idx = np.where((cl[:-1] <= 0.0) & (cl[1:] >= 0.0))[0]
+    if zero_idx.size:
+        i0 = int(zero_idx[0])
+        frac0 = (0.0 - cl[i0]) / (cl[i0 + 1] - cl[i0])
+        cd0 = float(cd[i0] + frac0 * (cd[i0 + 1] - cd[i0]))
+    else:
+        cd0 = float(cd.min())
+    target_idx = np.where((cl[:-1] <= cl_target) & (cl[1:] >= cl_target))[0]
+    if target_idx.size:
+        i = int(target_idx[0])
+        frac = (cl_target - cl[i]) / (cl[i + 1] - cl[i])
+        cd_t = float(cd[i] + frac * (cd[i + 1] - cd[i]))
+        alpha_t = float(alphas[i] + frac * (alphas[i + 1] - alphas[i]))
+        ok = True
+    else:
+        cd_t = float("nan")
+        alpha_t = float("nan")
+        ok = False
+    return (
+        ok,
+        cl0,
+        cd0,
+        float(cl.max()),
+        float(cd.min()),
+        cd_t,
+        alpha_t,
+        conf,
+    )
+
+
+def airfoil_polar_summary(
+    genes: MorphGenes,
+    *,
+    cl_target: float = CL_TARGET,
+    re: float = RE_REF,
+    mach: float = MACH_REF,
+    n_crit: float = 9.0,
+) -> dict[str, Any]:
+    """NeuralFoil profil özeti: CL0, CD0, CLmax, CDmin (önbellekli).
+
+    W5 ``airfoil_eval`` hedef CL'de L/D odaklıdır; morfoloji geri beslemesi
+    (``xml_export._patch_aero_scaling``) ise NACA 0012 tabanına göre
+    ``ΔCD0``/``ΔCL0``/``ΔCLmax`` ister. Aynı 65 açılı NeuralFoil çağrısı
+    ``(genes, cl_target, re, mach, n_crit)`` anahtarıyla önbelleklenir —
+    aynı gen+geometri kombinasyonu ikinci kez NeuralFoil'e gitmez.
+    """
+    ok, cl0, cd0, cl_max, cd_min, cd_t, alpha_t, conf = _airfoil_polar_cached(
+        float(genes.camber),
+        float(genes.camber_pos),
+        float(genes.thickness),
+        float(cl_target),
+        float(re),
+        float(mach),
+        float(n_crit),
+    )
+    return {
+        "ok": bool(ok),
+        "cl0": cl0,
+        "cd0": cd0,
+        "cl_max": cl_max,
+        "cd_min": cd_min,
+        "cd_at_cl_target": cd_t,
+        "alpha_deg_at_cl_target": alpha_t,
+        "confidence": conf,
+    }
+
+
 def bend_index(taper: float) -> float:
     """Eğilme malzeme indeksi: yarı-açıklıkta ``∫(1−f)²/c(f)² df`` (dikdörtgen = 1.0).
 
@@ -1386,6 +1511,450 @@ def optimize_planform_round(
         "trace": trace,
     }
     return after_genes, block
+
+
+# =============================================================================
+# 4b) Morfoloji geri beslemesi: VLM planform metrikleri, aero deltaları, morph_step
+# =============================================================================
+
+WING_VLM_ALPHAS_DEG: tuple[float, float] = (2.0, 6.0)
+#: Planform VLM fit noktaları (designer/analyze_wing ile aynı iki AoA çapası).
+
+WING_VLM_SPANWISE: int = 8
+WING_VLM_CHORDWISE: int = 5
+#: Yalın kanat VLM panel çözünürlüğü (``_wing_cdi_trim`` varsayılanıyla aynı).
+
+
+@lru_cache(maxsize=256)
+def _wing_planform_vlm_cached(
+    span: float,
+    area: float,
+    sweep: float,
+    tail_v: float,
+    cg_fraction: float,
+    cs_scale: float,
+    taper: float,
+    tip_twist_deg: float,
+    cl_target: float,
+    velocity: float,
+    spanwise: int,
+    chordwise: int,
+) -> tuple[float, float, float, float, float, float, float]:
+    """Yalın kanat VLM planform çekirdeği (önbellekli; 2 AoA noktası).
+
+    Taşıyıcı profil bilinçli NACA 0012'dir (kamber 0, kalınlık 0.12): kanat
+    kamberi/CL0'ı NeuralFoil tarafından ölçülür, burada yalnız ``taper`` ve
+    ``tip_twist_deg`` planform etkisi izole edilir (çift sayım yok).
+
+    Dönüş: ``(cl_alpha_per_rad, cl0, alpha0_rad, k_induced, cd0_vlm,
+    cdi_trim_at_cl_target, cm0)``.
+    """
+    planform_genes = MorphGenes(taper=float(taper), tip_twist_deg=float(tip_twist_deg))
+    layout = layout_from_geometry(
+        {
+            "wingspan_m": float(span),
+            "wing_area_m2": float(area),
+            "sweep_deg": float(sweep),
+            "tail_volume_ratio": float(tail_v),
+            "cg_fraction": float(cg_fraction),
+            "control_surface_scale": float(cs_scale),
+        },
+        planform_genes,
+    )
+    airplane = build_asb_airplane(
+        layout, planform_genes, include_tail=False, include_fin=False
+    )
+    a1, a2 = WING_VLM_ALPHAS_DEG
+    _, _, r1 = _run_vlm(airplane, a1, int(spanwise), int(chordwise), float(velocity))
+    _, _, r2 = _run_vlm(airplane, a2, int(spanwise), int(chordwise), float(velocity))
+    cl1, cd1, cm1 = _scalar(r1["CL"]), _scalar(r1["CD"]), _scalar(r1["Cm"])
+    cl2, cd2, cm2 = _scalar(r2["CL"]), _scalar(r2["CD"]), _scalar(r2["Cm"])
+    a1r, a2r = math.radians(a1), math.radians(a2)
+    cl_alpha = (cl2 - cl1) / (a2r - a1r)
+    cl0 = cl1 - cl_alpha * a1r
+    alpha0_rad = -cl0 / cl_alpha if abs(cl_alpha) > 1e-12 else 0.0
+    denom = cl2 * cl2 - cl1 * cl1
+    k_induced = (cd2 - cd1) / denom if abs(denom) > 1e-12 else 0.0
+    cd0_vlm = cd1 - k_induced * cl1 * cl1
+    cdi_trim = cd0_vlm + k_induced * cl_target * cl_target
+    cm0 = cm1 + (cm2 - cm1) * ((0.0 - a1) / (a2 - a1))
+    return (cl_alpha, cl0, alpha0_rad, k_induced, cd0_vlm, cdi_trim, cm0)
+
+
+def wing_planform_metrics(
+    geometry: Any,
+    genes: MorphGenes,
+    *,
+    cl_target: float = CL_TARGET,
+    velocity: float = VELOCITY_REF,
+    spanwise: int = WING_VLM_SPANWISE,
+    chordwise: int = WING_VLM_CHORDWISE,
+) -> dict[str, float]:
+    """Yalın kanat VLM'sinden planform metrikleri (``taper`` + uç burulma etkisi).
+
+    Önbellek anahtarı geometri + (taper, tip_twist_deg) + çözünürlük/hızdır;
+    aynı kombinasyon ikinci kez VLM koşturmaz. Kamber/kalınlık bilinçli olarak
+    dışarıdadır (profil etkisi NeuralFoil'den gelir).
+    """
+    g = _geometry_mapping(geometry)
+    (
+        cl_alpha,
+        cl0,
+        alpha0_rad,
+        k_induced,
+        cd0_vlm,
+        cdi_trim,
+        cm0,
+    ) = _wing_planform_vlm_cached(
+        float(g["wingspan_m"]),
+        float(g["wing_area_m2"]),
+        float(g["sweep_deg"]),
+        float(g.get("tail_volume_ratio", 0.72)),
+        float(g.get("cg_fraction", 0.31)),
+        float(g.get("control_surface_scale", 1.0)),
+        float(genes.taper),
+        float(genes.tip_twist_deg),
+        float(cl_target),
+        float(velocity),
+        int(spanwise),
+        int(chordwise),
+    )
+    return {
+        "cl_alpha_per_rad": cl_alpha,
+        "cl0": cl0,
+        "alpha0_rad": alpha0_rad,
+        "alpha0_deg": math.degrees(alpha0_rad),
+        "k_induced": k_induced,
+        "cd0_vlm": cd0_vlm,
+        "cdi_trim_at_cl_target": cdi_trim,
+        "cm0": cm0,
+    }
+
+
+def morph_aero_effects(
+    geometry: Any,
+    genes: MorphGenes,
+    *,
+    cl_target: float = CL_TARGET,
+    velocity: float = VELOCITY_REF,
+) -> dict[str, Any]:
+    """Morfoloji genlerinin aerodinamiğe etkisi (taban ``BASE_GENES``'e göre).
+
+    İki gerçek hesap kaynağı:
+
+    * **NeuralFoil (profil):** kamber/kalınlık → ``ΔCD0``, ``ΔCL0``,
+      ``ΔCLmax`` (NACA 0012 tabanına göre; aynı Re/Mach).
+    * **VLM (planform):** taper/uç burulma → ``CLα`` oranı, sıfır-kaldırma
+      açısı kayması ``Δα0`` (burulma + kamber CL0'ı), indüklenmiş direnç
+      eğimi ``Δk`` ve trim ``ΔCDi``.
+
+    Sonuçlar saf sayısal sözlüktür; deterministiktir (VLM/NeuralFoil
+    deterministik, önbellek anahtarları değişmez). ``alpha0_shift_rad``
+    yalnız VLM planform (taper/burulma) kaymasıdır; kamberin CL0 kayması
+    ``_patch_aero_scaling`` içinde toplam CLα ile birlikte α eksenine eklenir.
+    """
+    nf_before = airfoil_polar_summary(BASE_GENES, cl_target=cl_target)
+    nf_after = airfoil_polar_summary(genes, cl_target=cl_target)
+    vlm_before = wing_planform_metrics(geometry, BASE_GENES, cl_target=cl_target, velocity=velocity)
+    vlm_after = wing_planform_metrics(geometry, genes, cl_target=cl_target, velocity=velocity)
+    if vlm_before["cl_alpha_per_rad"] <= 0.0 or vlm_after["cl_alpha_per_rad"] <= 0.0:
+        raise ValueError(
+            "morph aero: VLM CL_α pozitif olmalı "
+            f"(taban={vlm_before['cl_alpha_per_rad']}, gen={vlm_after['cl_alpha_per_rad']})"
+        )
+    cl_alpha_ratio = vlm_after["cl_alpha_per_rad"] / vlm_before["cl_alpha_per_rad"]
+    delta_cd0 = float(nf_after["cd0"]) - float(nf_before["cd0"])
+    delta_cl0 = float(nf_after["cl0"]) - float(nf_before["cl0"])
+    delta_clmax = float(nf_after["cl_max"]) - float(nf_before["cl_max"])
+    delta_k = float(vlm_after["k_induced"]) - float(vlm_before["k_induced"])
+    delta_cdi = (
+        float(vlm_after["cdi_trim_at_cl_target"]) - float(vlm_before["cdi_trim_at_cl_target"])
+    )
+    alpha0_shift_rad = float(vlm_after["alpha0_rad"]) - float(vlm_before["alpha0_rad"])
+    delta_cm0 = float(vlm_after["cm0"]) - float(vlm_before["cm0"])
+    for name, value in (
+        ("cl_alpha_ratio", cl_alpha_ratio),
+        ("delta_cd0", delta_cd0),
+        ("delta_cl0", delta_cl0),
+        ("delta_clmax", delta_clmax),
+        ("delta_k_induced", delta_k),
+        ("delta_cdi_trim", delta_cdi),
+        ("alpha0_shift_rad", alpha0_shift_rad),
+        ("delta_cm0", delta_cm0),
+    ):
+        if not math.isfinite(value):
+            raise ValueError(f"morph aero: {name} sonlu değil ({value})")
+    return {
+        "genes": genes_to_plain(genes),
+        "base_genes": genes_to_plain(BASE_GENES),
+        "airfoil": {
+            "before": nf_before,
+            "after": nf_after,
+            "delta_cd0": delta_cd0,
+            "delta_cl0": delta_cl0,
+            "delta_cl_max": delta_clmax,
+            "delta_cd_at_cl_target": (
+                float(nf_after["cd_at_cl_target"]) - float(nf_before["cd_at_cl_target"])
+                if nf_after["ok"] and nf_before["ok"]
+                else float("nan")
+            ),
+        },
+        "planform": {
+            "before": vlm_before,
+            "after": vlm_after,
+            "cl_alpha_ratio": cl_alpha_ratio,
+            "alpha0_shift_rad": alpha0_shift_rad,
+            "alpha0_shift_deg": math.degrees(alpha0_shift_rad),
+            "delta_k_induced": delta_k,
+            "delta_cdi_trim": delta_cdi,
+            "delta_cm0": delta_cm0,
+        },
+        "delta_cd0": delta_cd0,
+        "delta_cl0": delta_cl0,
+        "delta_cl_max": delta_clmax,
+        "cl_alpha_ratio": cl_alpha_ratio,
+        "alpha0_shift_rad": alpha0_shift_rad,
+        "delta_k_induced": delta_k,
+        "delta_cdi_trim": delta_cdi,
+        "delta_cm0": delta_cm0,
+    }
+
+
+def _clip(value: float, low: float, high: float) -> float:
+    """Değeri ``[low, high]`` aralığına kırpar."""
+    return min(max(float(value), float(low)), float(high))
+
+
+def _safe_genes(genes: MorphGenes, **changes: float) -> MorphGenes | None:
+    """Önerilen gen değişimini sınır içinde kurar; geçersizse ``None`` döner."""
+    try:
+        candidate = replace(genes, **changes)
+    except (TypeError, ValueError):
+        return None
+    return candidate if candidate != genes else None
+
+
+def _fallback_morph_nudge(genes: MorphGenes) -> MorphGenes:
+    """Yedek deterministik küçük adım: sınırda kalan ilk uygun geni oynatır."""
+    nudges: tuple[tuple[str, float], ...] = (
+        ("camber", 0.005),
+        ("thickness", -0.005),
+        ("tip_twist_deg", -0.25),
+        ("taper", -0.02),
+        ("camber_pos", -0.02),
+        ("camber", -0.005),
+        ("thickness", 0.005),
+        ("tip_twist_deg", 0.25),
+        ("taper", 0.02),
+        ("camber_pos", 0.02),
+    )
+    for key, delta in nudges:
+        candidate = _safe_genes(genes, **{key: round(float(getattr(genes, key)) + delta, 4)})
+        if candidate is not None:
+            return candidate
+    raise ValueError("morph_step: yedek adım üretilemedi (tüm genler sınırda)")
+
+
+def morph_step(
+    definition: AircraftDefinition,
+    *,
+    budget: int = 6,
+) -> tuple[AircraftDefinition, dict[str, Any]]:
+    """Tek nesil morfoloji adımı: küçük, deterministik, güvenli koordinat inişi.
+
+    ``definition.morph_genes`` varsa oradan, yoksa ``MorphGenes()`` tabanından
+    (NACA 0012, dikdörtgen, burulma yok) başlar. İki gerçek objektifle
+    (mevcut W5 yardımcıları) bir tur atar:
+
+    * **Airfoil (NeuralFoil L/D, hedef CL):** adaylar sırayla camber +0.01,
+      kalınlık −0.01, kamber varsa camber_pos −0.05; en iyi L/D kazanır
+      (``airfoil_eval``; güven kutusu ``AIRFOIL_BOUNDS``).
+    * **Planform (VLM trim CDi + μ·bend_index):** adaylar sırayla taper −0.10,
+      uç burulma −1.2°, ikisi birlikte; en iyi J kazanır (``_wing_cdi_trim`` +
+      ``bend_index``; kutu ``PLANFORM_BOUNDS``).
+
+    ``budget`` toplam aday değerlendirme tavanıdır (varsayılan 6: 3 airfoil +
+    3 planform; taban ölçümleri sayılmaz). Aday yoksa/iyileşme yoksa bile
+    sıfır adım atılmaz: en iyi farklı aday ya da deterministik yedek nudge
+    uygulanır. Tüm değerler ``MorphGenes`` sınırları içinde kalır; rastgelelik
+    yoktur (aynı girdi → aynı yeni tanım ve aynı rapor; yalnız ``wall_s``
+    ölçülen süredir).
+
+    Args:
+        definition: ``AircraftDefinition`` (``morph_genes`` opsiyonel).
+        budget: Aday değerlendirme tavanı (≥ 1).
+
+    Returns:
+        ``(yeni_tanim, rapor)`` — ``yeni_tanim`` ``dataclasses.replace`` ile
+        üretilir (diğer alanlar aynı; ``morph_genes`` kanonik 5-gen sözlüğü).
+        Rapor: ``before``, ``after``, ``delta``, ``wall_s``, ``method``,
+        ``changed_genes``, ``budget``, ``evaluations``, ``airfoil``, ``planform``.
+
+    Raises:
+        TypeError: ``definition`` gerekli alanları taşımıyorsa.
+        ValueError: ``budget`` pozitif tam sayı değilse ya da gen doğrulaması
+            başarısızsa.
+    """
+    if budget is None or isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
+        raise ValueError(f"morph_step: budget pozitif tam sayı olmalı: {budget!r}")
+    if not hasattr(definition, "geometry") or not hasattr(definition, "morph_genes"):
+        raise TypeError("morph_step: AircraftDefinition bekleniyor")
+    started = time.perf_counter()
+    raw_genes = definition.morph_genes
+    genes_before = BASE_GENES if raw_genes is None else MorphGenes(**raw_genes)
+    geometry = definition.geometry
+
+    # --- Aday bütçesi dağılımı: 6 → 3 airfoil + 3 planform -------------------
+    airfoil_trials = min(3, max(1, (budget + 1) // 2))
+    planform_trials = min(3, max(0, budget - airfoil_trials))
+
+    # --- 1) Airfoil: NeuralFoil L/D -----------------------------------------
+    af_before = airfoil_eval(genes_before, cl_target=CL_TARGET)
+    best_af_genes = genes_before
+    best_af_ld = float(af_before["L_over_D"])
+    af_evals = 0
+    af_candidates: list[MorphGenes] = []
+    lo_m, hi_m = AIRFOIL_BOUNDS["m"]
+    lo_p, hi_p = AIRFOIL_BOUNDS["p"]
+    lo_t, hi_t = AIRFOIL_BOUNDS["t"]
+    camber_next = round(_clip(genes_before.camber + 0.01, lo_m, hi_m), 4)
+    cand = _safe_genes(genes_before, camber=camber_next) if genes_before.camber < hi_m else None
+    if cand is not None:
+        af_candidates.append(cand)
+    thickness_next = round(_clip(genes_before.thickness - 0.01, lo_t, hi_t), 4)
+    cand = (
+        _safe_genes(genes_before, thickness=thickness_next)
+        if genes_before.thickness > lo_t
+        else None
+    )
+    if cand is not None:
+        af_candidates.append(cand)
+    if genes_before.camber > 0.0005 and genes_before.camber_pos > lo_p:
+        pos_next = round(_clip(genes_before.camber_pos - 0.05, lo_p, hi_p), 4)
+        cand = _safe_genes(genes_before, camber_pos=pos_next)
+        if cand is not None:
+            af_candidates.append(cand)
+    af_fallback: tuple[float, MorphGenes] | None = None
+    for cand in af_candidates[:airfoil_trials]:
+        evaluation = airfoil_eval(cand, cl_target=CL_TARGET)
+        af_evals += 1
+        value = float(evaluation["L_over_D"])
+        if af_fallback is None or value > af_fallback[0]:
+            af_fallback = (value, cand)
+        if value > best_af_ld + 1e-9:
+            best_af_ld = value
+            best_af_genes = cand
+    af_after = airfoil_eval(best_af_genes, cl_target=CL_TARGET)
+
+    # --- 2) Planform: VLM trim CDi + μ·bend_index ---------------------------
+    layout = layout_from_geometry(geometry, best_af_genes)
+    pl_base = best_af_genes
+
+    def objective(taper: float, twist_deg: float) -> tuple[float, float]:
+        cdi = _wing_cdi_trim(
+            layout, pl_base, taper, twist_deg, cl_target=CL_TARGET
+        )
+        return cdi + BEND_PENALTY_MU * bend_index(taper), cdi
+
+    j_before, cdi_before = objective(pl_base.taper, pl_base.tip_twist_deg)
+    best_pf_genes = pl_base
+    best_j = j_before
+    best_cdi = cdi_before
+    pf_evals = 0
+    lo_tp, hi_tp = PLANFORM_BOUNDS["taper"]
+    lo_tw, hi_tw = PLANFORM_BOUNDS["tip_twist_deg"]
+    dt = PLANFORM_ROUND_STEP["taper"]
+    dw = PLANFORM_ROUND_STEP["tip_twist_deg"]
+    taper_next = round(_clip(pl_base.taper - dt, lo_tp, hi_tp), 4)
+    twist_next = round(_clip(pl_base.tip_twist_deg - dw, lo_tw, hi_tw), 4)
+    pf_candidates: list[tuple[float, MorphGenes]] = []
+    seen: list[tuple[float, float]] = [(pl_base.taper, pl_base.tip_twist_deg)]
+
+    def add_candidate(taper: float, twist: float) -> None:
+        key = (round(taper, 4), round(twist, 3))
+        if key in seen:
+            return
+        cand_pf = _safe_genes(pl_base, taper=taper, tip_twist_deg=twist)
+        if cand_pf is not None:
+            seen.append(key)
+            pf_candidates.append((taper, cand_pf))
+
+    if pl_base.taper > lo_tp:
+        add_candidate(taper_next, pl_base.tip_twist_deg)
+    if pl_base.tip_twist_deg > lo_tw:
+        add_candidate(pl_base.taper, twist_next)
+    if pl_base.taper > lo_tp and pl_base.tip_twist_deg > lo_tw:
+        add_candidate(taper_next, twist_next)
+    pf_fallback: tuple[float, float, MorphGenes] | None = None
+    for taper_c, cand_pf in pf_candidates[:planform_trials]:
+        cand_j, cand_cdi = objective(cand_pf.taper, cand_pf.tip_twist_deg)
+        pf_evals += 1
+        if pf_fallback is None or cand_j < pf_fallback[0]:
+            pf_fallback = (cand_j, cand_cdi, cand_pf)
+        if cand_j < best_j - 1e-12:
+            best_j = cand_j
+            best_cdi = cand_cdi
+            best_pf_genes = cand_pf
+    genes_after = best_pf_genes
+    used_fallback = ""
+
+    # --- Sıfır adım yasağı: iyileşme yoksa bile küçük güvenli değişim ------
+    if genes_after == genes_before:
+        if af_fallback is not None and af_fallback[1] != genes_before:
+            genes_after = af_fallback[1]
+            used_fallback = "best_airfoil_candidate"
+        elif pf_fallback is not None and pf_fallback[2] != genes_before:
+            genes_after = pf_fallback[2]
+            used_fallback = "best_planform_candidate"
+        else:
+            genes_after = _fallback_morph_nudge(genes_before)
+            used_fallback = "deterministic_nudge"
+        # Yedek yolun ardından rapor objektiflerini güncel genlerle yenile.
+        af_after = airfoil_eval(genes_after, cl_target=CL_TARGET)
+        layout = layout_from_geometry(geometry, genes_after)
+        pl_base = genes_after
+        j_after_fb, cdi_after_fb = objective(genes_after.taper, genes_after.tip_twist_deg)
+        best_j, best_cdi = j_after_fb, cdi_after_fb
+
+    elapsed = time.perf_counter() - started
+    before_plain = genes_to_plain(genes_before)
+    after_plain = genes_to_plain(genes_after)
+    delta = {
+        key: round(after_plain[key] - before_plain[key], 6) for key in MORPH_GENE_KEYS
+    }
+    changed = [key for key in MORPH_GENE_KEYS if abs(delta[key]) > 1e-9]
+    report: dict[str, Any] = {
+        "before": {key: round(before_plain[key], 6) for key in MORPH_GENE_KEYS},
+        "after": {key: round(after_plain[key], 6) for key in MORPH_GENE_KEYS},
+        "delta": delta,
+        "wall_s": round(float(elapsed), 4),
+        "method": MORPH_STEP_METHOD,
+        "changed_genes": changed,
+        "budget": int(budget),
+        "evaluations": {
+            "airfoil": af_evals,
+            "planform": pf_evals,
+            "total": af_evals + pf_evals,
+        },
+        "airfoil": {
+            "L_over_D_before": round(float(af_before["L_over_D"]), 3),
+            "L_over_D_after": round(float(af_after["L_over_D"]), 3),
+            "alpha_deg_after": _ropt(af_after["alpha_deg"], 3),
+            "CD_after": _ropt(af_after["CD"], 5),
+        },
+        "planform": {
+            "J_before": round(float(j_before), 6),
+            "J_after": round(float(best_j), 6),
+            "CDi_before": round(float(cdi_before), 6),
+            "CDi_after": round(float(best_cdi), 6),
+            "bend_index_before": round(float(bend_index(genes_before.taper)), 5),
+            "bend_index_after": round(float(bend_index(genes_after.taper)), 5),
+            "mu": round(float(BEND_PENALTY_MU), 5),
+        },
+        "fallback": used_fallback,
+    }
+    new_definition = replace(definition, morph_genes=genes_to_plain(genes_after))
+    return new_definition, report
 
 
 # =============================================================================

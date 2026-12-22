@@ -68,7 +68,13 @@ class _StubTier1Runner:
         self.workers = workers
         self.calls: list[tuple[list[dict], str, dict]] = []
 
-    def run(self, scenarios: list[dict], tag: str, autopilot_def: dict) -> list[dict]:
+    def run(
+        self,
+        scenarios: list[dict],
+        tag: str,
+        autopilot_def: dict,
+        aircraft_def: dict | None = None,
+    ) -> list[dict]:
         """Çağrıyı kaydeder; senaryo sırasına göre sahte özetler üretir."""
         self.calls.append((list(scenarios), tag, dict(autopilot_def)))
         return [
@@ -80,7 +86,9 @@ class _StubTier1Runner:
 def _stub_run_flight(calls: list[dict]) -> Any:
     """Şampiyon uçuşu taklit eden run_flight dublörü üretir (CSV yazar)."""
 
-    def stub(scenario: dict, autopilot_def: dict, *, telemetry_path=None) -> dict:
+    def stub(
+        scenario: dict, autopilot_def: dict, *, telemetry_path=None, aircraft_def=None
+    ) -> dict:
         calls.append(
             {
                 "scenario_id": str(scenario["scenario_id"]),
@@ -300,7 +308,13 @@ def test_mini_generation_wraps_layer_failures(
         def __init__(self, workers: int = 5) -> None:
             pass
 
-        def run(self, scenarios: list[dict], tag: str, autopilot_def: dict) -> list:
+        def run(
+            self,
+            scenarios: list[dict],
+            tag: str,
+            autopilot_def: dict,
+            aircraft_def: dict | None = None,
+        ) -> list:
             raise ValueError("pilot güvertesi yandı")
 
     monkeypatch.setattr(run0, "Tier1Runner", _BrokenRunner)

@@ -7,14 +7,15 @@ gradyan-tabanlı optimizasyon ve XML + mesh üretimi.
 
 | Bileşen | Durum | Açıklama |
 |---|---|---|
-| `definition.py` | ✅ gerçek | `aircraft_def.schema.json` v1.0.0 ile birebir `AircraftDefinition` (+ `Geometry` / `Mass` / `Engine`); `example()`, `to_dict()` (None alanları dışlar), `from_dict()` (eksik alan → Türkçe KeyError), şema-sözlük erişimi `d["mass"]["empty_kg"]`, `validate_limits()`. |
+| `definition.py` | ✅ gerçek | `aircraft_def.schema.json` v1.0.0 ile birebir `AircraftDefinition` (+ `Geometry` / `Mass` / `Engine`); `example()`, `to_dict()` (None alanları dışlar), `from_dict()` (eksik alan → Türkçe KeyError), şema-sözlük erişimi `d["mass"]["empty_kg"]`, `validate_limits()`. **B5:** opsiyonel `morph_genes: dict[str, float] | None = None` — `MorphGenes` sınırlarıyla doğrulanır, `None` iken `to_dict` çıktısı bayt-bayt eskisiyle aynıdır; doluysa `"morph_genes"` kanonik 5-gen sözlüğü olarak yazılır (şema `additionalProperties` kısıtsız olduğu için geçer). |
+| `morphology.py` | ✅ gerçek | **W5 3B morfoloji + B5 geri besleme:** NACA 4-haneli yerleşim/ağ/VLM/NeuralFoil, W5 optimizasyon turları (`evolve_morphology_series`). **B5 ekleri:** `MORPH_GENE_KEYS`/`genes_to_plain`, önbellekli `airfoil_polar_summary` (NeuralFoil CL0/CD0/CLmax), `wing_planform_metrics` (yalın kanat VLM: CLα, α0, k, CDi), `morph_aero_effects` (taban `BASE_GENES`'e göre deltalar) ve deterministik `morph_step(definition, budget=6)` (nesil başına küçük morfoloji adımı + rapor). |
 | `conversion.py` | ✅ gerçek | F-16 → F-16U insansızlaştırma hattı (plan.md §2 karar 29, §5 Gen 1): `ConversionSpec`, `validate_spec`, `convert` (kütle + CG station moment dengesi, MAC kesri), `compare`, gömülü Gen 0 F-16 referansı (`F16_GEN0_SOURCE`). |
 | `limit_box.py` | ✅ gerçek | Sabit geometri limit kutusu (plan.md §2 karar 15) + `clamp()` (düz/iç içe sözlük, girdiyi değiştirmez). |
 | `designer.py` | ✅/ stub | **AeroSandbox köprüsü gerçek (Faz 3 temeli):** `analyze_wing()` — sözleşme geometrisi → yalın kanat → **gerçek VLM** (`AeroBuildup`), 2°/6° iki AoA noktasından CL_α/CL0/CD0/indüklenmiş direnç (JSON-dönüştürülebilir); `sensitivity_check()` — kanat alanı ±%2 **evrim adım boyu** iki ucunun VLM karşılaştırması + deltalar; süre ölçümü (import/VLM) solver bloğunda. `apply_limit_box()` gerçek; `AirframeDesigner.optimize()` RCA-ağırlıklı çok-amaçlı genişleme stub'ı (NotImplementedError; tek-amaçlı çekirdek `optimizer.py`'de gerçektir). |
 | `optimizer.py` | ✅ gerçek | **Faz 3 gradyan kanat optimizasyonu (plan.md §7 adım 1):** `objective()`/`objective_report()` — seyir verimliliği hedefi `J = CDi(CL_cruise) + ε·CD0` (k/CD0 gerçek VLM polar fit'inden, CL_cruise seviye uçuş koşulundan W=MTOW); `optimize_wing()` — **VLM-in-the-loop projeksiyonlu gradyan** döngüsü (ileri-fark gradyan, casadi `opti` adım alt-problemi: kutu sınırları + CL_α doğrusallaştırılmış bant, Armijo line search, ceza adaptasyonu; her aday gerçek `analyze_wing`); `OptimizeResult` (en iyi tanım + J eğrisi + iyileşme % + süre) ve `apply_optimized()` (evolve.apply_actions yolu DEĞİL — direkt tanım kopyası + kutu onayı + clamp raporu). **`impose_structural=True` (Faz 3 devamı):** kütle-geribeslemeli `MTOW_est(S)` (kanat kütle kesri ~%13, Raymer kanat-grup bandı; alan çapası donmuş Gen 0 sözleşmesi) + karar 16 (G ≤ 3.0) max-G kuadratik cezası — optimum kutu üst köşeden iç bölgeye çekilir; `False` (varsayılan) yalın davranışı birebir sürer. |
-| `xml_export.py` | ✅ gerçek | **Faz 1 parametrik üretici (scan §5 madde 2):** `locate_f16_xml()` (kurulu jsbsim paketinden gerçek f16.xml) + `export_f16_variant()` (gerçek üretim: metrics/mass_balance/ground_reactions-gear patch, self-contained dizin, reset00 türevi reset, sha256 manifest, deterministik baytlar) + `verify_variant()` (well-formed + imza + patch kanıtı). `jsbsim_model_name()`, `mass_balance_xml()` ve `reset_payload_xml()` şablonları gerçek; `export_jsbsim_xml()` (sıfırdan üretim) hâlâ Faz 1 stub'ı. **`aero_scaling=True` (Faz 3 devamı):** stok f16 aero tablolarının VLM ölçümleriyle geometrik ölçeklenmesi — LIFT α-eksenli tabloların α düğümleri `CLα_new/CLα_stock` oranının tersiyle yeniden örneklenir, polar tablo `CDDh`'ye ΔCD0 ofseti + Δk·CL² düzeltmesi yazılır; oranlar manifest `aero_scaling` bloğuna yazılır; `False` (varsayılan) tablolara dokunmaz. |
+| `xml_export.py` | ✅ gerçek | **Faz 1 parametrik üretici (scan §5 madde 2):** `locate_f16_xml()` (kurulu jsbsim paketinden gerçek f16.xml) + `export_f16_variant()` (gerçek üretim: metrics/mass_balance/ground_reactions-gear patch, self-contained dizin, reset00 türevi reset, sha256 manifest, deterministik baytlar) + `verify_variant()` (well-formed + imza + patch kanıtı). `jsbsim_model_name()`, `mass_balance_xml()` ve `reset_payload_xml()` şablonları gerçek; `export_jsbsim_xml()` (sıfırdan üretim) hâlâ Faz 1 stub'ı. **`aero_scaling=True` (Faz 3 devamı):** stok f16 aero tablolarının VLM ölçümleriyle geometrik ölçeklenmesi — LIFT α-eksenli tabloların α düğümleri `CLα_new/CLα_stock` oranının tersiyle yeniden örneklenir, polar tablo `CDDh`'ye ΔCD0 ofseti + Δk·CL² düzeltmesi yazılır; oranlar manifest `aero_scaling` bloğuna yazılır; `False` (varsayılan) tablolara dokunmaz. **B5:** `definition.morph_genes` doluysa NeuralFoil (kamber/kalınlık → ΔCD0/ΔCL0/ΔCLmax) + VLM (taper/burulma → CLα oranı, Δα0, Δk) deltaları eklenir; α düğümleri `×mult + Δα0` kaydırılır; manifest `aero_scaling.morph_genes` (üst düzey kopya `report["morph_genes"]`); `morph_genes=None` iken davranış bayt-bayt aynıdır. |
 | `evolve.py` | ✅ gerçek | **Faz 2 aksiyon katmanı (RCA→aksiyon→gövde→XML zincirinin gövde tarafı):** `ACTION_TARGET_MAP` (A7 16 hedefin tam kapsam kaydı) + `apply_actions()` (ağırlıkla ölçekli küçük göreli adım, sabit limit kutusu kırpması `clamped`'e raporlu, sahiplik dışı aksiyon `skipped`'e gerekçeyle) + `ApplyResult` (applied/clamped/skipped + yeni tanım; girdi değişmez) + `coverage_table()` + `roundtrip_verify()` (export_f16_variant → verify_variant → XML alan kanıtı, gear z kontak tablosu dahil → gerçek `load_model`, `jsbsim_loaded` bayrağı). |
-| `mesh_export.py` | ✅ gerçek | **Per-nesil gerçek geometri mesh export'u (`aircraft_mesh.json` A2 halkası):** `export_aircraft_mesh(definition \| variant_xml)` → `MeshExport` — kanat, `analyze_wing` VLM planformunun birebir tel kafes serileştirimidir (yarı-açıklık istasyonları: chord/burulma/süpürme düğümleri; açıklık/alan/süpürme değişince uçlar gerçek ölçüyü izler) + gövde omurgası/kuyruk F-16 referans orantılı çizim kabuğu; **`points`/`edges` birincil** (timelapse panel1 tüketimi), `nodes`/`segments` şema-uyum takma adları; deterministik `sha256` (kanonik JSON); varyant XML yolu `<metrics>`'ten ölçü okur (süpürme Gen 0 çapası, `provenance`'ta raporlu). Koşum kanıtı: aşağıda "aircraft_mesh.json Gerçek Üreticisi" bölümü. |
+| `mesh_export.py` | ✅ gerçek | **Per-nesil gerçek geometri mesh export'u (`aircraft_mesh.json` A2 halkası):** `export_aircraft_mesh(definition \| variant_xml)` → `MeshExport` — kanat, `analyze_wing` VLM planformunun birebir tel kafes serileştirimidir (yarı-açıklık istasyonları: chord/burulma/süpürme düğümleri; açıklık/alan/süpürme değişince uçlar gerçek ölçüyü izler) + gövde omurgası/kuyruk F-16 referans orantılı çizim kabuğu; **`points`/`edges` birincil** (timelapse panel1 tüketimi), `nodes`/`segments` şema-uyum takma adları; deterministik `sha256` (kanonik JSON); varyant XML yolu `<metrics>`'ten ölçü okur (süpürme Gen 0 çapası, `provenance`'ta raporlu). **B5:** `definition.morph_genes` varsa kord taper'ı (`c_tip = taper·c_root`, alan korunur) ve uç burulması (uç firar kenarı `z = −c·sin(twist)` ile x–z'de döner) tel kafes noktalarına işlenir; `meta.taper_ratio`/`twist_tip_deg`/`morph_genes` ve `wing.airfoil` güncellenir; morph yoksa çıktı bayt-bayt aynıdır. Koşum kanıtı: aşağıda "aircraft_mesh.json Gerçek Üreticisi" bölümü. |
 | `_lazy.py` | ✅ gerçek | `require_aerosandbox()` tembel import; aerosandbox yoksa `"pip install -e '.[sim]'"` yönlendirmeli Türkçe ImportError. |
 
 ## F-16U Dönüşüm Hattı
@@ -864,6 +865,159 @@ print(mesh.payload["sha256"])
 mesh = export_aircraft_mesh(variant_xml="artifacts/gen_001/jsbsim/gen_variant.xml",
                             generation=1)
 ```
+
+## Morfoloji Genleri ve Geri Beslemesi (B5 — `morph_genes` + `morph_step`)
+
+W5 morfoloji genleri (kamber `camber`/`camber_pos`, kalınlık `thickness`, taper
+`taper`, uç burulma `tip_twist_deg`) artık `AircraftDefinition`'ın opsiyonel
+`morph_genes` alanında taşınır, JSBSim aero scaling'e ve mesh'e gerçek
+hesapla geri beslenir. `contracts/*` şemalarına **dokunulmadı**.
+
+### `AircraftDefinition.morph_genes` (opsiyonel, geriye uyumlu)
+
+- Alan: `morph_genes: dict[str, float] | None = None` (`slots` dataclass).
+- `None` (varsayılan) → `to_dict()` çıktısında `"morph_genes"` **yoktur**;
+  `AircraftDefinition.example()` / `aircraft_def.example.json` çıktıları
+  bayt-bayt önceki sürümle aynıdır.
+- Doluysa `to_dict()` kanonik 5-gen sözlüğünü (`camber`, `camber_pos`,
+  `thickness`, `taper`, `tip_twist_deg`) yazar; `from_dict()` opsiyonel okur
+  ve eksik genleri `MorphGenes` varsayılanlarıyla tamamlar (0.0 / 0.4 / 0.12 /
+  1.0 / 0.0). Dış sözlük kopyalanır (mutasyon tanımı etkilemez),
+  `dataclasses.replace` çalışır.
+- Doğrulama tek kaynak `MorphGenes` kurallarıdır: kamber `[0, 0.09]`,
+  `camber_pos [0.20, 0.60]`, kalınlık `[0.05, 0.20]`, taper `[0.25, 1.0]`,
+  uç burulma `[-10, 5]`; bilinmeyen anahtar, sayısal olmayan/bool/NaN/Inf
+  değer veya sınır ihlali **`ValueError`** fırlatır.
+- Şema uyumu: `aircraft_def.schema.json` top-level `additionalProperties`
+  kısıtı taşımadığından `"morph_genes"` ek alanı `Draft202012Validator`'dan
+  geçer; zorunlu alan listesi değişmedi. `morph_genes` dolu tanımlar
+  `export_f16_variant`, `export_aircraft_mesh` ve `analyze_*` tarafından
+  okunur; `morph_genes=None` tüm eski yolları birebir korur.
+
+### `morph_step(definition, *, budget=6)` — deterministik nesil adımı
+
+`airframe/morphology.py::morph_step` bir nesilde **küçük ve güvenli** bir
+morfoloji adımı atar; rastgelelik yoktur (tohum sabit = 0; aynı girdi → aynı
+tanım ve aynı rapor, yalnız `wall_s` ölçülen süredir). Başlangıç:
+`definition.morph_genes` (yoksa `MorphGenes()` tabanı). İki gerçek objektif,
+mevcut W5 yardımcılarıyla:
+
+1. **Airfoil — NeuralFoil L/D (`airfoil_eval`, hedef CL=0.35):** adaylar
+   sırayla `camber +0.01`, `thickness −0.01`, (kamber varsa) `camber_pos
+   −0.05`; `AIRFOIL_BOUNDS` içinde en iyi L/D kazanır.
+2. **Planform — VLM trim CDi + μ·eğilme (`_wing_cdi_trim` + `bend_index`,
+   `J = CDi(CL=0.35) + 0.0013·bend_index`):** adaylar sırayla `taper −0.10`,
+   `tip_twist −1.2°`, ikisi birlikte; `PLANFORM_BOUNDS` içinde en iyi J
+   kazanır.
+
+`budget` toplam aday değerlendirme tavanıdır (varsayılan 6 → 3 airfoil + 3
+planform; taban ölçümleri sayılmaz). Aday yoksa/iyileşme yoksa bile **sıfır
+adım atılmaz**: en iyi farklı aday ya da deterministik yedek nudge uygulanır
+(`report["fallback"]`). Dönüş: `(yeni_tanim, rapor)` —
+`dataclasses.replace(definition, morph_genes=...)` (diğer alanlar aynı) ve
+rapor `{"before", "after", "delta", "wall_s", "method", "changed_genes",
+"budget", "evaluations", "airfoil", "planform", "fallback"}`.
+
+**İlk adım (Gen 0 tabanı, ölçüm):** `camber 0→0.01`, `thickness 0.12→0.12`,
+`camber_pos 0.4→0.4`, `taper 1.0→0.9`, `tip_twist_deg 0→−1.2°`; airfoil
+L/D `62.804→66.372`, planform `J 0.011764→0.011504` (`CDi 0.010464→0.010269`).
+Süre: **ilk çağrı ~0.9 s** (NeuralFoil/AeroSandbox ısınması), sonraki
+çağrılar **~0.07–0.08 s** (VLM/NeuralFoil ısındıktan ve önbellekler
+dolduktan sonra); 30 epokluk zincirde 29 çağrı tipik olarak birkaç saniye
+toplam ek yüktür.
+
+### JSBSim aero scaling'e morf etkisi (`_patch_aero_scaling`)
+
+`definition.morph_genes is None` → **mevcut davranış bayt-bayt aynı** (kimlik
+kısa devresi dâhil; manifest'e ek alan yazılmaz). Doluysa gerçek hesaplar
+(önbellekli: aynı genes+geometri → aynı sonuç) eklenir:
+
+| Kaynak | Ölçüm | Uygulama |
+|---|---|---|
+| **NeuralFoil** (profil; Re=8e6, Mach=0.3, 65 AoA) | `ΔCD0 = CD0(genes) − CD0(BASE_GENES)`, `ΔCL0 = CL(α=0) farkı`, `ΔCLmax` | `cd0_offset += ΔCD0` |
+| **VLM** yalın kanat (NACA 0012 planform profili, 2°/6° iki nokta, 8×5 panel) | `r_morph = CLα(taper, twist) / CLα(taban)`, `Δα0_VLM = α0(taper, twist) − α0(taban)`, `Δk = k − k_taban`, `ΔCDi`, `Cm0` | `cl_alpha_ratio *= r_morph`; `k_correction += Δk`; α kayması |
+| Geometri (mevcut `analyze_wing`) | `cl_alpha_ratio_geom`, `cd0_offset_geom`, `k_correction_geom` | önceki formüller aynen |
+
+Toplam formüller (`BASE_GENES` = NACA 0012, dikdörtgen, burulma 0):
+
+```
+cl_alpha_ratio   = (CLα_new_geom / CLα_ref_geom) · r_morph
+alpha_axis_mult  = 1 / cl_alpha_ratio
+cd0_offset       = (CD0_new_geom − CD0_ref_geom) + ΔCD0_NeuralFoil
+k_correction     = (k_new_geom − k_ref_geom) + Δk_VLM
+Δα0_tablo_rad    = Δα0_VLM + (−ΔCL0_NeuralFoil / (CLα_new_geom · r_morph))
+LIFT α düğümü    : h_new = h_old · alpha_axis_mult + Δα0_tablo_rad   (CL değerleri korunur)
+CDDh α düğümü    : h_new = h_old · alpha_axis_mult + Δα0_tablo_rad
+CDDh hücresi     : CD_new = CD_old + cd0_offset + k_correction · CL_stock²
+```
+
+Manifest: `report["aero_scaling"]["morph_genes"]` (üst düzey kopya
+`report["morph_genes"]`) → `genes`, `airfoil_name`, `before` (taban genler +
+NeuralFoil/VLM ölçümleri), `after` (uygulanan genler + ölçümler), `delta`
+(`cd0_neuralfoil`, `cl0_neuralfoil`, `cl_max_neuralfoil`,
+`cl_alpha_ratio_vlm`, `alpha0_shift_deg_vlm`, `k_induced_vlm`,
+`cdi_trim_vlm`, `cm0_vlm`, `camber_alpha0_shift_deg`, `alpha_axis_shift_rad/deg`),
+`applied`, `method`, `notes`. `scale_factors` mevcut anahtarlara ek olarak
+`alpha_axis_shift_rad` taşır; `verify_variant` tablo örneklerini yine kanıtlar.
+
+**Örnek sayısal etki (Gen 0 geometri + `camber=0.02, camber_pos=0.4,
+thickness=0.12, taper=0.7, tip_twist=-2.0°`, bu venv):**
+
+| Kalem | Değer |
+|---|---|
+| `cl_alpha_ratio` / `alpha_axis_multiplier` | **1.046809** / **0.955284** |
+| `cd0_offset` (NeuralFoil `ΔCD0`) | **+0.000334** |
+| `cl0` / `clmax` NeuralFoil değişimi | **+0.2484** / **+0.1955** |
+| `k_correction` (VLM `Δk`) / `ΔCDi` | **−0.001686** / **−0.0001628** |
+| `Δα0_VLM` (washout, +burun yukarı trim) | **+0.865°** |
+| kamber CL0 kayması `−ΔCL0/CLα` | **−4.108°** |
+| Toplam α ekseni kayması | **−0.05660 rad = −3.243°** |
+| `CLDh` α ilk/son düğüm | −0.175 → **−0.2238** · 0.785 → **0.6933** (CL değerleri aynı) |
+| `CDDh` örnek hücre (α=0.349, δe=0) | 0.371 → **0.368597** |
+| XML sha256 | morph'suz `a8399d77…` ≠ morph'lu `9b40e479…` (deterministik) |
+
+`_wing_fit` önbelleği `analyze_wing` fit'ini geometri anahtarıyla saklar;
+referans (Gen 0 çapası) süreçte bir kez koşar. Aynı tanım + kwargs → birebir
+aynı XML baytları (iki üretim sha-eşit; `verify_variant=True`).
+
+### Mesh'e morf etkisi (`export_aircraft_mesh`)
+
+`definition.morph_genes` yoksa çıktı **bayt-bayt aynıdır** (Gen 0 mesh
+sha256 pini `6c853214…53c12f2`, 28 düğüm / 38 segment). Doluysa:
+
+- Kanat istasyon kordu `c_root = 2(S/b)/(1+taper)`, `c(f) = c_root·(1 −
+  (1−taper)·f)`; uç kirişi `c_tip = taper·c_root` (alan korunur).
+- Her istasyonun firar kenarı uç burulması `θ(f) = tip_twist_deg·f` kadar
+  x–z düzleminde LE etrafında döner: `x_te = x_le − c·cos θ`,
+  `z_te = −c·sin θ` (negatif twist = washout → TE yukarı; `θ=0` eski değer).
+- `wing.taper_ratio`, `wing.twist_tip_deg`, `wing.stations[*].chord_m/
+  twist_deg` (morph'lu istasyonlarda ek olarak dönmüş `x_te_m`/`z_te_m`),
+  `wing.airfoil` (ör. `naca2412`), `meta.taper_ratio`,
+  `meta.twist_tip_deg`, `meta.morph_genes` (kanonik 5-gen) güncellenir;
+  `provenance` morph'lu temsili belgeler. Düğüm/segment topolojisi sabit
+  kalır (28/38) — kamber/kalınlık tel kafeste ayrı kesit kalınlığı olarak
+  değil, `wing.airfoil` adı + `meta.morph_genes` ile taşınır.
+- Örnek (yukarıdaki genler): kök kord 3.291991 m → uç kord **2.304394 m**
+  (=0.7×), uç TE z = **+0.080422 m**, mesh sha256 `127dd5ce…` ≠ morph'suz
+  `6c853214…`; aynı girdi iki kez → aynı `points`/`sha256`.
+
+### Dürüst sınırlar (B5)
+
+- VLM **yalın kanattır** (gövde/kanat-kuyruk etkileşimi, dikey kuyruk yok);
+  NeuralFoil **2B ampirik** profil tahminidir (Re=8e6, Mach=0.3 sabit) —
+  mutlak CD0 değil, taban NACA 0012'ye göre **fark** kullanılır.
+- Aero scaling'de 41 stok tablonun tamamı yeniden yazılmaz: yalnız LIFT
+  α-eksenli tablolar + `CDDh` poları ölçeklenir/kaydırılır; `CDmach`,
+  konfigürasyon artıkları, rotary türevler (`Cmq`, `CLq` vb.) ve FCS
+  korunur. `Δα0` kaydırması doğrusal kaldırma varsayımıdır; kamber etkisi
+  CL0 farkı üzerinden α eksenine katılır (ayrı `ΔCL` ofseti yazılmaz).
+- Morph etkisi ısıtılmış VLM/NeuralFoil çağrılarıyla hesaplanır; ilk çağrı
+  AeroSandbox/NeuralFoil import+ısınma maliyetini (~0.9–2.7 s) taşır,
+  sonrası ~0.1–0.4 s'dir. `_WING_FIT_CACHE` ve `lru_cache`'ler modül ömürlü
+  süreç-içi önbelleklerdir (girdi deterministik; sonuç aynı).
+- `variant_xml` mesh girişi ve `export_f16_variant` jsbsim yolu morph'suz
+  tanımlarda eski davranışı birebir korur; `morph_step` `aircraft_id`/
+  `generation` alanlarını değiştirmez (nesil/kimlik yönetimi çağıranındır).
 
 ## Sınırlar
 

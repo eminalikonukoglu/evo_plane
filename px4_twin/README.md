@@ -122,15 +122,26 @@ olduğunu gösterir):
 
 | A7 hedefi | autopilot_def karşılığı | Tür | Seçim gerekçesi |
 |---|---|---|---|
-| `roll_pid.kp` | `gains["fw_roll_rate_kp"]` | kazanç | A7 gerekçesi "iç döngü yan kanal kazancı" — ikizde bu p rate PID'sidir (cmd per rad/s) |
-| `heading_pid.kp` | `gains["fw_roll_head_kp"]` | kazanç | A7'nin çağrıştırdığı `fw_heading_kp` **yok**; rota takibinin gerçek dış döngü kazancı rota hatasını bank setpoint'ine çeviren `fw_roll_head_kp`'dir (`fw_yaw_head_kp` yalnız rudder koordinasyon SP'si üretir, takip döngüsü değildir) |
-| `yaw_pid.kp` | `gains["fw_yaw_rate_kp"]` | kazanç | r rate döngüsü (havada yaw damper; yerde steer kanalı ayrıdır ve A7 hedefi değildir) |
-| `throttle_pid.kp` | `gains["fw_throttle_kp"]` | kazanç | hız hattı PI'nin P kazancı — anahtar birebir (A4 Gen-0 tanımının taşıdığı hız kazancı) |
-| `flare_pid.kp` | `gains["fw_pitch_vs_kp"]` | kazanç | ikizde **ayrı flare PID'i yok** (flare = Faz-5 glideslope + VS yasası, `_THETA_CLAMP[5]`); A7 gerekçesi "oturma hızı kontrolü"nün fiilî taşıyıcısı VS geri besleme kazancıdır — arttıkça dalış hızı pitch setpoint'ini daha agresif yukarı iter |
+| `roll_pid.kp` | `gains["fw_roll_rate_kp"]` | kazanç (canlı) | A7 gerekçesi "iç döngü yan kanal kazancı" — ikizde bu p rate PID'sidir (cmd per rad/s); `controller._gain("fw_roll_rate_kp")` |
+| `heading_pid.kp` | `gains["fw_roll_head_kp"]` | kazanç (canlı) | A7'nin çağrıştırdığı `fw_heading_kp` **yok**; rota takibinin gerçek dış döngü kazancı rota hatasını bank setpoint'ine çeviren `fw_roll_head_kp`'dir (`fw_yaw_head_kp` yalnız rudder koordinasyon SP'si üretir, takip döngüsü değildir); `controller._gain("fw_roll_head_kp")` |
+| `yaw_pid.kp` | `gains["fw_yaw_rate_kp"]` | kazanç (canlı) | r rate döngüsü (havada yaw damper; yerde steer kanalı ayrıdır ve A7 hedefi değildir); `controller._gain("fw_yaw_rate_kp")` |
+| `throttle_pid.kp` | `gains["fw_throttle_kp"]` | kazanç (canlı) | hız hattı PI'nin P kazancı — anahtar birebir (A4 Gen-0 tanımının taşıdığı hız kazancı); `controller._gain("fw_throttle_kp")` |
+| `flare_pid.kp` | `gains["fw_pitch_vs_kp"]` | kazanç (canlı) | ikizde **ayrı flare PID'i yok** (flare = Faz-5 glideslope + VS yasası, `_THETA_CLAMP[5]`); A7 gerekçesi "oturma hızı kontrolü"nün fiilî taşıyıcısı VS geri besleme kazancıdır — arttıkça dalış hızı pitch setpoint'ini daha agresif yukarı iter; `controller._gain("fw_pitch_vs_kp")` |
+| `fw.approach_speed_kt` | `gains["fw_approach_speed_kt"]` | kazanç (canlı) | A7 `flare_speed_law` DECREASE hedefi → yaklaşma-hız referansı tabanı (kt; DEFAULT_GAINS 150.0); `controller._approach_speed_ref` bu kazancı `controller._gain("fw_approach_speed_kt")` ile okur (W9-B4) |
 | `engine_out.recovery_block` | `structure.blocks += "engine_out_recovery_guidance"` | yapı | plan.md karar 12: blok listesi yapı evriminin sözleşme taşıyıcısıdır; şemada `structure.blocks` **mevcuttur**, sözleşmeye dokunulmaz |
-| `flare.trigger_altitude_m` | `structure.blocks += "flare_trigger_phase_gate"` | yapı | flare tetik irtifası faz kapısı bloğu olarak taşınır |
+| `flare.trigger_altitude_m` | `structure.blocks += "flare_trigger_phase_gate"` | yapı | flare tetik irtifası faz kapısı bloğu olarak taşınır; `DEFAULT_GAINS`'te sayısal karşılığı YOK (uydurulmadı — pending blok taşıyıcısı) |
+| `flare.speed_law_block` | `structure.blocks += "flare_speed_law_guidance"` | yapı | flare penceresi yaklaşma-hız yasası bloğu; `'guidance'` yapısal belirteçli, `validate_mapping` temiz |
 | `engine_out.glide_profile` | — (skip) | görev | A7 tablosunda türü **MISSION_PROFILE**: süzülme profili görev tanımıdır; A3 üretir, A1 onaylar. Hedef dizgesi `engine_out.*` önekli olsa bile sahiplik A7 türünden okunur |
 | `approach.speed_margin_kt` | — (skip) | görev | A3/A1 sahipliği |
+| `profile.approach_speed` | — (skip) | görev | A3 `apply_profile_actions` bacağı (YAKLAŞMA hızı ±5 kt × ağırlık × step_scale, bant 40-200 kt) |
+
+**Canlı okuma kanıtı:** `GAIN_TARGET_MAP`'teki altı kazanç anahtarının tamamı
+`controller.py` içinde `_gain("<anahtar>")` ile gerçekten okunur;
+`tests/test_live_actions.py` bunu kaynak taramasıyla doğrular (ölü/uydurma
+anahtar yok). `coverage_table()` kazanç satırlarının `detail` alanına
+"(controller._gain canlı okur)" notunu ekler. W9-B2'de `yaw_pid.kp`
+(`fw_yaw_rate_kp`), `fw.approach_speed_kt` (`fw_approach_speed_kt`) ve
+`flare_pid.kp` (`fw_pitch_vs_kp`) canlı okuma zincirine bağlanmıştır.
 
 Yapı blok adları bilinçli olarak `channel_map` yapısal belirteçlerini
 ("guidance"/"phase") taşır: `validate_mapping` bu adlara FAZLA/UYARI
@@ -143,20 +154,29 @@ tablosunu her iki sahiplikle birlikte listeler.
 
 ### Adım boyu ve kazanç pozitifliği
 
-- **Çarpımsal adım:** `signed_step = yön × ağırlık × %10`
-  (`GAIN_STEP_FRACTION = 0.10`). Birincil aksiyon (w=0.90) ±%9, yardımcı
-  (w=0.40) ±%4 etkir. Gerekçe: (1) kazanç duyarlılığı geometriden yüksek —
-  tek nesilde %10 üstü adım aşım/salınım/doyum eşiği gibi tepki
-  karakterini değiştirip Monte Carlo sinyalini boğar; (2) PX4 tuner
-  pratiği: evrim döngüsü ince-ayar rejimindedir (%5-10 bandı); (3) kötü
-  adım sonraki nesilde ters yönde küçük adımla düzeltilebilir. **Clamp
-  yok:** birincil aksiyonda bile etki %9'dur; sertifika kazanç tavanı
-  Faz 2+ kararıdır.
+- **Çarpımsal adım:** `signed_step = yön × ağırlık × %10 × step_scale`
+  (`GAIN_STEP_FRACTION = 0.10`; `step_scale` varsayılan 1.0 — W9-B2). Birincil
+  aksiyon (w=0.90) step_scale=1'de ±%9, yardımcı (w=0.40) ±%4 etkir.
+  Gerekçe: (1) kazanç duyarlılığı geometriden yüksek — tek nesilde büyük
+  adım aşım/salınım/doyum eşiği gibi tepki karakterini değiştirip Monte
+  Carlo sinyalini boğar; (2) PX4 tuner pratiği: evrim döngüsü ince-ayar
+  rejimindedir (%5-10 bandı); (3) kötü adım sonraki nesilde ters yönde
+  küçük adımla düzeltilebilir.
+- **Adım çarpanı (`step_scale`, W9-B2):** A7 `adapt_actions` durgunluk boost
+  merdivenini (×1/×2/×3/×4) `AdaptiveActions.step_scale` ile bu katmana
+  geçirir; `evolve_generation` → `apply_gain_actions(..., step_scale=)`.
+  Aynı kaynak tanımdan `fw_roll_head_kp` (w=0.90): ×1 → 1.09, ×2 → 1.18,
+  ×3 → 1.27, ×4 → 1.36 (kesin artan). **Güvenlik bandı:**
+  `step_scale ∈ [MIN_STEP_SCALE, MAX_STEP_SCALE] = [0.25, 4.0]` (dışı/sonlu
+  değil/bool-dizge `ValueError`/`TypeError`); etkili adım tavanı
+  `|signed_step| ≤ MAX_ABS_SIGNED_STEP = 0.40` (±%40; weight ≤ 1, %10, ×4 ile
+  zaten en fazla ±%40 — aşım `ValueError`). Clamp yoktur; değer her adımda
+  ≥ 0.60 × kazanç > 0 kalır.
 - **Malzemeleme:** hedef kazanç anahtarı sözleşmede yoksa `DEFAULT_GAINS`
   değerinden türetilir ve sözleşmeye **yazılır** (`from_default=True`);
   yoksa değişiklik ikiz koşumunda görünmez olurdu (ikiz eksik anahtarı
   varsayılanla uçurur).
-- **Pozitiflik:** pozitif kazanç × (1 ± 0.10) her zaman pozitiftir
+- **Pozitiflik:** pozitif kazanç × (1 ± 0.40) her zaman pozitiftir
   (değişmez `RuntimeError` ile savunulur). `gains`'te 0/negatif gelen
   hedef kazancı **dokunulmaz** ve `skipped`'e gerekçeyle düşer — çarpımsal
   yasa sıfırı hareket ettiremez, negatif kazanç polarite bozar.
@@ -470,6 +490,182 @@ değiştiren alternatifler (pencere regresyonu, p/q ek LPF) temiz uçuşta
 rate'lerinin (p/q/r) durum sözleşmesine eklenmesi veya gürültü-farkındalıklı
 süzgeçtir (C1 kapsamı dışı). Kalan 1 iş `cg_shift` hard_landing (temas
 sink 1.13 m/s, 210 kt) — tabanla aynı sayıda (2) hard_landing vardır.
+
+## W9-B4 kontrol tarafı — yaklaşma-hız yasası (VC law) + gürültü-farkındalıklı rate süzgeci (2026-12-22)
+
+W8 30-epok analizi + W7 raporu (§14) iki açık bırakmıştı: (1) kapalı A5
+yaklaşma-hız yasası (`_VC_LAW_ENABLED=False`), (2) W7 sonrası kalan >3 g
+işlerin 13/14'ü olan `sensor_noise` G sıçramaları. W9-B4 ikisini de
+`px4_twin/controller.py` içinde çözer (yeni durum anahtarı YOK; `STATE_KEYS`
+10 zorunlu anahtar değişmedi, `runner_jsbsim/*` dosyalarına dokunulmadı).
+
+### VC law — TECS-benzeri hız/irtifa ayrımı
+
+Eski tasarım (W3-C) pitch'e sınırlı burun-yukarı bleed (kapı üstü, 150 ft)
+ve kapı-altı burun-aşağı glide ekliyor, gaz PI'ı ile speedbrake kıskacını
+eski faz hedeflerinde (180/140 kt) bırakıyordu: uçak yavaşlayamıyor, kapı-altı
+pitch-down yalnız süzülmeyi dikleştiriyordu (zincir 5: 66/80 kaza). Yeni
+tasarım iki hedefi ayırır ve iki actuator'ı aynı yaklaşma hızına bağlar:
+
+```
+faz 4/5 + speed_fps override yok  ──►  _approach_speed_ref(vc, dt)
+   fw_approach_speed_kt (kt, [90, 200] kt kıskacı, varsayılan 150)
+   soğuk başlangıç: ölçülen vc → _VC_REF_SLEW_KTPS = 5 kt/sn rampa
+        ├─► gaz PI hız hedefi = max(vc_ref, 140 kt)        (_VC_SPEED_FLOOR_KT)
+        └─► speedbrake kıskacı = kazancın kıskanmış/tabanlı durağan hedefi + 15 kt
+pitch (position_ctrl) = YALNIZ irtifa/hdot + faz kıskacı + mush/stall korumaları
+```
+
+* **Pitch hız geri beslemesi taşımaz:** `_VC_BLEED_*` ve `_VC_GLIDE_*`
+  sabitleri ile `_pitch_setpoint`'in `speed_ref` parametresi KALDIRILDI;
+  eski kapının (150 ft) altında fazla hız pitch setpoint'ini taban
+  davranıştan farklı burun-aşağı bastırmaz (test:
+  `test_below_old_gate_excess_speed_does_not_push_pitch_down`).
+* **Gaz hedefi uyumu:** faz 4 (YAKLAŞMA) ve 5 (İNİŞ)'te, `speed_fps`
+  override'ı yokken gaz PI'ı rampalı `vc_ref`'i izler; alt güvenlik tabanı
+  140 kt'dir (GA düşük-hız eşiği 130 kt'nin 10 kt üstü — evrim kazancı
+  `fw_approach_speed_kt`'yi aşağı çekse bile uçak low_speed go-around'una /
+  stall'a itilmez). `fw_approach_speed_kt` kazancı (B2 `fw.approach_speed_kt`
+  aksiyonu) artık gaz hedefini gerçekten değiştirir.
+* **Speedbrake rampası — ölçümle düzeltilen tasarım kararı:** ilk denemede
+  speedbrake kıskacı da rampalı `vc_ref`'i izledi; faz 4 girişinde referans
+  ölçülen hıza (~300 kt) eşit başladığı için eşik `vc+15` olup fren 2-3 sn
+  geri çekildi, 40 kt rüzgârlı dalışta hız profili kaydı ve W7-90'da 5
+  senaryonun outcome'u bozuldu (aşağıdaki tablo). Düzeltme: speedbrake
+  kıskacı aynı kazancın kıskanmış/tabanlı DURAĞAN hedefini kullanır
+  (`_approach_speed_target_fps`); gaz PI'ı rampalı referansı izlemeye devam
+  eder (yüksek hızda PI zaten negatif → gaz 0; temiz uçuş yörüngesi
+  birebir W7 ile aynı kalır).
+* **Değişmeyen yollar:** faz 0-3 ve `set_targets(speed_fps=...)` override'ı
+  bayt-bayt eski davranıştadır; `_VC_LAW_ENABLED=False` (monkeypatch) eski
+  yolu birebir geri verir; gözlem penceresi `approach_speed_ref_kt` korunur.
+
+**İlk deneme (speedbrake rampalı vc_ref) — W7-90 outcome değişimleri (5):**
+
+| Senaryo | W7 | İlk deneme | Not |
+|---|---|---|---|
+| g42-000039 cg_shift | full_success | partial (no_touchdown_float) | faz-4 girişi fren geri çekilmesi |
+| g42-000069 cg_shift | partial (no_touchdown_float) | full_success | sınır durum |
+| g42-000075 none | full_success | partial (goaround_abort) | 40 kt rüzgâr dalışı |
+| g42-000079 cg_shift | full_success | failure (crash) | 40 kt rüzgâr dalışı |
+| g42-000087 flap_gear | full_success | partial (goaround_abort) | 40 kt rüzgâr dalışı |
+
+Düz referans deneyi (`_approach_speed_ref` rampasız) bu 5 senaryoyu birebir
+W7 sonucuna döndürdü; kalıcı tasarım (rampalı gaz + durağan speedbrake
+hedefi) tüm temiz/engine/flap_gear/cg_shift özetlerini W7 ile birebir aynı
+bıraktı (aşağıda 72/90 bit-eşit).
+
+### Gürültü-farkındalıklı rate süzgeci (`sensor_noise`)
+
+Kök neden: `_read_state` theta/phi'ye σ=0.01 rad (psi 0.008) beyaz gürültü
+ekler; sonlu fark `q_raw = Δθ/dt` bunu std ≈ √2·σ/dt ≈ 1.7 rad/s'ye büyütür,
+mevcut `_RATE_FILTER_TAU=0.12` LPF yalnız ~0.31 rad/s'ye indirir; yüksek
+dinamik basınçta elevator/pitch döngüsüne 3-4 g sıçrama taşar.
+
+Çözüm (`_update_rate_estimate` içinde, yeni durum anahtarı yok):
+
+```
+ham açı farkı d1 ──► jitter EMA: |d2| = |d1_k − d1_{k−1}·(dt_k/dt_{k−1})|
+                     (_NOISE_D2_TAU=0.05 sn, taban _NOISE_D2_MIN=0.0015 rad)
+temiz (ema ≤ taban): ön-süzgeç KAPALI → eski sonlu fark BİREBİR
+gürültülü: w ∈ (0,1] → HAM AÇIYA 1. derece ön-süzgeç τ = w·_RATE_NOISE_TAU
+           (0.35 sn) → fark ön-süzgeçli açıdan → mevcut 0.12 sn LPF
+           ``_att_filt`` (ön-süzgeçli açı) tutum hatalarında da kullanılır
+```
+
+* HAM RATE değil HAM AÇI süzülür: fark öncesi süzgeç q gürültüsünü
+  σ/(τ+dt) ≈ 0.028 rad/s'ye, 0.12 sn LPF ardından ~0.005 rad/s'ye indirir
+  (~60× bastırma; eski ~0.31 rad/s'ye karşı). Sentetik testte (σ=0.01,
+  sabit tutum) q tahmini std 0.081 → 0.005 rad/s, elevator std 0.029 →
+  0.007 cmd, p2p 0.165 → 0.029 cmd.
+* Temiz uçuşta jitter eşiğin altında kalır (|d2| ≈ θ''·dt² ~ 1e-5..7e-4 rad):
+  ön-süzgeç KAPALI, `_att_filt` ham açıya birebir eşit → çıktı bayt-bayt
+  eski yoldur (`_RATE_NOISE_TAU=0` ile test kanıtı). `_RATE_NOISE_TAU=0.0`
+  (monkeypatch) filtreyi tümüyle kapatır.
+* τ taraması (W7-90 `sensor_noise` 18'lik seti, tepe max G):
+  0.15 → 2.935; 0.20 → 2.843; 0.25 → 3.307 (g42-000078 iniş zıplaması
+  3.31 g); **0.35 → 2.704** (seçilen). Üç değerde de 18/18 <3 g ve 0 kaza;
+  0.25'teki 3.31 g, sensör gürültüsünden değil iniş sonrası yer zıplamasından
+  (nz tepe 6 ft AGL'de, temas+0.5 sn sonrası) geliyordu.
+* Kalan gürültü kanalları: `vc` (±2 kt), `alt` (±15 ft), `hdot` (±2 ft/s)
+  ayrıca süzülmez (theta_sp sürüklemesi + rampalı referans bunları zaten
+  bastırır; G sıçramalarının kaynağı q tahminiydi).
+
+### Gerçek uçuş doğrulaması (JSBSim, `use_twin_commands=True`, `Tier1Runner(workers=1)`, varsayılan `DEFAULT_AUTOPILOT_DEF`)
+
+Yöntem: W7 resmi 90 senaryosu (`artifacts/w7_quality` havuzu, seed 42;
+30 hız × yön × 5 arıza) önce/sonra koşuldu: "önce" = W7 sonrası referans
+özetleri (4 senaryoda taze koşumla bit-eşitliği doğrulandı; `before_sensor18`
+18/18 birebir aynı) ve `_VC_LAW_ENABLED=False` / `_RATE_NOISE_TAU=0` ile
+bayrak kapatma; "sonra" = varsayılan yeni kod (VC açık + süzgeç açık).
+Not: koşumlar W7 `flight.py` sürümüyle yapıldı (B1'in `aircraft_def`
+değişikliği öncesi; B1 geriye uyumlu stok f16 varsayılanı).
+
+**Temiz demo 4'lüsü (hız 0/20 kt, yön 90°, none/engine, m=1.0):** önce ve
+sonra **4/4 full_success, birebir aynı**: max G 1.748 / 1.926, temas hızı
+221.1 / 221.3 kt, batış 0.449 / 0.331 m/s.
+
+**Yaklaşma/iniş ağırlıklı set (hız 0/20/40 × yön 0/90/180 × none/engine/
+sensor_noise, m=1.0; 27 senaryo):**
+
+| Set | Önce | Sonra |
+|---|---|---|
+| none+engine 18 | 16 full / 2 partial / 0 fail; 0 >3 g; G ort 1.928, max 2.412; TD vc 221.88 [214.8–229.4] kt; batış ort 0.411, max 0.930 | **birebir aynı** (18/18 özet bit-eşit) |
+| sensor_noise 9 | 6 full / 3 partial / 0 fail; **5 >3 g**; G ort 2.973, max 3.364 | **7 full / 2 partial / 0 fail; 0 >3 g**; G ort 1.963, max 2.317 |
+| **Toplam 27** | 22 full / 5 partial / 0 fail; 5 >3 g; G ort 2.276, max 3.364; TD vc 221.55; batış ort 0.397, max 0.930 | **23 full / 4 partial / 0 fail; 0 >3 g**; G ort 1.940, max 2.412; TD vc 222.15; batış ort 0.410, max 0.930 |
+
+**W7 tam 90 set (ölçüm: `sensor_noise` 18'i τ=0.35 final; diğer 72 senaryo
+birebir W7 ile aynı):**
+
+| Ölçüt | W7 (önce) | W9-B4 (sonra) |
+|---|---|---|
+| full / partial / failure | 80 / 6 / 4 | **82 / 5 / 3** |
+| crash / hard_landing / tailstrike | 2 / 2 / 0 | **2 / 1 / 0** |
+| max G > 3.0 iş sayısı | **14 / 90** | **1 / 90** (g42-000064 cg_shift hard_landing 3.767 — önceden de vardı) |
+| max G ort / tepe | 2.294 / 4.051 | **2.087 / 3.767** |
+| temas hızı ort / aralık (kt) | 226.86 [194.8–290.1] | 226.91 [194.8–290.1] |
+| temas batışı ort / tepe (m/s) | 0.783 / 8.730 | 0.778 / 8.730 |
+| W7 özetiyle bit-eşit senaryo | — | **72 / 90** (none/engine/flap_gear/cg_shift 18/18/18/18) |
+
+**`sensor_noise` 18 senaryosu (önce → sonra):** 13/18 >3 g → **0/18 >3 g**;
+G ort 3.204 → 2.166; tepe 4.051 (g42-000083) → 2.704 (g42-000033); bir
+`hard_landing` failure (g42-000063, 3.364 g) → full_success (2.575 g); bir
+`goaround_abort` partial (g42-000048) → full_success; kalan 2 partial
+(g42-000058, g42-000088; `goaround_abort,shear_energy_unmanaged` — 40 kt
+rüzgâr dalış enerjisi, gürültüden bağımsız) aynı outcome'la korunur; max G
+tepe 4.051 → 2.704, ortalama 3.204 → 2.166, kaza 0 → 0. Hiçbir temiz /
+engine / flap_gear / cg_shift senaryosunda özet değişmedi (0 regresyon).
+
+**Dürüst sınır — temas hızı neden ~150-165 kt bandına inmedi:** mevcut görev
+profilinde faz 4 (YAKLAŞMA) ~11.000 ft'te başlar, hedef irtifa 1500 ft'tir →
+pitch −0.30 rad kıskacına oturur, uçak dalışta ~400 kt'ye hızlanır; faz 5
+hedefi 0 ft ile −0.12 rad dalış, temas ~210-225 kt. Bu profilde gaz PI'ı
+faz 4-5 boyunca zaten negatif (gaz 0) ve speedbrake zaten tam açık (>hedef+25
+kt) olduğundan yeni yaklaşma hedefi (150 kt) yörüngeyi değiştirmez — temiz
+uçuş özetleri bu yüzden birebir aynıdır (tasarım gereği regresyon yok).
+Hedefin fiilen uçulabilmesi faz 4/5 irtifa-hız profilinin (A3 görev profili:
+örn. daha erken/yavaş alçalma, YAKLAŞMA hedef hızı) değişmesini gerektirir;
+kontrol yasası tarafı hazırdır (`fw_approach_speed_kt` artık gaz hedefini ve
+speedbrake eşiğini sürer).
+
+### Testler
+
+* Yeni `tests/test_control_w9.py` **16 test**: `_VC_LAW_ENABLED` varsayılanı
+  ve sabitler; faz 4/5 gaz hedefi `vc_ref`'i izler (eski 180/140 kt ile
+  farklı); kazanç değişince hedef değişir; 5 kt/sn rampa (aşağı/yukarı);
+  [90, 200] kt kıskacı; 140 kt alt güvenlik tabanı; faz ≤3 ve `speed_fps`
+  override'ı bayrak kapalıyla bayt-bayt aynı; speedbrake kıskacı yeni hedefi
+  izler ve ilk adımda devreye girer; bleed/glide sabitleri yok + pitch
+  setpoint hız girdisi almaz; eski kapı altında fazla hız pitch/elevator'ı
+  bastırmaz; theta gürültüsünde q/elevator salınımı eskiye göre küçük
+  (σ=0.01; q std <0.25×, elevator std/p2p <0.5×); temiz uçuşta bit-eşit;
+  gürültü altında sabit pitch-rate manevrası izlenir; `reset()` süzgeç
+  belleğini temizler.
+* Mevcut pinler değişmedi (`tests/test_twin_step.py`,
+  `tests/test_flight_quality.py` yeşil); `python -m px4_twin.verification`
+  **29/29**; ruff temiz.
+* Hedefli koşum: `pytest tests/test_control_w9.py tests/test_twin_step.py
+  tests/test_flight_quality.py -q` → **47 passed**.
 
 ## Stub'lar ve Yol Haritası
 

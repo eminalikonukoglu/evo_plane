@@ -59,13 +59,33 @@ Gen-0 taban otopilotu kasıtlı olarak VASIFSIZDIR (plan.md §5): PX4
 varsayılan kazanç seviyesine denk "orta ama gerçekçi" sonuç hedefi. Kapılar
 (A3) yalnızca İZLEME amaçlıdır — sonucu etkilemez, özetle raporlanır.
 
+Tanım-bazlı (parametrik) model (B1 — W8 analizi kök neden 3): ``run_flight``
+opsiyonel ``aircraft_def`` alır. ``None`` (varsayılan) → eski stok davranış
+aynen (paket-içi ``f16`` + ``reset00``). Sözlük verilirse
+``AircraftDefinition.from_dict`` → ``airframe.xml_export.export_f16_variant``
+(``aero_scaling=True`` + motor kapısı; motor kolları xml_export'un evrim
+bandı dışındaysa yalnız motor yaması atlanır ve neden kayda geçer) ile
+self-contained varyant dizini üretilir/önbellekten alınır, JSBSim'e
+``set_aircraft_path`` + ``load_model(model)`` + ``load_ic(reset_<model>, True)``
+ile yüklenir. Geometri/kütle/CG/iniş takımı/aero ölçekleme artık Tier-1
+uçuşunu değiştirir. Önbellek anahtarı kanonik ``aircraft_def`` + export
+seçenekleri + export kodu imzasıdır; dizin ``EVO_VARIANT_CACHE`` ya da
+``<repo>/artifacts/w6_variants/<hash>/`` altındadır (tmp dizin → atomik
+rename; eşzamanlı iki süreçten biri kazanır). Export/şema hatası stok f16'ya
+DÜŞMEZ: açık Türkçe ``ValueError``/``RuntimeError`` fırlatılır.
+
 Sahiplik: A4 (plan.md §14.2) — yazma hakkı yalnızca ``runner_jsbsim/``.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import os
 import random
+import shutil
+import tempfile
 import time
 from collections import deque
 from pathlib import Path
@@ -80,7 +100,11 @@ __all__ = [
     "DEFAULT_AUTOPILOT_DEF",
     "DRIVABLE_FCS_CHANNELS",
     "NEW_FAILURE_REASONS",
+    "VARIANT_CACHE_ENV",
+    "prepare_aircraft_variant",
     "run_flight",
+    "variant_cache_key",
+    "variant_cache_root",
 ]
 
 NEW_FAILURE_REASONS: tuple[str, ...] = (
@@ -414,6 +438,335 @@ _validate_issues = validate_mapping(F16_CHANNEL_MAP, DEFAULT_AUTOPILOT_DEF)
 if _validate_issues:  # pragma: no cover — sabit tanım; bozulursa importta patla
     raise ValueError(f"DEFAULT_AUTOPILOT_DEF kanal kapsamı eksik: {_validate_issues}")
 del _validate_issues
+
+# ---------------------------------------------------------------------------
+# Tanım-bazlı JSBSim varyantı (B1): export + önbellek
+# ---------------------------------------------------------------------------
+
+VARIANT_CACHE_ENV: str = "EVO_VARIANT_CACHE"
+#: Varyant önbellek kökünü ezen ortam değişkeni; boşsa
+#: ``<repo>/artifacts/w6_variants`` (artifacts/* gitignored).
+
+VARIANT_CACHE_SCHEMA: int = 1
+#: Önbellek anahtarı şema sürümü: export biçimi/seçenekleri değişince artır
+#: (export kodu imzası ayrıca anahtara girer — B5 xml_export'unu değiştirince
+#: eski önbellek kendiliğinden geçersizleşir).
+
+_VARIANT_AERO_SCALING: bool = True
+#: Tanım-bazlı varyantta VLM aero ölçekleme daima açık (W8 kök neden 3).
+
+
+def variant_cache_root() -> Path:
+    """Varyant önbellek kökü: ``EVO_VARIANT_CACHE`` ya da ``artifacts/w6_variants``.
+
+    Ortam değişkeni doluysa (göreli de olsa) o dizin kullanılır; yoksa depo
+    kökü altındaki gitignored ``artifacts/w6_variants`` dizini döner.
+    """
+    override = os.environ.get(VARIANT_CACHE_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path(__file__).resolve().parents[1] / "artifacts" / "w6_variants"
+
+
+def _exporter_signature() -> str:
+    """``airframe/xml_export.py`` içerik imzası (export kodu değişince önbellek tazelenir)."""
+    from airframe import xml_export  # tembel: stok yolunda airframe importu yok
+
+    return hashlib.sha256(Path(xml_export.__file__).read_bytes()).hexdigest()
+
+
+def variant_cache_key(
+    aircraft_def: dict[str, Any], *, engine_patch: bool = True
+) -> str:
+    """``aircraft_def`` için kanonik sha256 önbellek anahtarı üretir.
+
+    Anahtar bileşenleri: şema sürümü, TAM ``aircraft_def`` sözlüğü (kanonik
+    JSON: anahtar sıralı, sık, UTF-8 — sözleşme dışı ama ``from_dict``'in
+    okuduğu ``engine.spool_tau_s``/``engine.sfc_scale`` alanları dâhil), etkin
+    export seçenekleri (``aero_scaling=True``, ``engine_patch``) ve
+    ``airframe/xml_export.py`` dosya imzası. Aynı tanım + aynı export kodu →
+    her zaman aynı anahtar; farklı tanım → farklı anahtar.
+
+    Raises:
+        ValueError: ``aircraft_def`` boş olmayan sözlük değilse ya da JSON'a
+            çevrilemiyorsa (Türkçe mesaj).
+    """
+    if not isinstance(aircraft_def, dict) or not aircraft_def:
+        raise ValueError("aircraft_def boş olmayan bir sözlük olmalı")
+    payload = {
+        "cache_schema": VARIANT_CACHE_SCHEMA,
+        "export": {
+            "aero_scaling": _VARIANT_AERO_SCALING,
+            "engine_patch": bool(engine_patch),
+        },
+        "exporter_sha256": _exporter_signature(),
+        "aircraft_def": aircraft_def,
+    }
+    try:
+        canonical = json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"aircraft_def kanonik JSON'a çevrilemedi (önbellek anahtarı): {exc}"
+        ) from exc
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _engine_patch_blocker(definition: Any) -> str | None:
+    """Motor yaması bu tanımla uygulanabilir mi? Uygulanamazsa Türkçe neden döner.
+
+    ``airframe/xml_export.py::export_f16_variant(engine_patch=True)`` motor
+    kollarını evrim bantlarına (itki ölçeği 0.7-1.3 × Gen 0 129 kN, spool
+    1.6-2.6 sn, sfc 0.7-1.4; yalnız turbofan) karşı doğrular ve bant dışında
+    ``ValueError`` fırlatır. Sözleşme örneği ``AircraftDefinition.example()``
+    (W8 gen_000 tabanı: 2×76000 N) bu bant dışındadır (0.589). Bu durumda
+    motor dosyası yaması atlanır — varyant YİNE tanım-bazlı üretilir
+    (geometri/kütle/CG/gear/aero ölçekleme) ve atlama nedeni varyant
+    bilgisine/manifeste açıkça yazılır; stok f16'ya dönüş yoktur. Bant
+    sabitleri xml_export'un GENEL sabitlerinden okunur (kopya tanım yok).
+    """
+    from airframe import xml_export
+    from airframe.conversion import F16_GEN0_SOURCE
+
+    engine = definition.engine
+    if engine.type != "turbofan":
+        return (
+            f"engine_patch yalnız turbofan destekler: engine.type={engine.type!r}"
+        )
+    anchor = float(F16_GEN0_SOURCE["engine"]["max_thrust_n"])
+    scale = float(engine.max_thrust_n) / anchor
+    low, high = xml_export.ENGINE_THRUST_SCALE_BAND
+    if not (low - 1e-12 <= scale <= high + 1e-12):
+        return (
+            f"thrust_scale bant dışı: {scale:.6g} (engine.max_thrust_n="
+            f"{engine.max_thrust_n} N, bant [{low}, {high}], Gen 0 ankajı "
+            f"{anchor:g} N)"
+        )
+    if engine.spool_tau_s is not None:
+        t_low, t_high = xml_export.ENGINE_SPOOL_TAU_BAND_S
+        if not (t_low <= float(engine.spool_tau_s) <= t_high):
+            return (
+                f"engine.spool_tau_s bant dışı: {engine.spool_tau_s} sn "
+                f"(bant [{t_low}, {t_high}])"
+            )
+    if engine.sfc_scale is not None:
+        s_low, s_high = xml_export.ENGINE_SFC_SCALE_BAND
+        if not (s_low <= float(engine.sfc_scale) <= s_high):
+            return (
+                f"engine.sfc_scale bant dışı: {engine.sfc_scale} "
+                f"(bant [{s_low}, {s_high}])"
+            )
+    return None
+
+
+def _variant_cache_complete(cache_dir: Path, model: str) -> bool:
+    """Önbellek dizini yayınlanmış ve eksiksiz mi (model + reset + manifest)?"""
+    return (
+        cache_dir.is_dir()
+        and (cache_dir / f"{model}.xml").is_file()
+        and (cache_dir / f"reset_{model}.xml").is_file()
+        and (cache_dir / "manifest.json").is_file()
+    )
+
+
+def _variant_entry(
+    cache_dir: Path,
+    key: str,
+    aircraft_id: str,
+    model: str,
+    *,
+    from_cache: bool,
+    export_s: float,
+    manifest: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Varyant yükleme tarifi + kanıt bilgisini tek sözlükte toplar."""
+    return {
+        "aircraft_id": aircraft_id,
+        "model": model,
+        "out_dir": str(cache_dir.resolve()),
+        "aircraft_xml": str((cache_dir / f"{model}.xml").resolve()),
+        "reset_xml": str((cache_dir / f"reset_{model}.xml").resolve()),
+        "reset_ic": f"reset_{model}",
+        "cache_key": key,
+        "from_cache": bool(from_cache),
+        "export_s": round(float(export_s), 3),
+        "manifest": manifest,
+    }
+
+
+def _variant_from_cache(
+    cache_dir: Path, key: str, aircraft_id: str, model: str
+) -> dict[str, Any] | None:
+    """Geçerli önbellek girdisini okur; dizin yok/eksik/bozuksa ``None``."""
+    if not _variant_cache_complete(cache_dir, model):
+        return None
+    try:
+        manifest = json.loads(
+            (cache_dir / "manifest.json").read_text(encoding="utf-8")
+        )
+        if not isinstance(manifest, dict):
+            return None
+    except (OSError, ValueError):
+        return None
+    return _variant_entry(
+        cache_dir, key, aircraft_id, model, from_cache=True, export_s=0.0,
+        manifest=manifest,
+    )
+
+
+def _publish_variant_dir(tmp_dir: Path, cache_dir: Path, model: str) -> bool:
+    """``tmp_dir``'i atomik rename ile ``cache_dir``'e yayınlar.
+
+    Aynı anda iki süreç aynı tanımı export ederse rename'i yalnız biri
+    kazanır (Windows'ta hedef varken ``os.rename`` hata verir; POSIX'te boş
+    olmayan hedef dizin üzerine yazmaz). Kaybeden, hedef geçerliyse kendi tmp
+    dizinini siler ve ``False`` döner (hazır dizin kullanılır). Hedef eksik/
+    bozuksa temizlenip bir kez daha denenir.
+
+    Returns:
+        ``True`` → bu çağrı yayınladı; ``False`` → başka süreç yayınladı.
+
+    Raises:
+        RuntimeError: Dizin hiçbir denemede yayınlanamadıysa (Türkçe mesaj).
+    """
+    for _attempt in range(2):
+        try:
+            os.rename(tmp_dir, cache_dir)
+            return True
+        except OSError:
+            if _variant_cache_complete(cache_dir, model):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return False
+            if cache_dir.exists():
+                shutil.rmtree(cache_dir, ignore_errors=True)
+    if _variant_cache_complete(cache_dir, model):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return False
+    raise RuntimeError(
+        f"varyant önbellek dizini yayınlanamadı: {cache_dir}"
+    )
+
+
+def prepare_aircraft_variant(aircraft_def: dict[str, Any]) -> dict[str, Any]:
+    """``aircraft_def`` için parametrik JSBSim varyantını hazırlar (önbellekli).
+
+    Akış: ``AircraftDefinition.from_dict`` (şema doğrulaması) → motor yaması
+    uygulanabilirlik ön kontrolü (bant dışı motor → yama atlanır, neden
+    kayda geçer) → önbellek anahtarı → önbellek isabeti (manifest + model +
+    reset dosyaları hazırsa export YOK, ``from_cache=True``, ``export_s≈0``)
+    → ıskada geçici dizine ``export_f16_variant`` (``aero_scaling=True``,
+    ``engine_patch``) + ``verify_variant`` self-check + ``manifest.json`` →
+    atomik rename ile yayın (yarışı kaybeden hazır dizini kullanır).
+
+    Stok f16'ya DÜŞÜLMEZ: şema dışı tanım ``ValueError``, export/doğrulama/
+    yayın hatası açık Türkçe ``RuntimeError`` fırlatır.
+
+    Returns:
+        Yükleme tarifi sözlüğü: ``aircraft_id``, ``model``, ``out_dir``,
+        ``aircraft_xml``, ``reset_xml``, ``reset_ic``, ``cache_key``,
+        ``from_cache``, ``export_s``, ``manifest`` (export raporu; aero
+        ölçekleme/motor yaması kanıtı), ``empty_mass_kg`` (tanımın boş
+        kütlesi; JSBSim boş ağırlığıyla çapraz kontrol için) ve motor yaması
+        atlandıysa ``engine_patch`` (``False``) + ``engine_patch_skip_reason``.
+
+    Raises:
+        ValueError: ``aircraft_def`` sözlük değilse ya da şema dışıysa.
+        RuntimeError: Export/doğrulama/önbellek yayını başarısızsa.
+    """
+    if not isinstance(aircraft_def, dict):
+        raise TypeError(
+            f"aircraft_def sözlük olmalı: {type(aircraft_def).__name__}"
+        )
+    from airframe import xml_export  # tembel: stok yolunda airframe importu yok
+    from airframe.definition import AircraftDefinition
+
+    try:
+        definition = AircraftDefinition.from_dict(aircraft_def)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"aircraft_def şema dışı: {exc}") from exc
+    model = xml_export.jsbsim_model_name({"aircraft_id": definition.aircraft_id})
+    skip_reason = _engine_patch_blocker(definition)
+    engine_patch = skip_reason is None
+    key = variant_cache_key(aircraft_def, engine_patch=engine_patch)
+    root = variant_cache_root()
+    cache_dir = root / key
+    cached = _variant_from_cache(cache_dir, key, definition.aircraft_id, model)
+    if cached is not None:
+        cached["empty_mass_kg"] = float(definition.mass.empty_kg)
+        if skip_reason is not None:
+            cached["engine_patch"] = False
+            cached["engine_patch_skip_reason"] = skip_reason
+        return cached
+
+    started = time.perf_counter()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp-{key[:12]}-", dir=str(root)))
+    except OSError as exc:
+        raise RuntimeError(
+            f"varyant önbellek dizini oluşturulamadı ({root}): {exc}"
+        ) from exc
+    try:
+        try:
+            report = xml_export.export_f16_variant(
+                definition,
+                tmp_dir,
+                reset_name=model,
+                aero_scaling=_VARIANT_AERO_SCALING,
+                engine_patch=engine_patch,
+            )
+            xml_export.verify_variant(report)
+        except Exception as exc:  # açık Türkçe RuntimeError'a sarılır
+            raise RuntimeError(
+                f"aircraft_def '{definition.aircraft_id}' için JSBSim varyantı "
+                f"üretilemedi: {type(exc).__name__}: {exc}"
+            ) from exc
+        if engine_patch and not isinstance(report.get("engine_patch"), dict):
+            raise RuntimeError(
+                f"aircraft_def '{definition.aircraft_id}' motor yaması istendi "
+                "ama export raporunda 'engine_patch' bloğu yok"
+            )
+        # manifest'i yayınlanacak son dizine göre düzelt (tmp yolu sızmasın)
+        report["out_dir"] = str(cache_dir.resolve())
+        report["paths"] = {
+            "aircraft": str((cache_dir / f"{model}.xml").resolve()),
+            "reset": str((cache_dir / f"reset_{model}.xml").resolve()),
+        }
+        report["variant_cache"] = {
+            "key": key,
+            "schema": VARIANT_CACHE_SCHEMA,
+            "aircraft_def_hash": key,
+            "engine_patch_requested": True,
+            "engine_patch_applied": engine_patch,
+            "engine_patch_skip_reason": skip_reason,
+        }
+        try:
+            (tmp_dir / "manifest.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8"
+            )
+        except OSError as exc:
+            raise RuntimeError(
+                f"varyant manifesti yazılamadı ({tmp_dir}): {exc}"
+            ) from exc
+        published = _publish_variant_dir(tmp_dir, cache_dir, model)
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    elapsed = time.perf_counter() - started
+    entry = _variant_from_cache(cache_dir, key, definition.aircraft_id, model)
+    if entry is None:  # pragma: no cover — yayın sonrası dizin daima geçerli
+        raise RuntimeError(
+            f"varyant önbellek girdisi yayın sonrası okunamadı: {cache_dir}"
+        )
+    entry["from_cache"] = False
+    entry["export_s"] = round(elapsed, 3)
+    entry["race_lost"] = not published
+    entry["empty_mass_kg"] = float(definition.mass.empty_kg)
+    if skip_reason is not None:
+        entry["engine_patch"] = False
+        entry["engine_patch_skip_reason"] = skip_reason
+    return entry
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -1062,12 +1415,104 @@ def _payload_margin_kg(scenario: dict[str, Any]) -> float:
     return margin
 
 
+def _load_variant_model(fdm: Any, jsbsim: Any, variant: dict[str, Any]) -> None:
+    """Self-contained varyant dizinini JSBSim'e yükler: model + reset IC.
+
+    ``export_f16_variant`` çıktısı ``<out_dir>/<model>.xml`` ve
+    ``<out_dir>/reset_<model>.xml`` dosyalarıdır; JSBSim motor/system
+    bağımlılıklarını uçak XML'inin kendi alt dizinlerinden çözdüğü için
+    (doğrulanmış davranış 3) ``set_aircraft_path(<out_dir>)`` +
+    ``load_model(<model>, False)`` + ``load_ic("reset_<model>", True)``
+    yeterlidir (``xml_export`` raporundaki ``load_recipe`` ile aynı).
+    Varyant reset dosyası diskte yoksa stok ``reset00`` adına düşülür.
+
+    Raises:
+        RuntimeError: Model dosyası yoksa, ``load_model`` başarısızsa ya da
+            IC yüklenemezse (Türkçe mesaj — stok f16'ya düşülmez).
+    """
+    out_dir = Path(str(variant["out_dir"]))
+    model = str(variant["model"])
+    aircraft_xml = out_dir / f"{model}.xml"
+    if not aircraft_xml.is_file():
+        raise RuntimeError(
+            f"JSBSim varyant model dosyası bulunamadı: {aircraft_xml} "
+            f"(model {model!r})"
+        )
+    jsbsim_root = Path(str(jsbsim.__file__)).resolve().parent
+    fdm.set_root_dir(str(jsbsim_root))
+    fdm.set_aircraft_path(str(out_dir))
+    loaded = bool(fdm.load_model(model, False))
+    if not loaded:
+        raise RuntimeError(
+            f"JSBSim varyant modeli yüklenemedi: {model!r} (dizin: {out_dir})"
+        )
+    reset_ic = str(variant.get("reset_ic") or f"reset_{model}")
+    if not (out_dir / f"{reset_ic}.xml").is_file():
+        reset_ic = "reset00"  # varyant reset'i diskte yoksa stok IC adına düş
+    try:
+        ic_ok = fdm.load_ic(reset_ic, True)
+    except Exception as exc:  # açık Türkçe RuntimeError'a sarılır
+        raise RuntimeError(
+            f"JSBSim varyant IC yüklenemedi: {reset_ic!r} ({out_dir}): {exc}"
+        ) from exc
+    if ic_ok is False:
+        raise RuntimeError(
+            f"JSBSim varyant IC yüklenemedi: {reset_ic!r} ({out_dir})"
+        )
+
+
+def _variant_empty_weight_lbs(fdm: Any, variant: dict[str, Any]) -> float:
+    """Varyantın JSBSim boş ağırlığını (lb) ölçer ve tanımla çapraz kontrol eder.
+
+    Değer ``load_ic`` sonrası, ``run_ic`` ÖNCESİ ``inertia/weight-lbs``
+    özelliğinden okunur: JSBSim 1.3.3'te tank yakıtı ``run_ic``'e kadar
+    ağırlığa katılmaz, dolayısıyla bu değer boş gövde + varsa pointmass'lerdir
+    (yakıtsız; doğrulama: example 6400 kg → 14109.5848 lb, çapa 7900 kg →
+    17416.5187 lb). Tankları sıfırlayıp ``run_ic`` çağırmak da aynı boş
+    ağırlığı verir, ancak ikinci bir ``run_ic`` JSBSim'in iç (özellik
+    kataloğunda görünmeyen) durumunu kaydırdığından aynı kütleyle bile farklı
+    yörünge üretir (ölçüm: tek ``run_ic`` G 3.7407 vs çift ``run_ic`` G 3.6126,
+    aynı 11903 kg toplamda). Bu yüzden kurulum stok akışıyla aynı tek
+    ``run_ic`` çağrısını kullanır.
+
+    Tanımdaki ``mass.empty_kg`` (``/ 0.45359237`` ile lb'ye) ile
+    ``max(1 lb, %1)`` toleransı içinde eşleşmezse model ile tanım
+    çelişiyordur: açık Türkçe ``RuntimeError`` (yanlış kütleyle sessiz uçuş
+    yok).
+    """
+    empty_lbs = float(fdm.get_property_value("inertia/weight-lbs"))
+    expected_kg = variant.get("empty_mass_kg")
+    if expected_kg is None:  # elle kurulmuş varyant sözlüğü: çapraz kontrol yok
+        return empty_lbs
+    expected_lbs = float(expected_kg) / 0.45359237
+    tolerance = max(1.0, 0.01 * abs(expected_lbs))
+    if (
+        not math.isfinite(empty_lbs)
+        or empty_lbs <= 0.0
+        or abs(empty_lbs - expected_lbs) > tolerance
+    ):
+        raise RuntimeError(
+            "JSBSim varyant boş ağırlığı tanımla uyuşmuyor: "
+            f"inertia/weight-lbs={empty_lbs:.2f} lb, tanım mass.empty_kg="
+            f"{expected_kg} kg (beklenen {expected_lbs:.2f} lb, tolerans "
+            f"±{tolerance:.1f} lb)"
+        )
+    return empty_lbs
+
+
 def _setup_fdm(
-    jsbsim: Any, scenario: dict[str, Any]
-) -> tuple[Any, float, float, float, float, float]:
+    jsbsim: Any, scenario: dict[str, Any], variant: dict[str, Any] | None = None
+) -> tuple[Any, float, float, float, float, float, dict[str, Any] | None]:
     """FDM'yi kurar: model + IC + yakıt enjeksiyonu + başlangıç durumları.
 
-    Kütle enjeksiyonu yakıt tanklarıyla yapılır (load_ic SONRASI, run_ic
+    ``variant=None`` → stok davranış birebir: paket-içi ``f16`` +
+    ``reset00`` + ``DRY_LBS=17630 lb`` sabiti. ``variant`` verilmişse
+    (``prepare_aircraft_variant`` çıktısı) ``_load_variant_model`` ile
+    tanım-bazlı self-contained model yüklenir ve **boş ağırlık JSBSim'den
+    ölçülür** (``_variant_empty_weight_lbs`` → ``inertia/weight-lbs``, load_ic
+    sonrası/run_ic öncesi; tanımın ``mass.empty_kg`` değeriyle çapraz
+    kontrollü). Yakıt
+    her iki yolda da tanklarla enjekte edilir (load_ic SONRASI, run_ic
     ÖNCESİ); ``mass_kg`` toplam kütledir ve şema v1.1.0'ın opsiyonel
     ``payload.margin_kg`` alanı bu kütlenİN İÇİNDEDİR (üretici marjı
     ``mass_kg − MTOW`` olarak TÜRETİR — eklenmez, eklenirse çifte sayım;
@@ -1075,21 +1520,39 @@ def _setup_fdm(
     DOĞRULAMASIDIR (negatif/NaN → ValueError); kütle hattı her koşulda
     ``mass_kg`` ile aynıdır — alan yokken de varken de hat birebir
     eskisidir (arka-uyum: marjsız v1.0.0 kayıtları bayt-uyumlu uçar).
-    Yakıt tavanı (iç+dış 12.954 lb) aşılırsa yakıt kırpılır: 12.000 kg
-    MTOW'un %20 üstü (14.400 kg) bu tavanın (yakıtsız boş kütle +
-    tavan ≈ 13.873 kg) üzerindedir ve kırpım v1.0.0'dan beri mevcut
-    şeffaf davranıştır — marjın bu kuyruğu değiştirmez.
+
+    Varyantta kütle kuralı: ``fuel = clamp(mass_kg·2.20462 − empty_lbs,
+    MIN_FUEL_LBS, TANK_INT_LBS + TANK_EXT_LBS)`` — böylece toplam uçak
+    kütlesi senaryo ``mass_kg``'a eşitlenir (tank kapasitesi/alt yakıt
+    sınırı elverdikçe). Kırpma olursa (çok hafif uçak + düşük ``mass_kg``
+    → ``min_fuel``; çok ağır ``mass_kg`` ya da tank tavanı → ``max_tank``)
+    gerçek toplam JSBSim'den (``inertia/weight-lbs``, run_ic sonrası)
+    okunur ve ``mass_info`` sözlüğünde ``mass_clamped``/``mass_clamp``/
+    ``mass_delta_kg`` ile açıkça raporlanır. Stok yol (``variant is None``)
+    hiç değişmez: ``DRY_LBS``, kırpım ve ``mass_real`` formülü aynıdır;
+    ``mass_info`` ``None`` döner.
     Dönen değerler: fdm, psi0, lat0, lon0, gerçek kütle (kg), kütle kesri
-    [0,1].
+    [0,1], varyant kütle bilgisi (stokta None).
     """
     fdm = jsbsim.FGFDMExec(None)  # None = tekerleğin paket-içi veri kökü
     fdm.set_debug_level(0)  # model yükleyici dökümünü susturur
-    fdm.load_model("f16")
-    fdm.load_ic("reset00", True)  # 2. arg zorunlu; True = stored path
+    if variant is None:
+        fdm.load_model("f16")
+        fdm.load_ic("reset00", True)  # 2. arg zorunlu; True = stored path
+    else:
+        _load_variant_model(fdm, jsbsim, variant)
     _ = _payload_margin_kg(scenario)  # şema 1.1.0: varsa doğrula (nötr tüketim)
     mass_kg = float(scenario["mass_kg"])
     target_lbs = mass_kg * 2.20462
-    fuel = _clamp(target_lbs - DRY_LBS, MIN_FUEL_LBS, TANK_INT_LBS + TANK_EXT_LBS)
+    tank_capacity_lbs = TANK_INT_LBS + TANK_EXT_LBS
+    if variant is None:
+        empty_lbs = DRY_LBS  # stok sabit: davranış birebir (v1 taban çizgisi)
+    else:
+        # Varyantın boş ağırlığı tanımdan farklı olabilir (ör. example 6400 kg
+        # vs stok 17630 lb): toplam kütle senaryo mass_kg'a eşitlensin.
+        empty_lbs = _variant_empty_weight_lbs(fdm, variant)
+    raw_fuel_lbs = target_lbs - empty_lbs
+    fuel = _clamp(raw_fuel_lbs, MIN_FUEL_LBS, tank_capacity_lbs)
     int_fuel = min(fuel, TANK_INT_LBS)
     ext_fuel = max(0.0, fuel - TANK_INT_LBS)
     fdm.set_property_value("propulsion/tank[0]/contents-lbs", int_fuel / 2.0)
@@ -1101,9 +1564,44 @@ def _setup_fdm(
     psi0 = float(fdm.get_property_value("attitude/psi-rad"))
     lat0 = float(fdm.get_property_value("position/lat-gc-deg"))
     lon0 = float(fdm.get_property_value("position/long-gc-deg"))
-    mass_real = (DRY_LBS + fuel) * 0.45359237
+    mass_info: dict[str, Any] | None = None
+    if variant is None:
+        mass_real = (DRY_LBS + fuel) * 0.45359237
+    else:
+        weight_lbs = float(fdm.get_property_value("inertia/weight-lbs"))
+        expected_total_lbs = empty_lbs + fuel
+        if (
+            not math.isfinite(weight_lbs)
+            or weight_lbs <= 0.0
+            or abs(weight_lbs - expected_total_lbs)
+            > max(1.0, 1e-4 * expected_total_lbs)
+        ):
+            raise RuntimeError(
+                "JSBSim varyant toplam ağırlığı yakıt enjeksiyonuyla uyuşmuyor: "
+                f"inertia/weight-lbs={weight_lbs:.2f} lb, beklenen "
+                f"{expected_total_lbs:.2f} lb (boş {empty_lbs:.2f} + yakıt "
+                f"{fuel:.2f})"
+            )
+        mass_real = weight_lbs * 0.45359237
+        clamp: str | None = None
+        if raw_fuel_lbs < MIN_FUEL_LBS:
+            clamp = "min_fuel"
+        elif raw_fuel_lbs > tank_capacity_lbs:
+            clamp = "max_tank"
+        mass_info = {
+            "empty_mass_kg": empty_lbs * 0.45359237,
+            "empty_mass_lbs": empty_lbs,
+            "fuel_lbs": fuel,
+            "target_mass_kg": mass_kg,
+            "target_mass_lbs": target_lbs,
+            "mass_actual_kg": mass_real,
+            "mass_actual_lbs": weight_lbs,
+            "mass_delta_kg": mass_real - mass_kg,
+            "mass_clamped": clamp is not None,
+            "mass_clamp": clamp,
+        }
     mass_frac = _clamp((mass_real - 8000.0) / (13900.0 - 8000.0), 0.0, 1.0)
-    return fdm, psi0, lat0, lon0, mass_real, mass_frac
+    return fdm, psi0, lat0, lon0, mass_real, mass_frac, mass_info
 
 
 def _eval_gate(
@@ -1248,20 +1746,33 @@ def run_flight(
     telemetry_path: Path | None = None,
     use_twin_commands: bool = False,
     cruise_speedup: float = 1.0,
+    aircraft_def: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Tek senaryoyu gerçek JSBSim koşumuyla uçurur; ham metrikleri döndürür.
 
-    Akış: FDM kurulumu (f16 + reset00 + yakıt enjeksiyonu) → 120 Hz fizik
-    döngüsü (PX4Twin komut kararı + Gen-0 taban otopilotu + rüzgâr/arıza
-    enjeksiyonu + çarpma/dokunma algılama) → faz kapı izlemesi → sonuç
-    eşleme. Dönüş sözlüğü ``runner.summarize`` girdileriyle uyumlu ham
-    alanlar taşır: ``outcome``, ``reasons`` (``failure_reasons`` hammaddesi;
-    W4'te ``NEW_FAILURE_REASONS`` üçlüsünü de üretir), ``max_g``,
-    ``sink_rate_ms``, ``tailstrike``, ``runway_deviation_m``,
-    ``recovery_time_s``, temas gerçekleştiyse şema 1.2.0 ``touchdown``
-    bloğu; artı izleme alanları (``gates``, ``phase_times``, ``td_*``,
-    ``dive_vc_kt``, ``twin_mode``, ``twin_stub``, ``twin_fault``,
-    ``wall_s`` ...).
+    Akış: FDM kurulumu (stok ``f16`` + ``reset00``; ``aircraft_def``
+    verilmişse tanım-bazlı varyant modeli + ``reset_<model>``) + yakıt
+    enjeksiyonu → 120 Hz fizik döngüsü (PX4Twin komut kararı + Gen-0 taban
+    otopilotu + rüzgâr/arıza enjeksiyonu + çarpma/dokunma algılama) → faz
+    kapı izlemesi → sonuç eşleme. Dönüş sözlüğü ``runner.summarize``
+    girdileriyle uyumlu ham alanlar taşır: ``outcome``, ``reasons``
+    (``failure_reasons`` hammaddesi; W4'te ``NEW_FAILURE_REASONS`` üçlüsünü
+    de üretir), ``max_g``, ``sink_rate_ms``, ``tailstrike``,
+    ``runway_deviation_m``, ``recovery_time_s``, temas gerçekleştiyse şema
+    1.2.0 ``touchdown`` bloğu; artı izleme alanları (``aircraft_id``,
+    ``gates``, ``phase_times``, ``td_*``, ``dive_vc_kt``, ``twin_mode``,
+    ``twin_stub``, ``twin_fault``, ``wall_s`` ...). ``aircraft_def``
+    verildiyse ``aircraft_variant`` bloğu (model, def hash, önbellek
+    isabeti, export süresi, aero-scaling/motor-yaması kanıtı) ve
+    ``flight_result``'ta ``aircraft_model``/``aircraft_def_hash`` eklenir.
+
+    Tanım-bazlı model (``aircraft_def``; B1): verilmezse (``None``) davranış
+    eski stok f16 ile birebir aynıdır. Sözlük verilmişse
+    ``prepare_aircraft_variant`` ile ``export_f16_variant`` çıktısı
+    (parametrik ``<metrics>``, kütle/CG, iniş takımı, VLM aero ölçekleme,
+    uygulanabilirse motor yaması) önbellekten/export'tan hazırlanır ve
+    JSBSim'e yüklenir; export/şema hatası stok f16'ya düşmez, açık Türkçe
+    ``ValueError``/``RuntimeError`` fırlatır.
 
     Batış tanımı (``sink_rate_ms``; flight_summary şeması: "yaklaşma/iniş
     anındaki maksimum alçalma hızı"): **temas anı dikey hızı** — yerle
@@ -1375,10 +1886,16 @@ def run_flight(
         cruise_speedup: SEYIR fazı fizik adımı çarpanı (≥ 1.0 sonlu sayı;
             1.0 = sıkıştırma yok, taban çizgisi). 2/4/8 ölçümlü kademeler;
             diğer fazlara dokunmaz.
+        aircraft_def: ``aircraft_def`` sözleşme sözlüğü; ``None`` (varsayılan)
+            → paket-içi stok ``f16`` + ``reset00`` (v1 davranışı birebir).
+            Verilirse tanım-bazlı parametrik JSBSim varyantı üretilir/yüklenir
+            (bkz. ``prepare_aircraft_variant``); hata stok modele düşmez.
 
     Returns:
         dict: Ham uçuş metrikleri; ``flight_result`` yalnızca telemetri
-        istendiğinde bulunur.
+        istendiğinde bulunur (``aircraft_id`` stokta ``"f16"``, varyantta
+        ``definition.aircraft_id``; varyantta ``aircraft_model`` +
+        ``aircraft_def_hash`` eklenir).
     """
     if not math.isfinite(cruise_speedup) or cruise_speedup < 1.0:
         raise ValueError(
@@ -1388,8 +1905,14 @@ def run_flight(
     definition = dict(autopilot_def) if autopilot_def is not None else dict(DEFAULT_AUTOPILOT_DEF)
     twin_mode = "real" if use_twin_commands else "fallback"
     jsbsim = require_jsbsim()
+    variant: dict[str, Any] | None = None
+    if aircraft_def is not None:
+        # Stok f16'ya düşüş YOK: hazırlanamayan tanım açık hatayla durur.
+        variant = prepare_aircraft_variant(aircraft_def)
     t0 = time.perf_counter()
-    fdm, psi0, lat0, lon0, mass_real, mass_frac = _setup_fdm(jsbsim, scenario)
+    fdm, psi0, lat0, lon0, mass_real, mass_frac, variant_mass = _setup_fdm(
+        jsbsim, scenario, variant
+    )
     rng = random.Random(int(str(scenario["scenario_id"]).split("-")[-1]) + int(scenario["seed"]))
     ap = _BaselineAutopilot(psi0, scenario["failure"])
     twin = PX4Twin.from_definition(definition)
@@ -1718,6 +2241,15 @@ def run_flight(
             "timestamp": round(m["td_t"], 2),
         }
 
+    aircraft_id = str(variant["aircraft_id"]) if variant is not None else "f16"
+    # fuel_end_lbs: uçuş sonu yakıtı = son ağırlık − boş ağırlık. Stokta boş
+    # ağırlık DRY_LBS'tir (eski formül birebir); varyantta ölçülen JSBSim boş
+    # ağırlığıdır (aksi hâlde stok dışı boş kütlede yakıt yanlış okunurdu).
+    fuel_empty_lbs = (
+        float(variant_mass["empty_mass_lbs"])
+        if variant_mass is not None
+        else DRY_LBS
+    )
     result: dict[str, Any] = {
         "outcome": outcome,
         "reasons": reasons,
@@ -1742,22 +2274,73 @@ def run_flight(
         "twin_stub": twin_stub,
         "twin_fault": twin_fault,
         "cruise_speedup": cruise_speedup,
+        "aircraft_id": aircraft_id,
         "mass_real_kg": round(mass_real, 0),
         "fuel_end_lbs": round(
-            float(fdm.get_property_value("inertia/weight-lbs")) - DRY_LBS, 0
+            float(fdm.get_property_value("inertia/weight-lbs")) - fuel_empty_lbs, 0
         ),
         "wall_s": round(wall, 3),
     }
+    if variant is not None:
+        report = variant.get("manifest") or {}
+        aero_info = report.get("aero_scaling") or {}
+        engine_info = report.get("engine_patch") or {}
+        result["aircraft_variant"] = {
+            "aircraft_id": aircraft_id,
+            "model": variant["model"],
+            "cache_key": variant["cache_key"],
+            "out_dir": variant["out_dir"],
+            "reset_ic": variant["reset_ic"],
+            "from_cache": bool(variant["from_cache"]),
+            "export_s": float(variant.get("export_s", 0.0)),
+            "engine_patch": bool(engine_info),
+            "engine_patch_skip_reason": variant.get("engine_patch_skip_reason"),
+            "aero_scaling": (
+                {
+                    "enabled": bool(aero_info.get("enabled")),
+                    "identity": bool(aero_info.get("identity", False)),
+                    "scale_factors": aero_info.get("scale_factors"),
+                }
+                if aero_info
+                else None
+            ),
+            "engine_patch_manifest": (
+                {
+                    "identity": bool(engine_info.get("identity", False)),
+                    "thrust_scale": engine_info.get("thrust_scale"),
+                    "changes": sorted((engine_info.get("changes") or {}).keys()),
+                }
+                if engine_info
+                else None
+            ),
+        }
+        if variant_mass is not None:
+            # Varyantta toplam kütle senaryo mass_kg'a eşitlenir (boş ağırlık
+            # JSBSim'den): kırpım olduysa gerçek toplam + neden açıkça burada.
+            result["aircraft_variant"]["mass"] = {
+                "empty_mass_kg": round(float(variant_mass["empty_mass_kg"]), 2),
+                "empty_mass_lbs": round(float(variant_mass["empty_mass_lbs"]), 2),
+                "fuel_lbs": round(float(variant_mass["fuel_lbs"]), 2),
+                "target_mass_kg": round(float(variant_mass["target_mass_kg"]), 2),
+                "mass_actual_kg": round(float(variant_mass["mass_actual_kg"]), 2),
+                "mass_delta_kg": round(float(variant_mass["mass_delta_kg"]), 2),
+                "clamped": bool(variant_mass["mass_clamped"]),
+                "clamp": variant_mass["mass_clamp"],
+            }
     if touchdown_block is not None:
         result["touchdown"] = touchdown_block
     if telemetry_path is not None:
-        result["flight_result"] = {
+        flight_result: dict[str, Any] = {
             "scenario_id": str(scenario["scenario_id"]),
             "tier": "tier1",
-            "aircraft_id": "f16",
+            "aircraft_id": aircraft_id,
             "autopilot": str(definition["name"]),
             "telemetry_ref": str(telemetry_path).replace("\\", "/"),
             "sample_rate_hz": TELEMETRY_HZ,
             "_rows": writer.rows if writer is not None else 0,
         }
+        if variant is not None:
+            flight_result["aircraft_model"] = str(variant["model"])
+            flight_result["aircraft_def_hash"] = str(variant["cache_key"])
+        result["flight_result"] = flight_result
     return result

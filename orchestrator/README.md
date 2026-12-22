@@ -17,9 +17,9 @@ yalnızca akışı ilerletir ve her faz geçişinde `gen_state.json` dosyasını
 | `state.py` | `GenState` — faz makinesi (`idle → … → done`) + JSON kalıcılık; ayrıca `gen_events.jsonl` olay günlüğü (`append_event`/`read_events`) |
 | `gen0.py` | `Gen0Plan` — Gen 0 taban çizgisi plan üretici (`build_plan`/`validate_plan`/`to_json`) |
 | `run0.py` | `run_mini_generation` — uçtan uca mini-nesil koşumu; `run_generation` (parametreli çekirdek) + `evolve_generation` — otomatik evrim turu (plan → senaryo → koşum → metrik → snapshot → olay) |
-| `multigen.py` | `run_generations` — çok-nesilli otomatik koşu sürücüsü: gen_000 → şampiyon kuralı (A5) → evrim turları → şampiyon zinciri plateau erken duruşu (plan.md §8 gece koşusu) |
-| `selection.py` | `CompositeScore`/`score`/`decide_promotion` — şampiyon/seçim kuralı: bileşik skor (karar 16 hizalı) + `promoted`/`held` yükseltme kararı (gerileme koruması; plan A5 maddesi) |
-| `cli.py` | `status`, `run`, `plan-gen0`, `run-gen0` (`--evolve` dahil) ve `run-gens` alt komutları |
+| `multigen.py` | `run_generations` — çok-nesilli otomatik koşu sürücüsü: gen_000 → şampiyon kuralı (A5) → evrim turları → eşleştirilmiş (aynı havuz/CRN) aday-şampiyon karşılaştırması, sağlam G, tekrar tespiti (dedup) → şampiyon zinciri plateau erken duruşu (plan.md §8 gece koşusu) |
+| `selection.py` | `CompositeScore`/`score`/`decide_promotion`/`robust_max_g` — şampiyon/seçim kuralı: bileşik skor (karar 16 hizalı; W9-B3 dengeli ağırlıklar + sağlam G + yalnız >0 tailstrike cezası) + `promoted`/`held` yükseltme kararı (gerileme koruması; plan A5 maddesi) |
+| `cli.py` | `status`, `run`, `plan-gen0`, `run-gen0` (`--evolve` dahil) ve `run-gens` alt komutları (`--no-paired`, `--no-early-stop`, `--base-fallback`, `--dry-run`) |
 
 ## Komutlar (depo kökünden)
 
@@ -59,6 +59,9 @@ python -m orchestrator.cli run-gens --n 2 --count 3 --seed 43
 
 # Gece ölçeği: 10 nesil, 30 dk yumuşak süre bütçesi
 python -m orchestrator.cli run-gens --n 10 --count 3 --seed 43 --max-minutes 30
+
+# Eşleştirilmiş değerlendirmeyi kapat (eski eşleştirilmemiş kıyaslama)
+python -m orchestrator.cli run-gens --n 10 --count 3 --seed 43 --no-paired
 ```
 
 `run` ve `plan-gen0` çıktı kodları: `0` başarı, `2` bilinen hata
@@ -292,115 +295,219 @@ A2/A4/A5/A7/A8 kodları değiştirilmez, yalnızca import edilir (plan.md §14.2
    target_generation=g)`: RCA → aksiyon → evrilmiş tanım/otopilotla
    GERÇEK koşum (twin real) → `artifacts/genN_run/` paketi. Tur numarası
    deneme sırasıdır; şampiyon soyu `source_generation` ile izlenir.
-3. **Şampiyon kararı (A5)** — aday `orchestrator.selection.decide_promotion`
-   ile bileşik skorla şampiyona kıyaslanır: aday şampiyonu **%0.01 pp'den
-   fazla** geçerse `promoted` (şampiyon değişir, zincir aday paketinden
-   sürer); geçemezse `held` — aday REDDEDİLİR ve **sonraki tur şampiyon
-   tanımından TEKRAR türetilir** (tekrar-sarma; son tanımdan değil).
-   Gerileme zincire taşınmaz; reddedilen adayın paketi kanıt olarak kalır.
-4. **Defter + plateau** — plateau kararı ham nesil zinciri yerine
+3. **Eşleştirilmiş değerlendirme — CRN (W9-B3, varsayılan açık)** — W8'de
+   her nesil farklı tohum havuzuyla (`seed = base_seed + g`) koşuyordu;
+   aday ile şampiyon hiç aynı havuzda kıyaslanmıyordu (aynı aday 13 ayrı
+   seed'de 0,4460–0,5515 aralığında salındı, gen_014 winner's curse ile
+   şampiyon oldu). Artık her evrim turunda aday kendi havuzunda
+   koştuktan sonra iktidardaki şampiyon **aynı** `seed` / `count` havuzunda
+   (aynı `use_twin_commands=True`) `run_generation` ile yeniden koşulur:
+   - şampiyonun tanımı kendi run dizinindeki `aircraft_def.json`,
+     `autopilot_def.json`, `profile.json` izlerinden yüklenir (profil
+     yoksa `None` → FULL_MISSION),
+   - çıktı ayrı köke yazılır: `<root>/incumbent_eval/artifacts/genN_run/`;
+     adayın `artifacts/genN_run` paketi, snapshot'ları ve timelapse kökleri
+     KİRLENMEZ; eşleştirilmiş koşu olayları
+     `incumbent_eval/gen_events.jsonl` altına gider,
+   - karar `decide_promotion(aday, şampiyon_aynı_havuz)` ile verilir;
+     `held` turunda bile şampiyonun skoru taze eşleştirilmiş koşudan gelir
+     (`champion_score`), şampiyonun paketi/snapshot yolu değişmez,
+   - eşleştirilmiş koşu tur süresine (`wall_s`,
+     `epoch_times[].paired_wall_s`) ve `--max-minutes` yumuşak bütçesine
+     dâhildir.
+   `--no-paired` (`paired=False`) eşleştirilmiş koşuyu kapatır ve eski
+   (şampiyonun kendi son ölçümüyle) kıyaslamaya döner.
+4. **Sağlam G (W9-B3)** — `max_g_p99`, `metrics.engine._percentile` kuralıyla
+   (`ceil(0.99·(n−1))`) n=20'de sıralı dizinin **maksimumudur**; tek uç
+   uçuş tüm G bileşenini belirlerdi. Terfi/plateau/kayıt skorlarında adayın
+   ve eşleştirilmiş şampiyonun `flight_summaries.json` `max_g` değerlerinden
+   **üst-2 ortalaması** (`selection.robust_max_g`; 20 uçuşta bir 4,0 g +
+   19×1,2 g → 2,6) `max_g_robust` alanına yazılır ve skor bunu kullanır;
+   `max_g_robust` yoksa eski `max_g_p99`'a düşülür (geriye uyum). Rapor ve
+   olayda her iki G değeri de (p99 + sağlam) görünür.
+5. **Şampiyon kararı (A5)** — aday, eşleştirilmiş şampiyonu bileşik skorda
+   **%0.01 pp'den (0.0001) fazla** geçerse `promoted` (şampiyon değişir,
+   zincir aday paketinden sürer); geçemezse `held` — aday REDDEDİLİR ve
+   **sonraki tur şampiyon tanımından TEKRAR türetilir** (tekrar-sarma; son
+   tanımdan değil). Gerileme zincire taşınmaz; reddedilen adayın paketi
+   kanıt olarak kalır.
+6. **Tekrar tespiti (W9-B3)** — her adayın tanım parmak izi (`aircraft_def`
+   + `autopilot_def` + profil; `generation` / `name` / `aircraft_id` gibi
+   üst verilerden bağımsız kanonik sha256) hesaplanır. Aday tanımı **aynı
+   şampiyona** karşı (dönem anahtarı = şampiyon nesli) daha önce
+   değerlendirilmiş bir tanımla birebir aynıysa o tur eşleştirilmiş uçuş
+   YAPMADAN `held` kaydedilir: `promotion.decision="held"`,
+   `promotion.duplicate_of=<önceki generation>`, kayıtta `duplicate_of`,
+   `promotion.paired=False`, `promotion.incumbent_seed=None` ve açık Türkçe
+   `note`. `stopped_reason` bundan etkilenmez; plateau zincirinde tur durgun
+   sayılır. Aynı tanım farklı şampiyon döneminde (ör. yeni şampiyondan
+   sonra) tekrar oluşursa yeni değerlendirmedir (eşleştirilmiş koşu yapılır).
+   Not: adayı üreten `evolve_generation` tek nesil koşumunu yine yapar;
+   tekrar tespiti ikinci (eşleştirilmiş şampiyon) uçuşu ve karşılaştırmayı
+   atlar.
+7. **Defter + plateau** — plateau kararı ham nesil zinciri yerine
    **şampiyon zinciri** üzerinden verilir: son 3 turdaki iktidardaki
-   şampiyonun bileşik skorlarının net iyileşmesi <%0.05 pp ise plateau
-   (plan.md §2 karar 17) → karar zinciri ANINDA durdurmaz, A7 boost
-   merdiveni devreye girer; yalnız tavan adımdan (×4) sonra da durgunluk
-   sürerse ERKEN DURAR. Pencere dolmadıysa karar `insufficient`'tir ve
-   koşum SÜRER — yetersiz veri plateau sayılmaz, varsayım YOKTUR.
-   `--no-early-stop` (`early_stop=False`) erken duruşu kapatır: tavan
-   boost'ta durgunluk sürse de planlanan `--n` neslin tamamı koşulur
-   (`stopped_reason="completed"`; süre bütçesi yine geçerlidir).
-5. **Süre bütçesi** — `--max-minutes` aşıldığında YENİ nesil başlatılmaz
+   şampiyonun bileşik skorlarının (eşleştirilmiş/CRN skorları) net
+   iyileşmesi <%0.05 pp ise plateau (plan.md §2 karar 17) → karar zinciri
+   ANINDA durdurmaz, A7 boost merdiveni devreye girer; yalnız tavan adımdan
+   (×4) sonra da durgunluk sürerse ERKEN DURAR. Pencere dolmadıysa karar
+   `insufficient`'tir ve koşum SÜRER — yetersiz veri plateau sayılmaz,
+   varsayım YOKTUR. `--no-early-stop` (`early_stop=False`) erken duruşu
+   kapatır: tavan boost'ta durgunluk sürse de planlanan `--n` neslin tamamı
+   koşulur (`stopped_reason="completed"`; süre bütçesi yine geçerlidir).
+8. **Süre bütçesi** — `--max-minutes` aşıldığında YENİ nesil başlatılmaz
    (yumuşak sınır: denetim nesil sınırlarında yapılır, koşan nesil
-   kesilmez).
-6. **Hata toleransı** — bir nesil patlarsa kalan nesiller DURMAZ: hata
-   rapora + olay günlüğüne yazılır ve zincir **şampiyon paketten** sürer.
-   Yalnız taban (gen_000) patlarsa zincir kurulamaz → çıkış kodu 2.
-7. **Olay günlüğü** — sürücü katmanı `gen_started` / `gen_completed` /
-   `gen_failed` / `promotion` / `multigen_complete` satırları ekler;
-   koşum katmanının kendi olayları (`gen0_run_complete`, `gen_evolved`,
-   `gen_evolve_failed`) aynen sürer.
-8. **Nesil süreleri** — her nesil turu bitince `<root>/epoch_times.json`
-   güncellenir (`epochs[i] = {generation, seed, status, mode, wall_s,
-   run_wall_s, gradient_wall_s?}` + `total_wall_s`); zincir sonunda tam
-   rapor `<root>/run_generations_report.json` dosyasına yazılır ve CLI
-   `Nesil süreleri` satırını basar. `timelapse.build` bu kayıttan
-   nesil süresini okuyup oynatıcı etiketinde (`Gen 5 · süre 71,2 sn`)
-   gösterir.
+   kesilmez); eşleştirilmiş koşu süresi bütçeye dâhildir.
+9. **Hata toleransı** — bir nesil patlarsa (eşleştirilmiş şampiyon koşumu
+   dâhil) kalan nesiller DURMAZ: hata rapora + olay günlüğüne yazılır ve
+   zincir **şampiyon paketten** sürer. Yalnız taban (gen_000) patlarsa
+   zincir kurulamaz → çıkış kodu 2.
+10. **Olay günlüğü** — sürücü katmanı `gen_started` / `gen_completed` /
+    `gen_failed` / `promotion` / `multigen_complete` satırları ekler;
+    koşum katmanının kendi olayları (`gen0_run_complete`, `gen_evolved`,
+    `gen_evolve_failed`) aynen sürer. `gen_completed` `max_g_p99` yanında
+    `max_g_robust` taşır; `promotion` olayı `paired`, `incumbent_seed`,
+    aday/şampiyonun `*_max_g_p99` + `*_max_g_robust` değerleri ve tekrar
+    turunda `duplicate_of` alanlarını taşır (tümü metin, JSONL güvenliği).
+11. **Nesil süreleri** — her nesil turu bitince `<root>/epoch_times.json`
+    güncellenir (`epochs[i] = {generation, seed, status, mode, wall_s,
+    run_wall_s, paired, paired_wall_s?, duplicate_of?, gradient_wall_s?}` +
+    `total_wall_s`); zincir sonunda tam rapor
+    `<root>/run_generations_report.json` dosyasına yazılır ve CLI
+    `Nesil süreleri` satırını basar. `timelapse.build` bu kayıttan
+    nesil süresini okuyup oynatıcı etiketinde (`Gen 5 · süre 71,2 sn`)
+    gösterir.
 
-Tohum politikası: nesil g, `seed = base_seed + g` havuzuyla koşar; ardışık
-nesiller farklı havuzlarla koştığı için nesiller arası oran kıyası
-göstergeseldir (evrim turu dürüstlük notuyla aynı ilke).
+Tohum politikası: her evrim turu kendi senaryo havuzu tohumuyla koşar
+(`seed = base_seed + generation`); aynı tur içinde aday ve şampiyon AYNI
+havuzda eşleştirilir (CRN), ancak ardışık turların havuzları farklıdır —
+turlar arası şampiyon skoru kıyası (plateau zinciri) bu yüzden hâlâ havuz
+gürültüsünü taşır (dürüstlük notu).
 
-### Şampiyon Seçim Kuralı (plan A5 maddesi, `orchestrator.selection`)
+### Şampiyon Seçim Kuralı (plan A5 maddesi + W9-B3, `orchestrator.selection`)
 
 Gece zinciri önce "son nesil" tanımını **doğrusal** taşıyordu: kötüleşen bir
 tur sonraki turların tabanı olmaya devam ediyor, gerileme kalıcılaşıyordu
 (gerileme koruması yok). Şimdi zincir bir **şampiyon** taşır ve her aday
-bileşik skorla kıyaslanır:
+eşleştirilmiş (aynı havuz/CRN) bileşik skorla kıyaslanır:
 
-| Bileşen | Ağırlık | Yön | Gerekçe (plan.md) |
+| Bileşen | Ağırlık | Yön | Gerekçe (plan.md / W9-B3) |
 |---|---|---|---|
 | `success_rate` | 1.0 | yukarı | karar 16: "%99 görev başarısı" birincil hedef |
 | `partial_success_rate` | 0.5 | yukarı | §6: go-around = yarı başarı (tamın yarısı değer) |
-| `max_g_p99` | 0.3 | ters (normalize) | karar 16: max G ≤ 3.0 ikincil kısıt |
-| `tailstrike_rate` | 0.2 | ters | ikincil risk göstergesi |
+| `max_g_robust` (yoksa `max_g_p99`) | 0.2 | ters (G Ceza ölçeği) | karar 16: max G ≤ 3.0; W9: 0.3 → 0.2 |
+| `tailstrike_rate` | 0.2 (yalnız oran > 0) | negatif ceza | W8'de 0 oran her skora sabit +0.1 ekliyordu; kaldırıldı |
 
-- **G Ceza ölçeği** (`max_g_p99` bileşeni, [-1, 1]): `g ≤ 1.0` → tam puan;
-  `1.0–3.0` arası karar 16 sınırına lineer (1.0 → 0.0); **`g > 3.0` sert
-  ceza** — ceza eğimi ödül eğiminin iki katıdır ve `g ≥ 4.0`'ta doyar
-  (bileşen -1.0; ağırlıkla -0.3).
+**Sağlam G (`robust_max_g`)**: havuzdaki `max_g` değerlerinin en yüksek
+`ROBUST_G_TOP_N = 2` tanesinin ortalamasıdır. W8 kusuru: `max_g_p99` kuralı
+`ceil(0.99·(n−1))` ile n=20'de sıralı dizinin **maksimumunu** verir; tek bir
+uç uçuş (ör. sensor_noise/hard-landing) tüm G bileşenini belirlerdi. Üst-2
+ortalaması o uçuşu seyreltir (bir 4,0 g + 19×1,2 g → 2,6), iki kötü uçuş yine
+de cezayı taşır; n=1'de değerin kendisine eşitlenir. `flight_summaries.json`
+yoksa/eski çağıran `max_g_robust` vermezse skor `max_g_p99`'a düşer (geriye
+uyum). Rapor/olayda her iki G değeri de ayrı alanlarda görünür.
+
+**Skor formülü** (ölçülebilir bileşenler üzerinden):
+
+```text
+G_içerik(g):  g ≤ 1.0 → 1.0
+              1.0 < g ≤ 3.0 → (3.0 − g) / 2.0       # karar 16 sınırına lineer
+              g > 3.0 → max(−1.0, −(g − 3.0))       # sert ceza; g ≥ 4.0'da doyar
+pay   = 1.0·başarı + 0.5·yarı + 0.2·G_içerik − (tailstrike > 0 ise) 0.2·tailstrike_rate
+payda = 1.0 + 0.5 + 0.2 + (tailstrike > 0 ise) 0.2   # ölçülemeyen bileşen düşer
+skor  = kırp(pay / payda, 0, 1)
+```
+
+- **G cezası** (`max_g_robust` yoksa `max_g_p99`, [-1, 1]): `g ≤ 1.0` → tam
+  puan; `1.0–3.0` arası lineer 1.0 → 0.0; **`g > 3.0` sert ceza** — ceza
+  eğimi ödül eğiminin iki katıdır ve `g ≥ 4.0`'ta doyar (bileşen −1.0;
+  ağırlıkla −0.2).
+- **Tailstrike yalnız cezadır**: oran 0 iken bileşen skora ve aktif ağırlığa
+  GİRMEZ (W8'de 30 neslin tamamında tailstrike 0 olduğundan eski ters
+  bileşen her skora sabit +0.1 ekliyor, hiçbir adayı ayırt etmiyordu); oran
+  > 0 iken `−0.2·tailstrike_rate` katkısı ve 0.2 aktif ağırlığı ile gerçek
+  cezadır.
 - **Skor** 0..1 aralığında ve mono yukarıdır; ölçülemeyen bileşen skora
   girmez, ağırlığı normalizatörden düşer (varsayım yok — eksik ölçüm sıfır
   SAYILMAZ).
+- **Örnek hesaplar (W8 sayıları, tailstrike 0 → payda 1.7)**:
+  - taban %90 / p99 3.205: `(0.90 + 0.2·(−0.205)) / 1.7 = 0.5053`
+  - aday %100 / p99 3.586: `(1.00 + 0.2·(−0.586)) / 1.7 = 0.5193` → tabanı
+    geçer (+0.0140; eski formülde 0.5121 < 0.5443 kalıyordu)
+  - ağır G %100 / p99 4.0: `(1.00 + 0.2·(−1.0)) / 1.7 = 0.4706` → %90 / 3.205
+    tabanına açık farkla kaybeder (−0.0347)
+  - yumuşak %100 / p99 1.0: `1.20 / 1.7 = 0.7059`; %20 tailstrike eklenirse
+    `(1.20 − 0.04) / 1.9 = 0.6105`
+  - `test_multigen` beklentileri: %50 / 1.2 → 0.4000; %100 / 1.2 → 0.6941;
+    %66.67 / 1.2 → 0.4980; %100 / 1.0 → 0.7059.
 - **Karar eşiği**: `aday > şampiyon + 0.0001` (%0.01 pp — tie breaker;
   küçük havuz gürültüsünde kura-üstü farklar şampiyon değiştiremez).
   Aksi her durumda `held`: şampiyon tanımı zincirde KALIR.
+- **Eşleştirilmiş vs `--no-paired`**: varsayılan `paired=True` aday ve
+  şampiyonu aynı havuzda koşar (CRN); `--no-paired` eski kıyaslamaya döner
+  (sağlam G yine uygulanır, ama şampiyonun skoru kendi son ölçümünden gelir).
+- **Tekrar tespiti**: aynı şampiyon döneminde (dönem anahtarı = şampiyon
+  nesli) aynı kanonik tanım parmak izi ikinci kez üretilirse eşleştirilmiş
+  uçuş yapılmaz; `held` + `duplicate_of` + açık `note` raporlanır.
 - **Plateau artık şampiyon zinciri üzerindendir**: son 3 turdaki
-  İKTİDARDAKİ şampiyon skorlarının net iyileşmesi ölçülür; held turlarda
-  şampiyon skoru tekrarlanır ve pencere dürüstçe "iyileşme yok" der.
+  İKTİDARDAKİ şampiyon skorlarının (eşleştirilmiş/CRN skorları) net
+  iyileşmesi ölçülür; held turlarda şampiyonun taze eşleştirilmiş skoru
+  zincire girer; tekrar turları durgun tur sayılır.
 
-`CompositeScore` bileşen katkılarını `contributions()` ile de raporlar;
-`promotion` olayı ve zincir kayıtları aday/şampiyon skorlarını ayrı ayrı
-taşır (kanıt denetlenebilir).
+`CompositeScore` bileşen katkılarını `contributions()` ile de raporlar
+(`max_g_p99` anahtarı G katkısını taşır; `tailstrike_rate` yalnız > 0 iken
+vardır); `promotion` olayı ve zincir kayıtları aday/şampiyon skorlarını ve
+iki tarafın p99 + sağlam G değerlerini ayrı ayrı taşır (kanıt denetlenebilir).
 
-### Örnek çıktı (GERÇEK koşum, 2026-12-17)
+### Örnek çıktı biçimi (W9-B3; değerler temsilîdir)
 
 ```text
-$ python -m orchestrator.cli run-gens --n 2 --count 3 --seed 43
+$ python -m orchestrator.cli run-gens --n 3 --count 20 --seed 43
 Çok-nesilli koşum tamamlandı (plan.md §8 gece koşusu sürücüsü)
-Plan / sonuç     : 2 nesil → 2 tamam, 0 hata
+Plan / sonuç     : 3 nesil → 3 tamam, 0 hata
+Eşleştirilmiş değ.: açık (şampiyon her turda adayla aynı havuzda koşuldu)
 Nesil zinciri:
-  gen_000 tohum=43  tam=%0.00  max_g_p99=3.323  skor=0.xxxx  süre=41.6sn  OK
-  gen_001 tohum=44  tam=%0.00  max_g_p99=1.552  skor=0.xxxx  süre=46.3sn  OK  [şampiyon ...]  (aksiyon: 4 uygulandı / 1 atlandı)
-Şampiyon        : gen_00x (skor 0.xxxx)
+  gen_000 tohum=43  tam=%90.00  max_g_p99=3.205  g_robust=2.900  skor=0.5053  süre=41.6sn  OK
+  gen_001 tohum=44  tam=%100.00  max_g_p99=3.586  g_robust=3.100  skor=0.5193  süre=58.2sn  OK  [şampiyon değişti (eşleştirilmiş): aday 0.5193 vs şampiyon 0.5053]  (aksiyon: 4 uygulandı / 1 atlandı)
+Şampiyon        : gen_001 (skor 0.5193)
 Hata listesi     : yok
-Plateau kararı   : insufficient — plateau kararı için en az 3 geçerli nesil gerekli; defterde 2 ölçülebilir geçerli satır var (gen_000, gen_001)
+Plateau kararı   : ...
 Durma nedeni     : completed (planlanan nesiller tamamlandı)
-Toplam süre      : 116.09 sn (bütçe: 30 dk)
-Olay günlüğü     : gen_events.jsonl
+Toplam süre      : 176.09 sn (bütçe: 30 dk)
+Nesil süreleri   : gen_000 41.6sn · gen_001 58.2sn · gen_002 ...
+Süre kaydı       : epoch_times.json
+Rapor dosyası    : run_generations_report.json
+Olay günlüğü     : artifacts\gen_events.jsonl
 ```
 
-Zincir tablosu (her paket `OK`, bütünlük SHA-256 doğrulu):
+Zincir kaydındaki W9-B3 alanları (örnek gen_001):
 
-| Nesil | Tohum | Mod | Tam başarı | max_g (p99) | Skor | Süre | Aksiyonlar | Şampiyon kararı |
-|---|---|---|---|---|---|---|---|---|
-| gen_000 | 43 | taban | %0.00 | 3.323 | 0.xxxx | 41.6 sn | — | taban = ilk şampiyon |
-| gen_001 | 44 | evolve | %0.00 | 1.552 | 0.xxxx | 46.3 sn | 5 üretildi → 4 uygulandı / 1 atlandı | promoted/held |
+| Alan | Örnek | Anlam |
+|---|---|---|
+| `score` | 0.5193 | adayın kendi bileşik skoru (eşleştirilmiş havuzda) |
+| `paired_incumbent_score` | 0.5053 | eşleştirilmiş şampiyonun aynı havuzdaki skoru |
+| `max_g_p99` / `max_g_robust` | 3.586 / 3.100 | adayın p99 ve üst-2 ort. G değerleri |
+| `paired_incumbent_max_g_p99` / `_robust` | 3.205 / 2.900 | eşleştirilmiş şampiyonun G değerleri |
+| `incumbent_seed` | 44 | eşleştirilmiş koşunun tohumu |
+| `duplicate_of` | (yok; tekrar turunda ör. 2) | aynı tanımın önceki değerlendirme nesli |
+| `promotion.paired` / `promotion.incumbent_seed` | `true` / 44 | karar bloğunun eşleştirme kanıtı |
 
 Olay günlüğündeki sürücü zinciri (koşum katmanı olayları araya serpilir):
 
 ```text
-gen_completed      generation=000 success_rate=0.0000 max_g_p99=3.323 plateau=insufficient
+gen_completed      generation=000 success_rate=0.9000 max_g_p99=3.205 max_g_robust=2.900 plateau=insufficient
 gen_started        generation=001 seed=44 source=artifacts\gen0_run\gen_000
-gen_evolved        ... actions_total="5 (4 uygulandı, 0 kırpıldı, 1 atlandı)" max_g_p99="3.323 → 1.552" twin_mode=real
-gen_completed      generation=001 success_rate=0.0000 max_g_p99=1.552 plateau=insufficient actions="4 uygulandı / 1 atlandı"
-multigen_complete  n_planned=2 completed=2 failed=0 stopped_reason=completed plateau_status=insufficient champion_generation=001 champion_score=0.xxxx total_wall_s=116.09
+gen_evolved        ... actions_total="5 (4 uygulandı, 0 kırpıldı, 1 atlandı)" max_g_p99="3.205 → 3.586" twin_mode=real
+gen_completed      generation=001 success_rate=1.0000 max_g_p99=3.586 max_g_robust=3.100 plateau=insufficient actions="4 uygulandı / 1 atlandı"
+promotion          generation=001 decision=promoted candidate_score=0.519294 incumbent_score=0.505294 margin=+0.014000 threshold=0.000100 champion_generation=001 paired=True incumbent_seed=44 candidate_max_g_p99=3.586 candidate_max_g_robust=3.100 incumbent_max_g_p99=3.205 incumbent_max_g_robust=2.900 note="..."
+multigen_complete  n_planned=3 completed=3 failed=0 stopped_reason=completed plateau_status=... champion_generation=001 champion_score=0.519294 total_wall_s=...
 ```
 
-`promotion` olayı (held kanıtı — gerileme koruması devrede):
-
-```text
-promotion          generation=001 decision=held candidate_score=0.xxxxxx incumbent_score=0.xxxxxx margin=-0.xxxxxx threshold=0.000100 champion_generation=000 note="aday skoru ..., şampiyon ... eşiğini aşamadı → şampiyon korunur, sonraki tur şampiyon tanımından türetilir (gerileme koruması)"
-```
+Tekrar tespiti turunda `promotion` olayı `paired=False`, `incumbent_seed=-`,
+`duplicate_of=002` ve açık `note` taşır; `gen_completed` olayı da
+`max_g_robust` alanını içerir. Eşleştirilmiş şampiyon koşumu
+`incumbent_eval/artifacts/genN_run/` altına yazılır; süresi
+`epoch_times.json` içinde `paired_wall_s` olarak ayrıca görünür.
 
 `held` durumunda sonraki turun `gen_started.source` alanı ŞAMPİYONUN
 paketini gösterir (tekrar-sarma kanıtı: kaynak, reddedilen son tur değil
@@ -409,44 +516,67 @@ paketini gösterir (tekrar-sarma kanıtı: kaynak, reddedilen son tur değil
 
 ### Dürüstlük notu (bu çıktı nasıl okunur)
 
-- **Mekanizma kanıtı gelmiştir**: taban → evrim turu (twin real: 5 aksiyon,
-  4 uygulama) → iki `gen_NNN` paketi → birleşik defter → plateau kararı →
-  `multigen_complete`. Toplam 116.09 sn duvar süresi (2 nesil).
-- **Oranlar %0.00 ↔ %0.00**: küçük havuzda (3 uçuş) oranlar gürültülüdür;
-  N=2 doğrulamasının amacı plateau mantığının `insufficient` yolunu
-  kanıtlamaktır — plateau erken duruşu N≥3 koşumlarda devreye girer.
-- **`max_g_p99` 3.323 → 1.552**: evrim aksiyonları (`flare_pid.kp`,
-  `throttle_pid.kp`, `flare.trigger_altitude_m` bloğu, `wing.area`)
-  gen_001'de G yükünü düşürmüş görünür; farklı havuzlar (43 vs 44)
-  nedeniyle göstergeseldir, nedensel kanıt değildir.
+- **Mekanizma kanıtı**: taban → evrim turu (twin real) → eşleştirilmiş
+  şampiyon koşusu (`incumbent_eval/`) → aynı-havuz skor kararı → birleşik
+  defter → plateau kararı → `multigen_complete`.
+- **Aynı tur içinde aday ve şampiyon aynı havuzdadır (CRN)**; W8'in
+  "her nesil farklı tohum" kusuru kapandı. Ancak ardışık turlar farklı
+  tohumlarla koşar: plateau zinciri turlar arası skorları kıyasladığı için
+  hâlâ havuz gürültüsü taşır (havuzu büyütmek ≥100 senaryo ayrı bir adım).
+- **Sağlam G (üst-2 ort.) p99'un n=20'de maksimum olma kusurunu seyreltir**;
+  p99 ve sağlam G rapor/olayda ayrı ayrı durur, böylece iki istatistik
+  denetlenebilir. `max_g_p99` hâlâ sözleşme alanıdır ve raporda korunur.
+- **Skor dengesi (W9-B3)**: başarı ×1.0, yarı başarı ×0.5, G ×0.2,
+  tailstrike cezası yalnız oran > 0 iken ×0.2. %100 / p99 3.586 adayı
+  %90 / 3.205 tabanını geçer; ağır G (%100 / 4.0) aynı tabana kaybeder;
+  tailstrike 0 artık sabit +0.1 eklemez.
+- **Tekrar tespiti**: aynı şampiyona karşı aynı kanonik tanım ikinci kez
+  üretilirse eşleştirilmiş uçuş yapılmadan `held` + `duplicate_of` yazılır;
+  adayı üreten `evolve_generation` koşumu bu turda yine yapılmıştır (tekrar
+  tespiti ikinci uçuşu ve karşılaştırmayı atlar; `stopped_reason` değişmez).
 - **Plateau kararı şampiyon zincirinden gelir**: karar, son 3 turdaki
-  iktidardaki şampiyonun bileşik skorları üzerinden verilir (ham oran
-  defteri yalnız A7 strateji girdisinde kullanılır); eski turlardan kalan
-  paketler karara karışmaz.
+  iktidardaki şampiyonun eşleştirilmiş bileşik skorları üzerinden verilir
+  (ham oran defteri yalnız A7 strateji girdisinde kullanılır); eski
+  turlardan kalan paketler karara karışmaz.
 
 ### API
 
 - `orchestrator.multigen.run_generations(n_generations=2, count=3,
-  base_seed=43, max_minutes=30.0, out_root=None)` — sürücü çekirdeği.
-  Dönen rapor: `generations` (nesil başına `success_rate` / `max_g_p99` /
-  `max_g_peak` / `tailstrike_rate` / bileşik `score` / `wall_s` +
-  `plateau_status`; evrim turlarında aksiyon sayıları ve `promotion`
-  karar bloğu: `decision`/`candidate_score`/`incumbent_score`/`margin`/
-  `threshold`/`champion_generation`), `errors` (hata listesi), `completed`
-  / `failed`, final `champion` bloğu (`generation`/`score`/`snapshot_dir`),
-  son `plateau` kararı (şampiyon zinciri üzerinden;
-  status/detected/improvement_pct/evaluated/note), `stopped_reason`
-  (`completed` | `plateau` | `time_budget` | `base_generation_failed`),
-  toplam `wall_s` ve `events_path`.
+  base_seed=43, max_minutes=30.0, out_root=None, *, early_stop=True,
+  base_use_twin=True, paired=True)` — sürücü çekirdeği. Dönen rapor:
+  `generations` (nesil başına `success_rate` / `max_g_p99` / `max_g_robust`
+  / `max_g_peak` / `tailstrike_rate` / adayın kendi bileşik skoru `score` /
+  `wall_s` + `plateau_status`; evrim turlarında `paired`,
+  `paired_incumbent_score`, `paired_incumbent_max_g_p99` /
+  `paired_incumbent_max_g_robust`, `incumbent_seed`, `duplicate_of`,
+  `definition_fingerprint`, aksiyon sayıları ve `promotion` karar bloğu:
+  `decision`/`candidate_score`/`incumbent_score`/`margin`/`threshold`/
+  `champion_generation`/`paired`/`incumbent_seed`/iki tarafın G değerleri/
+  `duplicate_of`/`note`), `errors` (hata listesi), `completed` / `failed`,
+  `paired` (üst düzey bayrak), final `champion` bloğu
+  (`generation`/`score`/`snapshot_dir`), son `plateau` kararı (şampiyon
+  zinciri üzerinden; status/detected/improvement_pct/evaluated/note),
+  `stopped_reason` (`completed` | `plateau` | `time_budget` |
+  `base_generation_failed`), `epoch_times` (her tur `wall_s`/`run_wall_s` +
+  `paired`/`paired_wall_s`/`duplicate_of`), toplam `wall_s` ve
+  `events_path`/`report_path`/`epoch_times_path`.
 - `orchestrator.selection.score(metrics)` / `composite_score(metrics)` —
   ölçüm sözlüğünü bileşik şampiyon skoruna indirger (0..1; ağırlık tablosu
-  yukarıda; eksik bileşen hariç tutulur, varsayım yok).
+  yukarıda; `max_g_robust` varsa G onu kullanır, yoksa `max_g_p99`; eksik
+  bileşen hariç tutulur, varsayım yok).
+- `orchestrator.selection.robust_max_g(values)` — havuzdaki `max_g`
+  değerlerinin üst-2 ortalaması (sağlam G); geçerli değer yoksa `None`.
 - `orchestrator.selection.decide_promotion(candidate, incumbent)` —
   `PromotionDecision` üretir: `decision` (`promoted`/`held`), skorlar,
   `margin`, `threshold` (%0.01 pp tie-breaker) ve Türkçe `note`.
 - `orchestrator.selection.CompositeScore` — donmuş bileşen kaydı;
   `value` (skor), `contributions()` (ağırlıklı bileşen kanıtı),
-  `g_component` (G Ceza ölçeği) erişimcileri.
+  `g_value` (`max_g_robust` varsa o, yoksa `max_g_p99`), `g_component`
+  (G Ceza ölçeği), `tailstrike_component` (yalnız > 0 iken negatif)
+  erişimcileri.
+- `orchestrator.cli run-gens --no-paired` — eşleştirilmiş değerlendirmeyi
+  kapatır (varsayılan açık); `--dry-run` eşleştirme durumunu, yeni skor
+  formülünü, sağlam G'yi ve tekrar tespitini basar.
 
 ## Gen 0 Planlama (plan.md §11 Faz 1)
 

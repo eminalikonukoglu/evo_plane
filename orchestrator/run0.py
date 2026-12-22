@@ -31,17 +31,28 @@ tamamlanır ve durum raporlanır — ilk turun amacı MEKANİZMANIN döndüğün
 kanıtıdır; ölçüm değişimi bonustur.
 
 Gradyan kanat bacağı (``use_gradient=True``, A2 ``airframe.optimizer`` zinciri):
-kanat hedefi (``wing.area``) aksiyonlarda VARSA kanat yazımı artık kör ±%2
-küçük adımı değildir — ``optimize_wing`` (VLM-in-the-loop gradyan döngüsü,
-``budget_iters=20``, **yapısal mod** ``impose_structural=True`` — karar 35)
-koşulur ve ``apply_optimized`` sonucu sabit limit kutusu onayıyla tanıma
-yazar; açıklık/alan deltaları ``gradient_optimizer`` fark bloğuna (iterasyon,
-iyileşme %, süre, clamp raporu, yapısal mod notu) taşınır. Optimizer
-patlarsa (casadi/ipopt sorunları) Türkçe ``gen_gradient_fallback`` olayı
-yazılır ve tur eski küçük-adım yoluyla sürer (gerileme yok); aerosandbox/
-casadi kurulu değilse (``ImportError``, ``[sim]`` extra'sı olmadan) düşüş
-sessizdir ve nedeni diff bloğunda raporlanır.
+kanat hedefi (``wing.area`` ya da ``wing.structural_margin`` —
+``airframe.evolve.GRADIENT_WING_TARGETS``) aksiyonlarda VARSA kanat yazımı
+artık kör ±%2 küçük adımı değildir — ``optimize_wing`` (VLM-in-the-loop gradyan
+döngüsü, ``budget_iters=20``, **yapısal mod** ``impose_structural=True`` —
+karar 35; ``wing.structural_margin`` için açıkça ``True``) koşulur ve
+``apply_optimized`` sonucu sabit limit kutusu onayıyla tanıma yazar;
+açıklık/alan deltaları ``gradient_optimizer`` fark bloğuna (iterasyon,
+iyileşme %, süre, clamp raporu, yapısal mod notu) taşınır. Gradyan bacağı
+çalıştıysa kanat hedeflerinin kaderi ``fate="applied_gradient"`` olur
+(``apply_actions``'ta skip görünen ``wing.structural_margin`` dahil) ve
+``airframe_changed_fields`` gradyan deltalarını da taşır. Optimizer patlarsa
+(casadi/ipopt sorunları) Türkçe ``gen_gradient_fallback`` olayı yazılır ve tur
+eski küçük-adım yoluyla sürer (gerileme yok); aerosandbox/casadi kurulu
+değilse (``ImportError``, ``[sim]`` extra'sı olmadan) düşüş sessizdir ve
+nedeni diff bloğunda raporlanır.
 ``use_gradient=False`` bugünkü davranışı birebir sürer (bayt-uyumluluk).
+
+Morf gen aktarımı (``use_morph=True``, B5 ``airframe.morphology.morph_step``):
+turda bir kez evrilmiş tanım üzerinde çağrılır; dönen tanım (``morph_genes``
+güncel) kullanılır, rapor ``summary["morph_optimizer"]`` +
+``evolution_diff["morph_optimizer"]`` alanlarına yazılır. Fonksiyon/modül
+yoksa çökmez: ``{"ran": False, "reason": "morph_step yok"}``.
 
 Uyarlanabilir strateji bacağı (``strategy_input``, A7 ``metrics.strategy``
 bağlantısı): ``recommend`` her tur aynı statik tablo ağırlıklarını ürettiği
@@ -93,7 +104,7 @@ from pathlib import Path
 from typing import Any
 
 from airframe.definition import AircraftDefinition
-from airframe.evolve import ApplyResult, apply_actions
+from airframe.evolve import GRADIENT_WING_TARGETS, ApplyResult, apply_actions
 from airframe.limit_box import DEFAULT_LIMIT_BOX
 from airframe.optimizer import ApplyOptimizedResult, apply_optimized, optimize_wing
 from metrics.actions import ActionType, EvolutionAction, explain, recommend
@@ -181,9 +192,15 @@ AUTOPILOT_DEF_FILENAME = "autopilot_def.json"
 #: (``DEFAULT_AUTOPILOT_DEF`` yerine kaynak run dizinindeki tanım okunur).
 
 _WING_TARGET_PARAM = "wing.area"
-#: Gradyan bacağını tetikleyen A7 hedefi (RCA ``wing.area``); A2
-#: ``optimize_wing`` tasarımsal olarak (wingspan_m, wing_area_m2) ikilisini
-#: yönetir (``airframe.optimizer._DV_NAMES``).
+#: (Geriye uyum sabiti) birincil kanat hedefi; gradyan tetikleyici küme artık
+#: ``airframe.evolve.GRADIENT_WING_TARGETS`` = {``wing.area``,
+#: ``wing.structural_margin``} (W9-B2). A2 ``optimize_wing`` tasarımsal olarak
+#: (wingspan_m, wing_area_m2) ikilisini yönetir (``airframe.optimizer._DV_NAMES``).
+
+_STRUCTURAL_MARGIN_TARGET = "wing.structural_margin"
+#: W5/W4 yapısal marj hedefi: gradyan bacağı ``impose_structural=True`` ile
+#: koşar (kütle geri-beslemesi + max-G cezası); sözleşme alanı olmadığından
+#: ``apply_actions`` doğrudan yazmaz, canlı yol gradyan bacağıdır.
 
 GRADIENT_BUDGET_ITERS = 20
 #: Evrim turu gradyan bacağına verilen iterasyon bütçesi (sıcak VLM ile
@@ -393,7 +410,10 @@ def run_generation(
       dizini (``gen0`` için ``gen0_run``, diğerlerinde ``genN_run``).
     * ``aircraft_def`` / ``autopilot_def``: evrilmiş tanım/otopilot
       sözlükleri; ``None`` Gen-0 varsayıllarına (paket-içi f16 /
-      ``DEFAULT_AUTOPILOT_DEF``) düşer.
+      ``DEFAULT_AUTOPILOT_DEF``) düşer. ``aircraft_def`` sözlüğü (morph_genes
+      dâhil) olduğu gibi snapshot izine yazılır ve hem ``Tier1Runner.run``
+      hem şampiyon ``run_flight`` çağrısına ``aircraft_def=`` olarak geçirilir
+      (W9-B2 + B1).
     * ``profile``: görev profili demeti (A3 ``apply_profile_actions``
       çıktısı gibi); ``None`` (varsayılan) ``FULL_MISSION``'a düşer ve
       v1 davranışı birebir sürer. ``None`` dışında bir profil verilirse
@@ -471,10 +491,23 @@ def run_generation(
             _write_json(profile_trace_path, _profile_trace(profile))
 
         runner = Tier1Runner(workers=workers)
+        # W9-B2 + B1: evrilmiş aircraft_def (morph_genes dâhil) Tier-1 koşumuna
+        # geçirilir — B1 tanımdan türetilen JSBSim varyantını kullanır.
         if use_twin_commands:
-            summaries = runner.run(scenarios, "", autopilot, use_twin_commands=True)
+            summaries = runner.run(
+                scenarios,
+                "",
+                autopilot,
+                use_twin_commands=True,
+                aircraft_def=effective_aircraft_def,
+            )
         else:
-            summaries = runner.run(scenarios, "", autopilot)
+            summaries = runner.run(
+                scenarios,
+                "",
+                autopilot,
+                aircraft_def=effective_aircraft_def,
+            )
         _write_json(run_dir / "flight_summaries.json", summaries)
 
         scenario_map = {str(item["scenario_id"]): item for item in scenarios}
@@ -489,9 +522,15 @@ def run_generation(
                 autopilot,
                 telemetry_path=csv_path,
                 use_twin_commands=True,
+                aircraft_def=effective_aircraft_def,
             )
         else:
-            raw = run_flight(scenario_map[champion_id], autopilot, telemetry_path=csv_path)
+            raw = run_flight(
+                scenario_map[champion_id],
+                autopilot,
+                telemetry_path=csv_path,
+                aircraft_def=effective_aircraft_def,
+            )
         result_path = run_dir / "champion_flight_result.json"
         _write_json(result_path, raw.get("flight_result", raw))
         rows = _telemetry_rows(csv_path)
@@ -891,8 +930,14 @@ def _change_rows(changes: Sequence[Any]) -> list[dict[str, Any]]:
 
 
 def _has_wing_target(actions: Sequence[EvolutionAction]) -> bool:
-    """Aksiyon listesinde kanat hedefi (``wing.area``) var mı?"""
-    return any(action.target_param == _WING_TARGET_PARAM for action in actions)
+    """Aksiyon listesinde gradyan tetikleyen kanat hedefi var mı?
+
+    W9-B2: tetikleyici küme ``GRADIENT_WING_TARGETS`` — ``wing.area`` VE
+    ``wing.structural_margin``. Yapısal marj aksiyonu ``apply_actions``'ta
+    skip görünse bile gradyan bacağı (``optimize_wing(impose_structural=True)``
+    → ``apply_optimized``) burada canlanır.
+    """
+    return any(action.target_param in GRADIENT_WING_TARGETS for action in actions)
 
 
 def _wing_gradient_leg(
@@ -900,6 +945,8 @@ def _wing_gradient_leg(
     events_path: Path,
     source_generation: int,
     target_generation: int,
+    *,
+    impose_structural: bool = GRADIENT_IMPOSE_STRUCTURAL,
 ) -> tuple[dict[str, Any], ApplyOptimizedResult | None]:
     """Gradyan kanat bacağını koşar: ``optimize_wing`` → ``apply_optimized``.
 
@@ -918,6 +965,8 @@ def _wing_gradient_leg(
         events_path: Olay günlüğü (``gen_events.jsonl``).
         source_generation: Kaynak nesil numarası (olay kaydı için).
         target_generation: Hedef nesil numarası (olay kaydı için).
+        impose_structural: Yapısal/max-G ceza modu (W9-B2: ``wing.structural_margin``
+            hedefinde açıkça ``True``; varsayılan ``GRADIENT_IMPOSE_STRUCTURAL``).
 
     Returns:
         ``(gradient_optimizer bloğu, apply_optimized sonucu)``; sonuç
@@ -928,7 +977,7 @@ def _wing_gradient_leg(
         result = optimize_wing(
             source_definition,
             budget_iters=GRADIENT_BUDGET_ITERS,
-            impose_structural=GRADIENT_IMPOSE_STRUCTURAL,
+            impose_structural=impose_structural,
         )
         applied = apply_optimized(result, source_definition)
     except Exception as exc:  # noqa: BLE001 — her hata türünde güvenli eski yola düşüş
@@ -956,6 +1005,7 @@ def _wing_gradient_leg(
                 "enabled": True,
                 "ran": False,
                 "budget_iters": GRADIENT_BUDGET_ITERS,
+                "impose_structural": bool(impose_structural),
                 "wall_time_s": wall_failed,
                 "error_type": type(exc).__name__,
                 "error": str(exc),
@@ -977,6 +1027,7 @@ def _wing_gradient_leg(
             "enabled": True,
             "ran": True,
             "budget_iters": GRADIENT_BUDGET_ITERS,
+            "impose_structural": bool(impose_structural),
             "iterations": int(result.iterations),
             "exit_reason": str(result.exit_reason),
             "improvement_pct": float(result.improvement_pct),
@@ -1036,32 +1087,34 @@ def _patch_wing_fate(
     applied: ApplyOptimizedResult,
     block: dict[str, Any],
 ) -> None:
-    """Gradyan bacağı devredeyken ``wing.area`` kader kaydını gerçek sonuçla günceller.
+    """Gradyan bacağı devredeyken kanat hedeflerinin kader kaydını gerçek sonuçla günceller.
 
-    Küçük-adım ``apply_actions`` kaydındaki ara değerler (optimizer'ın
-    başlangıcı) yerine gradyan bacağının ürettiği gerçek değer geçişi yazılır:
-    RCA'nın wing hedefi artık kör ±%2 adımı değil, ``optimize_wing``
-    gradyanıyla yön bulur. Kayıt sayısı ve fate dağılımı değişmez (bayt-
-    uyumluluk); yalnız ``detail`` gerçeği taşır.
+    W9-B2: ``wing.area`` ve ``wing.structural_margin`` (``GRADIENT_WING_TARGETS``)
+    için ``apply_actions`` kaydındaki küçük-adım / skip durumu yerine gradyan
+    bacağının gerçek sonucu yazılır: ``fate = "applied_gradient"``, ``detail``
+    ``optimize_wing`` iterasyon/iyileşme/süre + alan geçişleri. ``wing.structural_margin``
+    ``apply_actions``'ta skip görünse bile gerçekte gradyanla uygulanmıştır —
+    özet sayaçları (``actions_applied`` / ``actions_skipped``) bu kaydı
+    "uygulandı" sayar, atlandı saymaz (yanıltıcı skipped sayısı oluşmaz).
     """
+    changes = {str(item.field_path): item for item in applied.changes}
+    if changes:
+        moves = "; ".join(
+            f"{path} {item.before:.4g}→{item.after:.4g}" for path, item in sorted(changes.items())
+        )
+        detail = (
+            f"gradyan optimize_wing (iter={block.get('iterations', '?')}, "
+            f"J %{float(block.get('improvement_pct', 0.0)):.1f}, "
+            f"{float(block.get('wall_time_s', 0.0)):.2f} sn): {moves}"
+        )
+    else:
+        detail = "gradyan optimize_wing: değişim yok (başlangıç zaten optimum)"
     for record in fates:
-        if record.get("target_param") != _WING_TARGET_PARAM:
+        if record.get("target_param") not in GRADIENT_WING_TARGETS:
             continue
-        changes = {str(item.field_path): item for item in applied.changes}
-        if changes:
-            moves = "; ".join(
-                f"{path} {item.before:.4g}→{item.after:.4g}" for path, item in sorted(changes.items())
-            )
-            record["detail"] = (
-                f"gradyan optimize_wing (iter={block.get('iterations', '?')}, "
-                f"J %{float(block.get('improvement_pct', 0.0)):.1f}, "
-                f"{float(block.get('wall_time_s', 0.0)):.2f} sn): {moves}"
-            )
-        else:
-            record["detail"] = (
-                "gradyan optimize_wing: değişim yok (başlangıç zaten optimum)"
-            )
-        return
+        record["fate"] = "applied_gradient"
+        record["owner"] = "a2-airframe"
+        record["detail"] = detail
 
 
 def _weights_line(weights: dict[str, float]) -> str:
@@ -1105,17 +1158,64 @@ def _apply_strategy(
     block: dict[str, Any] = {
         "applied": True,
         "boost_factor": float(adapted.boost_factor),
+        "step_scale": float(adapted.step_scale),
         "stagnant_rounds": int(adapted.stagnant_rounds),
         "plateau_state": str(strategy_input.plateau_state),
         "landing_dominant": bool(adapted.landing_dominant),
         "rescale_factor": float(adapted.rescale_factor),
         "rescaled_actions": int(rescaled),
+        "diversity_flips": [str(target) for target in adapted.diversity_flips],
         "action_weights": {
             str(action.target_param): float(action.weight) for action in adapted.actions
         },
         "notes": [str(note) for note in adapted.notes],
     }
     return list(adapted.actions), block
+
+
+def _morph_leg(
+    definition: AircraftDefinition,
+) -> tuple[AircraftDefinition, dict[str, Any]]:
+    """W5 morf gen aktarımı: ``airframe.morphology.morph_step`` (tembel; W9-B2).
+
+    ``morph_step`` B5 tarafından eklenir
+    (``morph_step(definition, *, budget=6) -> (AircraftDefinition, dict)``;
+    deterministik, ``definition.morph_genes`` alanını günceller, rapor
+    ``before/after/delta/wall_s/yontem`` taşır). Modül/fonksiyon henüz yoksa
+    tur çökmez: tanım değişmeden ``{"ran": False, "reason": "morph_step yok"}``
+    döner (dürüst rapor). Fonksiyon hata verirse yine güvenli: tanım korunur,
+    hata raporlanır.
+    """
+    try:
+        from airframe.morphology import morph_step  # tembel import (B5 sözleşmesi)
+    except ImportError:
+        return definition, {"ran": False, "reason": "morph_step yok"}
+    if not callable(morph_step):
+        return definition, {"ran": False, "reason": "morph_step yok"}
+    t0 = time.perf_counter()
+    try:
+        evolved, report = morph_step(definition)
+    except Exception as exc:  # noqa: BLE001 — morf hatası turu düşürmez, raporlanır
+        return definition, {
+            "ran": False,
+            "reason": f"morph_step hata: {type(exc).__name__}: {exc}",
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+            "wall_time_s": round(time.perf_counter() - t0, 3),
+        }
+    if not isinstance(evolved, AircraftDefinition):
+        return definition, {
+            "ran": False,
+            "reason": (
+                "morph_step dönüşü AircraftDefinition değil: "
+                f"{type(evolved).__name__}"
+            ),
+        }
+    payload: dict[str, Any] = dict(report) if isinstance(report, dict) else {
+        "report": report
+    }
+    payload.setdefault("ran", True)
+    return evolved, payload
 
 
 def _action_fates(
@@ -1339,7 +1439,8 @@ def evolution_preview(source_run_dir: str | Path) -> dict[str, Any]:
         ``target_generation``, ``root_causes``, ``actions_total``,
         ``profile_actions_total``, ``profile_targets``, ``gradient_planned``
         (``use_gradient=True`` iken ``optimize_wing`` bacağı devreye girecek
-        mi — ``wing.area`` hedefi var mı) ve ``actions_text``
+        mi — ``wing.area`` ya da ``wing.structural_margin`` hedefi var mı) ve
+        ``actions_text``
         (Türkçe aksiyon özeti).
 
     Raises:
@@ -1381,6 +1482,7 @@ def evolve_generation(
     use_gradient: bool = True,
     strategy_input: StrategyInput | None = None,
     target_generation: int | None = None,
+    use_morph: bool = True,
 ) -> dict[str, Any]:
     """Kaynak neslin gerçek sonuçlarından bir sonraki nesli üretir (evrim turu).
 
@@ -1395,18 +1497,30 @@ def evolve_generation(
         [W5 birikim: gövde tabanı kaynak run dizinindeki ``aircraft_def.json``
         izinden, otopilot tabanı ``autopilot_def.json`` izinden devralınır;
         iz yoksa eski davranış birebir ``example()`` / ``DEFAULT_AUTOPILOT_DEF``] →
-        [use_gradient ve wing hedefi varsa: A2 optimize_wing →
-        apply_optimized — kanat hedefi artık gradyanla yön bulur] →
+        [use_gradient ve kanat hedefi (wing.area / wing.structural_margin)
+        varsa: A2 optimize_wing → apply_optimized — kanat hedefi artık
+        gradyanla yön bulur; wing.structural_margin için impose_structural=True] →
+        [use_morph: W5 morph_step varsa morf genleri (morph_genes) bir kez
+        güncellenir; yoksa rapor {"ran": False, "reason": "morph_step yok"}] →
         evrilmiş tanım/otopilot/profille GERÇEK koşum (run_generation,
-        twin real) → gen_N+1 paketi (SnapshotWriter) → gen_N↔gen_N+1
-        defter + fark özeti → ``gen_evolved`` olayı
+        twin real; aircraft_def Tier-1 runner'a geçirilir) → gen_N+1 paketi
+        (SnapshotWriter) → gen_N↔gen_N+1 defter + fark özeti → ``gen_evolved``
+        olayı
+
+    W9-B2 adaptasyon: ``adapt_actions`` durgunluk boost merdivenini (×1..×4)
+    ağırlık normalizasyonuna takmadan ``step_scale`` alanıyla taşır; apply
+    bacakları (``apply_actions`` / ``apply_gain_actions`` /
+    ``apply_profile_actions``) adım büyüklüğünü bu çarpanla ölçekler ve durgun
+    tur ≥ 2'de deterministik yön çeşitlendirmesi adayı farklılaştırır.
 
     Dürüstlük ilkesi: hiçbir aksiyon uygulanamasa bile tur tamamlanır ve
     durum (apply/skip sayıları, gerekçeler) raporlanır — ilk turun amacı
-    MEKANİZMANIN döndüğünün kanıtıdır; ölçüm değişimi bonustur. Kapsam notu:
-    Tier-1 koşumu paket-içi f16 kullanır; gövde (geometri) aksiyonları
-    Tier-1 fizikte değil snapshot mesh + Tier-2 XML zincirinde görünür;
-    kazanç aksiyonları ``use_twin=True`` modda gerçekten uçuşu değiştirir.
+    MEKANİZMANIN döndüğünün kanıtıdır; ölçüm değişimi bonustur. Kapsam notu
+    (W9-B2 + B1): Tier-1 koşumuna evrilmiş ``aircraft_def`` (geometri + morf
+    genleri) ``Tier1Runner.run(..., aircraft_def=...)`` ve şampiyon telemetri
+    uçuşu ``run_flight(..., aircraft_def=...)`` ile geçirilir; B1 tanımdan
+    türetilen JSBSim varyantını kullanır. Kazanç aksiyonları ``use_twin=True``
+    modda gerçekten uçuşu değiştirir.
     Profil aksiyonu evrilmiş profili ``profile.json`` izine yazar ve havuz
     tabanına verir; donmuş ``scenario.schema.json`` faz detayı taşımadığı
     için senaryo kayıtları profil sürümünden bağımsızdır — fizik etkisi
@@ -1444,6 +1558,12 @@ def evolve_generation(
             taşır ki her deneme kendi ``gen_M`` paketini unique dizine yazsın
             (reddedilen adayın kanıtı üstüne yazılmaz, tohum zinciri
             ``base_seed + tur`` ile hizalı kalır).
+        use_morph: ``True`` (varsayılan) → turda bir kez W5
+            ``airframe.morphology.morph_step`` (tembel import) çağrılır;
+            dönen tanım (``morph_genes`` güncel) kullanılır ve rapor
+            ``morph_optimizer`` alanına (özet + diff) yazılır. Modül/fonksiyon
+            yoksa çökmez: ``{"ran": False, "reason": "morph_step yok"}``.
+            ``False`` → atlanır, ``{"ran": False, "reason": "use_morph=False"}``.
 
     Returns:
         Evrim turu özeti: aksiyon sayıları (``actions_applied`` /
@@ -1502,17 +1622,24 @@ def evolve_generation(
                         "source_generation": f"{source_generation:03d}",
                         "target_generation": f"{target_generation:03d}",
                         "boost_factor": f"{strategy_block['boost_factor']:.1f}",
+                        "step_scale": f"{strategy_block['step_scale']:.1f}",
                         "stagnant_rounds": str(strategy_block["stagnant_rounds"]),
                         "plateau_state": str(strategy_block["plateau_state"]),
                         "landing_dominant": str(strategy_block["landing_dominant"]),
                         "rescale_factor": f"{strategy_block['rescale_factor']:.4f}",
                         "rescaled_actions": str(strategy_block["rescaled_actions"]),
+                        "diversity_flips": ",".join(strategy_block["diversity_flips"]) or "-",
                         "weights": _weights_line(strategy_block["action_weights"]),
                         "notes": " | ".join(strategy_block["notes"]),
                     },
                 )
             except OSError:
                 pass  # olay günlüğü yazılamazsa tur kendi hata katmanıyla raporlanır
+        # W9-B2: etkin adım çarpanı (boost merdiveni) apply bacaklarına geçer;
+        # strateji bacağı yoksa 1.0 (geriye uyum — tablo ağırlıkları aynen).
+        step_scale = (
+            float(strategy_block["step_scale"]) if strategy_block is not None else 1.0
+        )
         # Sahiplik ayrıştırması: mission_profile hedefleri A3'e, kalanlar
         # A2/A5'e gider — kayıtlar çakışmaz, sessiz kayıp oluşmaz.
         profile_actions = [
@@ -1546,22 +1673,38 @@ def evolve_generation(
         }
 
         air_result = apply_actions(
-            base_aircraft, other_actions, limit_box=DEFAULT_LIMIT_BOX
+            base_aircraft,
+            other_actions,
+            limit_box=DEFAULT_LIMIT_BOX,
+            step_scale=step_scale,
         )
-        # Gradyan kanat bacağı: wing hedefi varsa ve gradyan açıksa kanat
-        # yazımı kör ±%2 küçük adımı değil, A2 optimize_wing gradyanıyla yön
-        # bulur; sonuç apply_optimized ile (kutu onayı + clamp raporu) tanıma
-        # yazılır ve air_result.definition üzerine bindirilir. Optimizer
-        # patlarsa _wing_gradient_leg zaten eski yola düşmüş olur (gerileme yok).
+        # Gradyan kanat bacağı: kanat hedefi (wing.area ya da wing.structural_margin
+        # — GRADIENT_WING_TARGETS) varsa ve gradyan açıksa kanat yazımı kör ±%2
+        # küçük adımı değil, A2 optimize_wing gradyanıyla yön bulur; sonuç
+        # apply_optimized ile (kutu onayı + clamp raporu) tanıma yazılır ve
+        # air_result.definition üzerine bindirilir. wing.structural_margin için
+        # impose_structural=True açıktır (kütle geri-beslemesi + max-G cezası).
+        # Optimizer patlarsa _wing_gradient_leg eski yola düşer (gerileme yok).
         gradient_block: dict[str, Any] | None = None
         gradient_wall_s: float | None = None
         wing_applied: ApplyOptimizedResult | None = None
-        if use_gradient and _has_wing_target(other_actions):
+        wing_targets = {
+            action.target_param
+            for action in other_actions
+            if action.target_param in GRADIENT_WING_TARGETS
+        }
+        if use_gradient and wing_targets:
+            impose_structural = (
+                True
+                if _STRUCTURAL_MARGIN_TARGET in wing_targets
+                else GRADIENT_IMPOSE_STRUCTURAL
+            )
             gradient_block, wing_applied = _wing_gradient_leg(
                 air_result.definition,
                 events_path,
                 source_generation,
                 target_generation,
+                impose_structural=impose_structural,
             )
             gradient_wall_s = float(gradient_block["wall_time_s"])
             if wing_applied is not None:
@@ -1571,8 +1714,19 @@ def evolve_generation(
             generation=target_generation,
             aircraft_id=EVOLVED_AIRCRAFT_ID_TEMPLATE.format(generation=target_generation),
         )
-        ap_result = apply_gain_actions(base_autopilot, other_actions)
-        profile_result = apply_profile_actions(profile_actions, profile=source_profile)
+        # W5 morf gen aktarımı (B5 sözleşmesi): morph_step varsa tanımın
+        # morph_genes alanı güncellenir; yoksa tanım değişmez ve rapor dürüst
+        # "ran: False, reason: morph_step yok" taşır (çökme yok).
+        if use_morph:
+            evolved_aircraft, morph_report = _morph_leg(evolved_aircraft)
+        else:
+            morph_report = {"ran": False, "reason": "use_morph=False"}
+        ap_result = apply_gain_actions(
+            base_autopilot, other_actions, step_scale=step_scale
+        )
+        profile_result = apply_profile_actions(
+            profile_actions, profile=source_profile, step_scale=step_scale
+        )
         evolved_autopilot = dict(ap_result.definition)
         evolved_autopilot["name"] = EVOLVED_AUTOPILOT_NAME_TEMPLATE.format(
             generation=target_generation
@@ -1581,6 +1735,18 @@ def evolve_generation(
         fates = _action_fates(actions, air_result, ap_result, profile_result)
         if wing_applied is not None and gradient_block is not None:
             _patch_wing_fate(fates, wing_applied, gradient_block)
+        # Gradyan bacağı çalıştıysa değişen geometri alanları (wing_area_m2,
+        # wingspan_m ...) airframe_changed_fields'a girer — yalnız küçük-adım
+        # kayıtları değil, gerçek gradyan sonucu da raporlanır.
+        gradient_changed_fields = (
+            {
+                str(change.field_path)
+                for change in wing_applied.changes
+                if str(change.field_path)
+            }
+            if wing_applied is not None
+            else set()
+        )
         # Profil zinciri: devralınan ya da bu turda evrilen profil koşuma
         # verilir ve ``profile.json`` izine yazılır; ne devralma ne uygulama
         # varsa ``None`` — ``run_generation`` FULL_MISSION'a düşer (Gen-0
@@ -1654,6 +1820,7 @@ def evolve_generation(
                 for item in (*air_result.applied, *air_result.clamped)
                 if getattr(item, "field_path", "")
             }
+            | gradient_changed_fields
         )
         gains_delta = {
             item.gain_key: {
@@ -1705,14 +1872,17 @@ def evolve_generation(
                 ),
             },
             "tier1_note": (
-                "Tier-1 paket-içi f16 fizik kullanır: gövde aksiyonları "
-                "Tier-1 fizikte değil mesh + Tier-2 XML zincirinde görünür; "
-                "kazanç aksiyonları twin real modda uçuşu değiştirir; profil "
-                "aksiyonu evrilmiş profili profile.json izine ve havuz "
-                "tabanına taşır — donmuş scenario.schema.json faz detayı "
-                "taşımadığından senaryo kayıtları profil sürümünden "
-                "bağımsızdır, fizik etkisi A4/A6 tüketicisinin sahipliğidir"
+                "Tier-1 koşumu evrilmiş aircraft_def varyantını kullanır (B1): "
+                "Tier1Runner.run ve şampiyon run_flight çağrıları aircraft_def= "
+                "alır (geometri + morph_genes + motor); gövde/morf değişiklikleri "
+                "tanım varyantıyla Tier-1 fiziğine yansır, snapshot mesh'i de "
+                "aynı tanımı izler; kazanç aksiyonları twin real modda uçuşu "
+                "değiştirir; profil aksiyonu evrilmiş profili profile.json izine "
+                "ve havuz tabanına taşır — donmuş scenario.schema.json faz detayı "
+                "taşımadığından senaryo kayıtları profil sürümünden bağımsızdır, "
+                "fizik etkisi A4/A6 tüketicisinin sahipliğidir"
             ),
+            "morph_optimizer": morph_report,
             "plateau": {
                 "status": verdict.status,
                 "detected": verdict.detected,
@@ -1727,14 +1897,17 @@ def evolve_generation(
             diff["gradient_optimizer"] = gradient_block
         if strategy_block is not None:
             # A7 strateji bacağı bu turda devreye girdi: boost/durgunluk/
-            # eğim kararı ve ETKİN ağırlıklar (zincir hafızasının paket-içi
-            # kanıtı) fark özetine ayrı blokla taşınır.
+            # eğim kararı, step_scale, çeşitlendirme ve ETKİN ağırlıklar
+            # (zincir hafızasının paket-içi kanıtı) fark özetine taşınır.
             diff["strategy"] = strategy_block
         diff_path = target_root / "evolution_diff.json"
         _write_json(diff_path, diff)
 
-        applied = sum(1 for r in fates if r["fate"] in {"applied", "clamped"})
+        applied = sum(
+            1 for r in fates if r["fate"] in {"applied", "clamped", "applied_gradient"}
+        )
         clamped = sum(1 for r in fates if r["fate"] == "clamped")
+        gradient_count = sum(1 for r in fates if r["fate"] == "applied_gradient")
         skipped = sum(1 for r in fates if r["fate"] == "skipped")
         wall_total = round(time.perf_counter() - t0, 3)
         summary: dict[str, Any] = dict(core)
@@ -1752,6 +1925,7 @@ def evolve_generation(
                 "actions_total": len(fates),
                 "actions_applied": applied,
                 "actions_clamped": clamped,
+                "actions_gradient": gradient_count,
                 "actions_skipped": skipped,
                 "actions": fates,
                 "airframe_changed_fields": changed_fields,
@@ -1773,6 +1947,7 @@ def evolve_generation(
                 "ledger_path": str(ledger_path),
                 "diff_path": str(diff_path),
                 "plateau": diff["plateau"],
+                "morph_optimizer": morph_report,
             }
         )
         if gradient_block is not None:
