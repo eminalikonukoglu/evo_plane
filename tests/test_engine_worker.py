@@ -9,7 +9,9 @@ politikaları (all/failed/first/none/gzip), altyapı hatası tespiti. W6.2:
 yaşlanma (``aging_s``), üstel geri çekilme (``retry_max_delay_s``), chunk-içi
 bisect retry (``isolate_runner_errors`` / ``--no-isolate``), iptal edilen işin
 telemetrisinin silinmesi, kalıcı işçi havuzu (``_PersistentPoolRunner`` /
-``pool_mode``).
+``pool_mode``). W6.3: otomatik telemetri yaş politikası
+(``telemetry_retention_days`` / ``--telemetry-retention-days``) ve parça-içi
+kooperatif iptal gözcüsü (``cancel_poll_s`` / ``--cancel-poll``).
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import copy
 import gzip
 import json
+import os
 import subprocess
 import sys
 import time
@@ -104,6 +107,7 @@ class FakeRunner:
         telemetry_dir: Path | None = None,
         use_twin_commands: bool = False,
         cruise_speedup: float = 1.0,
+        cancel_dir: Path | None = None,
     ) -> list[dict[str, Any]]:
         self.calls.append(
             {
@@ -113,6 +117,7 @@ class FakeRunner:
                 "telemetry_dir": None if telemetry_dir is None else str(telemetry_dir),
                 "use_twin_commands": use_twin_commands,
                 "cruise_speedup": cruise_speedup,
+                "cancel_dir": None if cancel_dir is None else str(cancel_dir),
             }
         )
         if self.sleep_s > 0:
@@ -792,7 +797,8 @@ def test_safe_name_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
     assert "--once" in help_text and "--workers" in help_text and "--queue" in help_text
     for flag in ("--telemetry-mode", "--telemetry-first", "--telemetry-gzip",
                  "--heartbeat-interval", "--aging", "--retry-max-delay", "--no-isolate",
-                 "--pool-mode"):
+                 "--pool-mode", "--telemetry-retention-days", "--telemetry-retention-interval",
+                 "--cancel-poll"):
         assert flag in help_text
     queue_path = tmp_path / "q.sqlite3"
     assert main(["--queue", str(queue_path), "--once", "--quiet"]) == 0
@@ -835,6 +841,9 @@ def test_safe_name_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
         assert default_info["retry_max_delay_s"] == pytest.approx(300.0)
         assert default_info["isolate_runner_errors"] is True
         assert default_info["pool_mode"] == "auto"
+        assert default_info["telemetry_retention_days"] == pytest.approx(0.0)
+        assert default_info["telemetry_retention_interval_s"] == pytest.approx(3600.0)
+        assert default_info["cancel_poll_s"] == pytest.approx(1.0)
     with pytest.raises(SystemExit) as bad_pool:
         main(["--queue", str(queue_path), "--pool-mode", "bogus"])
     assert bad_pool.value.code == 2
@@ -1019,6 +1028,7 @@ def _ok_entry(
     telemetry_dir: Any = None,
     use_twin_commands: bool = False,
     cruise_speedup: float = 1.0,
+    cancel_dir: Any = None,
 ) -> list[dict[str, Any]]:
     """Saf-Python sahte havuz girişi: ters sırada özet döndürür (eşleme sırayı korumalı)."""
     return [_fake_summary(s) for s in reversed(list(scenarios))]
@@ -1108,15 +1118,23 @@ def test_persistent_pool_reused_across_runs_and_closed(tmp_path: Path,
     assert len(fake_pool.calls) == 6
     assert [s["scenario_id"] for s in out2] == [s["scenario_id"] for s in reversed(scenarios)]
     assert all(s["outcome"] == "full_success" for s in out1 + out2)
-    # apply_async çağrı biçimi: (entry, (chunk, xml, autopilot_def, telemetry_dir, twin, speedup))
+    # apply_async çağrı biçimi: (entry, (chunk, xml, autopilot_def, telemetry_dir, twin,
+    # speedup, cancel_dir))
     func0, args0 = fake_pool.calls[0]
     assert func0 is _ok_entry and args0[1] == "f16.xml" and args0[2] == autopilot_def
     assert args0[3] is None and args0[4] is False and args0[5] == 1.0
+    assert len(args0) == 7 and args0[6] is None
     func3, args3 = fake_pool.calls[3]
     assert func3 is _ok_entry and args3[3] == tel_dir and args3[4] is True and args3[5] == 1.5
+    assert args3[6] is None
     assert all(isinstance(a[0], list) for _, a in fake_pool.calls)
     assert [len(a[0]) for _, a in fake_pool.calls] == [2, 2, 2, 2, 2, 2]
     assert fake_pool.timeouts == [5.0] * 6
+    # cancel_dir 7. konumsal argüman olarak havuza geçer.
+    cancel_dir = tmp_path / "cancel"
+    out3 = runner.run(scenarios, "f16.xml", autopilot_def, cancel_dir=cancel_dir)
+    assert [s["scenario_id"] for s in out3] == [s["scenario_id"] for s in scenarios]
+    assert all(call[1][6] == cancel_dir for call in fake_pool.calls[6:])
     # run() sonrası havuz AÇIK kalır.
     assert fake_pool.closed == 0 and fake_pool.terminated == 0 and fake_pool.joined == 0
     # close(): close + join; idempotent.
@@ -1178,11 +1196,12 @@ def test_persistent_pool_entry_exception_drops_chunk_summaries() -> None:
         telemetry_dir: Any = None,
         use_twin_commands: bool = False,
         cruise_speedup: float = 1.0,
+        cancel_dir: Any = None,
     ) -> list[dict[str, Any]]:
         if any(s["scenario_id"] == "s03" for s in batch):
             raise RuntimeError("zehir senaryo havuzda patladı")
         return _ok_entry(batch, aircraft_xml_path, autopilot_def, telemetry_dir,
-                         use_twin_commands, cruise_speedup)
+                         use_twin_commands, cruise_speedup, cancel_dir)
 
     def action(index: int, _args: tuple[Any, ...]) -> tuple[str, Any]:
         if index == 0:
@@ -1266,3 +1285,334 @@ def test_persistent_runner_defaults_and_lazy_import() -> None:
         timeout=60, check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+# ------------------------------------------------- W6.3: telemetri yaş politikası
+
+
+def _touch_telemetry(path: Path, *, age_days: float, now: float) -> None:
+    """Telemetri dosyasını yazar ve mtime'ını sanal ``now``a göre geriye ayarlar."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("t,nz\n0,1\n", encoding="utf-8")
+    stamp = float(now) - float(age_days) * 86400.0
+    os.utime(path, (stamp, stamp))
+
+
+def test_worker_telemetry_retention_prunes_old_at_startup_and_keeps_new(
+    tmp_path: Path,
+) -> None:
+    """Retention: başlangıçta eski silinir, yeni kalır; ilerleme satırı + info parametreleri."""
+    runs_root = tmp_path / "runs"
+    clock, sleep, state = _fake_clock(2_000_000_000.0)
+    old = runs_root / "E1" / "telemetry" / "eski.csv"
+    new = runs_root / "E1" / "telemetry" / "yeni.csv"
+    _touch_telemetry(old, age_days=10.0, now=state[0])
+    _touch_telemetry(new, age_days=0.5, now=state[0])
+    lines: list[str] = []
+    with QueueStore(tmp_path / "q.sqlite3") as store:
+        result = run_worker(
+            store, runner=FakeRunner(), chunk=5, once=True, runs_root=runs_root,
+            telemetry_retention_days=7.0, telemetry_retention_interval_s=3600.0,
+            clock=clock, sleep=sleep, progress=lines.append, worker_id="ret-w",
+        )
+        assert result["reason"] == "drained" and result["jobs_done"] == 0
+        assert not old.exists() and new.exists()
+        joined = "\n".join(lines)
+        assert "telemetri saklama: 1 dosya silindi" in joined and "MB" in joined
+        info = store.list_workers(now=state[0] + 1.0)[0]["info"]
+        assert info["telemetry_retention_days"] == pytest.approx(7.0)
+        assert info["telemetry_retention_interval_s"] == pytest.approx(3600.0)
+        assert info["cancel_poll_s"] == pytest.approx(1.0)
+
+
+def test_worker_telemetry_retention_default_off_never_touches_files(tmp_path: Path) -> None:
+    """``telemetry_retention_days=0`` (varsayılan) hiçbir dosyaya dokunmaz, satır basmaz."""
+    runs_root = tmp_path / "runs"
+    clock, sleep, state = _fake_clock(2_000_000_000.0)
+    old = runs_root / "E0" / "telemetry" / "eski.csv"
+    _touch_telemetry(old, age_days=30.0, now=state[0])
+    lines: list[str] = []
+    with QueueStore(tmp_path / "q.sqlite3") as store:
+        result = run_worker(
+            store, runner=FakeRunner(), chunk=5, once=True, runs_root=runs_root,
+            clock=clock, sleep=sleep, progress=lines.append,
+        )
+        assert result["reason"] == "drained"
+        assert old.exists()
+        assert "telemetri saklama" not in "\n".join(lines)
+        info = store.list_workers(now=state[0] + 1.0)[0]["info"]
+        assert info["telemetry_retention_days"] == pytest.approx(0.0)
+        assert info["telemetry_retention_interval_s"] == pytest.approx(3600.0)
+
+
+def test_worker_telemetry_retention_interval_scans_only_when_due(tmp_path: Path) -> None:
+    """Aralık dolmadan ikinci tarama olmaz; dolunca eski dosya silinir (sanal saat)."""
+    runs_root = tmp_path / "runs"
+    clock, sleep, state = _fake_clock(2_000_000_000.0)
+    now = state[0]
+    old_start = runs_root / "RI" / "telemetry" / "eski_baslangic.csv"
+    _touch_telemetry(old_start, age_days=10.0, now=now)
+    later = runs_root / "RI" / "telemetry" / "eski_sonra.csv"
+    observations: list[tuple[float, bool]] = []
+
+    def on_run(_scenarios: list[dict[str, Any]]) -> None:
+        _touch_telemetry(later, age_days=10.0, now=now)
+        assert later.exists()
+
+    def tracked_sleep(seconds: float) -> None:
+        sleep(seconds)
+        observations.append((state[0] - now, later.exists()))
+
+    lines: list[str] = []
+    with QueueStore(tmp_path / "q.sqlite3") as store:
+        store.create_batch(generate_batch(_AXES5, seed=70)[:1], def_bundle=_bundle(),
+                           batch_id="RI", now=1.0, reuse=False)
+        result = run_worker(
+            store, runner=FakeRunner(on_run=on_run), chunk=5, once=False,
+            runs_root=runs_root, idle_exit_s=300.0, poll_s=10.0,
+            telemetry_retention_days=7.0, telemetry_retention_interval_s=100.0,
+            clock=clock, sleep=tracked_sleep, progress=lines.append, worker_id="ri-w",
+        )
+        assert result["reason"] == "idle_exit" and result["jobs_done"] == 1
+        assert not old_start.exists()  # başlangıç taraması
+        assert not later.exists()  # interval dolunca silindi
+        # Gözlem, uykudan hemen sonra (döngü başındaki taramadan önce) alınır:
+        # elapsed=100 anındaki gözlem hâlâ silinmemiş dosyayı görür, sonrası görmez.
+        before = [exists for elapsed, exists in observations if elapsed <= 100.0]
+        after = [exists for elapsed, exists in observations if elapsed > 100.0]
+        assert before and all(before), observations
+        assert after and not any(after), observations
+        retention_lines = [line for line in lines if "telemetri saklama:" in line]
+        assert len(retention_lines) == 2  # başlangıç + 100 sn sonraki tarama
+
+
+def test_worker_telemetry_retention_nonpositive_interval_runs_only_at_startup(
+    tmp_path: Path,
+) -> None:
+    """``telemetry_retention_interval_s <= 0`` → yalnız başlangıçta bir kez tarar."""
+    runs_root = tmp_path / "runs"
+    clock, sleep, state = _fake_clock(2_000_000_000.0)
+    now = state[0]
+    old_start = runs_root / "RN" / "telemetry" / "eski_baslangic.csv"
+    _touch_telemetry(old_start, age_days=10.0, now=now)
+    later = runs_root / "RN" / "telemetry" / "eski_sonra.csv"
+
+    def on_run(_scenarios: list[dict[str, Any]]) -> None:
+        _touch_telemetry(later, age_days=10.0, now=now)
+
+    with QueueStore(tmp_path / "q.sqlite3") as store:
+        store.create_batch(generate_batch(_AXES5, seed=71)[:1], def_bundle=_bundle(),
+                           batch_id="RN", now=1.0, reuse=False)
+        result = run_worker(
+            store, runner=FakeRunner(on_run=on_run), chunk=5, once=False,
+            runs_root=runs_root, idle_exit_s=500.0, poll_s=50.0,
+            telemetry_retention_days=7.0, telemetry_retention_interval_s=0.0,
+            clock=clock, sleep=sleep,
+        )
+        assert result["reason"] == "idle_exit" and result["jobs_done"] == 1
+        assert not old_start.exists()
+        assert later.exists()  # interval <= 0 → ikinci tarama yok
+
+
+def test_worker_telemetry_retention_error_is_swallowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``prune_telemetry`` hatası worker'ı düşürmez (yutulur, işler normal koşar)."""
+    import engine.tools as tools_mod
+
+    def boom(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("disk hatası")
+
+    monkeypatch.setattr(tools_mod, "prune_telemetry", boom)
+    with QueueStore(tmp_path / "q.sqlite3") as store:
+        store.create_batch(generate_batch(_AXES5, seed=72)[:1], def_bundle=_bundle(),
+                           batch_id="RE", now=1.0, reuse=False)
+        result = run_worker(
+            store, runner=FakeRunner(), chunk=5, once=True, runs_root=tmp_path / "runs",
+            telemetry_retention_days=7.0, telemetry_retention_interval_s=3600.0,
+        )
+        assert result["jobs_done"] == 1 and result["reason"] == "drained"
+        assert result["jobs_failed"] == 0
+
+
+def test_cli_retention_and_cancel_poll_flags_recorded(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI bayrakları (``--telemetry-retention-*``, ``--cancel-poll``) worker info'ya yazılır."""
+    queue_path = tmp_path / "q.sqlite3"
+    runs_dir = tmp_path / "runs"
+    assert main([
+        "--queue", str(queue_path), "--runs-dir", str(runs_dir), "--once", "--quiet",
+        "--telemetry-retention-days", "14", "--telemetry-retention-interval", "120",
+        "--cancel-poll", "0.25",
+    ]) == 0
+    capsys.readouterr()
+    with QueueStore(queue_path) as store:
+        info = store.list_workers(now=1e12)[0]["info"]
+        assert info["telemetry_retention_days"] == pytest.approx(14.0)
+        assert info["telemetry_retention_interval_s"] == pytest.approx(120.0)
+        assert info["cancel_poll_s"] == pytest.approx(0.25)
+
+
+# ------------------------------------------------- W6.3: parça-içi kooperatif iptal
+
+
+class _CancelAwareRunner:
+    """``cancel_dir`` kabul eden sahte runner: hedef işi iptal ettirip işareti bekler."""
+
+    def __init__(self, queue_path: Path, cancel_job_id: int, target_sid: str) -> None:
+        self.queue_path = queue_path
+        self.cancel_job_id = cancel_job_id
+        self.target_sid = target_sid
+        self.marker_name = f"{safe_name(target_sid)}.cancel"
+        self.calls: list[dict[str, Any]] = []
+        self.marker_seen = False
+
+    def run(
+        self,
+        scenarios: list[dict[str, Any]],
+        aircraft_xml_path: str,
+        autopilot_def: dict[str, Any],
+        *,
+        telemetry_dir: Path | None = None,
+        use_twin_commands: bool = False,
+        cruise_speedup: float = 1.0,
+        cancel_dir: Path | None = None,
+    ) -> list[dict[str, Any]]:
+        self.calls.append(
+            {
+                "scenario_ids": [s["scenario_id"] for s in scenarios],
+                "cancel_dir": None if cancel_dir is None else str(cancel_dir),
+            }
+        )
+        with QueueStore(self.queue_path) as other:
+            assert other.request_cancel(self.cancel_job_id, now=time.time()) == "cancel_requested"
+        if cancel_dir is not None:
+            marker = cancel_dir / self.marker_name
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                if marker.exists():
+                    self.marker_seen = True
+                    break
+                time.sleep(0.01)
+        out: list[dict[str, Any]] = []
+        for scenario in scenarios:
+            sid = scenario["scenario_id"]
+            if self.marker_seen and sid == self.target_sid:
+                continue  # işaretli senaryo atlanır: özet dönmez, telemetri yazılmaz
+            out.append(
+                {
+                    "scenario_id": sid,
+                    "tier": "tier1",
+                    "outcome": "full_success",
+                    "max_g": 2.5,
+                    "failure_reasons": [],
+                    "tailstrike": False,
+                }
+            )
+        return out
+
+
+def test_worker_in_chunk_cancel_watcher_skips_marked_scenario(tmp_path: Path) -> None:
+    """Gözcü işaret dosyasını yazar; runner hedefi atlar; iş canceled, diğeri done, dizin temiz."""
+    queue_path = tmp_path / "q.sqlite3"
+    runs_root = tmp_path / "runs"
+    with QueueStore(queue_path) as store:
+        rows = generate_batch(_AXES5, seed=80)[:2]
+        store.create_batch(rows, def_bundle=_bundle(), batch_id="IC", now=1.0, reuse=False)
+        job_list = store.list_jobs(batch_id="IC", order="asc")
+        target = job_list[1]
+        other = job_list[0]
+        stale = runs_root / "IC" / "telemetry" / f"{target['scenario_id']}.csv"
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        stale.write_text("eski\n", encoding="utf-8")
+        runner = _CancelAwareRunner(queue_path, int(target["id"]),
+                                    str(target["scenario_id"]))
+        result = run_worker(
+            store, runner=runner, chunk=10, once=True, runs_root=runs_root,
+            telemetry_mode="all", cancel_poll_s=0.01, heartbeat_interval_s=0.0,
+            worker_id="ic-w",
+        )
+        assert result["jobs_done"] == 1 and result["jobs_canceled"] == 1
+        assert result["jobs_failed"] == 0
+        assert len(runner.calls) == 1
+        assert runner.calls[0]["cancel_dir"] == str(runs_root / "IC" / "cancel")
+        assert runner.marker_seen is True
+        canceled = store.get_job(int(target["id"]))
+        assert canceled is not None and canceled["status"] == "canceled"
+        assert canceled["error"] == "kullanıcı isteğiyle iptal edildi"
+        assert canceled["summary"] is None and canceled["outcome"] is None
+        done = store.get_job(int(other["id"]))
+        assert done is not None and done["status"] == "done"
+        assert done["outcome"] == "full_success"
+        batch_dir = runs_root / "IC"
+        assert (batch_dir / "summaries" / f"{other['scenario_id']}.json").is_file()
+        assert not (batch_dir / "summaries" / f"{target['scenario_id']}.json").exists()
+        assert not stale.exists()  # iptal edilen işin telemetrisi silinir
+        assert not (batch_dir / "cancel").exists()  # işaret dizini temizlendi
+        assert store.stats()["counts"]["canceled"] == 1
+
+
+def test_worker_cancel_poll_disabled_does_not_pass_cancel_dir(tmp_path: Path) -> None:
+    """``cancel_poll_s <= 0``: gözcü yok, runner'a ``cancel_dir`` geçilmez (eski davranış)."""
+    queue_path = tmp_path / "q.sqlite3"
+    runs_root = tmp_path / "runs"
+    with QueueStore(queue_path) as store:
+        rows = generate_batch(_AXES5, seed=81)[:2]
+        store.create_batch(rows, def_bundle=_bundle(), batch_id="IO", now=1.0, reuse=False)
+        job_list = store.list_jobs(batch_id="IO", order="asc")
+        target = job_list[1]
+        runner = _CancelAwareRunner(queue_path, int(target["id"]),
+                                    str(target["scenario_id"]))
+        result = run_worker(
+            store, runner=runner, chunk=10, once=True, runs_root=runs_root,
+            cancel_poll_s=0.0, heartbeat_interval_s=0.0, worker_id="io-w",
+        )
+        assert result["jobs_done"] == 1 and result["jobs_canceled"] == 1
+        assert result["jobs_failed"] == 0
+        assert len(runner.calls) == 1 and runner.calls[0]["cancel_dir"] is None
+        assert runner.marker_seen is False
+        assert store.get_job(int(target["id"]))["status"] == "canceled"
+        assert store.get_job(int(job_list[0]["id"]))["status"] == "done"
+        assert not (runs_root / "IO" / "cancel").exists()
+
+
+def test_worker_runner_without_cancel_dir_param_is_not_passed_it(tmp_path: Path) -> None:
+    """``cancel_dir`` kabul etmeyen eski runner: gözcü açıkken bile imza bozulmaz, iş canceled."""
+    queue_path = tmp_path / "q.sqlite3"
+    with QueueStore(queue_path) as store:
+        rows = generate_batch(_AXES5, seed=82)[:2]
+        store.create_batch(rows, def_bundle=_bundle(), batch_id="IL", now=1.0, reuse=False)
+        job_list = store.list_jobs(batch_id="IL", order="asc")
+        target = job_list[1]
+
+        class LegacyRunner:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def run(
+                self,
+                scenarios: list[dict[str, Any]],
+                aircraft_xml_path: str,
+                autopilot_def: dict[str, Any],
+                *,
+                telemetry_dir: Path | None = None,
+                use_twin_commands: bool = False,
+                cruise_speedup: float = 1.0,
+            ) -> list[dict[str, Any]]:
+                self.calls += 1
+                with QueueStore(queue_path) as other:
+                    assert other.request_cancel(int(target["id"]), now=time.time()) == (
+                        "cancel_requested"
+                    )
+                return [_fake_summary(s) for s in scenarios]
+
+        legacy = LegacyRunner()
+        result = run_worker(
+            store, runner=legacy, chunk=10, once=True, runs_root=tmp_path / "runs",
+            cancel_poll_s=0.01, heartbeat_interval_s=0.0,
+        )
+        assert legacy.calls == 1
+        assert result["jobs_done"] == 1 and result["jobs_canceled"] == 1
+        assert store.get_job(int(target["id"]))["status"] == "canceled"
+        assert not (tmp_path / "runs" / "IL" / "cancel").exists()

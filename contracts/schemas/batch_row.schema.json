@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "batch_row.schema.json",
+  "x-version": "1.0.0",
+  "title": "batch_row",
+  "description": "Senaryo partisi CSV satırı sözleşmesi (W6.3 yardımcı biçimi — çekirdek 7 sözleşmeye ek, geriye uyumlu yeni kök): senaryo partisinin düz CSV satırı; 18 kolonun tamamı metin (string) değer taşır, sayılar/boolean'lar metin olarak kodlanır. Üretici: A3 (Senaryo Üretici — scenarios/batch.py CSV_COLUMNS, row_to_csv_dict, rows_to_csv; formül enjeksiyonu için label/notes başına tek ' ön eki eklenir). Tüketici: A1 (Orkestratör/kuyruk — CSV içe aktarma, parse_csv) ve A10 (test/QA — şema doğrulaması). Şema, scenario.schema.json v1.1.0 kaydının düzleştirilmiş CSV izdüşümüdür; boş hücreler içe aktarmada üretici varsayılanlarıyla doldurulur.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "scenario_id",
+    "label",
+    "notes",
+    "probability",
+    "seed",
+    "profile",
+    "wind_speed_kt",
+    "wind_direction_deg",
+    "wind_gust_kt",
+    "wind_shear_enabled",
+    "wind_shear_top_alt_m",
+    "mass_kg",
+    "cg_offset_m",
+    "failure_type",
+    "failure_onset_phase",
+    "failure_severity",
+    "payload_margin_kg",
+    "phases_json"
+  ],
+  "properties": {
+    "scenario_id": {
+      "type": "string",
+      "pattern": "^$|^[A-Za-z0-9_.:-]{1,80}$",
+      "description": "Senaryo kimliği (scenario.schema.json scenario_id); boş string içe aktarmada içerik özetinden 'c-<8 hex>' ile türetilir. Doluysa yalnız A-Z a-z 0-9 _ . : - karakterleri, en çok 80 karakter."
+    },
+    "label": {
+      "type": "string",
+      "description": "İnsan-okur kısa etiket (panel tablolarında görünür). Formül enjeksiyonu sertleştirmesi: '=', '+', '-', '@', sekme ya da CR ile başlayan metnin başına dışa aktarımda tek ' eklenir (örn. '=SUM(A1))."
+    },
+    "notes": {
+      "type": "string",
+      "description": "Serbest not metni. label ile aynı formül enjeksiyonu kaçışına tabidir (baştaki ' ön eki içe aktarmada simetrik çözülür)."
+    },
+    "probability": {
+      "type": "string",
+      "pattern": "^$|^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$",
+      "description": "Satır olasılığı (eksen ağırlıklarının çarpımı; A3 üretiminde ondalık/e-notation metni, örn. '0.0006666666666666669' ya da '3.333333333333334e-05'). Boş string: olasılık yok (ör. elle yüklenen CSV satırı)."
+    },
+    "seed": {
+      "type": "string",
+      "pattern": "^$|^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$",
+      "description": "Tohum değerinin metni (negatif olmayan tam sayı, örn. '42'); boş string içe aktarmada varsayılan tohuma düşer."
+    },
+    "profile": {
+      "type": "string",
+      "pattern": "^(takeoff|climb|cruise|approach|landing|full_mission)$",
+      "description": "Görev fazı profili (scenario.profile enum'unun aynısı). Boş bırakılırsa içe aktarımda 'full_mission' varsayılır."
+    },
+    "wind_speed_kt": {
+      "type": "string",
+      "pattern": "^$|^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$",
+      "description": "Ortalama rüzgâr hızı (knot) sayı metni (örn. '0.0', '30.0'); CSV'de zorunlu kolonlardan biridir."
+    },
+    "wind_direction_deg": {
+      "type": "string",
+      "pattern": "^$|^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$",
+      "description": "Rüzgâr yönü (derece, 0-360) sayı metni (örn. '270.0'); CSV'de zorunlu kolonlardan biridir."
+    },
+    "wind_gust_kt": {
+      "type": "string",
+      "pattern": "^$|^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$",
+      "description": "Gust büyüklüğü (knot) sayı metni; boş bırakılırsa içe aktarımda üreticinin gust formülüyle türetilir."
+    },
+    "wind_shear_enabled": {
+      "type": "string",
+      "pattern": "^[01]$|^$",
+      "description": "Shear katmanı etkin mi? Boolean'ın metin karşılığı: '1' = etkin, '0' = kapalı, '' = içe aktarımda hızdan türetilir (speed >= 15 kt ise etkin)."
+    },
+    "wind_shear_top_alt_m": {
+      "type": "string",
+      "pattern": "^$|^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$",
+      "description": "Shear katmanı üst irtifası (metre) sayı metni (örn. '600.0'); boş bırakılırsa içe aktarımda 600.0 varsayılır."
+    },
+    "mass_kg": {
+      "type": "string",
+      "pattern": "^$|^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$",
+      "description": "Senaryo kalkış kütlesi (kg) sayı metni (örn. '6400.0', '12000.0', '14400.0'); CSV'de zorunlu kolonlardan biridir."
+    },
+    "cg_offset_m": {
+      "type": "string",
+      "pattern": "^$|^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$",
+      "description": "Baz CG'ye göre kayma (metre) sayı metni (örn. '-0.05', '0.0', '0.05'); boş bırakılırsa içe aktarımda 0.0 varsayılır."
+    },
+    "failure_type": {
+      "type": "string",
+      "pattern": "^$|^(none|engine|flap_gear|cg_shift|sensor_noise)$",
+      "description": "Arıza türü (scenario.failure.type enum'u); 'none' temiz senaryodur. Boş string yalnız bozuk/eksik kayıtta görülebilir; geçerli satır içe aktarımı reddeder."
+    },
+    "failure_onset_phase": {
+      "type": "string",
+      "pattern": "^$|^(takeoff|climb|cruise|descent|approach|landing)$",
+      "description": "Arızanın başladığı görev fazı (scenario.failure.onset_phase enum'u, v1.1.0 'descent' dahil); boş bırakılırsa içe aktarımda 'cruise' varsayılır."
+    },
+    "failure_severity": {
+      "type": "string",
+      "pattern": "^$|^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$",
+      "description": "Arıza şiddeti (0-1 arası) sayı metni (örn. '0.0', '0.8', '1.0'); boş bırakılırsa içe aktarımda none için 0.0, diğer türler için 1.0 varsayılır."
+    },
+    "payload_margin_kg": {
+      "type": "string",
+      "pattern": "^$|^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$",
+      "description": "Faydalı yük marjı (kg) sayı metni; MTOW üstü kütlede 'kütle − MTOW' (örn. '2400.0'), MTOW ve altında boş string (payload bloğu yok)."
+    },
+    "phases_json": {
+      "type": "string",
+      "description": "Görev faz detayı (scenario.phases dizisi) JSON metni; boş string kanonik full_mission fazları (ya da faz detayı yok) anlamına gelir. Kanonik olmayan faz listesi sık JSON olarak yazılır (örn. '[{\"name\":\"takeoff\",\"duration_s\":40.0},...]')."
+    }
+  }
+}

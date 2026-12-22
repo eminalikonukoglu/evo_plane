@@ -40,6 +40,10 @@ Adalet/yaşlanma (``claim(..., aging_s=3600.0)``): etkin öncelik
 ``priority + MAX(0.0, now - created_at) / aging_s``; yaşlı iş her ``aging_s``
 saniyede +1 etkin öncelik kazanır. ``aging_s <= 0`` eski davranışa döner
 (``priority DESC, id ASC``).
+
+W6.3 değerlendirme agregasyonu (SQL tarafı; tüm satırlar belleğe yüklenmez):
+``evaluation_aggregates``, ``breakdown_aggregates``, ``done_summaries``,
+``scenario_map``, ``failure_reason_counts``.
 """
 
 from __future__ import annotations
@@ -47,6 +51,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import secrets
 import sqlite3
 import time
@@ -101,6 +106,137 @@ DEFAULT_OPTIONS: dict[str, Any] = {"use_twin_commands": True, "cruise_speedup": 
 DEFAULT_QUEUE_PATH: str = "artifacts/w6_queue/queue.sqlite3"
 #: Varsayılan koşum çıktı kökü (gitignored).
 DEFAULT_RUNS_ROOT: str = "artifacts/w6_runs"
+#: ``breakdown_aggregates`` için varsayılan MTOW sınırı (kg).
+DEFAULT_MTOW_KG: float = 12000.0
+#: ``evaluation_aggregates`` p99 yüzdelik dilimi (``metrics.engine._percentile``).
+_EVAL_P99: float = 0.99
+#: ``breakdown_aggregates`` boyutları — ``admin.evaluation.DIMENSIONS`` ile birebir.
+_EVAL_DIMENSIONS: tuple[tuple[str, str], ...] = (
+    ("wind_speed_kt", "Rüzgâr hızı (kt)"),
+    ("wind_direction_deg", "Rüzgâr yönü"),
+    ("mass_kg", "Kütle"),
+    ("failure_type", "Arıza türü"),
+    ("failure_onset_phase", "Arıza başlangıç fazı"),
+)
+#: Rüzgâr hızı kovaları — ``admin.evaluation.WIND_SPEED_BUCKETS`` ile birebir.
+_EVAL_WIND_SPEED_BUCKETS: tuple[str, ...] = ("0–10", "10–20", "20–30", "30–40", "40+")
+#: Rüzgâr yönü kovaları — ``admin.evaluation.WIND_DIRECTION_*`` ile birebir.
+_EVAL_WIND_DIRECTION_HEAD: str = "baş (0–45 veya 315–360)"
+_EVAL_WIND_DIRECTION_CROSS: str = "yan (45–135 veya 225–315)"
+_EVAL_WIND_DIRECTION_TAIL: str = "kuyruk (135–225)"
+_EVAL_WIND_DIRECTION_BUCKETS: tuple[str, ...] = (
+    _EVAL_WIND_DIRECTION_HEAD,
+    _EVAL_WIND_DIRECTION_CROSS,
+    _EVAL_WIND_DIRECTION_TAIL,
+)
+#: Kütle kovaları — ``admin.evaluation.MASS_*`` ile birebir.
+_EVAL_MASS_UNDER: str = "≤ MTOW"
+_EVAL_MASS_OVER: str = "> MTOW (aşırı yük)"
+_EVAL_MASS_BUCKETS: tuple[str, ...] = (_EVAL_MASS_UNDER, _EVAL_MASS_OVER)
+#: SQL kova ifadeleri (değer sayısal değilse/NULL ise kova üretilmez).
+_EVAL_SPEED_EXPR: str = (
+    "CASE WHEN json_type(scenario_json, '$.wind.speed_kt') IN ('integer', 'real') "
+    "THEN CASE "
+    f"WHEN json_extract(scenario_json, '$.wind.speed_kt') < 10.0 "
+    f"THEN '{_EVAL_WIND_SPEED_BUCKETS[0]}' "
+    f"WHEN json_extract(scenario_json, '$.wind.speed_kt') < 20.0 "
+    f"THEN '{_EVAL_WIND_SPEED_BUCKETS[1]}' "
+    f"WHEN json_extract(scenario_json, '$.wind.speed_kt') < 30.0 "
+    f"THEN '{_EVAL_WIND_SPEED_BUCKETS[2]}' "
+    f"WHEN json_extract(scenario_json, '$.wind.speed_kt') < 40.0 "
+    f"THEN '{_EVAL_WIND_SPEED_BUCKETS[3]}' "
+    f"ELSE '{_EVAL_WIND_SPEED_BUCKETS[4]}' END END"
+)
+_EVAL_DIRECTION_RAW: str = "json_extract(scenario_json, '$.wind.direction_deg')"
+_EVAL_DIRECTION_DEG: str = (
+    f"({_EVAL_DIRECTION_RAW} - 360.0 * floor({_EVAL_DIRECTION_RAW} / 360.0))"
+)
+_EVAL_DIRECTION_EXPR: str = (
+    "CASE WHEN json_type(scenario_json, '$.wind.direction_deg') IN ('integer', 'real') "
+    "THEN CASE "
+    f"WHEN {_EVAL_DIRECTION_DEG} <= 45.0 OR {_EVAL_DIRECTION_DEG} >= 315.0 "
+    f"THEN '{_EVAL_WIND_DIRECTION_HEAD}' "
+    f"WHEN {_EVAL_DIRECTION_DEG} < 135.0 OR {_EVAL_DIRECTION_DEG} > 225.0 "
+    f"THEN '{_EVAL_WIND_DIRECTION_CROSS}' "
+    f"ELSE '{_EVAL_WIND_DIRECTION_TAIL}' END END"
+)
+_EVAL_MASS_EXPR: str = (
+    "CASE WHEN json_type(scenario_json, '$.mass_kg') IN ('integer', 'real') "
+    "THEN CASE WHEN json_extract(scenario_json, '$.mass_kg') <= :mtow "
+    f"THEN '{_EVAL_MASS_UNDER}' ELSE '{_EVAL_MASS_OVER}' END END"
+)
+_EVAL_FAILURE_TYPE_EXPR: str = (
+    "CASE WHEN json_type(scenario_json, '$.failure.type') = 'text' "
+    "THEN NULLIF(TRIM(json_extract(scenario_json, '$.failure.type')), '') END"
+)
+_EVAL_ONSET_PHASE_EXPR: str = (
+    "CASE WHEN json_type(scenario_json, '$.failure.onset_phase') = 'text' "
+    "THEN NULLIF(TRIM(json_extract(scenario_json, '$.failure.onset_phase')), '') END"
+)
+#: Boyut → (SQL kova ifadesi, sabit kova sırası; boş demek (-n, key) sırası).
+_EVAL_BUCKET_SQL: dict[str, tuple[str, tuple[str, ...]]] = {
+    "wind_speed_kt": (_EVAL_SPEED_EXPR, _EVAL_WIND_SPEED_BUCKETS),
+    "wind_direction_deg": (_EVAL_DIRECTION_EXPR, _EVAL_WIND_DIRECTION_BUCKETS),
+    "mass_kg": (_EVAL_MASS_EXPR, _EVAL_MASS_BUCKETS),
+    "failure_type": (_EVAL_FAILURE_TYPE_EXPR, ()),
+    "failure_onset_phase": (_EVAL_ONSET_PHASE_EXPR, ()),
+}
+#: ``breakdown_aggregates`` kova toplam sorgusu (``{expr}`` kova ifadesidir).
+_EVAL_BUCKET_AGG_SQL: str = (
+    "SELECT bucket, COUNT(*) AS n, "
+    "SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS evaluated, "
+    "SUM(CASE WHEN status = 'done' AND outcome = 'full_success' THEN 1 ELSE 0 END) "
+    "AS full_success, "
+    "SUM(CASE WHEN status = 'done' AND outcome = 'partial_success' THEN 1 ELSE 0 END) "
+    "AS partial_success, "
+    "SUM(CASE WHEN status = 'done' AND outcome = 'failure' THEN 1 ELSE 0 END) AS failure, "
+    "COALESCE(SUM(CASE WHEN status = 'done' AND max_g IS NOT NULL THEN max_g ELSE 0.0 END), "
+    "0.0) AS max_g_sum, "
+    "SUM(CASE WHEN status = 'done' AND max_g IS NOT NULL THEN 1 ELSE 0 END) AS max_g_count, "
+    "COALESCE(SUM(CASE WHEN probability IS NOT NULL THEN probability ELSE 0.0 END), 0.0) "
+    "AS probability_sum, "
+    "COALESCE(SUM(CASE WHEN status = 'done' AND probability IS NOT NULL "
+    "THEN probability ELSE 0.0 END), 0.0) AS weighted_done_mass, "
+    "COALESCE(SUM(CASE WHEN status = 'done' AND probability IS NOT NULL "
+    "AND outcome = 'full_success' THEN probability ELSE 0.0 END), 0.0) AS weighted_success "
+    "FROM (SELECT {expr} AS bucket, status, outcome, max_g, probability FROM jobs "
+    "WHERE batch_id = :batch_id AND json_valid(scenario_json)) AS bucket_rows "
+    "WHERE bucket IS NOT NULL GROUP BY bucket"
+)
+#: ``evaluation_aggregates`` ağırlıklı toplamlar (status='done' AND probability IS NOT NULL).
+_EVAL_WEIGHTED_SQL: str = (
+    "SELECT "
+    "COALESCE(SUM(CASE WHEN outcome = 'full_success' THEN probability ELSE 0.0 END), 0.0) "
+    "AS success, "
+    "COALESCE(SUM(CASE WHEN outcome = 'partial_success' THEN probability ELSE 0.0 END), 0.0) "
+    "AS partial, "
+    "COALESCE(SUM(CASE WHEN outcome = 'failure' THEN probability ELSE 0.0 END), 0.0) "
+    "AS failure, "
+    "COALESCE(SUM(CASE WHEN max_g IS NOT NULL THEN probability * max_g ELSE 0.0 END), 0.0) "
+    "AS max_g_sum, "
+    "COALESCE(SUM(CASE WHEN max_g IS NOT NULL THEN probability ELSE 0.0 END), 0.0) "
+    "AS max_g_mass "
+    "FROM jobs WHERE batch_id = ? AND status = 'done' AND probability IS NOT NULL"
+)
+#: ``failure_reason_counts`` satır başına sebep sıra çarpanı (``id * N + key``).
+_FAILURE_REASON_FIRST_SEEN_SCALE: int = 1_000_000
+#: ``failure_reason_counts``: ``failure_reasons_json`` dizisindeki her öğeyi sayar.
+#: Bozuk/JSON dizi olmayan satırlar (``json_valid`` + ``json_type = 'array'``)
+#: atlanır; dizi/nesne öğeleri sayılmaz; skaler öğeler eski ``str(reason)``
+#: davranışına uygun metne çevrilir (``null`` → ``"None"``, ``true`` → ``"True"``).
+_FAILURE_REASON_COUNTS_SQL: str = (
+    "SELECT reason, COUNT(*) AS n, MIN(first_seen) AS first_seen FROM ("
+    "SELECT CASE je.type WHEN 'null' THEN 'None' WHEN 'true' THEN 'True' "
+    "WHEN 'false' THEN 'False' ELSE CAST(je.value AS TEXT) END AS reason, "
+    f"jobs.id * {_FAILURE_REASON_FIRST_SEEN_SCALE} + CAST(je.key AS INTEGER) AS first_seen "
+    "FROM jobs, json_each(CASE WHEN json_valid(jobs.failure_reasons_json) "
+    "THEN CASE WHEN json_type(jobs.failure_reasons_json) = 'array' "
+    "THEN jobs.failure_reasons_json ELSE '[]' END ELSE '[]' END) AS je "
+    "WHERE jobs.batch_id = ? AND je.type IN "
+    "('null', 'true', 'false', 'integer', 'real', 'text')"
+    ") AS exploded WHERE reason IS NOT NULL "
+    "GROUP BY reason ORDER BY n DESC, first_seen ASC LIMIT ?"
+)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -1331,6 +1467,266 @@ class QueueStore:
                 if isinstance(summary, dict):
                     summaries.append(summary)
         return {"summaries": summaries, "scenarios": scenarios, "counts": counts}
+
+    def done_summaries(self, batch_id: str) -> list[dict[str, Any]]:
+        """Partinin ``done`` işlerinin çözülmüş özetleri (``id ASC``; ``metrics.evaluate`` girdisi).
+
+        Yalnız ``status='done' AND summary_json IS NOT NULL`` satırlar okunur;
+        çözülemeyen/JSON nesnesi olmayan özetler atlanır.
+        """
+        rows = self._conn.execute(
+            "SELECT summary_json FROM jobs WHERE batch_id = ? AND status = 'done' "
+            "AND summary_json IS NOT NULL ORDER BY id ASC",
+            (batch_id,),
+        ).fetchall()
+        summaries: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                summary = json.loads(row["summary_json"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(summary, dict):
+                summaries.append(summary)
+        return summaries
+
+    def scenario_map(self, batch_id: str) -> dict[str, dict[str, Any]]:
+        """Partinin ``scenario_id → scenario`` haritası (tüm işler; RCA bağlamı)."""
+        rows = self._conn.execute(
+            "SELECT scenario_id, scenario_json FROM jobs WHERE batch_id = ? ORDER BY id ASC",
+            (batch_id,),
+        ).fetchall()
+        mapping: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            try:
+                scenario = json.loads(row["scenario_json"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(scenario, dict):
+                mapping[str(row["scenario_id"])] = scenario
+        return mapping
+
+    def evaluation_aggregates(self, batch_id: str) -> dict[str, Any] | None:
+        """Partinin değerlendirme sayaç/toplam özetini SQL tarafında hesaplar.
+
+        Tüm satırlar belleğe yüklenmez; ``json_each``/``json_extract`` ve
+        toplam sorguları kullanılır. Parti yoksa ``None``.
+
+        Returns:
+            ``{"counts": {"total","pending","running","done","failed","canceled"},
+            "outcomes": {"full_success","partial_success","failure"},
+            "infra_failures", "done", "crash", "tailstrikes",
+            "max_g": {"min","max","mean","p99","count"} | None,
+            "probability_mass_done", "probability_mass_all",
+            "weighted": {"success","partial","failure","max_g_sum","max_g_mass"}}``.
+
+            * ``outcomes`` yalnız ``status='done'`` işlerden sayılır.
+            * ``crash``: ``status='done' AND outcome='failure'`` ve
+              ``failure_reasons_json`` dizisinde ``"crash"`` geçen işler.
+            * ``tailstrikes``: ``status='done'`` ve
+              ``json_extract(summary_json, '$.tailstrike') = 1`` (JSON ``true``).
+            * ``max_g``: ``status='done' AND max_g IS NOT NULL`` kümesi;
+              ``p99`` tavan indekslidir (``metrics.engine._percentile`` kuralı:
+              ``min(ceil(0.99 * (n - 1)), n - 1)``).
+            * ``weighted``: ``status='done' AND probability IS NOT NULL``
+              satırlarda outcome bazlı ``SUM(probability)``; ``max_g_sum`` =
+              ``SUM(probability * max_g)``, ``max_g_mass`` = ``SUM(probability)``
+              (``max_g IS NOT NULL`` şartıyla).
+        """
+        exists = self._conn.execute(
+            "SELECT 1 FROM batches WHERE batch_id = ?", (batch_id,)
+        ).fetchone()
+        if exists is None:
+            return None
+        counts = {status: 0 for status in JOB_STATUSES}
+        for row in self._conn.execute(
+            "SELECT status, COUNT(*) AS n FROM jobs WHERE batch_id = ? GROUP BY status",
+            (batch_id,),
+        ):
+            status = str(row["status"])
+            if status in counts:
+                counts[status] = int(row["n"])
+        counts_out: dict[str, int] = {**counts, "total": sum(counts.values())}
+        outcomes = {outcome: 0 for outcome in JOB_OUTCOMES}
+        for row in self._conn.execute(
+            "SELECT outcome, COUNT(*) AS n FROM jobs WHERE batch_id = ? AND status = 'done' "
+            "GROUP BY outcome",
+            (batch_id,),
+        ):
+            outcome = str(row["outcome"])
+            if outcome in outcomes:
+                outcomes[outcome] = int(row["n"])
+        infra_failures = int(
+            self._conn.execute(
+                "SELECT COUNT(*) AS n FROM jobs WHERE batch_id = ? AND status = 'done' "
+                "AND infra_failure = 1",
+                (batch_id,),
+            ).fetchone()["n"]
+        )
+        crash = int(
+            self._conn.execute(
+                "SELECT COUNT(*) AS n FROM jobs WHERE batch_id = ? AND status = 'done' "
+                "AND outcome = 'failure' AND failure_reasons_json IS NOT NULL "
+                "AND (CASE WHEN json_valid(failure_reasons_json) "
+                "AND json_type(failure_reasons_json) = 'array' "
+                "THEN EXISTS (SELECT 1 FROM json_each(jobs.failure_reasons_json) "
+                "WHERE json_each.value = 'crash') ELSE 0 END) = 1",
+                (batch_id,),
+            ).fetchone()["n"]
+        )
+        tailstrikes = int(
+            self._conn.execute(
+                "SELECT COUNT(*) AS n FROM jobs WHERE batch_id = ? AND status = 'done' "
+                "AND summary_json IS NOT NULL AND (CASE WHEN json_valid(summary_json) "
+                "THEN json_extract(summary_json, '$.tailstrike') END) = 1",
+                (batch_id,),
+            ).fetchone()["n"]
+        )
+        g_row = self._conn.execute(
+            "SELECT COUNT(*) AS n, MIN(max_g) AS lo, MAX(max_g) AS hi, AVG(max_g) AS avg_g "
+            "FROM jobs WHERE batch_id = ? AND status = 'done' AND max_g IS NOT NULL",
+            (batch_id,),
+        ).fetchone()
+        g_count = int(g_row["n"])
+        max_g: dict[str, Any] | None
+        if g_count > 0:
+            index = min(math.ceil(_EVAL_P99 * (g_count - 1)), g_count - 1)
+            p99_row = self._conn.execute(
+                "SELECT max_g FROM jobs WHERE batch_id = ? AND status = 'done' "
+                "AND max_g IS NOT NULL ORDER BY max_g LIMIT 1 OFFSET ?",
+                (batch_id, index),
+            ).fetchone()
+            max_g = {
+                "min": float(g_row["lo"]),
+                "max": float(g_row["hi"]),
+                "mean": float(g_row["avg_g"]),
+                "p99": float(p99_row["max_g"]),
+                "count": g_count,
+            }
+        else:
+            max_g = None
+        mass_row = self._conn.execute(
+            "SELECT "
+            "COALESCE(SUM(CASE WHEN status = 'done' AND probability IS NOT NULL "
+            "THEN probability ELSE 0.0 END), 0.0) AS done_mass, "
+            "COALESCE(SUM(CASE WHEN probability IS NOT NULL THEN probability ELSE 0.0 END), 0.0) "
+            "AS all_mass FROM jobs WHERE batch_id = ?",
+            (batch_id,),
+        ).fetchone()
+        w_row = self._conn.execute(_EVAL_WEIGHTED_SQL, (batch_id,)).fetchone()
+        return {
+            "counts": counts_out,
+            "outcomes": outcomes,
+            "infra_failures": infra_failures,
+            "done": counts_out["done"],
+            "crash": crash,
+            "tailstrikes": tailstrikes,
+            "max_g": max_g,
+            "probability_mass_done": float(mass_row["done_mass"]),
+            "probability_mass_all": float(mass_row["all_mass"]),
+            "weighted": {
+                "success": float(w_row["success"]),
+                "partial": float(w_row["partial"]),
+                "failure": float(w_row["failure"]),
+                "max_g_sum": float(w_row["max_g_sum"]),
+                "max_g_mass": float(w_row["max_g_mass"]),
+            },
+        }
+
+    def breakdown_aggregates(
+        self, batch_id: str, *, mtow_kg: float = DEFAULT_MTOW_KG
+    ) -> list[dict[str, Any]] | None:
+        """Partinin boyut/kova kırılımını SQL tarafında özetler (parti yoksa ``None``).
+
+        Kovalar ve sıralama ``admin.evaluation.breakdown`` ile aynıdır: sabit
+        sıra (hız / yön / kütle), arıza türü ve başlangıç fazı ``(-n, key)``.
+        Boş kovalar listelenmez; beş boyut her zaman döner (``dimension`` +
+        ``buckets``). Her kova: ``key, n, evaluated, full_success,
+        partial_success, failure, max_g_sum, max_g_count, probability_sum,
+        weighted_done_mass, weighted_success``.
+
+        Sayısal olmayan/NULL hız, yön, kütle değerleri ve boş/NULL arıza türü
+        ya da fazı o boyutta kovaya yazılmaz. ``n`` kovadaki tüm işler,
+        ``evaluated`` ve outcome sayaçları ``status='done'`` işler üzerindendir;
+        ``probability_sum`` kovadaki tüm işlerde ``probability IS NOT NULL``
+        toplamıdır (yoksa 0.0).
+        """
+        exists = self._conn.execute(
+            "SELECT 1 FROM batches WHERE batch_id = ?", (batch_id,)
+        ).fetchone()
+        if exists is None:
+            return None
+        mtow = DEFAULT_MTOW_KG
+        if not isinstance(mtow_kg, bool):
+            try:
+                candidate = float(mtow_kg)
+            except (TypeError, ValueError):
+                candidate = DEFAULT_MTOW_KG
+            if math.isfinite(candidate):
+                mtow = candidate
+        out: list[dict[str, Any]] = []
+        for dimension, _label in _EVAL_DIMENSIONS:
+            expr, fixed_order = _EVAL_BUCKET_SQL[dimension]
+            params: dict[str, Any] = {"batch_id": batch_id}
+            if dimension == "mass_kg":
+                params["mtow"] = mtow
+            rows = self._conn.execute(_EVAL_BUCKET_AGG_SQL.format(expr=expr), params).fetchall()
+            payloads: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                key = str(row["bucket"])
+                payloads[key] = {
+                    "key": key,
+                    "n": int(row["n"]),
+                    "evaluated": int(row["evaluated"] or 0),
+                    "full_success": int(row["full_success"] or 0),
+                    "partial_success": int(row["partial_success"] or 0),
+                    "failure": int(row["failure"] or 0),
+                    "max_g_sum": float(row["max_g_sum"] or 0.0),
+                    "max_g_count": int(row["max_g_count"] or 0),
+                    "probability_sum": float(row["probability_sum"] or 0.0),
+                    "weighted_done_mass": float(row["weighted_done_mass"] or 0.0),
+                    "weighted_success": float(row["weighted_success"] or 0.0),
+                }
+            if fixed_order:
+                keys = [key for key in fixed_order if key in payloads]
+            else:
+                keys = sorted(payloads, key=lambda key: (-payloads[key]["n"], key))
+            out.append(
+                {
+                    "dimension": dimension,
+                    "buckets": [payloads[key] for key in keys if payloads[key]["n"] > 0],
+                }
+            )
+        return out
+
+    def failure_reason_counts(
+        self, batch_id: str, *, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Partideki başarısızlık sebeplerini SQL tarafında sayar (satırlar belleğe yüklenmez).
+
+        ``failure_reasons_json`` alanı geçerli bir JSON dizisi olan işlerde
+        ``json_each`` ile her öğe sayılır. Bozuk JSON, JSON dizi olmayan
+        değerler ve dizi/nesne öğeleri atlanır; skaler öğeler eski
+        ``str(reason)`` davranışına uygun metne çevrilir (``null`` → ``"None"``,
+        ``true`` → ``"True"``, sayılar → ``CAST(... AS TEXT)``).
+
+        Sıralama eski ``Counter.most_common`` ile aynıdır: sayı azalan,
+        eşitlikte ilk görülme sırası (iş ``id ASC``, dizi içi sıra; ilk görülme
+        ``MIN(id * 1000000 + öğe sırası)``) artan.
+
+        Args:
+            batch_id: Parti kimliği (bilinmeyen parti → boş liste).
+            limit: En çok kaç sebep döneceği; ``limit < 1`` (ya da geçersiz tür)
+                güvenle boş liste döndürür.
+
+        Returns:
+            ``{"reason": str, "count": int}`` sözlükleri (en çok ``limit`` kayıt).
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            return []
+        rows = self._conn.execute(
+            _FAILURE_REASON_COUNTS_SQL, (str(batch_id), int(limit))
+        ).fetchall()
+        return [{"reason": str(row["reason"]), "count": int(row["n"])} for row in rows]
 
     def stats(self, *, now: float | None = None, stale_s: float = 30.0) -> dict[str, Any]:
         """Kuyruk özeti: durum/outcome sayaçları, oranlar, hız, bekleyen yaşı."""

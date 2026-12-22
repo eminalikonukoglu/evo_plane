@@ -1,0 +1,20 @@
+{
+  "scenario_id": "g42-000000",
+  "label": "w0 d0 m0 cg-0.05 none",
+  "notes": "",
+  "probability": "0.0006666666666666669",
+  "seed": "42",
+  "profile": "full_mission",
+  "wind_speed_kt": "0.0",
+  "wind_direction_deg": "0.0",
+  "wind_gust_kt": "0.0",
+  "wind_shear_enabled": "0",
+  "wind_shear_top_alt_m": "600.0",
+  "mass_kg": "6400.0",
+  "cg_offset_m": "-0.05",
+  "failure_type": "none",
+  "failure_onset_phase": "cruise",
+  "failure_severity": "0.0",
+  "payload_margin_kg": "",
+  "phases_json": ""
+}

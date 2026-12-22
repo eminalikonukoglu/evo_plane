@@ -21,6 +21,14 @@ Doğrulama: `python -m pytest tests -q` (bkz. `tests/test_contracts.py`;
 | 5 | `flight_summary` | `schemas/flight_summary.schema.json` | `examples/flight_summary.example.json` | **A4 / A6** (Koşumcular) | A7 (Metrik & Kök Neden) |
 | 6 | `metrics` | `schemas/metrics.schema.json` | `examples/metrics.example.json` | **A7** (Metrik & Kök Neden) | A1 (Orkestratör), A2 (Gövde), A5 (PX4 İkizi), A8 (Snapshot) |
 | 7 | `snapshot_manifest` | `schemas/snapshot_manifest.schema.json` | `examples/snapshot_manifest.example.json` | **A8** (Snapshot & Veri) | A9 (Timelapse Oynatıcı) |
+| 8 | `batch_row` | `schemas/batch_row.schema.json` | `examples/batch_row.example.json` | **A3** (Senaryo Üretici) | A1 (Orkestratör/kuyruk), A10 (test) |
+| 9 | `queue_job` | `schemas/queue_job.schema.json` | `examples/queue_job.example.json` | **A1** (Orkestratör — kuyruk) | A9 (panel), A10 (test) |
+
+**W6.3 notu:** plan.md §14.3'teki 7 çekirdek sözleşmeye ek olarak W6.3'te iki
+yardımcı biçim (`batch_row`: `scenarios/batch.py` CSV satırı; `queue_job`:
+`QueueStore.list_jobs`/`get_job` kuyruk işi görünümü) dondu. İkisi de
+**geriye uyumlu yeni kök** biçimdir (1.0.0); mevcut 7 çekirdek sözleşmenin
+içeriği ve sürümü değişmedi.
 
 Notlar:
 
@@ -50,6 +58,40 @@ Notlar:
    yalnızca okur.
 
 ## Sürüm Geçmişi
+
+### `batch_row` ve `queue_job` 1.0.0 (2026-12-22, W6.3)
+
+W6.3 dalgasında, çekirdek 7 sözleşmeye (plan.md §14.3) dokunmadan iki yeni
+kök şema dondu. Her ikisi de **yeni kök** ve başlangıç sürümü `1.0.0`'dır
+(geriye uyumlu ek; mevcut 7 sözleşmenin `required` listesi, enum'ları ve
+`x-version` değerleri değişmedi). Gerekçe: W6 ile kodda/raporda tanımlanan
+iki yardımcı biçim (parti CSV satırı ve kuyruk işi görünümü) panel, kuyruk ve
+testler arasında paylaşılıyordu; donmuş şemaya terfi ederek tüketicilerin
+(kuyruk içe aktarma + panel/test) aynı alan kümesine güvenmesi sağlandı.
+
+1. **`batch_row` 1.0.0** (`schemas/batch_row.schema.json`,
+   `examples/batch_row.example.json`): Senaryo partisinin düz CSV satırı;
+   `scenarios/batch.py` `CSV_COLUMNS` ile birebir aynı **18 kolon**, tümü
+   `string` (sayılar/boolean'lar metin olarak kodlanır: `wind_shear_enabled`
+   `0`/`1`, boş hücreler içe aktarmada varsayılan/türetimle dolar).
+   `additionalProperties: false`, `required`: 18 kolonun tamamı. Üretici:
+   A3 (`rows_to_csv`/`row_to_csv_dict`; `label`/`notes` formül kaçışı, kanonik
+   olmayan `phases_json`). Tüketici: A1 (Orkestratör/kuyruk — `parse_csv` ile
+   içe aktarma), A10 (test).
+2. **`queue_job` 1.0.0** (`schemas/queue_job.schema.json`,
+   `examples/queue_job.example.json`): Kuyruk işinin genel görünümü; zorunlu
+   **24 çekirdek alan** `QueueStore.list_jobs` özetlerini ve `get_job` tam
+   kaydını kapsar (`status` enum'u `JOB_STATUSES`, `outcome` enum'u
+   `JOB_OUTCOMES` + `null`; `scenario_brief` 9 zorunlu alan).
+   `get_job`'un ek alanları (`scenario_hash`, `def_hash`, `scenario`,
+   `summary`, `run_dir`) isteğe bağlıdır; üst düzey `additionalProperties: true`
+   ileri alan eklemelerine açıktır. Üretici: A1 (`engine/store.py`
+   `_job_brief`/`get_job`). Tüketici: A9 (yönetim paneli), A10 (test).
+
+Kanıt testleri: `tests/test_contracts.py` (9 şema-örnek çifti) ve
+`tests/test_w63_contracts.py` (gerçek `generate_batch`/`row_to_csv_dict` +
+tmp `QueueStore` akışı: pending, running, done, canceled, failed,
+infra_failure, reused).
 
 ### `scenario` 1.0.0 → 1.1.0 (geriye-uyumlu; 2026-12-18)
 

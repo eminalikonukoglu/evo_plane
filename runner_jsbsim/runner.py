@@ -16,7 +16,10 @@ giriş noktasıyla kendi dilimini ``batch_size`` porsiyonlara bölüp koşar;
 porsiyon başına ``timeout_s`` watchdog uygulanır — süresi aşan porsiyon
 ``failure`` olarak kapatılır, gece koşusu asla kilitlenmez (plan.md §2
 karar 25). ``jsbsim`` içe aktarımı yalnızca ``_lazy.require_jsbsim``
-üzerinden yapılır (tembel import).
+üzerinden yapılır (tembel import). Parça-içi kooperatif iptal için
+``worker_entry``/``Tier1Runner.run`` ``cancel_dir`` alır: her senaryodan önce
+``<cancel_dir>/<safe_name(scenario_id)>.cancel`` işareti varsa senaryo uçuş
+koşulmadan atlanır (özet/telemetri üretilmez).
 
 Sahiplik: A4 (plan.md §14.2) — yazma hakkı yalnızca ``runner_jsbsim/``
 klasöründedir; koşum çıktıları ``artifacts/`` altında yayınlanır.
@@ -27,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import multiprocessing
+import re
 import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -77,6 +81,22 @@ DEFAULT_BATCH_SIZE: int = 512
 
 DEFAULT_TIMEOUT_S: float = 120.0
 # Porsiyon başına watchdog süresi (saniye); aşan porsiyon düşürülür (Faz 1).
+
+#: İptal işareti dosya adı için güvensiz karakterler (``engine.worker.safe_name`` ile aynı).
+_CANCEL_UNSAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _cancel_name(text: str) -> str:
+    """Senaryo kimliğini iptal işareti dosya adına çevirir.
+
+    Kural ``engine.worker.safe_name`` ile birebirdir (regex
+    ``[^A-Za-z0-9_.-]+`` → ``_``, baş/sondaki ``._`` kırpılır, boşsa ``x``,
+    en çok 120 karakter). ``runner_jsbsim`` motor modülüne bağımlı olmasın
+    diye bilinçli küçük yerel kopyadır; iki taraf aynı senaryo için aynı adı
+    üretmelidir (ör. Windows'ta ``:`` içeren kimlik ``_`` olur).
+    """
+    cleaned = _CANCEL_UNSAFE_NAME.sub("_", str(text)).strip("._") or "x"
+    return cleaned[:120]
 
 
 def chunked(seq: Sequence[T], size: int) -> Iterator[Sequence[T]]:
@@ -187,6 +207,7 @@ class Tier1Runner:
         telemetry_dir: Path | None = None,
         use_twin_commands: bool = False,
         cruise_speedup: float = 1.0,
+        cancel_dir: Path | None = None,
     ) -> list[dict[str, Any]]:
         """Tier-1 toplu koşumu yürütür (plan.md §11 Faz 1; §14.1 A4).
 
@@ -204,10 +225,14 @@ class Tier1Runner:
            porsiyon düşürülür ve uçuş kayıtları ``failure`` olarak
            kapatılır — gece koşusu asla kilitlenmez (plan.md §2 karar 25).
         4. Sonuç eşleme: dönen kayıtlar ``scenario_id`` anahtarıyla havuzla
-           eşlenir ve havuz sırasına göre döndürülür (eksik kayıt = failure).
+           eşlenir ve havuz sırasına göre döndürülür; özeti olmayan senaryo
+           (ör. ``cancel_dir`` işaretiyle atlanan) dönen listeye girmez.
         5. Yazım: ``telemetry_dir`` verilirse uçuş düzeyi ``flight_result``
            kayıtları o dizin altına yazılır; ``flight_summary`` listesi
            çağırana döner (tüketici: A7).
+        6. Parça-içi iptal: ``cancel_dir`` verilirse ``worker_entry``'e
+           iletilir; ``<cancel_dir>/<safe_name(scenario_id)>.cancel`` dosyası
+           bulunan senaryolar uçuş koşulmadan atlanır (özet dönmez).
 
         Args:
             scenarios: scenario sözleşmesi kayıtları.
@@ -222,9 +247,14 @@ class Tier1Runner:
                 (``fallback``, varsayılan). ``worker_entry``'e iletilir.
             cruise_speedup: SEYIR fazı sim-süre sıkıştırma çarpanı
                 (1.0 = kapalı, varsayılan). ``worker_entry``'e iletilir.
+            cancel_dir: Parça-içi kooperatif iptal işaret dizini (keyword-only,
+                varsayılan ``None``); ``worker_entry``'e (sıralı yolda anahtar
+                sözcükle, havuz yolunda 7. konumsal argüman olarak) iletilir.
+                İşareti bulunan senaryolar atlanır ve dönen listede yer almaz.
 
         Returns:
-            ``flight_summary`` sözlükleri; havuz sırasıyla.
+            ``flight_summary`` sözlükleri; havuz sırasıyla (atlanan senaryolar
+            için kayıt yoktur).
         """
         if not scenarios:
             return []
@@ -245,6 +275,7 @@ class Tier1Runner:
                     telemetry_dir=telemetry_dir,
                     use_twin_commands=use_twin_commands,
                     cruise_speedup=cruise_speedup,
+                    cancel_dir=cancel_dir,
                 ):
                     summaries[summary["scenario_id"]] = summary
         else:
@@ -262,6 +293,7 @@ class Tier1Runner:
                                 telemetry_dir,
                                 use_twin_commands,
                                 cruise_speedup,
+                                cancel_dir,
                             ),
                         ),
                     )
@@ -284,7 +316,9 @@ class Tier1Runner:
             finally:
                 pool.terminate()
                 pool.join()
-        return [summaries[s["scenario_id"]] for s in scenarios]
+        return [
+            summaries[s["scenario_id"]] for s in scenarios if s["scenario_id"] in summaries
+        ]
 
 
 def _dropped_summary(scenario: dict[str, Any]) -> dict[str, Any]:
@@ -305,6 +339,7 @@ def worker_entry(
     telemetry_dir: Path | None = None,
     use_twin_commands: bool = False,
     cruise_speedup: float = 1.0,
+    cancel_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Tek işçi sürecinin giriş noktası — ``Pool`` görev hedefi.
 
@@ -318,6 +353,12 @@ def worker_entry(
     (``fallback``, v1 davranışı). ``cruise_speedup`` SEYIR fazı sim-süre
     sıkıştırmasıdır (1.0 = kapalı). ``aircraft_xml_path`` Tier-1'de bilgi
     amaçlıdır (jsbsim paket-içi f16; bkz. ``Tier1Runner.run``).
+
+    ``cancel_dir`` (7. konumsal argüman, varsayılan ``None``): verilmişse her
+    senaryodan ÖNCE ``<cancel_dir>/<safe_name(scenario_id)>.cancel`` dosyası
+    aranır (ad kuralı ``_cancel_name`` = ``engine.worker.safe_name``); dosya
+    varsa senaryo uçuş koşulmadan ATLANIR — özet üretilmez, telemetri
+    yazılmaz. Bu, motor işçisinin parça-içi kooperatif iptalidir.
     """
     try:
         require_jsbsim()
@@ -329,6 +370,10 @@ def worker_entry(
         raise RuntimeError(msg) from exc
     summaries: list[dict[str, Any]] = []
     for scenario in batch:
+        if cancel_dir is not None:
+            marker = Path(cancel_dir) / f"{_cancel_name(scenario['scenario_id'])}.cancel"
+            if marker.exists():
+                continue
         telemetry_path: Path | None = None
         if telemetry_dir is not None:
             telemetry_path = telemetry_dir / f"{scenario['scenario_id']}.csv"

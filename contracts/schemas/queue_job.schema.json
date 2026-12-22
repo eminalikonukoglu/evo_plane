@@ -1,0 +1,280 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "queue_job.schema.json",
+  "x-version": "1.0.0",
+  "title": "queue_job",
+  "description": "Kuyruk işi genel görünümü sözleşmesi (W6.3 yardımcı biçimi — çekirdek 7 sözleşmeye ek, geriye uyumlu yeni kök): SQLite kuyruğundaki bir işin özet (list_jobs) ve tam (get_job) kaydı. Üretici: A1 (Orkestratör — kuyruk; engine/store.py QueueStore._job_brief, list_jobs, get_job). Tüketici: A9/A10 (panel/test — admin yönetim paneli ve sözleşme testleri). Zorunlu çekirdek 24 alan her iki görünümde de bulunur; get_job ek olarak scenario_hash, def_hash, scenario, summary ve run_dir taşır. Üst düzey additionalProperties true: ileri alan eklemeleri tüketicileri kırmaz.",
+  "type": "object",
+  "required": [
+    "id",
+    "batch_id",
+    "scenario_id",
+    "label",
+    "notes",
+    "probability",
+    "priority",
+    "status",
+    "attempts",
+    "max_attempts",
+    "worker_id",
+    "reused",
+    "outcome",
+    "max_g",
+    "failure_reasons",
+    "wall_s",
+    "error",
+    "created_at",
+    "started_at",
+    "finished_at",
+    "updated_at",
+    "scenario_brief",
+    "cancel_requested",
+    "infra_failure"
+  ],
+  "properties": {
+    "id": {
+      "type": "integer",
+      "description": "İşin birincil anahtarı (SQLite AUTOINCREMENT, pozitif tam sayı)."
+    },
+    "batch_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "İşin ait olduğu parti kimliği (ör. 'b20261222-060000-a1b2')."
+    },
+    "scenario_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Koşulacak senaryonun kimliği (scenario.schema.json scenario_id ile birebir)."
+    },
+    "label": {
+      "type": "string",
+      "description": "İş etiketi (panel tablolarında görünür; boş olabilir)."
+    },
+    "notes": {
+      "type": "string",
+      "description": "Serbest not metni (boş olabilir)."
+    },
+    "probability": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "Senaryo satırı olasılığı; elle yüklenen satırlarda null olabilir."
+    },
+    "priority": {
+      "type": "integer",
+      "description": "İş önceliği (büyük değer önce; yaşlanma penceresiyle etkin öncelik artar)."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "running",
+        "done",
+        "failed",
+        "canceled"
+      ],
+      "description": "İş durumu (engine/store.py JOB_STATUSES): pending = kuyrukta, running = bir işçi tarafından sahiplenilmiş, done = tamamlandı (outcome dolu; infra_failure olabilir), failed = deneme hakkı bitti, canceled = iptal edildi."
+    },
+    "attempts": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Yapılmış deneme sayısı (reuse ile kopyalanan işlerde 0'dır)."
+    },
+    "max_attempts": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "İş başına izin verilen en çok deneme sayısı (varsayılan 2: ilk deneme + 1 tekrar)."
+    },
+    "worker_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "İşi sahiplenen işçi kimliği; pending/canceled (ve reuse) hâllerde null."
+    },
+    "reused": {
+      "type": "boolean",
+      "description": "İş, aynı fiziksel senaryo + aynı tanım paketiyle bitmiş bir işten kopyalandı mı (kuyrukta yineleme kısa yolu)?"
+    },
+    "outcome": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "full_success",
+        "partial_success",
+        "failure",
+        null
+      ],
+      "description": "Uçuş sonucu (flight_summary.outcome enum'u); yalnız done işlerde doludur, diğer durumlarda null."
+    },
+    "max_g": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "Uçuş boyunca ölçülen maksimum G yükü; sonuç yoksa null."
+    },
+    "failure_reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "flight_summary.failure_reasons listesi (örn. 'crash', 'hard_landing', 'goaround_abort'); sonuç yoksa boş dizidir."
+    },
+    "wall_s": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "Koşumun duvar saati süresi (saniye); ölçülmediyse null."
+    },
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Son hata metni (başarısız deneme, iptal gerekçesi ya da infra_failure işaretçisi); hata yoksa null."
+    },
+    "created_at": {
+      "type": "number",
+      "description": "İşin kuyruğa eklendiği an (Unix zaman damgası, saniye)."
+    },
+    "started_at": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "İlk sahiplenme/başlama anı (Unix zaman damgası); hiç başlamadıysa null."
+    },
+    "finished_at": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "Bitiş anı (done/failed/canceled; Unix zaman damgası); henüz bitmediyse null."
+    },
+    "updated_at": {
+      "type": "number",
+      "description": "Son güncelleme anı (Unix zaman damgası)."
+    },
+    "scenario_brief": {
+      "type": "object",
+      "description": "Senaryonun panel/özet için kısa görünümü (büyük scenario_json alanları yerine düz özet). İleri alanlar serbesttir.",
+      "required": [
+        "wind_speed_kt",
+        "wind_direction_deg",
+        "mass_kg",
+        "cg_offset_m",
+        "failure_type",
+        "failure_onset_phase",
+        "failure_severity",
+        "profile",
+        "seed"
+      ],
+      "properties": {
+        "wind_speed_kt": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Ortalama rüzgâr hızı (knot)."
+        },
+        "wind_direction_deg": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Rüzgâr yönü (derece)."
+        },
+        "mass_kg": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Senaryo kalkış kütlesi (kg)."
+        },
+        "cg_offset_m": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Baz CG'ye göre kayma (metre)."
+        },
+        "failure_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Arıza türü (none/engine/flap_gear/cg_shift/sensor_noise)."
+        },
+        "failure_onset_phase": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Arızanın başladığı görev fazı."
+        },
+        "failure_severity": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Arıza şiddeti (0-1)."
+        },
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Görev fazı profili."
+        },
+        "seed": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Senaryo tohum değeri."
+        }
+      },
+      "additionalProperties": true
+    },
+    "cancel_requested": {
+      "type": "boolean",
+      "description": "Çalışan iş için kooperatif iptal istendi mi?"
+    },
+    "infra_failure": {
+      "type": "boolean",
+      "description": "İş done olsa da altyapı hatası (watchdog/istisna düşmesi) işareti taşıyor mu?"
+    },
+    "scenario_hash": {
+      "type": "string",
+      "description": "Yalnız get_job: senaryonun fiziksel içerik özeti (senaryo kimliği ve tohum hariç SHA-256); kuyruk yineleme (reuse) tespitinin anahtarı."
+    },
+    "def_hash": {
+      "type": "string",
+      "description": "Yalnız get_job: tanım paketinin (aircraft_def + autopilot_def + options) SHA-256 özeti."
+    },
+    "scenario": {
+      "type": "object",
+      "description": "Yalnız get_job: çözülmüş tam senaryo sözlüğü (scenario.schema.json v1.1.0 kaydı)."
+    },
+    "summary": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Yalnız get_job: flight_summary sonucu (flight_summary.schema.json kaydı); iş henüz sonuçlanmadıysa null."
+    },
+    "run_dir": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Yalnız get_job: koşum çıktı dizini; üretilmediyse null."
+    }
+  },
+  "additionalProperties": true
+}

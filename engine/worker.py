@@ -36,11 +36,22 @@ Akış (her döngü):
 5. Kooperatif iptal: ``cancel_requested=1`` işler runner'a verilmeden ya da
    runner döndükten sonra ``cancel_running`` ile ``canceled`` yapılır (özet
    yazılmaz; ``complete``/``fail`` çağrılmaz). İptal edilen işin telemetri
-   dosyası her kiplinde (``all`` dâhil) silinir.
+   dosyası her kiplinde (``all`` dâhil) silinir. Parça-içi iptal
+   (``cancel_poll_s > 0``, varsayılan 1.0): runner çağrısı sürerken daemon
+   gözcü thread'i iptal istenen aktif işler için
+   ``runs/<batch>/cancel/<safe_name(scenario_id)>.cancel`` işaret dosyasını
+   atomik yazar; ``cancel_dir`` kabul eden runner (``worker_entry``) her
+   senaryodan önce işareti görüp o senaryoyu atlar. Parça bitince işaret
+   dizini temizlenir; ``cancel_poll_s <= 0`` bu gözcüyü kapatır (iptal yine
+   runner dönüşünde uygulanır).
 6. Telemetri politikası (``telemetry_mode``): ``all`` hepsini, ``failed``
    yalnız başarısızların, ``first`` ilk ``telemetry_first_n`` işin dosyasını
    tutar (mevcut dosyalar restart'ta korunur), ``none`` telemetri üretmez;
-   ``telemetry_gzip`` kalan ``.csv`` dosyalarını ``.csv.gz`` yapar.
+   ``telemetry_gzip`` kalan ``.csv`` dosyalarını ``.csv.gz`` yapar. Otomatik
+   yaş temizliği: ``telemetry_retention_days > 0`` ise worker başlarken bir kez
+   ve boş döngüde her ``telemetry_retention_interval_s`` saniyede
+   ``engine.tools.prune_telemetry(..., dry_run=False)`` çağrılır (hatalar
+   yutulur; ``interval_s <= 0`` yalnız başlangıçtaki taramayı yapar).
 7. Altyapı hatası: ``outcome == "failure"`` + ``failure_reasons`` boş +
    ``max_g == 0.0`` (watchdog/istisna düşmesi) → ``complete(infra_failure=True)``.
 8. İşçi havuzu (``pool_mode``): ``auto`` (varsayılan) ``workers > 1`` iken
@@ -62,6 +73,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import gzip
+import inspect
 import json
 import multiprocessing
 import os
@@ -148,6 +160,7 @@ def _run_isolated(
     telemetry_dir: Path | None = None,
     use_twin_commands: bool = False,
     cruise_speedup: float = 1.0,
+    cancel_dir: Path | None = None,
     isolate: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Runner'ı çağırır; hata durumunda senaryo grubunu bisect ederek izole eder.
@@ -157,6 +170,9 @@ def _run_isolated(
         scenarios: Aynı partiden senaryo sözlükleri.
         aircraft_xml_path, autopilot_def, telemetry_dir, use_twin_commands,
         cruise_speedup: Runner'a aynen geçirilir.
+        cancel_dir: Verilmişse (``None`` değilse) runner'a ``cancel_dir=``
+            anahtar sözcüğü olarak geçirilir; ``None`` ise hiç gönderilmez
+            (``cancel_dir`` kabul etmeyen eski runner'lar etkilenmez).
         isolate: ``True`` (varsayılan) → runner istisna fırlatırsa grup > 1 ise
             ikiye bölünüp yarılar özyinelemeli çağrılır; tekil senaryoda istisna
             ``errors[scenario_id] = "<Tür>: <mesaj>"`` olur. ``False`` → istisna
@@ -174,6 +190,8 @@ def _run_isolated(
         "use_twin_commands": use_twin_commands,
         "cruise_speedup": cruise_speedup,
     }
+    if cancel_dir is not None:
+        kwargs["cancel_dir"] = cancel_dir
     try:
         raw = runner.run(items, aircraft_xml_path, autopilot_def, **kwargs)
     except Exception as exc:
@@ -203,7 +221,8 @@ class _PersistentPoolRunner:
     ``run()`` senaryoları ``runner_jsbsim.runner.plan_batches`` +
     ``chunked(..., batch_size)`` ile görev dilimlerine böler; her dilim
     ``pool.apply_async(entry, (chunk, aircraft_xml_path, autopilot_def,
-    telemetry_dir, use_twin_commands, cruise_speedup))`` ile havuza gider.
+    telemetry_dir, use_twin_commands, cruise_speedup, cancel_dir))`` ile
+    havuza gider (7. argüman ``cancel_dir``; ``None`` olabilir).
     Sonuçlar ``async_result.get(timeout=timeout_s)`` ile beklenir; ``TimeoutError``
     ya da başka bir istisna o dilimdeki senaryolar için düşürülmüş
     ``summarize(scenario, "failure", 0.0)`` özeti üretir (Tier1Runner'daki
@@ -283,8 +302,13 @@ class _PersistentPoolRunner:
         telemetry_dir: Path | None = None,
         use_twin_commands: bool = False,
         cruise_speedup: float = 1.0,
+        cancel_dir: Path | None = None,
     ) -> list[dict[str, Any]]:
-        """Senaryoları kalıcı havuza dilimler hâlinde dağıtır; sıra korunur."""
+        """Senaryoları kalıcı havuza dilimler hâlinde dağıtır; sıra korunur.
+
+        ``cancel_dir`` havuza gönderilen her dilimin 7. konumsal argümanıdır
+        (``worker_entry`` her senaryodan önce işaret dosyasını kontrol eder).
+        """
         if not scenarios:
             return []
         from runner_jsbsim.runner import chunked, plan_batches, summarize  # tembel import
@@ -317,6 +341,7 @@ class _PersistentPoolRunner:
                         telemetry_dir,
                         use_twin_commands,
                         cruise_speedup,
+                        cancel_dir,
                     ),
                 )
             except Exception:  # noqa: BLE001 — dilim hatası düşürülür, havuz asla kilitlenmez
@@ -530,6 +555,133 @@ def _worker_heartbeat(
         thread.join()
 
 
+def _runner_accepts_cancel_dir(runner: Any) -> bool:
+    """``runner.run`` imzası ``cancel_dir`` parametresi ya da ``**kwargs`` kabul ediyor mu?
+
+    Eski sahte runner'ların imzasına dokunmamak için bir kez kontrol edilir:
+    yalnız kabul eden runner'a ``cancel_dir=`` gönderilir.
+    """
+    run_fn = getattr(runner, "run", None)
+    if not callable(run_fn):
+        return False
+    try:
+        signature = inspect.signature(run_fn)
+    except (TypeError, ValueError):  # pragma: no cover — imza okunamayan çağrılabilir
+        return False
+    if "cancel_dir" in signature.parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in signature.parameters.values()
+    )
+
+
+def _write_cancel_marker(cancel_dir: Path, scenario_id: str) -> Path:
+    """``cancel_dir/<safe_name(scenario_id)>.cancel`` işaretini atomik yazar (tmp + replace)."""
+    base = safe_name(scenario_id)
+    target = cancel_dir / f"{base}.cancel"
+    tmp = cancel_dir / f".{base}.{threading.get_ident()}.cancel.tmp"
+    tmp.write_text("cancel\n", encoding="utf-8")
+    tmp.replace(target)
+    return target
+
+
+@contextlib.contextmanager
+def _worker_cancel_watch(
+    store: QueueStore,
+    *,
+    worker_id: str,
+    cancel_dir: Path,
+    targets: dict[int, str],
+    interval_s: float,
+) -> Iterator[None]:
+    """Runner çağrısı sürerken parça-içi kooperatif iptal gözcüsü (daemon thread).
+
+    Her ``interval_s`` saniyede kendi SQLite bağlantısıyla
+    (``QueueStore(store.path, timeout_s=2.0)``) ``targets`` içindeki aktif
+    işler için ``is_cancel_requested`` sorar; istenmişse
+    ``<cancel_dir>/<safe_name(scenario_id)>.cancel`` işaretini atomik yazar.
+    Thread içi hatalar yutulur, sonraki atışta yeniden denenir. ``interval_s <= 0``,
+    boş hedef ya da ``:memory:`` kuyrukta thread başlamaz.
+    """
+    if interval_s <= 0.0 or not targets or str(store.path) == ":memory:":
+        yield
+        return
+    stop = threading.Event()
+    store_path = store.path
+    pending_targets = dict(targets)
+    marked: set[int] = set()
+
+    def _loop() -> None:
+        while not stop.wait(interval_s):
+            # Gözcü hatası işçiyi düşürmez; sonraki atışta yeniden denenir.
+            with contextlib.suppress(Exception), QueueStore(store_path, timeout_s=2.0) as watch:
+                for job_id, scenario_id in pending_targets.items():
+                    if job_id in marked:
+                        continue
+                    if watch.is_cancel_requested(job_id):
+                        _write_cancel_marker(cancel_dir, scenario_id)
+                        marked.add(job_id)
+
+    thread = threading.Thread(target=_loop, name=f"cancel-watch-{worker_id}", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
+def _cleanup_cancel_dir(cancel_dir: Path | None) -> None:
+    """Parça sonunda iptal işaret dizinini (içerik + dizin) temizler; hatalar yutulur."""
+    if cancel_dir is None:
+        return
+    try:
+        if cancel_dir.is_dir():
+            for entry in cancel_dir.iterdir():
+                try:
+                    if entry.is_dir() and not entry.is_symlink():
+                        shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        entry.unlink(missing_ok=True)
+                except OSError:
+                    continue
+        cancel_dir.rmdir()
+    except OSError:
+        pass
+
+
+def _prune_telemetry_once(
+    runs_root: Path,
+    *,
+    days: float,
+    now: float,
+    worker_id: str,
+    notify: Callable[[str], None],
+) -> None:
+    """Otomatik telemetri yaş politikasını bir kez uygular; hatalar yutulur.
+
+    ``engine.tools.prune_telemetry(..., dry_run=False)`` çağrılır (döngüsel
+    import olmaması için tembel import). Dosya silindiyse ilerleme satırı
+    basılır: ``telemetri saklama: N dosya silindi · X MB``.
+    """
+    try:
+        from engine.tools import prune_telemetry  # tembel: engine.tools worker'ı import eder
+
+        result = prune_telemetry(
+            runs_root, older_than_days=float(days), dry_run=False, now=float(now)
+        )
+    except Exception:  # noqa: BLE001 — saklama hatası worker'ı düşürmez
+        return
+    deleted = result.get("deleted") or []
+    if not deleted:
+        return
+    freed_mb = float(result.get("freed_bytes", 0) or 0) / (1024.0 * 1024.0)
+    notify(
+        f"[{worker_id}] telemetri saklama: {len(deleted)} dosya silindi · {freed_mb:.3f} MB"
+    )
+
+
 def _process_group(
     store: QueueStore,
     *,
@@ -548,6 +700,7 @@ def _process_group(
     heartbeat_interval_s: float = 0.0,
     retry_max_delay_s: float = DEFAULT_RETRY_MAX_DELAY_S,
     isolate_runner_errors: bool = True,
+    cancel_poll_s: float = 0.0,
 ) -> dict[str, Any]:
     """Aynı partiden bir iş grubunu koşar ve sonuçları kuyruğa yazar.
 
@@ -558,6 +711,11 @@ def _process_group(
     davranışla tüm işleri yeniden dener. Dönüşteki ``error`` alanı tekil
     hatalar varsa ilk hata metni (``"<Tür>: <mesaj>"``), yoksa ``None``; grup
     düzeyi istisnada (``isolate_runner_errors=False``) istisna metnidir.
+
+    ``cancel_poll_s > 0`` iken ``runs/<batch>/cancel`` dizini oluşturulur ve
+    runner çağrısı boyunca iptal gözcüsü thread'i iptal istenen işler için
+    ``<safe_name(scenario_id)>.cancel`` işareti yazar; ``cancel_dir`` kabul
+    eden runner'a bu dizin geçirilir. Parça bitince dizin temizlenir.
     """
     mode = _resolve_telemetry_mode(telemetry, telemetry_mode)
     batch_id = str(batch["batch_id"])
@@ -608,23 +766,49 @@ def _process_group(
     # Uzun parça koşumunda lease dolmasın: koşumdan hemen önce uzat.
     store.renew_lease(job_ids, lease_token=lease_token, lease_s=lease_s, now=clock())
     current_job = f"{batch_id}:{len(jobs)} iş"
+    cancel_dir: Path | None = None
+    if cancel_poll_s > 0.0:
+        cancel_dir = batch_run_dir / "cancel"
+        with contextlib.suppress(OSError):
+            cancel_dir.mkdir(parents=True, exist_ok=True)
+    run_cancel_dir = (
+        cancel_dir if cancel_dir is not None and _runner_accepts_cancel_dir(runner) else None
+    )
+    cancel_targets = {int(job["id"]): str(job["scenario_id"]) for job in active_jobs}
     try:
-        with _worker_heartbeat(
-            store,
-            worker_id=worker_id,
-            current_job=current_job,
-            interval_s=float(heartbeat_interval_s),
-        ):
-            summaries, isolated_errors = _run_isolated(
-                runner,
-                scenarios,
-                "",
-                autopilot_def,
-                telemetry_dir=telemetry_dir,
-                use_twin_commands=bool(options["use_twin_commands"]),
-                cruise_speedup=float(options["cruise_speedup"]),
-                isolate=bool(isolate_runner_errors),
-            )
+        try:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(
+                    _worker_heartbeat(
+                        store,
+                        worker_id=worker_id,
+                        current_job=current_job,
+                        interval_s=float(heartbeat_interval_s),
+                    )
+                )
+                if cancel_dir is not None:
+                    stack.enter_context(
+                        _worker_cancel_watch(
+                            store,
+                            worker_id=worker_id,
+                            cancel_dir=cancel_dir,
+                            targets=cancel_targets,
+                            interval_s=float(cancel_poll_s),
+                        )
+                    )
+                summaries, isolated_errors = _run_isolated(
+                    runner,
+                    scenarios,
+                    "",
+                    autopilot_def,
+                    telemetry_dir=telemetry_dir,
+                    use_twin_commands=bool(options["use_twin_commands"]),
+                    cruise_speedup=float(options["cruise_speedup"]),
+                    cancel_dir=run_cancel_dir,
+                    isolate=bool(isolate_runner_errors),
+                )
+        finally:
+            _cleanup_cancel_dir(cancel_dir)
     except Exception as exc:  # noqa: BLE001 — isolate=False: parça hatası işleri dener
         for job in active_jobs:
             job_id = int(job["id"])
@@ -791,7 +975,10 @@ def run_worker(
     telemetry_mode: str | None = None,
     telemetry_first_n: int = 1,
     telemetry_gzip: bool = False,
+    telemetry_retention_days: float = 0.0,
+    telemetry_retention_interval_s: float = 3600.0,
     heartbeat_interval_s: float = 10.0,
+    cancel_poll_s: float = 1.0,
     clock: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
     progress: Callable[[str], None] | None = None,
@@ -828,8 +1015,17 @@ def run_worker(
         telemetry_first_n: ``"first"`` kipinde saklanacak ilk iş sayısı.
         telemetry_gzip: ``True`` → kalan telemetri ``.csv`` dosyaları
             ``<ad>.csv.gz`` yapılır (orijinal ``.csv`` silinir).
+        telemetry_retention_days: ``> 0`` ise worker başlarken bir kez ve
+            boş döngüde her ``telemetry_retention_interval_s`` saniyede
+            ``engine.tools.prune_telemetry(runs_root, older_than_days=…,
+            dry_run=False, now=clock())`` çağrılır (``0`` = kapalı).
+        telemetry_retention_interval_s: Otomatik telemetri temizliği aralığı
+            (saniye, varsayılan 3600); ``<= 0`` → yalnız başlangıçta bir kez.
         heartbeat_interval_s: Uzun runner çağrısı sırasında daemon kalp atışı
             thread'inin aralığı (saniye); ``<= 0`` kapatır.
+        cancel_poll_s: Parça-içi kooperatif iptal gözcüsü yoklama aralığı
+            (saniye, varsayılan 1.0); ``<= 0`` → gözcü kapalı (iptal yalnız
+            runner dönünce uygulanır).
         clock, sleep, progress, host: Test/gözlem enjeksiyonu.
         aging_s: ``claim`` yaşlanma penceresi (saniye): yaşlı iş her
             ``aging_s`` saniyede +1 etkin öncelik kazanır; ``<= 0`` → eski sıra
@@ -874,6 +1070,8 @@ def run_worker(
     if worker_id is None:
         worker_id = f"w-{safe_name(host_name)}-{os.getpid()}-{secrets.token_hex(2)}"
     notify = progress if callable(progress) else (lambda _msg: None)
+    retention_days = float(telemetry_retention_days)
+    retention_interval = float(telemetry_retention_interval_s)
     store.register_worker(
         worker_id,
         pid=os.getpid(),
@@ -884,7 +1082,10 @@ def run_worker(
             "runs_root": str(runs_root_path),
             "telemetry": bool(telemetry),
             "telemetry_mode": mode,
+            "telemetry_retention_days": retention_days,
+            "telemetry_retention_interval_s": retention_interval,
             "heartbeat_interval_s": float(heartbeat_interval_s),
+            "cancel_poll_s": float(cancel_poll_s),
             "aging_s": float(aging_s),
             "retry_max_delay_s": float(retry_max_delay_s),
             "isolate_runner_errors": bool(isolate_runner_errors),
@@ -904,6 +1105,17 @@ def run_worker(
         f"[{worker_id}] motor başladı · kuyruk={store.path} · workers={workers} · "
         f"chunk={chunk} · once={once} · telemetri={mode}"
     )
+    # Otomatik telemetri yaş politikası: başlangıçta bir kez, sonra boş döngüde.
+    last_retention: float | None = None
+    if retention_days > 0.0:
+        last_retention = clock()
+        _prune_telemetry_once(
+            runs_root_path,
+            days=retention_days,
+            now=last_retention,
+            worker_id=worker_id,
+            notify=notify,
+        )
     try:
         while True:
             if max_chunks and chunks >= max_chunks:
@@ -922,6 +1134,20 @@ def run_worker(
                     now=clock(),
                 )
                 now = clock()
+                if (
+                    retention_days > 0.0
+                    and last_retention is not None
+                    and retention_interval > 0.0
+                    and (now - last_retention) >= retention_interval
+                ):
+                    last_retention = now
+                    _prune_telemetry_once(
+                        runs_root_path,
+                        days=retention_days,
+                        now=now,
+                        worker_id=worker_id,
+                        notify=notify,
+                    )
                 if once:
                     # Gecikmeli (retry_delay) bekleyen işler varsa kuyruk boş değildir.
                     if store.stats(now=now)["counts"]["pending"] == 0:
@@ -983,6 +1209,7 @@ def run_worker(
                     heartbeat_interval_s=float(heartbeat_interval_s),
                     retry_max_delay_s=float(retry_max_delay_s),
                     isolate_runner_errors=bool(isolate_runner_errors),
+                    cancel_poll_s=float(cancel_poll_s),
                 )
                 jobs_done += int(result["done"])
                 jobs_canceled += int(result["canceled"])
@@ -1092,11 +1319,32 @@ def _build_parser() -> argparse.ArgumentParser:
         "--telemetry-gzip", action="store_true", help="kalan telemetri CSV'lerini .csv.gz yap"
     )
     parser.add_argument(
+        "--telemetry-retention-days",
+        type=float,
+        default=0.0,
+        metavar="N",
+        help="otomatik telemetri yaş temizliği: bu günden eski telemetriyi sil (varsayılan 0 = kapalı)",
+    )
+    parser.add_argument(
+        "--telemetry-retention-interval",
+        type=float,
+        default=3600.0,
+        metavar="S",
+        help="otomatik telemetri temizliği aralığı sn (varsayılan 3600; <=0 yalnız başlangıçta)",
+    )
+    parser.add_argument(
         "--heartbeat-interval",
         type=float,
         default=10.0,
         metavar="S",
         help="uzun koşumda işçi kalp atışı aralığı sn (varsayılan 10; <=0 kapalı)",
+    )
+    parser.add_argument(
+        "--cancel-poll",
+        type=float,
+        default=1.0,
+        metavar="S",
+        help="parça-içi iptal gözcüsü yoklama aralığı sn (varsayılan 1.0; <=0 kapalı)",
     )
     parser.add_argument("--once", action="store_true", help="kuyruk boşalınca çık (drain-and-exit)")
     parser.add_argument("--max-chunks", type=int, default=0, help="en çok parça sayısı (0 = sınırsız)")
@@ -1134,7 +1382,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             telemetry_mode=telemetry_mode,
             telemetry_first_n=int(args.telemetry_first),
             telemetry_gzip=bool(args.telemetry_gzip),
+            telemetry_retention_days=float(args.telemetry_retention_days),
+            telemetry_retention_interval_s=float(args.telemetry_retention_interval),
             heartbeat_interval_s=float(args.heartbeat_interval),
+            cancel_poll_s=float(args.cancel_poll),
             aging_s=float(args.aging),
             retry_max_delay_s=float(args.retry_max_delay),
             isolate_runner_errors=not bool(args.no_isolate),

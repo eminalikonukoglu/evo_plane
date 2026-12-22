@@ -15,6 +15,7 @@ telemetri 404'ü.
 from __future__ import annotations
 
 import copy
+import http.cookiejar
 import json
 import threading
 import time
@@ -26,6 +27,7 @@ from typing import Any
 
 import pytest
 
+from admin.auth import add_user
 from admin.server import AdminApp, create_server
 from engine.store import QueueStore
 from engine.worker import run_worker
@@ -63,6 +65,7 @@ class FakeRunner:
         telemetry_dir: Path | None = None,
         use_twin_commands: bool = False,
         cruise_speedup: float = 1.0,
+        cancel_dir: Path | None = None,
         **extra: Any,
     ) -> list[dict[str, Any]]:
         with self._lock:
@@ -74,6 +77,7 @@ class FakeRunner:
                     "telemetry_dir": None if telemetry_dir is None else str(telemetry_dir),
                     "use_twin_commands": use_twin_commands,
                     "cruise_speedup": cruise_speedup,
+                    "cancel_dir": None if cancel_dir is None else str(cancel_dir),
                     "extra": extra,
                 }
             )
@@ -291,6 +295,12 @@ def test_two_workers_drain_shared_queue_and_evaluate(admin: dict[str, Any]) -> N
     assert set(all_ids) == {r["scenario_id"] for r in rows}
     assert all(call["aircraft_xml_path"] == "" for call in calls)
     assert all(call["extra"] == {} for call in calls)
+    # W6.3: parça-içi iptal gözcüsü varsayılan açık (cancel_poll_s=1.0) → runner'a
+    # koşu dizini altındaki `cancel` klasörü geçirilir; parça sonunda temizlenir.
+    assert all(
+        call["cancel_dir"] is not None and call["cancel_dir"].endswith("cancel")
+        for call in calls
+    )
     assert all(isinstance(call["autopilot_def"], dict) and call["autopilot_def"] for call in calls)
     assert all(call["cruise_speedup"] == pytest.approx(1.0) for call in calls)
 
@@ -469,3 +479,214 @@ def test_paged_evaluation_batch_jobs_audit_and_pool_mode(admin: dict[str, Any]) 
         assert idle["reason"] == "drained" and idle["jobs_done"] == 0
         with pytest.raises(ValueError, match="pool_mode"):
             run_worker(store, runner=FakeRunner(sync=False), pool_mode="kaos")
+
+
+class _CookieClient:
+    """Çerez kavanozlu HTTP istemcisi (users modu oturum çerezi için)."""
+
+    def __init__(self, base: str) -> None:
+        self.base = base
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+
+    def req(
+        self, method: str, path: str, body: Any = None, *, headers: dict[str, str] | None = None
+    ) -> tuple[int, Any, dict[str, str]]:
+        data: bytes | None = None
+        request_headers: dict[str, str] = dict(headers or {})
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            request_headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(
+            self.base + path, data=data, headers=request_headers, method=method
+        )
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                raw = response.read()
+                status = int(response.status)
+                resp_headers = {k.lower(): v for k, v in response.headers.items()}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            status = int(exc.code)
+            resp_headers = {k.lower(): v for k, v in exc.headers.items()}
+        ctype = resp_headers.get("content-type", "")
+        parsed = json.loads(raw.decode("utf-8")) if "application/json" in ctype else None
+        return status, parsed, resp_headers
+
+
+def test_w63_users_mode_roles_audit_and_sql_evaluation(tmp_path: Path) -> None:
+    """W6.3: users modu (admin/operator/viewer) + SQL agregasyonlu sayfalı değerlendirme."""
+    queue_path = tmp_path / "q63.sqlite3"
+    runs_root = tmp_path / "runs63"
+    users_path = tmp_path / "users.json"
+    add_user(users_path, "e2e-admin", "admin-parola", "admin", iterations=1000)
+    add_user(users_path, "e2e-operator", "operator-parola", "operator", iterations=1000)
+    add_user(users_path, "e2e-viewer", "viewer-parola", "viewer", iterations=1000)
+    app = AdminApp(queue_path, runs_root=runs_root, users_file=users_path)
+    server, thread, base = _serve(app)
+    try:
+        anon = _CookieClient(base)
+        status, body, _ = anon.req("GET", "/api/state")
+        assert status == 401 and body["auth_required"] is True
+        status, body, _ = anon.req("GET", "/api/me")
+        assert status == 401 and body["auth_required"] is True
+        status, _, _ = anon.req(
+            "POST", "/api/login", {"username": "e2e-admin", "password": "yanlis-parola"}
+        )
+        assert status == 401
+
+        admin_client = _CookieClient(base)
+        status, login, headers = admin_client.req(
+            "POST", "/api/login", {"username": "e2e-admin", "password": "admin-parola"}
+        )
+        assert status == 200 and login["role"] == "admin"
+        set_cookie = headers.get("set-cookie", "")
+        assert "HttpOnly" in set_cookie and "SameSite=Strict" in set_cookie
+        status, me, _ = admin_client.req("GET", "/api/me")
+        assert status == 200 and me["username"] == "e2e-admin" and me["role"] == "admin"
+        assert me["can_write"] is True and me["can_delete"] is True and me["auth_mode"] == "users"
+
+        # Sahte X-Admin-Actor başlığı users modunda yok sayılır (audit aktörü kullanıcı adı).
+        status, created, _ = admin_client.req(
+            "POST",
+            "/api/batches/generate",
+            {
+                "label": "w6.3 e2e kimlik",
+                "mode": "factorial",
+                "axes": _AXES_9,
+                "seed": 7,
+                "enqueue": True,
+                "reuse": True,
+            },
+            headers={"X-Admin-Actor": "sahte-aktor"},
+        )
+        assert status == 200 and created["count"] == _N and created["pending"] == _N
+        bid = created["batch_id"]
+
+        runner = FakeRunner()
+        threads, results, errors = _start_two_workers(queue_path, runs_root, runner)
+        for worker in threads:
+            worker.join(timeout=30.0)
+        assert not any(worker.is_alive() for worker in threads)
+        assert errors == []
+        assert sum(r["jobs_done"] for r in results.values()) == _N
+        assert sum(r["jobs_failed"] for r in results.values()) == 0
+
+        # SQL agregasyonlu değerlendirme: 9 iş 4 + 4 + 1 sayfalanır.
+        deadline = time.monotonic() + 15.0
+        ev: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            status, page0, _ = admin_client.req(
+                "GET", f"/api/batches/{bid}/evaluation?rows_limit=4&rows_offset=0"
+            )
+            assert status == 200, page0
+            if page0.get("evaluated") == _N and page0["counts"]["running"] == 0:
+                ev = page0
+                break
+            time.sleep(0.05)
+        assert ev is not None, "değerlendirme 15 sn içinde tamamlanmadı"
+        assert ev["counts"] == {
+            "total": _N, "pending": 0, "running": 0, "done": _N, "failed": 0, "canceled": 0,
+        }
+        assert ev["outcomes"] == {"full_success": 3, "partial_success": 0, "failure": 6}
+        assert ev["infra_failures"] == 0 and ev["evaluated"] == _N and ev["ready"] is True
+        assert ev["top_failure_reasons"] == [{"reason": "crash", "count": 6}]
+        assert ev["max_g"]["min"] == pytest.approx(2.5)
+        assert ev["max_g"]["mean"] == pytest.approx(5.5)
+        assert ev["max_g"]["max"] == pytest.approx(7.0)
+        assert ev["metrics"]["max_g_p99"] == pytest.approx(7.0)
+        weighted = ev["weighted"]
+        assert weighted["evaluated"] == _N and weighted["probability_mass"] > 0.0
+        assert weighted["full_success_rate"] + weighted["failure_rate"] == pytest.approx(1.0)
+        assert weighted["partial_success_rate"] == pytest.approx(0.0)
+        assert weighted["unweighted_full_success_rate"] == pytest.approx(3 / 9)
+        assert ev["rows_total"] == _N and ev["rows_offset"] == 0 and ev["rows_limit"] == 4
+        assert len(ev["rows"]) == 4 and ev["rows_truncated"] is True
+
+        status, page1, _ = admin_client.req(
+            "GET", f"/api/batches/{bid}/evaluation?rows_limit=4&rows_offset=4"
+        )
+        assert status == 200 and len(page1["rows"]) == 4 and page1["rows_truncated"] is True
+        assert page1["outcomes"] == ev["outcomes"] and page1["weighted"] == ev["weighted"]
+        status, page2, _ = admin_client.req(
+            "GET", f"/api/batches/{bid}/evaluation?rows_limit=4&rows_offset=8"
+        )
+        assert status == 200 and len(page2["rows"]) == 1 and page2["rows_truncated"] is False
+        all_ids = [r["id"] for r in ev["rows"] + page1["rows"] + page2["rows"]]
+        assert len(all_ids) == _N and all_ids == sorted(all_ids)
+
+        # Sunucu taraflı iş sayfası (filtre + sıra).
+        status, jobs_page, _ = admin_client.req(
+            "GET",
+            f"/api/batches/{bid}/jobs?status=done&outcome=failure&limit=2&offset=0&order=desc",
+        )
+        assert status == 200 and jobs_page["total"] == 6 and len(jobs_page["jobs"]) == 2
+        assert all(job["outcome"] == "failure" for job in jobs_page["jobs"])
+
+        # SQL kova kırılımı: eski yanıt şekli (10 alanlı kovalar, 5 boyut).
+        status, bd, _ = admin_client.req("GET", f"/api/batches/{bid}/breakdown")
+        assert status == 200
+        dims = bd["dimensions"]
+        assert [d["dimension"] for d in dims] == [
+            "wind_speed_kt", "wind_direction_deg", "mass_kg", "failure_type",
+            "failure_onset_phase",
+        ]
+        speed_buckets = dims[0]["buckets"]
+        assert [b["key"] for b in speed_buckets] == ["0–10", "20–30", "40+"]
+        assert all(
+            b["n"] == 3 and b["evaluated"] == 3 and b["full_success"] == 1 and b["failure"] == 2
+            for b in speed_buckets
+        )
+        assert dims[1]["buckets"][0]["key"] == "baş (0–45 veya 315–360)"
+        assert dims[1]["buckets"][0]["n"] == _N
+        assert dims[2]["buckets"][0]["key"] == "≤ MTOW" and dims[2]["buckets"][0]["n"] == _N
+        assert [b["key"] for b in dims[3]["buckets"]] == ["engine", "none", "sensor_noise"]
+        assert set(speed_buckets[0]) == {
+            "key", "n", "evaluated", "full_success", "partial_success", "failure",
+            "full_success_rate", "avg_max_g", "probability_sum", "weighted_full_success_rate",
+        }
+
+        # Roller: viewer yalnız GET; operator silme yapamaz (admin gerekir).
+        viewer = _CookieClient(base)
+        status, vlogin, _ = viewer.req(
+            "POST", "/api/login", {"username": "e2e-viewer", "password": "viewer-parola"}
+        )
+        assert status == 200 and vlogin["role"] == "viewer"
+        status, vme, _ = viewer.req("GET", "/api/me")
+        assert status == 200 and vme["can_write"] is False and vme["can_admin"] is False
+        status, vpage, _ = viewer.req("GET", f"/api/batches/{bid}/evaluation?rows_limit=2")
+        assert status == 200 and len(vpage["rows"]) == 2 and vpage["rows_total"] == _N
+        status, vpost, _ = viewer.req(
+            "POST",
+            "/api/batches/generate",
+            {"label": "x", "mode": "weighted", "count": 1, "enqueue": False},
+        )
+        assert status == 403 and "viewer" in vpost["error"]
+
+        operator = _CookieClient(base)
+        status, ologin, _ = operator.req(
+            "POST", "/api/login", {"username": "e2e-operator", "password": "operator-parola"}
+        )
+        assert status == 200 and ologin["role"] == "operator"
+        status, ome, _ = operator.req("GET", "/api/me")
+        assert status == 200 and ome["can_write"] is True and ome["can_delete"] is False
+        status, odelete, _ = operator.req("POST", f"/api/batches/{bid}/delete", {})
+        assert status == 403 and "admin" in odelete["error"]
+
+        # Denetim: aktör kullanıcı adı; 403'ler ve sahte başlık yazılmaz.
+        status, audit, _ = admin_client.req("GET", "/api/audit?limit=50")
+        assert status == 200
+        triples = [(e["action"], e["actor"], e["target"]) for e in audit["entries"]]
+        assert ("batch.generate", "e2e-admin", bid) in triples
+        assert any(a == "auth.login" and actor == "e2e-admin" for a, actor, _ in triples)
+        assert any(a == "auth.login" and actor == "e2e-viewer" for a, actor, _ in triples)
+        assert any(a == "auth.login" and actor == "e2e-operator" for a, actor, _ in triples)
+        assert not any(actor == "sahte-aktor" for _, actor, _ in triples)
+        assert not any(action == "batch.delete" for action, _, _ in triples)
+        status, state, _ = admin_client.req("GET", "/api/state")
+        assert status == 200 and state["server"]["auth_mode"] == "users"
+        assert state["audit"] and len(state["audit"]) <= 10
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

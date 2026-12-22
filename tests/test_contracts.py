@@ -4,7 +4,8 @@
 ``contracts/examples/`` altındaki örnek, dosya adı kökü üzerinden eşleştirilir
 (``aircraft_def.schema.json`` <-> ``aircraft_def.example.json``) ve her örnek
 kendi şemasına göre doğrulanır. Ayrıca şema-örnek simetrisi (her şemanın örneği,
-her örneğin şeması) ve plan.md §14.3'teki 7 sözleşmenin bütünlüğü denetlenir.
+her örneğin şeması) ve 9 sözleşmenin (7 çekirdek + 2 W6 yardımcı biçimi)
+bütünlüğü denetlenir.
 """
 
 from __future__ import annotations
@@ -21,7 +22,8 @@ EXAMPLE_DIR: Path = REPO_ROOT / "contracts" / "examples"
 
 DRAFT_2020_12_URI: str = "https://json-schema.org/draft/2020-12/schema"
 
-#: plan.md §14.3'te tanımlı 7 donmuş sözleşmenin kök adları.
+#: 9 donmuş sözleşmenin kök adları: plan.md §14.3'teki 7 çekirdek sözleşme +
+#: W6.3'te donan 2 yardımcı biçim (batch_row, queue_job).
 EXPECTED_STEMS: frozenset[str] = frozenset(
     {
         "aircraft_def",
@@ -31,6 +33,8 @@ EXPECTED_STEMS: frozenset[str] = frozenset(
         "flight_summary",
         "metrics",
         "snapshot_manifest",
+        "batch_row",
+        "queue_job",
     }
 )
 
@@ -96,7 +100,7 @@ def test_every_example_has_schema() -> None:
 
 
 def test_expected_contract_set_complete() -> None:
-    """plan.md §14.3'teki 7 sözleşmenin tamamı şema+örnek çifti olarak mevcut olmalıdır."""
+    """9 sözleşmenin (7 çekirdek + 2 W6 yardımcı biçimi) tamamı şema+örnek çifti olmalıdır."""
     assert set(PAIRED_STEMS) == EXPECTED_STEMS, (
         f"Eksik fazla sözleşme çifti. Bulunan: {sorted(PAIRED_STEMS)}, "
         f"Beklenen: {sorted(EXPECTED_STEMS)}"

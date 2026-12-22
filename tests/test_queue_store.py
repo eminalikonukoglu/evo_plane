@@ -997,3 +997,580 @@ def test_claim_aging_tie_breaks_by_id_and_custom_window(tmp_path: Path) -> None:
                            priority=1, now=1800.0)
         yeni_ilk = store.claim(limit=1, worker_id="w", lease_s=60.0, now=2000.0, aging_s=3600.0)
         assert [j["batch_id"] for j in yeni_ilk] == ["yeni"]
+
+
+# --------------------------------------------- W6.3: SQL değerlendirme agregasyonu
+
+
+def _agg_scenario(
+    sid: str,
+    *,
+    speed: Any,
+    direction: Any,
+    mass: Any,
+    failure_type: Any = "none",
+    onset_phase: Any = None,
+) -> dict[str, Any]:
+    return {
+        "scenario_id": sid,
+        "wind": {"speed_kt": speed, "direction_deg": direction},
+        "mass_kg": mass,
+        "failure": {"type": failure_type, "onset_phase": onset_phase},
+    }
+
+
+def _agg_summary(
+    sid: str,
+    outcome: str,
+    max_g: Any,
+    *,
+    reasons: list[str] | None = None,
+    tailstrike: bool = False,
+) -> dict[str, Any]:
+    return {
+        "scenario_id": sid,
+        "tier": "tier1",
+        "outcome": outcome,
+        "max_g": max_g,
+        "failure_reasons": list(reasons or []),
+        "tailstrike": tailstrike,
+    }
+
+
+#: Sentetik parti: 14 iş (8 done, 2 running, 1 failed, 1 canceled, 2 pending).
+_AGG_ROWS: tuple[tuple[Any, ...], ...] = (
+    # sid, speed, direction, mass_kg, failure_type, onset_phase, probability
+    ("s01", 0.0, 0.0, 12000.0, "none", None, 0.10),
+    ("s02", 10.0, 90.0, 12000.5, "engine", "cruise", 0.20),
+    ("s03", 40.0, 180.0, 9000.0, "none", "cruise", 0.15),
+    ("s04", 20.0, 270.0, 11000.0, "sensor_noise", "approach", 0.05),
+    ("s05", 30.0, 45.0, 12000.0, "flap_gear", "landing", 0.25),
+    ("s06", 10.0, 135.0, 13000.0, "none", None, 0.10),
+    ("s07", 0.0, 225.0, 10000.0, "engine", "cruise", None),
+    ("s08", 35.0, 315.0, 8000.0, "none", None, 0.05),
+    ("s09", 15.0, 46.0, 12000.0, "engine", "takeoff", 0.10),
+    ("s10", 25.0, 314.0, 12000.0, "cg_shift", "cruise", 0.05),
+    ("s11", 45.0, 134.0, 12500.0, "none", None, 0.10),
+    ("s12", 5.0, 226.0, 12000.0, "engine", None, None),
+    ("s13", None, None, None, "none", "", 0.20),
+    ("s14", 0.0, 0.0, 12000.0, "none", None, 0.30),
+)
+
+#: İlk 8 işin (done) özet alanları: (outcome, max_g, failure_reasons, tailstrike, infra).
+_AGG_DONE: tuple[tuple[Any, ...], ...] = (
+    ("full_success", 2.0, [], False, False),  # s01
+    ("full_success", 3.0, [], False, False),  # s02
+    ("partial_success", 4.0, [], True, False),  # s03
+    ("failure", 6.0, ["crash", "runway_exit"], False, False),  # s04
+    ("failure", 5.0, ["hard_landing"], False, False),  # s05
+    ("failure", 0.0, [], False, True),  # s06 (altyapı hatası)
+    ("full_success", None, [], False, False),  # s07 (max_g yok)
+    ("failure", 7.0, ["crash"], False, False),  # s08
+)
+
+
+def _build_agg_batch(store: QueueStore, batch_id: str = "AGG") -> None:
+    """Sentetik 14 işlik partiyi kurar ve durumlarını (done/running/failed/canceled/pending) yazar."""
+    rows = [
+        {
+            "scenario": _agg_scenario(
+                sid, speed=speed, direction=direction, mass=mass,
+                failure_type=ftype, onset_phase=phase,
+            ),
+            "probability": probability,
+        }
+        for sid, speed, direction, mass, ftype, phase, probability in _AGG_ROWS
+    ]
+    store.create_batch(rows, def_bundle=_bundle(), batch_id=batch_id, now=1.0, reuse=False)
+    claimed = store.claim(limit=12, worker_id="w", lease_s=600.0, now=1.0)
+    assert len(claimed) == 12
+    for index, (outcome, max_g, reasons, tailstrike, infra) in enumerate(_AGG_DONE):
+        job = claimed[index]
+        summary = _agg_summary(
+            job["scenario_id"], outcome, max_g, reasons=reasons, tailstrike=tailstrike
+        )
+        assert store.complete(
+            job["id"], lease_token=job["lease_token"], summary=summary,
+            now=10.0 + index, infra_failure=infra,
+        ) is True
+    # s09 ve s12 running kalır; s10 canceled; s11 failed; s13/s14 pending.
+    assert store.cancel_running(
+        claimed[9]["id"], lease_token=claimed[9]["lease_token"], now=20.0
+    ) is True
+    assert store.fail(
+        claimed[10]["id"], lease_token=claimed[10]["lease_token"], error="boom",
+        retry=False, now=21.0,
+    ) == "failed"
+
+
+def _dims_by_name(dims: list[dict[str, Any]]) -> dict[str, dict[str, dict[str, Any]]]:
+    return {
+        dim["dimension"]: {bucket["key"]: bucket for bucket in dim["buckets"]} for dim in dims
+    }
+
+
+def test_evaluation_aggregates_synthetic_batch(tmp_path: Path) -> None:
+    """``evaluation_aggregates``: sayaçlar, outcome, crash/tailstrike/infra, max_g, olasılık, ağırlıklı."""
+    with _store(tmp_path) as store:
+        _build_agg_batch(store)
+        agg = store.evaluation_aggregates("AGG")
+        assert agg is not None
+        assert set(agg) == {
+            "counts", "outcomes", "infra_failures", "done", "crash", "tailstrikes",
+            "max_g", "probability_mass_done", "probability_mass_all", "weighted",
+        }
+        assert agg["counts"] == {
+            "total": 14, "pending": 2, "running": 2, "done": 8, "failed": 1, "canceled": 1,
+        }
+        assert agg["outcomes"] == {"full_success": 3, "partial_success": 1, "failure": 4}
+        assert agg["infra_failures"] == 1 and agg["done"] == 8
+        assert agg["crash"] == 2  # s04, s08
+        assert agg["tailstrikes"] == 1  # s03
+        max_g = agg["max_g"]
+        assert max_g is not None
+        assert set(max_g) == {"min", "max", "mean", "p99", "count"}
+        assert max_g["count"] == 7  # s07 max_g=None hariç
+        assert max_g["min"] == pytest.approx(0.0)
+        assert max_g["max"] == pytest.approx(7.0)
+        assert max_g["mean"] == pytest.approx(27.0 / 7.0)
+        assert max_g["p99"] == pytest.approx(7.0)
+        assert agg["probability_mass_done"] == pytest.approx(0.90)
+        assert agg["probability_mass_all"] == pytest.approx(1.65)  # 0.90 + 0.75 (done olmayanlar)
+        assert agg["weighted"] == {
+            "success": pytest.approx(0.30),
+            "partial": pytest.approx(0.15),
+            "failure": pytest.approx(0.45),
+            "max_g_sum": pytest.approx(3.30),
+            "max_g_mass": pytest.approx(0.90),
+        }
+
+        # done_summaries: yalnız done özetleri, id ASC (s01..s08), s07 max_g None korunur.
+        summaries = store.done_summaries("AGG")
+        assert [s["scenario_id"] for s in summaries] == [f"s0{i}" for i in range(1, 9)]
+        assert [s["outcome"] for s in summaries] == [spec[0] for spec in _AGG_DONE]
+        assert summaries[6]["max_g"] is None and summaries[6]["scenario_id"] == "s07"
+        assert summaries[2]["tailstrike"] is True
+        assert summaries[3]["failure_reasons"] == ["crash", "runway_exit"]
+        # scenario_map: tüm işler (pending/failed dâhil), çözülmüş senaryo sözlükleri.
+        mapping = store.scenario_map("AGG")
+        assert len(mapping) == 14 and set(mapping) == {row[0] for row in _AGG_ROWS}
+        assert mapping["s02"]["wind"]["speed_kt"] == 10.0
+        assert mapping["s02"]["wind"]["direction_deg"] == 90.0
+        assert mapping["s02"]["mass_kg"] == 12000.5
+        assert mapping["s05"]["failure"] == {"type": "flap_gear", "onset_phase": "landing"}
+        assert mapping["s13"]["wind"]["speed_kt"] is None
+        assert "s14" in mapping  # pending iş de haritada
+
+
+def test_evaluation_aggregates_p99_matches_metrics_percentile(tmp_path: Path) -> None:
+    """``max_g.p99`` tavan indeksli kuralı ``metrics.engine._percentile`` ile birebir (5–12 değer)."""
+    from metrics.engine import _percentile
+
+    value_sets = {
+        "P5": [1.0, 4.5, 2.0, 6.25, 3.5],
+        "P6": [0.5, 7.0, 2.0, 3.0, 6.0, 1.5],
+        "P12": [3.25, 1.0, 5.5, 2.0, 6.75, 4.0, 1.25, 7.5, 2.5, 3.0, 6.0, 5.0],
+    }
+    for name, values in value_sets.items():
+        with _store(tmp_path / name) as store:
+            rows = [
+                {"scenario": _agg_scenario(f"{name}-{i}", speed=float(i), direction=0.0,
+                                           mass=10000.0)}
+                for i in range(len(values))
+            ]
+            store.create_batch(rows, def_bundle=_bundle(), batch_id=name, now=1.0, reuse=False)
+            jobs = store.claim(limit=len(values), worker_id="w", lease_s=60.0, now=1.0)
+            assert len(jobs) == len(values)
+            for job, value in zip(jobs, values, strict=True):
+                summary = _agg_summary(job["scenario_id"], "full_success", value)
+                assert store.complete(job["id"], lease_token=job["lease_token"],
+                                      summary=summary, now=2.0) is True
+            agg = store.evaluation_aggregates(name)
+            assert agg is not None and agg["max_g"] is not None
+            assert agg["max_g"]["count"] == len(values)
+            assert agg["max_g"]["min"] == pytest.approx(min(values))
+            assert agg["max_g"]["max"] == pytest.approx(max(values))
+            assert agg["max_g"]["mean"] == pytest.approx(sum(values) / len(values))
+            assert agg["max_g"]["p99"] == pytest.approx(_percentile(list(values), 0.99))
+
+
+def test_breakdown_aggregates_buckets_boundaries_and_totals(tmp_path: Path) -> None:
+    """``breakdown_aggregates``: kova sınırları (10/40, 45/135/270, 12000/12000.5), sıra ve toplamlar."""
+    with _store(tmp_path) as store:
+        _build_agg_batch(store)
+        dims = store.breakdown_aggregates("AGG")
+        assert dims is not None
+        assert [d["dimension"] for d in dims] == [
+            "wind_speed_kt", "wind_direction_deg", "mass_kg", "failure_type",
+            "failure_onset_phase",
+        ]
+        assert all(set(d) == {"dimension", "buckets"} for d in dims)
+        by = _dims_by_name(dims)
+        bucket_keys = {
+            "key", "n", "evaluated", "full_success", "partial_success", "failure",
+            "max_g_sum", "max_g_count", "probability_sum", "weighted_done_mass",
+            "weighted_success",
+        }
+        for buckets in by.values():
+            for bucket in buckets.values():
+                assert set(bucket) == bucket_keys
+                assert bucket["n"] > 0  # boş kova listelenmez
+
+        # Hız: 0 → 0–10; 10 → 10–20; 40 → 40+; None (s13) hiçbir kovada yok.
+        speed = by["wind_speed_kt"]
+        assert list(speed) == ["0–10", "10–20", "20–30", "30–40", "40+"]
+        assert speed["0–10"] == {
+            "key": "0–10", "n": 4, "evaluated": 2, "full_success": 2, "partial_success": 0,
+            "failure": 0, "max_g_sum": pytest.approx(2.0), "max_g_count": 1,
+            "probability_sum": pytest.approx(0.40), "weighted_done_mass": pytest.approx(0.10),
+            "weighted_success": pytest.approx(0.10),
+        }
+        assert speed["10–20"] == {
+            "key": "10–20", "n": 3, "evaluated": 2, "full_success": 1, "partial_success": 0,
+            "failure": 1, "max_g_sum": pytest.approx(3.0), "max_g_count": 2,
+            "probability_sum": pytest.approx(0.40), "weighted_done_mass": pytest.approx(0.30),
+            "weighted_success": pytest.approx(0.20),
+        }
+        assert speed["20–30"]["n"] == 2 and speed["20–30"]["evaluated"] == 1
+        assert speed["20–30"]["failure"] == 1  # s04 done failure + s10 canceled
+        assert speed["20–30"]["probability_sum"] == pytest.approx(0.10)
+        assert speed["20–30"]["weighted_done_mass"] == pytest.approx(0.05)
+        assert speed["30–40"]["n"] == 2 and speed["30–40"]["failure"] == 2
+        assert speed["30–40"]["max_g_sum"] == pytest.approx(12.0)
+        assert speed["30–40"]["max_g_count"] == 2
+        assert speed["40+"] == {
+            "key": "40+", "n": 2, "evaluated": 1, "full_success": 0,
+            "partial_success": 1, "failure": 0, "max_g_sum": pytest.approx(4.0),
+            "max_g_count": 1, "probability_sum": pytest.approx(0.25),
+            "weighted_done_mass": pytest.approx(0.15),
+            "weighted_success": pytest.approx(0.0),
+        }
+
+        # Yön: 45 → baş, 135 → kuyruk, 270 → yan; 46/134/226/314 → yan; 225/315 sınırları.
+        direction = by["wind_direction_deg"]
+        assert list(direction) == [
+            "baş (0–45 veya 315–360)", "yan (45–135 veya 225–315)", "kuyruk (135–225)",
+        ]
+        assert [direction[k]["n"] for k in direction] == [4, 6, 3]
+        assert direction["baş (0–45 veya 315–360)"] == {
+            "key": "baş (0–45 veya 315–360)", "n": 4, "evaluated": 3, "full_success": 1,
+            "partial_success": 0, "failure": 2, "max_g_sum": pytest.approx(14.0),
+            "max_g_count": 3, "probability_sum": pytest.approx(0.70),
+            "weighted_done_mass": pytest.approx(0.40),
+            "weighted_success": pytest.approx(0.10),
+        }
+        assert direction["yan (45–135 veya 225–315)"]["max_g_sum"] == pytest.approx(9.0)
+        assert direction["yan (45–135 veya 225–315)"]["full_success"] == 1
+        assert direction["yan (45–135 veya 225–315)"]["failure"] == 1
+        assert direction["yan (45–135 veya 225–315)"]["probability_sum"] == pytest.approx(0.50)
+        assert direction["kuyruk (135–225)"]["n"] == 3
+        assert direction["kuyruk (135–225)"]["evaluated"] == 3
+        assert direction["kuyruk (135–225)"]["full_success"] == 1
+        assert direction["kuyruk (135–225)"]["partial_success"] == 1
+        assert direction["kuyruk (135–225)"]["failure"] == 1
+        assert direction["kuyruk (135–225)"]["max_g_sum"] == pytest.approx(4.0)
+        assert direction["kuyruk (135–225)"]["max_g_count"] == 2  # 4.0 + 0.0 (s07 None)
+
+        # Kütle: 12000 → ≤ MTOW, 12000.5 → > MTOW (aşırı yük).
+        mass = by["mass_kg"]
+        assert list(mass) == ["≤ MTOW", "> MTOW (aşırı yük)"]
+        assert mass["≤ MTOW"] == {
+            "key": "≤ MTOW", "n": 10, "evaluated": 6, "full_success": 2,
+            "partial_success": 1, "failure": 3, "max_g_sum": pytest.approx(24.0),
+            "max_g_count": 5, "probability_sum": pytest.approx(1.05),
+            "weighted_done_mass": pytest.approx(0.60),
+            "weighted_success": pytest.approx(0.10),
+        }
+        assert mass["> MTOW (aşırı yük)"] == {
+            "key": "> MTOW (aşırı yük)", "n": 3, "evaluated": 2, "full_success": 1,
+            "partial_success": 0, "failure": 1, "max_g_sum": pytest.approx(3.0),
+            "max_g_count": 2, "probability_sum": pytest.approx(0.40),
+            "weighted_done_mass": pytest.approx(0.30),
+            "weighted_success": pytest.approx(0.20),
+        }
+        # Özel MTOW sınırı: 9000 kg → s03 (9000) ve s08 (8000) ≤ MTOW, kalan 11 iş aşırı yük.
+        custom = _dims_by_name(store.breakdown_aggregates("AGG", mtow_kg=9000.0) or [])
+        assert custom["mass_kg"]["≤ MTOW"]["n"] == 2
+        assert custom["mass_kg"]["> MTOW (aşırı yük)"]["n"] == 11
+
+        # Arıza türü: azalan n, sonra alfabetik; "none" dahil, boş/null atlanır.
+        failure_type = by["failure_type"]
+        assert list(failure_type) == ["none", "engine", "cg_shift", "flap_gear", "sensor_noise"]
+        assert [failure_type[k]["n"] for k in failure_type] == [7, 4, 1, 1, 1]
+        assert failure_type["none"] == {
+            "key": "none", "n": 7, "evaluated": 4, "full_success": 1, "partial_success": 1,
+            "failure": 2, "max_g_sum": pytest.approx(13.0), "max_g_count": 4,
+            "probability_sum": pytest.approx(1.00),
+            "weighted_done_mass": pytest.approx(0.40),
+            "weighted_success": pytest.approx(0.10),
+        }
+        assert failure_type["engine"]["n"] == 4 and failure_type["engine"]["evaluated"] == 2
+        assert failure_type["engine"]["probability_sum"] == pytest.approx(0.30)
+        assert failure_type["cg_shift"] == {
+            "key": "cg_shift", "n": 1, "evaluated": 0, "full_success": 0,
+            "partial_success": 0, "failure": 0, "max_g_sum": pytest.approx(0.0),
+            "max_g_count": 0, "probability_sum": pytest.approx(0.05),
+            "weighted_done_mass": pytest.approx(0.0), "weighted_success": pytest.approx(0.0),
+        }
+
+        # Başlangıç fazı: boş metin (s13) ve null atlanır; azalan n, sonra alfabetik.
+        phase = by["failure_onset_phase"]
+        assert list(phase) == ["cruise", "approach", "landing", "takeoff"]
+        assert [phase[k]["n"] for k in phase] == [4, 1, 1, 1]
+        assert phase["cruise"] == {
+            "key": "cruise", "n": 4, "evaluated": 3, "full_success": 2,
+            "partial_success": 1, "failure": 0, "max_g_sum": pytest.approx(7.0),
+            "max_g_count": 2, "probability_sum": pytest.approx(0.40),
+            "weighted_done_mass": pytest.approx(0.35),
+            "weighted_success": pytest.approx(0.20),
+        }
+        assert phase["takeoff"]["evaluated"] == 0
+        assert phase["takeoff"]["probability_sum"] == pytest.approx(0.10)
+
+        # Alanı olan boyutlarda n toplamı = counts.total (14) ya da alanı olan iş sayısı.
+        counts_total = 14
+        assert sum(b["n"] for b in speed.values()) == counts_total - 1  # s13 hızı null
+        assert sum(b["n"] for b in direction.values()) == counts_total - 1  # s13 yönü null
+        assert sum(b["n"] for b in mass.values()) == counts_total - 1  # s13 kütlesi null
+        assert sum(b["n"] for b in failure_type.values()) == counts_total
+        assert sum(b["n"] for b in phase.values()) == 7  # null/boş fazlı 7 iş atlandı
+        assert sum(b["evaluated"] for b in failure_type.values()) == 8
+        assert sum(b["n"] for b in speed.values()) == 13
+
+
+def test_breakdown_aggregates_consistent_with_admin_evaluation(tmp_path: Path) -> None:
+    """``breakdown_aggregates`` çıktısı ``admin.evaluation.breakdown`` kova anahtar/sayılarıyla tutarlı."""
+    from admin.evaluation import (
+        DIMENSIONS,
+        MASS_OVER,
+        MASS_UNDER,
+        WIND_DIRECTION_CROSS,
+        WIND_DIRECTION_HEAD,
+        WIND_DIRECTION_TAIL,
+        WIND_SPEED_BUCKETS,
+        breakdown,
+    )
+
+    with _store(tmp_path) as store:
+        _build_agg_batch(store)
+        dims = store.breakdown_aggregates("AGG")
+        assert dims is not None
+        # Admin sabitleriyle birebir kova anahtarları/sırası.
+        assert [d["dimension"] for d in dims] == [name for name, _label in DIMENSIONS]
+        by = _dims_by_name(dims)
+        assert list(by["wind_speed_kt"]) == list(WIND_SPEED_BUCKETS)
+        assert list(by["wind_direction_deg"]) == [
+            WIND_DIRECTION_HEAD, WIND_DIRECTION_CROSS, WIND_DIRECTION_TAIL,
+        ]
+        assert list(by["mass_kg"]) == [MASS_UNDER, MASS_OVER]
+        assert MASS_UNDER == "≤ MTOW" and MASS_OVER == "> MTOW (aşırı yük)"
+        assert list(WIND_SPEED_BUCKETS) == ["0–10", "10–20", "20–30", "30–40", "40+"]
+        # Aynı veriyle admin.evaluation.breakdown ile kova kova karşılaştırma.
+        rows = store.list_jobs(batch_id="AGG", limit=1000, order="asc")
+        admin_dims = breakdown(rows, store.scenario_map("AGG"))
+        assert [d["dimension"] for d in admin_dims] == [d["dimension"] for d in dims]
+        for store_dim, admin_dim in zip(dims, admin_dims, strict=True):
+            assert [b["key"] for b in store_dim["buckets"]] == [
+                b["key"] for b in admin_dim["buckets"]
+            ]
+            for sb, ab in zip(store_dim["buckets"], admin_dim["buckets"], strict=True):
+                assert sb["n"] == ab["n"]
+                assert sb["evaluated"] == ab["evaluated"]
+                assert sb["full_success"] == ab["full_success"]
+                assert sb["partial_success"] == ab["partial_success"]
+                assert sb["failure"] == ab["failure"]
+                assert sb["probability_sum"] == pytest.approx(ab["probability_sum"])
+                if sb["max_g_count"]:
+                    assert sb["max_g_sum"] / sb["max_g_count"] == pytest.approx(ab["avg_max_g"])
+                else:
+                    assert ab["avg_max_g"] is None
+                if sb["evaluated"]:
+                    assert sb["full_success"] / sb["evaluated"] == pytest.approx(
+                        ab["full_success_rate"]
+                    )
+                else:
+                    assert ab["full_success_rate"] is None
+                if sb["weighted_done_mass"] > 0.0:
+                    assert sb["weighted_success"] / sb["weighted_done_mass"] == pytest.approx(
+                        ab["weighted_full_success_rate"]
+                    )
+                else:
+                    assert ab["weighted_full_success_rate"] is None
+
+
+def test_aggregates_unknown_and_empty_batch(tmp_path: Path) -> None:
+    """Bilinmeyen parti → None; işi olmayan parti → sıfırlar, ``max_g=None``, boş kovalar."""
+    path = tmp_path / "queue.sqlite3"
+    with QueueStore(path) as store:
+        assert store.evaluation_aggregates("yok") is None
+        assert store.breakdown_aggregates("yok") is None
+        assert store.done_summaries("yok") == []
+        assert store.scenario_map("yok") == {}
+        store.create_batch(
+            [{"scenario": _agg_scenario("solo", speed=10.0, direction=90.0, mass=10000.0)}],
+            def_bundle=_bundle(), batch_id="BOS", now=1.0, reuse=False,
+        )
+        conn = sqlite3.connect(str(path))
+        try:
+            conn.execute("DELETE FROM jobs WHERE batch_id = 'BOS'")
+            conn.commit()
+        finally:
+            conn.close()
+        agg = store.evaluation_aggregates("BOS")
+        assert agg is not None
+        assert agg["counts"] == {
+            "total": 0, "pending": 0, "running": 0, "done": 0, "failed": 0, "canceled": 0,
+        }
+        assert agg["outcomes"] == {"full_success": 0, "partial_success": 0, "failure": 0}
+        assert agg["infra_failures"] == 0 and agg["done"] == 0
+        assert agg["crash"] == 0 and agg["tailstrikes"] == 0
+        assert agg["max_g"] is None
+        assert agg["probability_mass_done"] == pytest.approx(0.0)
+        assert agg["probability_mass_all"] == pytest.approx(0.0)
+        assert agg["weighted"] == {
+            "success": pytest.approx(0.0), "partial": pytest.approx(0.0),
+            "failure": pytest.approx(0.0), "max_g_sum": pytest.approx(0.0),
+            "max_g_mass": pytest.approx(0.0),
+        }
+        dims = store.breakdown_aggregates("BOS")
+        assert dims is not None and len(dims) == 5
+        assert [d["dimension"] for d in dims] == [
+            "wind_speed_kt", "wind_direction_deg", "mass_kg", "failure_type",
+            "failure_onset_phase",
+        ]
+        assert all(d["buckets"] == [] for d in dims)
+        assert store.done_summaries("BOS") == []
+        assert store.scenario_map("BOS") == {}
+
+
+# --------------------------------------------- W6.3: failure_reason_counts (SQL)
+
+
+def test_failure_reason_counts_multi_ties_and_unknown_batch(tmp_path: Path) -> None:
+    """``failure_reason_counts``: çoklu/tekrarlı sebepler, eşitlikte ilk görülme sırası, yok parti."""
+    with _store(tmp_path) as store:
+        rows = [
+            {"scenario": _agg_scenario(f"fr{i}", speed=10.0, direction=0.0, mass=10000.0)}
+            for i in range(4)
+        ]
+        store.create_batch(rows, def_bundle=_bundle(), batch_id="FR", now=1.0, reuse=False)
+        claimed = store.claim(limit=4, worker_id="w", lease_s=60.0, now=1.0)
+        assert len(claimed) == 4
+        reasons_per_job = (
+            ["b", "a"],
+            ["a"],
+            ["c", "b"],
+            ["a", "d", "d"],
+        )
+        for job, reasons in zip(claimed, reasons_per_job, strict=True):
+            summary = _agg_summary(job["scenario_id"], "failure", 5.0, reasons=reasons)
+            assert store.complete(
+                job["id"], lease_token=job["lease_token"], summary=summary, now=2.0
+            ) is True
+        counts = store.failure_reason_counts("FR")
+        # a: 3; b: 2 (ilk görülme j1 sıra 0); d: 2 (j4 sıra 1, aynı işte iki kez); c: 1.
+        assert counts == [
+            {"reason": "a", "count": 3},
+            {"reason": "b", "count": 2},
+            {"reason": "d", "count": 2},
+            {"reason": "c", "count": 1},
+        ]
+        assert all(set(item) == {"reason", "count"} for item in counts)
+        assert store.failure_reason_counts("FR", limit=2) == [
+            {"reason": "a", "count": 3},
+            {"reason": "b", "count": 2},
+        ]
+        assert store.failure_reason_counts("yok_boyle") == []
+        # Bekleyen işte failure_reasons_json yok → sayılmaz.
+        more = [{"scenario": _agg_scenario("fr-p", speed=20.0, direction=90.0, mass=9000.0)}]
+        store.create_batch(more, def_bundle=_bundle(), batch_id="FR2", now=3.0, reuse=False)
+        assert store.failure_reason_counts("FR2") == []
+
+
+def test_failure_reason_counts_limit_and_default_cap(tmp_path: Path) -> None:
+    """Varsayılan ``limit=20`` üst sınırı; ``limit <= 0`` güvenle boş liste; sıra korunur."""
+    with _store(tmp_path) as store:
+        rows = [
+            {
+                "scenario": _agg_scenario(
+                    f"lim{i:02d}", speed=float(i), direction=0.0, mass=10000.0
+                )
+            }
+            for i in range(25)
+        ]
+        store.create_batch(rows, def_bundle=_bundle(), batch_id="LIM", now=1.0, reuse=False)
+        claimed = store.claim(limit=25, worker_id="w", lease_s=60.0, now=1.0)
+        assert len(claimed) == 25
+        for job in claimed:
+            sid = job["scenario_id"]
+            reason = "sik" if sid in ("lim00", "lim24") else f"s-{sid}"
+            summary = _agg_summary(sid, "failure", 4.0, reasons=[reason])
+            assert store.complete(
+                job["id"], lease_token=job["lease_token"], summary=summary, now=2.0
+            ) is True
+        default = store.failure_reason_counts("LIM")
+        assert len(default) == 20
+        # "sik" 2 kez (lim00, lim24) → ilk sırada; kalanlar 1'er kez, ilk görülme sırasıyla.
+        assert default[0] == {"reason": "sik", "count": 2}
+        assert default[1:] == [
+            {"reason": f"s-lim{i:02d}", "count": 1} for i in range(1, 20)
+        ]
+        assert store.failure_reason_counts("LIM", limit=1) == [{"reason": "sik", "count": 2}]
+        assert store.failure_reason_counts("LIM", limit=100) == [
+            {"reason": "sik", "count": 2},
+            *({"reason": f"s-lim{i:02d}", "count": 1} for i in range(1, 24)),
+        ]
+        assert store.failure_reason_counts("LIM", limit=0) == []
+        assert store.failure_reason_counts("LIM", limit=-3) == []
+
+
+def test_failure_reason_counts_skips_malformed_and_non_array(tmp_path: Path) -> None:
+    """Bozuk JSON, dizi olmayan JSON ve dizi/nesne öğeleri atlanır; skalerler metne çevrilir."""
+    path = tmp_path / "queue.sqlite3"
+    with _store(tmp_path) as store:
+        rows = [
+            {
+                "scenario": _agg_scenario(
+                    f"bad{i}", speed=10.0 * i, direction=0.0, mass=10000.0
+                )
+            }
+            for i in range(8)
+        ]
+        store.create_batch(rows, def_bundle=_bundle(), batch_id="BOZ", now=1.0, reuse=False)
+        claimed = store.claim(limit=8, worker_id="w", lease_s=60.0, now=1.0)
+        assert len(claimed) == 8
+        for job in claimed:
+            summary = _agg_summary(job["scenario_id"], "failure", 3.0, reasons=[])
+            assert store.complete(
+                job["id"], lease_token=job["lease_token"], summary=summary, now=2.0
+            ) is True
+        by_sid = {job["scenario_id"]: job["id"] for job in claimed}
+    raw_values = {
+        "bad0": "{bozuk json",
+        "bad1": '{"x": 1}',
+        "bad2": '"crash"',
+        "bad3": "123",
+        "bad4": "null",
+        "bad5": '["crash", 7, true, null, {"g": 1}, ["x"], "crash"]',
+        "bad6": "",
+        "bad7": None,
+    }
+    conn = sqlite3.connect(str(path))
+    try:
+        for sid, raw in raw_values.items():
+            conn.execute(
+                "UPDATE jobs SET failure_reasons_json = ? WHERE id = ?", (raw, by_sid[sid])
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    with _store(tmp_path) as store:
+        counts = store.failure_reason_counts("BOZ")
+        # Yalnız bad5 geçerli dizi: çift "crash", skaler 7/true/null → "7"/"True"/"None";
+        # nesne ve iç dizi öğeleri sayılmaz.
+        assert counts == [
+            {"reason": "crash", "count": 2},
+            {"reason": "7", "count": 1},
+            {"reason": "True", "count": 1},
+            {"reason": "None", "count": 1},
+        ]

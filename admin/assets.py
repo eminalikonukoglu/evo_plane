@@ -144,6 +144,24 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   .pager { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px;
            font-size: 12px; color: var(--mut); }
   .pager .pinfo { font-variant-numeric: tabular-nums; color: #c7d5e8; }
+  .identity { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  #ro-note { margin: 10px 20px 0; padding: 7px 11px; border: 1px solid #7a5a17; border-radius: 8px;
+             background: #241d10; color: #ffd98a; font-size: 12px; }
+  #ro-note[hidden] { display: none; }
+  #login-overlay { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center;
+                   justify-content: center; padding: 20px; background: rgba(8, 12, 20, .93); }
+  #login-overlay[hidden] { display: none; }
+  .login-card { width: 340px; max-width: 100%; display: flex; flex-direction: column; gap: 10px;
+                background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+                padding: 22px; box-shadow: 0 12px 40px rgba(0, 0, 0, .5); }
+  .login-card h2 { margin: 0; font-size: 17px; }
+  .login-card p { margin: 0; }
+  .login-card label { display: flex; flex-direction: column; gap: 4px; font-size: 12px;
+                      color: var(--mut); }
+  .login-card input { width: 100%; padding: 8px 10px; font-size: 13.5px; }
+  .login-err { min-height: 18px; color: #fca5a5; font-size: 12px; }
+  #login-btn { width: 100%; padding: 8px 12px; font-size: 13px; }
+  .btn[hidden] { display: none; }
 </style>
 </head>
 <body>
@@ -157,6 +175,10 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     <label><input type="checkbox" id="auto-refresh" checked> otomatik yenile (3 sn)</label>
     <button class="btn small" id="btn-refresh" type="button">&#8635; Yenile</button>
   </div>
+  <div class="identity" id="identity">
+    <span class="pill" id="who">—</span>
+    <button class="btn small" id="btn-logout" type="button" hidden>Çıkış</button>
+  </div>
 </header>
 <nav class="tabs" id="tabs">
   <button type="button" data-tab="dash" class="active">Panel</button>
@@ -164,6 +186,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   <button type="button" data-tab="eval">Değerlendirme</button>
   <button type="button" data-tab="queue">Kuyruk</button>
 </nav>
+<div id="ro-note" hidden><b>salt-okunur rol</b> — yalnız görüntüleme ve indirme yapabilirsiniz; değişiklik kontrolleri gizlendi.</div>
 <main>
   <!-- ============================================================ PANEL -->
   <section class="tab" id="tab-dash">
@@ -348,12 +371,26 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     </div>
   </section>
 </main>
+<div id="login-overlay" hidden>
+  <form class="login-card" id="login-form" autocomplete="on">
+    <h2>&#128736;&#65039; KOVAN 2.0 — Yönetim Paneli</h2>
+    <p class="muted">Bu panel için oturum açın.</p>
+    <label>Kullanıcı adı
+      <input id="login-user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false">
+    </label>
+    <label>Parola
+      <input id="login-pass" name="password" type="password" autocomplete="current-password">
+    </label>
+    <div id="login-err" class="login-err" role="alert"></div>
+    <button id="login-btn" class="btn primary" type="submit">Giriş yap</button>
+  </form>
+</div>
 <div id="toast" hidden></div>
 <script>
 (function () {
   "use strict";
   var TOKEN = "__TOKEN__";
-  var STATE = null, META = null, ACTIVE_TAB = "dash";
+  var STATE = null, META = null, ME = null, ACTIVE_TAB = "dash";
   var EVAL_BATCH = null, EVAL_DATA = null, EVAL_ROWS = [], SELECTED_JOB = null;
   var EVAL_BREAKDOWN = null, COMPARE = null;
   var EVAL_PAGE = { offset: 0, limit: 100, total: 0, loading: false };
@@ -415,18 +452,69 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     return h;
   }
 
-  async function api(path, body, method) {
+  function canWrite() { return !ME || ME.can_write !== false; }
+  function canDelete() { return !ME || ME.can_delete !== false; }
+  function setControlAllowed(id, allowed) {
+    var el = $(id);
+    if (!el) return;
+    el.hidden = !allowed;
+    el.disabled = !allowed;
+  }
+  function applyRoleUi() {
+    var who = $("who"), logout = $("btn-logout"), note = $("ro-note");
+    if (who) {
+      if (!ME) who.textContent = "giriş gerekli";
+      else if (ME.auth_mode === "users") who.textContent = ME.username + " · " + ME.role;
+      else if (ME.auth_mode === "token") who.textContent = "token";
+      else who.textContent = "açık mod";
+    }
+    if (logout) logout.hidden = !(ME && ME.auth_mode === "users");
+    if (note) note.hidden = !(ME && ME.can_write === false);
+    var w = canWrite(), d = canDelete();
+    ["b-generate", "u-submit", "e-retry", "e-cancel", "q-retry-all", "b-export"].forEach(function (id) {
+      setControlAllowed(id, w);
+    });
+    setControlAllowed("e-delete", w && d);
+  }
+  function showLogin(message) {
+    var ov = $("login-overlay");
+    if (ov) ov.hidden = false;
+    if ($("login-err")) $("login-err").textContent = message || "";
+    var u = $("login-user");
+    if (u) setTimeout(function () {
+      if (u.value) $("login-pass").focus(); else u.focus();
+    }, 0);
+  }
+  function requireLogin() {
+    var was = !!ME;
+    var already = $("login-overlay") && !$("login-overlay").hidden;
+    var keep = (already && $("login-err") && $("login-err").textContent) || "";
+    ME = null;
+    applyRoleUi();
+    showLogin(was ? "Oturumun süresi doldu; yeniden giriş yapın." : (already ? keep : ""));
+  }
+  async function apiFetch(path, body, method) {
     var headers = {};
     if (TOKEN) headers["X-Admin-Token"] = TOKEN;
-    var opts = { method: method || (body !== undefined ? "POST" : "GET"), headers: headers };
+    var opts = {
+      method: method || (body !== undefined ? "POST" : "GET"),
+      headers: headers,
+      credentials: "same-origin"
+    };
     if (body !== undefined) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
     var res = await fetch(path, opts);
     var data = null;
     try { data = await res.json(); } catch (e) { data = null; }
+    return { res: res, data: data };
+  }
+  async function api(path, body, method) {
+    var r = await apiFetch(path, body, method), res = r.res, data = r.data;
     if (!res.ok) {
       var msg = (data && data.error) ? data.error : ("HTTP " + res.status);
       var err = new Error(msg);
+      err.status = res.status;
       err.data = data;
+      if (res.status === 401 && data && data.auth_required) requireLogin();
       throw err;
     }
     return data;
@@ -435,11 +523,17 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     var headers = {};
     if (TOKEN) headers["X-Admin-Token"] = TOKEN;
     headers["Content-Type"] = "application/json";
-    var res = await fetch(path, { method: "POST", headers: headers, body: JSON.stringify(body) });
+    var res = await fetch(path, {
+      method: "POST", headers: headers, body: JSON.stringify(body), credentials: "same-origin"
+    });
     if (!res.ok) {
-      var msg = "HTTP " + res.status;
-      try { var j = await res.json(); if (j && j.error) msg = j.error; } catch (e) { /* yok */ }
-      throw new Error(msg);
+      var msg = "HTTP " + res.status, data = null;
+      try { data = await res.json(); if (data && data.error) msg = data.error; } catch (e) { /* yok */ }
+      var derr = new Error(msg);
+      derr.status = res.status;
+      derr.data = data;
+      if (res.status === 401 && data && data.auth_required) requireLogin();
+      throw derr;
     }
     saveBlob(await res.blob(), filename);
   }
@@ -600,6 +694,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   });
 
   async function refreshState() {
+    if (!ME) return;
     try {
       STATE = await api("/api/state");
       renderHeader();
@@ -978,6 +1073,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     if (keep) sel.value = cur;
   }
   async function loadEval(batchId, keepDetail) {
+    if (!ME) return;
     EVAL_BATCH = batchId || null;
     if (!EVAL_BATCH) {
       EVAL_DATA = null; EVAL_BREAKDOWN = null; COMPARE = null;
@@ -1224,10 +1320,12 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     for (var j = 0; j < rows.length; j++) {
       var x = rows[j];
       var act = "";
-      if (x.status === "pending") {
-        act = '<button class="btn small" data-eact="cancel" data-id="' + esc(x.id) + '" type="button">iptal</button>';
-      } else if (x.status === "running") {
-        act = '<button class="btn small" data-eact="cancel" data-id="' + esc(x.id) + '" type="button">iptal iste</button>';
+      if (canWrite()) {
+        if (x.status === "pending") {
+          act = '<button class="btn small" data-eact="cancel" data-id="' + esc(x.id) + '" type="button">iptal</button>';
+        } else if (x.status === "running") {
+          act = '<button class="btn small" data-eact="cancel" data-id="' + esc(x.id) + '" type="button">iptal iste</button>';
+        }
       }
       html += '<tr class="click' + (SELECTED_JOB === x.id ? " sel" : "") + '" data-job="' + esc(x.id) + '"><td class="num">' +
         esc(x.id) + '</td><td class="mono">' + esc(x.scenario_id) + '</td><td>' + esc(x.label || "") +
@@ -1245,6 +1343,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     updateEvalPager();
   }
   async function loadEvalRows() {
+    if (!ME) return;
     if (!EVAL_BATCH) { resetEvalRows(); return; }
     var bid = EVAL_BATCH;
     var seq = ++EVAL_ROWS_SEQ;
@@ -1527,18 +1626,21 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   /* --------------------------------------------------- kuyruk sekmesi */
   function jobActions(j) {
     var h = "";
-    if (j.status === "failed" || j.status === "canceled") {
-      h += '<button class="btn small" data-qa="retry" data-id="' + j.id + '" type="button">&#8635; dene</button> ';
-    }
-    if (j.status === "pending") {
-      h += '<button class="btn small" data-qa="cancel" data-id="' + j.id + '" type="button">&#9209; iptal</button> ';
-    } else if (j.status === "running") {
-      h += '<button class="btn small" data-qa="cancel" data-id="' + j.id + '" type="button">&#9209; iptal iste</button> ';
+    if (canWrite()) {
+      if (j.status === "failed" || j.status === "canceled") {
+        h += '<button class="btn small" data-qa="retry" data-id="' + j.id + '" type="button">&#8635; dene</button> ';
+      }
+      if (j.status === "pending") {
+        h += '<button class="btn small" data-qa="cancel" data-id="' + j.id + '" type="button">&#9209; iptal</button> ';
+      } else if (j.status === "running") {
+        h += '<button class="btn small" data-qa="cancel" data-id="' + j.id + '" type="button">&#9209; iptal iste</button> ';
+      }
     }
     h += '<button class="btn small" data-qa="detay" data-id="' + j.id + '" data-batch="' + esc(j.batch_id) + '" type="button">detay</button>';
     return h;
   }
   async function loadQueue() {
+    if (!ME) return;
     var params = [];
     var st = $("q-status").value, qtext = $("q-search").value.trim();
     if (st) params.push("status=" + encodeURIComponent(st));
@@ -1608,6 +1710,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 
   /* --------------------------------------------------- başlatma + otomatik yenile */
   async function loadDefaults() {
+    if (!ME) return;
     try {
       META = await api("/api/defaults");
       if (!Array.isArray(META.def_presets)) META.def_presets = [];
@@ -1618,13 +1721,18 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       toast("Varsayılanlar alınamadı: " + err.message, true);
     }
   }
-  setInterval(function () {
-    if (!$("auto-refresh").checked) return;
-    if (document.hidden) return;
-    refreshState();
-    if (ACTIVE_TAB === "eval" && EVAL_BATCH && !SELECTED_JOB) loadEval(EVAL_BATCH, true);
-    if (ACTIVE_TAB === "queue") loadQueue();
-  }, 3000);
+  async function loadMe() {
+    try {
+      ME = await api("/api/me");
+      applyRoleUi();
+      return true;
+    } catch (err) {
+      if (!(err.data && err.data.auth_required)) {
+        toast("Oturum bilgisi alınamadı: " + err.message, true);
+      }
+      return false;
+    }
+  }
   function parseHash() {
     var out = {};
     var h = String(location.hash || "").replace(/^#/, "");
@@ -1636,20 +1744,76 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     }
     return out;
   }
-  (async function init() {
-    await loadDefaults();
-    await refreshState();
-    fillBatchSelect();
+  async function afterAuth() {
     var h = parseHash();
     if (h.batch) EVAL_BATCH = h.batch;
     var tab = h.tab || "dash";
     if (["dash", "builder", "eval", "queue"].indexOf(tab) < 0) tab = "dash";
+    await loadDefaults();
+    await refreshState();
+    fillBatchSelect();
     switchTab(tab);
     if (tab === "eval" && EVAL_BATCH) {
       $("e-batch").value = EVAL_BATCH;
       await loadEval(EVAL_BATCH, false);
       if (h.job) await selectJob(Number(h.job));
     }
+  }
+  async function submitLogin(ev) {
+    if (ev) ev.preventDefault();
+    var userEl = $("login-user"), passEl = $("login-pass");
+    var errEl = $("login-err"), btn = $("login-btn");
+    var username = (userEl.value || "").trim(), password = passEl.value || "";
+    errEl.textContent = "";
+    if (!username || !password) {
+      errEl.textContent = "Kullanıcı adı ve parola gerekli";
+      return;
+    }
+    btn.disabled = true;
+    try {
+      var r = await apiFetch("/api/login", { username: username, password: password }, "POST");
+      if (!r.res.ok || !r.data || !r.data.ok) {
+        errEl.textContent = (r.data && r.data.error) ? r.data.error : ("HTTP " + r.res.status);
+        return;
+      }
+      passEl.value = "";
+      var meR = await apiFetch("/api/me");
+      if (!meR.res.ok || !meR.data) {
+        errEl.textContent = (meR.data && meR.data.error) ? meR.data.error : "Oturum doğrulanamadı";
+        return;
+      }
+      ME = meR.data;
+      errEl.textContent = "";
+      $("login-overlay").hidden = true;
+      applyRoleUi();
+      await afterAuth();
+    } catch (err) {
+      errEl.textContent = "Giriş isteği başarısız: " + err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  $("login-form").addEventListener("submit", submitLogin);
+  $("btn-logout").addEventListener("click", async function () {
+    try {
+      var headers = {};
+      if (TOKEN) headers["X-Admin-Token"] = TOKEN;
+      await fetch("/api/logout", { method: "POST", headers: headers, credentials: "same-origin" });
+    } catch (e) { /* ağ hatasında da sayfayı yenile */ }
+    location.reload();
+  });
+  setInterval(function () {
+    if (!ME) return;
+    if (!$("auto-refresh").checked) return;
+    if (document.hidden) return;
+    refreshState();
+    if (ACTIVE_TAB === "eval" && EVAL_BATCH && !SELECTED_JOB) loadEval(EVAL_BATCH, true);
+    if (ACTIVE_TAB === "queue") loadQueue();
+  }, 3000);
+  (async function init() {
+    var ok = await loadMe();
+    if (!ok) return;
+    await afterAuth();
   })();
 })();
 </script>

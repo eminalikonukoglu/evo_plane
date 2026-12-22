@@ -12,6 +12,9 @@ Uçlar (hepsi JSON; CSV uçları ``text/csv``)::
 
     GET  /                                      → tek sayfa HTML (admin.assets)
     GET  /api/health                            → {"ok": true, ...}
+    GET  /api/me                                → oturum kimliği + rol yetkileri (auth_mode, can_write, ...)
+    POST /api/login                             → kullanıcı adı + parola → imzalı oturum çerezi (users modu)
+    POST /api/logout                            → oturum çerezini siler (stateless imza; sunucu oturum tutmaz)
     GET  /api/defaults                          → varsayılan tanım paketi, eksenler, presetler, CSV kolonları
     GET  /api/state                             → kuyruk özeti + işçiler + partiler + son 10
                                                   denetim kaydı (``audit``)
@@ -38,9 +41,19 @@ Uçlar (hepsi JSON; CSV uçları ``text/csv``)::
                                                   running → cancel_requested (kooperatif)
     POST /api/queue/retry-failed                → tüm hatalı/iptalleri yeniden kuyruğa al
 
-Güvenlik: varsayılan bağlantı ``127.0.0.1``; ``--token`` verilirse tüm uçlar
-``X-Admin-Token`` başlığı ya da ``?token=`` ister. Telemetri yolu
-``safe_name`` ile kısıtlanır; gövde boyutu 32 MB ile sınırlıdır.
+Güvenlik / kimlik doğrulama modları:
+
+* **open** — ne ``--users-file`` ne ``--token`` verilmiş: eski açık localhost davranışı.
+* **token** — yalnız ``--token``: tüm uçlar ``X-Admin-Token`` başlığı ya da ``?token=`` ister.
+* **users** — ``--users-file``: ``GET /``, ``GET /api/health``, ``POST /api/login`` ve
+  ``POST /api/logout`` dışındaki uçlar ``evo_admin_session`` çerezi ister; ``--token``
+  ayrıca verilmişse token da kabul edilir ve admin sayılır. Roller: ``viewer``
+  (salt okuma), ``operator`` (yazma; silme hariç), ``admin`` (hepsi). Yetki tablosu
+  ``_ROLE_POLICY`` içindedir. ``admin/auth.py`` kullanıcı dosyası + çerez imzasını yönetir.
+
+TLS: ``create_server(..., ssl_certfile=..., ssl_keyfile=...)`` sertifika + anahtar
+birlikte verilirse TLS 1.2+ ile sarar ve çerezleri ``Secure`` işaretler. Telemetri
+yolu ``safe_name`` ile kısıtlanır; gövde boyutu 32 MB ile sınırlıdır.
 
 Sahiplik: A1 (W6 genişletmesi) — yalnız ``admin/`` klasörüne yazar.
 """
@@ -54,6 +67,7 @@ import gzip
 import json
 import math
 import re
+import ssl
 import sys
 import time
 import webbrowser
@@ -64,7 +78,18 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from admin.assets import ADMIN_HTML
-from admin.evaluation import breakdown, compare_evaluations, weighted_metrics
+from admin.auth import (
+    SESSION_COOKIE,
+    cookie_header,
+    get_cookie,
+    list_users,
+    load_users_file,
+    make_session_cookie,
+    read_session_cookie,
+    role_allows,
+    verify_credentials,
+)
+from admin.evaluation import DIMENSIONS, compare_evaluations
 from engine.store import (
     DEFAULT_OPTIONS,
     DEFAULT_QUEUE_PATH,
@@ -97,8 +122,6 @@ ADMIN_SCHEMA: str = "w6_admin/1"
 MAX_BODY_BYTES: int = 32 * 1024 * 1024
 #: Telemetri yanıtında en çok satır (seyreltme ile).
 TELEMETRY_MAX_ROWS: int = 500
-#: Değerlendirme satırı üst sınırı (JSON yanıtı şişmesin).
-EVALUATION_MAX_ROWS: int = 250_000
 #: Değerlendirme yanıtındaki ``rows`` sayfası: varsayılan ve en çok satır.
 EVALUATION_PAGE_DEFAULT: int = 500
 EVALUATION_PAGE_MAX: int = 5000
@@ -124,6 +147,58 @@ DEF_DISCOVERY_MAX_PRESETS: int = 20
 _OPTION_OVERRIDE_KEYS: tuple[str, ...] = ("use_twin_commands", "cruise_speedup")
 
 _PROFILES: tuple[str, ...] = ("takeoff", "climb", "cruise", "approach", "landing", "full_mission")
+
+#: Eski token modunun 401 iletisi (mevcut davranış / testler için aynen korunur).
+_LEGACY_AUTH_ERROR: str = "yetkisiz: X-Admin-Token başlığı ya da ?token= gerekli"
+#: Kullanıcı modunda kimlik gerektirmeyen uçlar (HTML iskeleti veri içermez).
+_PUBLIC_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", "/"),
+        ("GET", "/api/health"),
+        ("POST", "/api/login"),
+        ("POST", "/api/logout"),
+    }
+)
+#: Rol tabanlı uç politikası: (yol deseni, HTTP metotları, gereken en düşük rol).
+#: Tüm GET uçları viewer'a açıktır; burada eşleşmeyen GET dışı metotlar operator sayılır.
+_ROLE_POLICY: tuple[tuple[re.Pattern[str], frozenset[str], str], ...] = (
+    (re.compile(r"^/api/batches/[^/]+/delete$"), frozenset({"POST"}), "admin"),
+    (
+        re.compile(r"^/api/batches/(?:generate|import|estimate)$"),
+        frozenset({"POST"}),
+        "operator",
+    ),
+    (re.compile(r"^/api/csv/export$"), frozenset({"POST"}), "operator"),
+    (
+        re.compile(r"^/api/batches/[^/]+/(?:retry-failed|cancel)$"),
+        frozenset({"POST"}),
+        "operator",
+    ),
+    (re.compile(r"^/api/jobs/\d+/(?:retry|cancel)$"), frozenset({"POST"}), "operator"),
+    (re.compile(r"^/api/queue/retry-failed$"), frozenset({"POST"}), "operator"),
+)
+
+
+def _required_role(method: str, path: str) -> str:
+    """İstek için gereken en düşük rolü ``_ROLE_POLICY`` tablosundan çıkarır."""
+    if method == "GET":
+        return "viewer"
+    for pattern, methods, need in _ROLE_POLICY:
+        if method in methods and pattern.fullmatch(path):
+            return need
+    return "operator"
+
+
+def _role_denial(role: str, method: str, path: str) -> tuple[int, dict[str, str]] | None:
+    """Rol yetmiyorsa ``(403, gövde)``, yetiyorsa ``None`` döner."""
+    if role == "viewer" and method != "GET":
+        return 403, {"error": "bu işlem için yetki yok (rol: viewer)"}
+    need = _required_role(method, path)
+    if role_allows(role, need):
+        return None
+    if need == "admin":
+        return 403, {"error": "bu işlem için admin rolü gerekli"}
+    return 403, {"error": f"bu işlem için yetki yok (rol: {role})"}
 
 
 def default_def_bundle() -> dict[str, Any]:
@@ -454,6 +529,9 @@ class AdminApp:
         token: İsteğe bağlı paylaşılan sır (X-Admin-Token / ?token=).
         stale_s: İşçi kalp atışı bayat eşiği (saniye).
         flights_per_second: Süre tahmini için ölçülen hız (uçuş/sn).
+        users_file: Kullanıcı JSON dosyası (``admin.auth``). Verilirse kimlik doğrulama
+            ``users`` moduna geçer; dosya yok/bozuksa açılışta hata fırlatır.
+        session_hours: ``users`` modunda oturum çerezinin ömrü (saat).
     """
 
     def __init__(
@@ -465,6 +543,8 @@ class AdminApp:
         token: str | None = None,
         stale_s: float = 30.0,
         flights_per_second: float = DEFAULT_FLIGHTS_PER_SECOND,
+        users_file: str | Path | None = None,
+        session_hours: float = 12.0,
     ) -> None:
         self.queue_path = Path(queue_path)
         self.runs_root = Path(runs_root) if runs_root else None
@@ -472,6 +552,18 @@ class AdminApp:
         self.token = token or None
         self.stale_s = float(stale_s)
         self.flights_per_second = float(flights_per_second)
+        self.ssl_enabled = False
+        self.users_file = Path(users_file) if users_file not in (None, "") else None
+        self.session_hours = float(session_hours)
+        if not math.isfinite(self.session_hours) or self.session_hours <= 0:
+            raise ValueError("session_hours pozitif ve sonlu olmalı")
+        if self.users_file is not None:
+            self.auth_mode = "users"
+            load_users_file(self.users_file)
+        elif self.token:
+            self.auth_mode = "token"
+        else:
+            self.auth_mode = "open"
         with self.store() as store:
             if store.get_default_def() is None:
                 store.set_default_def(default_def_bundle())
@@ -492,15 +584,39 @@ class AdminApp:
         parsed = urlsplit(raw_path)
         path = parsed.path
         query = parse_qs(parsed.query)
-        if not self._authorized(query, headers or {}):
-            return self._json(401, {"error": "yetkisiz: X-Admin-Token başlığı ya da ?token= gerekli"})
-        actor = _request_actor(headers)
         method = method.upper()
+        headers = headers or {}
+        # Kimlik doğrulama + rol kontrolü yönlendirmeden ÖNCE yapılır.
+        # Public uçlar yalnız users modunda kimliksiz erişilebilir; token/open modları
+        # eski davranışını korur (token modunda / ve /api/health dahil her uç token ister).
+        public = self.auth_mode == "users" and (method, path) in _PUBLIC_ROUTES
+        identity = self._authenticate(query, headers)
+        if not public:
+            if identity is None:
+                if self.auth_mode == "users":
+                    return self._json(
+                        401, {"error": "yetkisiz: giriş gerekli", "auth_required": True}
+                    )
+                return self._json(401, {"error": _LEGACY_AUTH_ERROR})
+            denial = _role_denial(identity["role"], method, path)
+            if denial is not None:
+                return self._json(denial[0], denial[1])
+        actor = identity["username"] if identity is not None else _request_actor(headers)
         try:
             if method == "GET" and path == "/":
                 return self._page()
             if method == "GET" and path == "/api/health":
                 return self._json(200, {"ok": True, "schema": ADMIN_SCHEMA, "time": time.time()})
+            if method == "GET" and path == "/api/me":
+                if identity is None:  # savunma: public olmayan yolda kimlik zorunlu
+                    return self._json(
+                        401, {"error": "yetkisiz: giriş gerekli", "auth_required": True}
+                    )
+                return self._api_me(identity)
+            if method == "POST" and path == "/api/login":
+                return self._api_login(self._json_body(body))
+            if method == "POST" and path == "/api/logout":
+                return self._api_logout(identity)
             if method == "GET" and path == "/api/defaults":
                 return self._api_defaults()
             if method == "GET" and path == "/api/state":
@@ -558,17 +674,116 @@ class AdminApp:
         except (ValueError, TypeError) as exc:
             return self._json(400, {"error": str(exc)})
 
-    def _authorized(self, query: dict[str, list[str]], headers: dict[str, str]) -> bool:
+    def _token_matches(self, query: dict[str, list[str]], headers: dict[str, str]) -> bool:
+        """``X-Admin-Token`` başlığı ya da ``?token=`` paylaşılan sırla eşleşiyor mu?"""
         if not self.token:
-            return True
-        header_token = None
+            return False
         for key, value in headers.items():
             if key.lower() == "x-admin-token":
-                header_token = value
+                if value == self.token:
+                    return True
                 break
-        if header_token == self.token:
-            return True
         return (query.get("token") or [None])[0] == self.token
+
+    def _authenticate(
+        self, query: dict[str, list[str]], headers: dict[str, str]
+    ) -> dict[str, str] | None:
+        """İstek kimliğini çıkarır → ``{"username", "role", "via"}`` ya da ``None``.
+
+        * ``users`` modu: geçerli token → ``token/admin``; geçerli oturum çerezi →
+          çerezdeki kullanıcı/rol. ``X-Admin-Actor`` bu modda yok sayılır.
+        * ``token`` modu: eski davranış; token yoksa ``None``, aktör ``X-Admin-Actor``
+          ya da ``"admin"``.
+        * ``open`` modu: her istek admin; aktör ``X-Admin-Actor`` ya da ``"admin"``.
+        """
+        if self.auth_mode == "users":
+            if self.token and self._token_matches(query, headers):
+                return {"username": "token", "role": "admin", "via": "token"}
+            cookie_value = get_cookie(headers, SESSION_COOKIE)
+            if cookie_value and self.users_file is not None:
+                try:
+                    data = load_users_file(self.users_file)
+                except (OSError, ValueError):
+                    return None
+                session = read_session_cookie(data["session_secret"], cookie_value)
+                if session is not None:
+                    return {
+                        "username": session["username"],
+                        "role": session["role"],
+                        "via": "session",
+                    }
+            return None
+        if self.auth_mode == "token":
+            if not self._token_matches(query, headers):
+                return None
+            return {"username": _request_actor(headers), "role": "admin", "via": "token"}
+        return {"username": _request_actor(headers), "role": "admin", "via": "open"}
+
+    def _authorized(self, query: dict[str, list[str]], headers: dict[str, str]) -> bool:
+        """Geriye uyumluluk sarmalayıcısı: istek kimliği çıkarılabiliyor mu?"""
+        return self._authenticate(query, headers) is not None
+
+    # ------------------------------------------------------------ kimlik uçları
+    def _api_me(self, identity: dict[str, str]) -> tuple[int, bytes, str, dict[str, str]]:
+        """Oturum kimliği + rol yetkileri (UI giriş katmanı ve rol duyarlılığı için)."""
+        role = identity["role"]
+        return self._json(
+            200,
+            {
+                "auth_mode": self.auth_mode,
+                "username": identity["username"],
+                "role": role,
+                "can_write": role_allows(role, "operator"),
+                "can_delete": role_allows(role, "admin"),
+                "can_admin": role_allows(role, "admin"),
+            },
+        )
+
+    def _api_login(self, payload: dict[str, Any]) -> tuple[int, bytes, str, dict[str, str]]:
+        """Kullanıcı adı + parola doğrular, imzalı oturum çerezini ``Set-Cookie`` ile döner."""
+        if self.auth_mode != "users" or self.users_file is None:
+            raise ApiError(400, "kullanıcı girişi bu sunucuda etkin değil (açık/token modu)")
+        username = payload.get("username")
+        password = payload.get("password")
+        if not isinstance(username, str) or not isinstance(password, str):
+            raise ApiError(401, "kullanıcı adı veya parola hatalı")
+        try:
+            role = verify_credentials(self.users_file, username, password)
+            if role is None:
+                raise ApiError(401, "kullanıcı adı veya parola hatalı")
+            data = load_users_file(self.users_file)
+        except ApiError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise ApiError(503, "kullanıcı dosyası okunamadı; yöneticiye başvurun") from exc
+        cookie_value = make_session_cookie(
+            data["session_secret"], username, role, hours=self.session_hours
+        )
+        session_cookie = cookie_header(
+            SESSION_COOKIE,
+            cookie_value,
+            max_age_s=round(self.session_hours * 3600.0),
+            secure=self.ssl_enabled,
+        )
+        with self.store() as store:
+            store.add_audit(username, "auth.login", target="-", detail="giriş")
+        status, raw, content_type, _ = self._json(
+            200, {"ok": True, "username": username, "role": role}
+        )
+        return status, raw, content_type, {"Set-Cookie": session_cookie}
+
+    def _api_logout(
+        self, identity: dict[str, str] | None
+    ) -> tuple[int, bytes, str, dict[str, str]]:
+        """Çerezi siler (``Max-Age=0``); imza istemcide olduğundan sunucuda oturum tutulmaz."""
+        if self.auth_mode == "users" and identity is not None:
+            with self.store() as store:
+                store.add_audit(identity["username"], "auth.logout", target="-", detail="çıkış")
+        clear_cookie = cookie_header(
+            SESSION_COOKIE, "", max_age_s=0, secure=self.ssl_enabled
+        )
+        status, raw, content_type, _ = self._json(200, {"ok": True})
+        return status, raw, content_type, {"Set-Cookie": clear_cookie}
 
     @staticmethod
     def _json(status: int, payload: dict[str, Any]) -> tuple[int, bytes, str, dict[str, str]]:
@@ -598,7 +813,11 @@ class AdminApp:
         return loaded
 
     def _page(self) -> tuple[int, bytes, str, dict[str, str]]:
-        safe_token = (self.token or "").replace("\\", "\\\\").replace('"', '\\"')
+        # users modunda GET / herkese açıktır; paylaşılan token HTML'e GÖMÜLMEZ
+        # (aksi halde girişsiz ziyaretçi token'ı okuyup admin olabilirdi). Token'lı
+        # istemciler başlık/query ile çalışır; tarayıcı oturum çerezini kullanır.
+        embed_token = (self.token or "") if self.auth_mode != "users" else ""
+        safe_token = embed_token.replace("\\", "\\\\").replace('"', '\\"')
         html = ADMIN_HTML.replace("__TOKEN__", safe_token)
         return self._bytes(200, html.encode("utf-8"), "text/html; charset=utf-8")
 
@@ -676,6 +895,7 @@ class AdminApp:
                 "server": {
                     "runs_root": str(self.runs_root) if self.runs_root is not None else None,
                     "token_required": bool(self.token),
+                    "auth_mode": self.auth_mode,
                     "flights_per_second_estimate": self.flights_per_second,
                 },
             },
@@ -803,78 +1023,100 @@ class AdminApp:
             },
         )
 
-    @staticmethod
-    def _done_probabilities(rows: list[dict[str, Any]]) -> dict[str, float]:
-        """Tamamlanan işlerden ``scenario_id → probability`` haritası çıkarır."""
-        return {
-            str(row["scenario_id"]): row["probability"]
-            for row in rows
-            if row["status"] == "done"
-            and isinstance(row.get("probability"), (int, float))
-            and not isinstance(row.get("probability"), bool)
-        }
-
     def _compute_evaluation(
         self, batch_id: str, *, rows_limit: int = EVALUATION_PAGE_DEFAULT, rows_offset: int = 0
     ) -> dict[str, Any]:
-        """Partinin değerlendirme yanıtını hesaplar (parti yoksa 404).
+        """Partinin değerlendirme yanıtını SQL agregasyonlarıyla hesaplar (parti yoksa 404).
 
-        Kartlar/metrics/weighted/outcome/sebep/``max_g`` hesapları tüm işler
-        üzerinden yapılır; yalnız ``rows`` sayfalanır (``rows_limit`` /
-        ``rows_offset``). ``rows_total`` partideki tüm iş sayısıdır
-        (``counts.total``); ``EVALUATION_MAX_ROWS`` üstü partilerde ``all_rows``
-        kırpılmış olabileceğinden son sayfalar eksik dönebilir, ``rows_total``
-        yine gerçek toplamı gösterir.
+        Tüm iş satırları belleğe yüklenmez: sayaçlar/outcome/``infra_failures``/
+        ``max_g``/ağırlıklı toplamlar SQL tarafında (``evaluation_aggregates``),
+        başarısızlık sebepleri ``json_each`` ile (``failure_reason_counts``)
+        hesaplanır. Yalnız ``done`` özetleri (``metrics.evaluate`` için zorunlu),
+        senaryo haritası (RCA bağlamı için tüm işlerin senaryosu) ve istenen
+        ``rows`` sayfası (``rows_limit`` / ``rows_offset``, SQL ``LIMIT/OFFSET``)
+        okunur. ``rows_total`` partideki tüm iş sayısıdır (``counts.total``);
+        ``rows_truncated`` sayfadan sonra iş kalıp kalmadığını gösterir.
         """
         with self.store() as store:
             batch = store.get_batch(batch_id)
             if batch is None:
                 raise ApiError(404, f"parti bulunamadı: {batch_id}")
-            inputs = store.evaluation_inputs(batch_id)
-            rows = store.list_jobs(batch_id=batch_id, limit=EVALUATION_MAX_ROWS, order="asc")
-        summaries = inputs["summaries"]
-        counts = inputs["counts"]
-        outcomes = {name: 0 for name in JOB_OUTCOMES}
-        for row in rows:
-            if row["status"] == "done" and row["outcome"] in outcomes:
-                outcomes[str(row["outcome"])] += 1
+            agg = store.evaluation_aggregates(batch_id)
+            if agg is None:  # savunma: parti az önce bulundu
+                raise ApiError(404, f"parti bulunamadı: {batch_id}")
+            summaries = store.done_summaries(batch_id)
+            # Senaryo haritası yalnız RCA bağlamı (metrics.evaluate) için gerekli;
+            # tamamlanmış iş yoksa tüm senaryo JSON'larını çözmeye gerek yok.
+            scenarios = store.scenario_map(batch_id) if summaries else {}
+            page = store.list_jobs(
+                batch_id=batch_id, limit=rows_limit, offset=rows_offset, order="asc"
+            )
+            reasons = store.failure_reason_counts(batch_id, limit=20)
+        evaluated = len(summaries)
         metrics_payload: dict[str, Any] | None = None
         if summaries:
             from metrics.engine import evaluate  # tembel: yalnız değerlendirmede
 
             try:
-                metrics_payload = evaluate(summaries, 0, scenarios=inputs["scenarios"])
+                metrics_payload = evaluate(summaries, 0, scenarios=scenarios)
             except ValueError as exc:
                 metrics_payload = {"error": str(exc)}
-        reasons: Counter[str] = Counter()
-        for row in rows:
-            for reason in row["failure_reasons"]:
-                reasons[str(reason)] += 1
-        gs = [
-            float(row["max_g"]) for row in rows
-            if row["status"] == "done" and isinstance(row["max_g"], (int, float))
-        ]
+        # Ağırlıklı metrikler SQL toplamlarından kurulur (ek satır yüklemesi yok);
+        # ``weighted`` toplamları ``status='done' AND probability IS NOT NULL``
+        # satırlardandır. Normal ``complete()`` işlerinde eski
+        # ``weighted_metrics(summaries, {sid: p})`` çıktısıyla birebirdir; NULL/
+        # eksik olasılık p=0 katkısı verir. Dejenere durumlarda (negatif olasılık,
+        # aynı ``scenario_id``'li kopya satır, bool olasılık) bu bir agregat
+        # hesabıdır: SQL negatif değeri toplama katar ve kopya satırları ayrı
+        # sayar; satır-tabanlı eski hesap p'yi 0'a kırpar, senaryo kimliğiyle
+        # tek değere indirgerdi.
+        w_agg = agg["weighted"]
+        w_success = float(w_agg["success"])
+        w_partial = float(w_agg["partial"])
+        w_failure = float(w_agg["failure"])
+        mass = w_success + w_partial + w_failure
+        if mass > 0.0:
+            full_rate: float | None = w_success / mass
+            partial_rate: float | None = w_partial / mass
+            failure_rate: float | None = w_failure / mass
+            max_g_mass = float(w_agg["max_g_mass"])
+            avg_max_g: float | None = (
+                float(w_agg["max_g_sum"]) / max_g_mass if max_g_mass > 0.0 else None
+            )
+        else:
+            full_rate = None
+            partial_rate = None
+            failure_rate = None
+            avg_max_g = None
+        full_count = sum(1 for summary in summaries if summary.get("outcome") == "full_success")
+        weighted = {
+            "evaluated": evaluated,
+            "probability_mass": mass,
+            "full_success_rate": full_rate,
+            "partial_success_rate": partial_rate,
+            "failure_rate": failure_rate,
+            "avg_max_g": avg_max_g,
+            "unweighted_full_success_rate": (full_count / evaluated) if evaluated > 0 else None,
+        }
+        g_agg = agg["max_g"]
         max_g_stats = (
-            {"min": min(gs), "mean": sum(gs) / len(gs), "max": max(gs)} if gs else None
+            None
+            if g_agg is None
+            else {"min": g_agg["min"], "mean": g_agg["mean"], "max": g_agg["max"]}
         )
-        infra_failures = sum(1 for row in rows if row.get("infra_failure"))
-        weighted = weighted_metrics(summaries, self._done_probabilities(rows))
         batch_public = {k: v for k, v in batch.items() if k != "def_bundle"}
-        page = rows[rows_offset : rows_offset + rows_limit]
-        rows_total = int(counts["total"])
+        rows_total = int(agg["counts"]["total"])
         return {
             "schema": ADMIN_SCHEMA,
             "batch": batch_public,
-            "counts": counts,
-            "evaluated": len(summaries),
+            "counts": agg["counts"],
+            "evaluated": evaluated,
             "ready": bool(summaries),
             "metrics": metrics_payload,
             "weighted": weighted,
-            "infra_failures": infra_failures,
-            "outcomes": outcomes,
-            "top_failure_reasons": [
-                {"reason": reason, "count": count} for reason, count in reasons.most_common(20)
-            ],
+            "infra_failures": int(agg["infra_failures"]),
+            "outcomes": agg["outcomes"],
+            "top_failure_reasons": reasons,
             "max_g": max_g_stats,
             "rows": page,
             "rows_total": rows_total,
@@ -904,19 +1146,55 @@ class AdminApp:
         return self._json(200, payload)
 
     def _api_breakdown(self, batch_id: str) -> tuple[int, bytes, str, dict[str, str]]:
+        """Boyut/kova kırılımı: SQL kovaları (``breakdown_aggregates``); satır yüklenmez."""
         with self.store() as store:
             batch = store.get_batch(batch_id)
             if batch is None:
                 raise ApiError(404, f"parti bulunamadı: {batch_id}")
-            inputs = store.evaluation_inputs(batch_id)
-            rows = store.list_jobs(batch_id=batch_id, limit=EVALUATION_MAX_ROWS, order="asc")
-        probabilities = {
-            str(row["scenario_id"]): row["probability"]
-            for row in rows
-            if isinstance(row.get("probability"), (int, float))
-            and not isinstance(row.get("probability"), bool)
-        }
-        dimensions = breakdown(rows, inputs["scenarios"], probabilities=probabilities)
+            raw_dimensions = store.breakdown_aggregates(batch_id)
+        if raw_dimensions is None:  # savunma: parti az önce bulundu
+            raise ApiError(404, f"parti bulunamadı: {batch_id}")
+        labels = dict(DIMENSIONS)
+        dimensions: list[dict[str, Any]] = []
+        for raw_dim in raw_dimensions:
+            buckets: list[dict[str, Any]] = []
+            for raw in raw_dim["buckets"]:
+                evaluated = int(raw["evaluated"])
+                full_success = int(raw["full_success"])
+                max_g_count = int(raw["max_g_count"])
+                weighted_done_mass = float(raw["weighted_done_mass"])
+                weighted_success = float(raw["weighted_success"])
+                buckets.append(
+                    {
+                        "key": raw["key"],
+                        "n": int(raw["n"]),
+                        "evaluated": evaluated,
+                        "full_success": full_success,
+                        "partial_success": int(raw["partial_success"]),
+                        "failure": int(raw["failure"]),
+                        "full_success_rate": (
+                            (full_success / evaluated) if evaluated else None
+                        ),
+                        "avg_max_g": (
+                            (float(raw["max_g_sum"]) / max_g_count)
+                            if max_g_count
+                            else None
+                        ),
+                        "probability_sum": float(raw["probability_sum"]),
+                        "weighted_full_success_rate": (
+                            (weighted_success / weighted_done_mass)
+                            if weighted_done_mass > 0.0
+                            else None
+                        ),
+                    }
+                )
+            dimensions.append(
+                {
+                    "dimension": raw_dim["dimension"],
+                    "label": labels.get(raw_dim["dimension"], raw_dim["dimension"]),
+                    "buckets": buckets,
+                }
+            )
         return self._json(200, {"batch_id": batch_id, "dimensions": dimensions})
 
     def _api_compare(self, query: dict[str, list[str]]) -> tuple[int, bytes, str, dict[str, str]]:
@@ -924,8 +1202,11 @@ class AdminApp:
         b_id = ((query.get("b") or [""])[0] or "").strip()
         if not a_id or not b_id:
             raise ApiError(400, "a ve b parti kimlikleri gerekli")
-        ev_a = self._compute_evaluation(a_id)
-        ev_b = self._compute_evaluation(b_id)
+        # ``compare_evaluations`` yalnız batch/evaluated/metrics/max_g kullanır;
+        # gereksiz 500 satırlık sayfa çekmemek için tek satırlık sayfa istenir
+        # (404 davranışı ve diğer alanlar aynı kalır).
+        ev_a = self._compute_evaluation(a_id, rows_limit=1)
+        ev_b = self._compute_evaluation(b_id, rows_limit=1)
         return self._json(200, compare_evaluations(ev_a, ev_b))
 
     def _api_telemetry(self, job_id: int) -> tuple[int, bytes, str, dict[str, str]]:
@@ -1308,20 +1589,59 @@ class _AdminHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self._dispatch("POST")
 
+    def do_PUT(self) -> None:
+        self._dispatch("PUT")
+
+    def do_DELETE(self) -> None:
+        self._dispatch("DELETE")
+
     def log_message(self, format: str, *args: Any) -> None:
         if getattr(self.server, "verbose", False):
             super().log_message(format, *args)
 
 
 def create_server(
-    app: AdminApp, host: str = "127.0.0.1", port: int = 8765, *, verbose: bool = False
+    app: AdminApp,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    verbose: bool = False,
+    ssl_certfile: str | Path | None = None,
+    ssl_keyfile: str | Path | None = None,
 ) -> ThreadingHTTPServer:
-    """``AdminApp`` için çok iş parçacıklı HTTP sunucusu kurar (``port=0`` → boş port)."""
+    """``AdminApp`` için çok iş parçacıklı HTTP sunucusu kurar (``port=0`` → boş port).
+
+    ``ssl_certfile`` ve ``ssl_keyfile`` birlikte verilirse TLS 1.2+ bağlamı oluşturulur,
+    yuva sarılır ve ``app.ssl_enabled = True`` yapılır (çerezler ``Secure`` işaretlenir).
+    Yalnız biri verilmişse ``ValueError`` fırlatılır.
+    """
+    if bool(ssl_certfile) != bool(ssl_keyfile):
+        raise ValueError("TLS için --ssl-cert ve --ssl-key birlikte verilmeli")
+    context: ssl.SSLContext | None = None
+    if ssl_certfile and ssl_keyfile:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(certfile=str(ssl_certfile), keyfile=str(ssl_keyfile))
     server = ThreadingHTTPServer((host, int(port)), _AdminHandler)
     server.daemon_threads = True
     server.app = app  # type: ignore[attr-defined]
     server.verbose = verbose  # type: ignore[attr-defined]
+    if context is not None:
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    app.ssl_enabled = context is not None
     return server
+
+
+def _auth_banner(app: AdminApp, user_count: int) -> str:
+    """Başlangıç çıktısı için auth modu açıklaması."""
+    if app.auth_mode == "users":
+        text = f"kullanıcı girişi ({user_count} kullanıcı)"
+        if app.token:
+            text += " + token"
+        return text
+    if app.auth_mode == "token":
+        return "token gerekli (X-Admin-Token / ?token=)"
+    return "açık mod (kimlik doğrulama yok; yalnız localhost önerilir)"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1336,6 +1656,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="dinleme adresi (varsayılan 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="port (varsayılan 8765)")
     parser.add_argument("--token", default=None, help="isteğe bağlı paylaşılan sır (X-Admin-Token/?token=)")
+    parser.add_argument(
+        "--users-file",
+        default=None,
+        help="kullanıcı JSON dosyası (varsa kullanıcı adı + parola ile giriş istenir)",
+    )
+    parser.add_argument(
+        "--session-hours",
+        type=float,
+        default=12.0,
+        help="oturum çerezi geçerliliği (saat; varsayılan 12)",
+    )
+    parser.add_argument(
+        "--ssl-cert",
+        default=None,
+        help="TLS sertifika dosyası (PEM; --ssl-key ile birlikte verilmeli)",
+    )
+    parser.add_argument(
+        "--ssl-key",
+        default=None,
+        help="TLS özel anahtar dosyası (PEM; --ssl-cert ile birlikte verilmeli)",
+    )
     parser.add_argument("--runs-root", default=None, help="koşum çıktı kökü (telemetri yedeği)")
     parser.add_argument(
         "--defs-root",
@@ -1346,23 +1687,53 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--open", action="store_true", help="tarayıcıyı otomatik aç")
     parser.add_argument("--verbose", action="store_true", help="HTTP istek günlüğünü bas")
     args = parser.parse_args(argv)
-    app = AdminApp(
-        args.queue,
-        runs_root=args.runs_root,
-        defs_root=args.defs_root,
-        token=args.token,
-        stale_s=float(args.stale_s),
-    )
-    server = create_server(app, args.host, int(args.port), verbose=bool(args.verbose))
+    try:
+        app = AdminApp(
+            args.queue,
+            runs_root=args.runs_root,
+            defs_root=args.defs_root,
+            token=args.token,
+            stale_s=float(args.stale_s),
+            users_file=args.users_file,
+            session_hours=float(args.session_hours),
+        )
+        user_count = (
+            len(list_users(app.users_file))
+            if app.auth_mode == "users" and app.users_file is not None
+            else 0
+        )
+        server = create_server(
+            app,
+            args.host,
+            int(args.port),
+            verbose=bool(args.verbose),
+            ssl_certfile=args.ssl_cert,
+            ssl_keyfile=args.ssl_key,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"Hata: {exc}", file=sys.stderr)
+        return 2
     host, port = server.server_address[0], server.server_address[1]
-    url = f"http://{host}:{port}/"
+    scheme = "https" if app.ssl_enabled else "http"
+    url = f"{scheme}://{host}:{port}/"
     print("KOVAN 2.0 — Yönetim Paneli (W6)")
-    print(f"  URL    : {url}" + ("  (token gerekli: ?token=… ya da X-Admin-Token)" if app.token else ""))
+    print(
+        f"  URL    : {url}"
+        + (
+            "  (token gerekli: ?token=… ya da X-Admin-Token)"
+            if app.auth_mode == "token"
+            else ""
+        )
+    )
+    print(f"  Yetki  : {_auth_banner(app, user_count)}")
     print(f"  Kuyruk : {Path(app.queue_path).resolve()}")
     print(f"  Motor  : ayrı süreç → python -m engine.worker --queue {args.queue}")
     print("  Durdurmak için Ctrl+C")
     if args.open:
-        webbrowser.open(url + (f"?token={quote(app.token)}" if app.token else ""))
+        token_suffix = (
+            f"?token={quote(app.token)}" if app.auth_mode == "token" and app.token else ""
+        )
+        webbrowser.open(url + token_suffix)
     try:
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:

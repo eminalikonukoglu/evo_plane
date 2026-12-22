@@ -1,0 +1,126 @@
+{
+  "id": 1,
+  "batch_id": "b20261222-060000-a1b2",
+  "scenario_id": "g42-000000",
+  "label": "w30 d270 m1.2 cg+0.05 engine s0.8 climb",
+  "notes": "",
+  "probability": 1.0,
+  "priority": 0,
+  "status": "done",
+  "attempts": 1,
+  "max_attempts": 2,
+  "worker_id": "worker-demo",
+  "reused": false,
+  "cancel_requested": false,
+  "infra_failure": false,
+  "outcome": "partial_success",
+  "max_g": 2.65,
+  "failure_reasons": [
+    "goaround_abort"
+  ],
+  "wall_s": 12.5,
+  "error": null,
+  "created_at": 1797919200.0,
+  "started_at": 1797919201.0,
+  "finished_at": 1797919213.5,
+  "updated_at": 1797919213.5,
+  "scenario_brief": {
+    "wind_speed_kt": 30.0,
+    "wind_direction_deg": 270.0,
+    "mass_kg": 14400.0,
+    "cg_offset_m": 0.05,
+    "failure_type": "engine",
+    "failure_onset_phase": "climb",
+    "failure_severity": 0.8,
+    "profile": "full_mission",
+    "seed": 42
+  },
+  "scenario_hash": "18499e318c7e8e4e845bbd64d0492a779cf8e41c4cefa703383d60207a68f0d3",
+  "def_hash": "313b8e3106599263aae5e092672b7fc3bb74b60e8c2ffd0d54a900552dbe1fe2",
+  "scenario": {
+    "cg_offset_m": 0.05,
+    "failure": {
+      "onset_phase": "climb",
+      "severity": 0.8,
+      "type": "engine"
+    },
+    "mass_kg": 14400.0,
+    "payload": {
+      "margin_kg": 2400.0
+    },
+    "phases": [
+      {
+        "altitude_ft": 500.0,
+        "duration_s": 40.0,
+        "evaluation_gate": "lateral_dev < 15 ft",
+        "name": "takeoff",
+        "speed_kt": 180.0,
+        "wind_envelope_kt": 40.0
+      },
+      {
+        "altitude_ft": 22000.0,
+        "duration_s": 120.0,
+        "evaluation_gate": "vspeed > 500 fpm",
+        "name": "climb",
+        "speed_kt": 350.0,
+        "wind_envelope_kt": 32.0
+      },
+      {
+        "altitude_ft": 22000.0,
+        "duration_s": 300.0,
+        "evaluation_gate": "alt_dev < 200 ft",
+        "name": "cruise",
+        "speed_kt": 450.0,
+        "wind_envelope_kt": 24.0
+      },
+      {
+        "altitude_ft": 8000.0,
+        "duration_s": 150.0,
+        "evaluation_gate": "sink_rate < 3000 fpm",
+        "name": "descent",
+        "speed_kt": 300.0,
+        "wind_envelope_kt": 28.0
+      },
+      {
+        "altitude_ft": 1500.0,
+        "duration_s": 90.0,
+        "evaluation_gate": "glim_slip < 5 deg",
+        "name": "approach",
+        "speed_kt": 180.0,
+        "wind_envelope_kt": 36.0
+      },
+      {
+        "altitude_ft": 0.0,
+        "duration_s": 60.0,
+        "evaluation_gate": "sink_rate < 600 fpm",
+        "name": "landing",
+        "speed_kt": 140.0,
+        "wind_envelope_kt": 40.0
+      }
+    ],
+    "profile": "full_mission",
+    "scenario_id": "g42-000000",
+    "seed": 42,
+    "wind": {
+      "direction_deg": 270.0,
+      "gust_kt": 4.5,
+      "shear": {
+        "enabled": true,
+        "top_alt_m": 600.0
+      },
+      "speed_kt": 30.0
+    }
+  },
+  "summary": {
+    "failure_reasons": [
+      "goaround_abort"
+    ],
+    "max_g": 2.65,
+    "outcome": "partial_success",
+    "scenario_id": "g42-000000",
+    "sink_rate_ms": 1.2,
+    "tailstrike": false,
+    "tier": "tier1"
+  },
+  "run_dir": "artifacts/w6_runs/b20261222-060000-a1b2/g42-000000"
+}
