@@ -1301,8 +1301,9 @@ class PlayerBuilder:
         """
         if not payloads:
             raise ValueError("Timelapse için en az bir nesil snapshot gerekli")
-        data = [
-            {
+        data: list[dict[str, Any]] = []
+        for p in payloads:
+            entry: dict[str, Any] = {
                 "generation": p["generation"],
                 "metrics": p["metrics"],
                 "mesh": p["mesh"],
@@ -1312,8 +1313,14 @@ class PlayerBuilder:
                 "mesh_placeholder": bool(p.get("mesh_placeholder")),
                 "graph_placeholder": bool(p.get("graph_placeholder")),
             }
-            for p in payloads
-        ]
+            wall = p.get("wall_s")
+            if (
+                isinstance(wall, (int, float))
+                and not isinstance(wall, bool)
+                and math.isfinite(float(wall))
+            ):
+                entry["wall_s"] = float(wall)
+            data.append(entry)
         # "</" kaçışı: JSON'un <script> bloğunu erken kapatmasını engeller.
         data_json = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
 

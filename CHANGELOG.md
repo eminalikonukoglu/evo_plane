@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
 
 ## [Unreleased]
 
+### Added
+- **W8 hazırlığı — 30 epokluk `run-gens`:** `orchestrator.multigen.run_generations(early_stop=True, base_use_twin=True)`; gen_000 varsayılan twin-real (`--base-fallback` eski fallback davranışı), `--no-early-stop` plateau erken duruşunu kapatır (planlanan `--n` nesil koşar; süre bütçesi geçerli); her nesil sonunda `<root>/epoch_times.json` atomik güncellenir (`epochs[].wall_s`, `run_wall_s`, `gradient_wall_s`, `total_wall_s`, `n_planned`, `completed_epochs`) ve zincir sonunda `<root>/run_generations_report.json` yazılır; CLI `Nesil süreleri` satırını basar. `timelapse.build` `epoch_times.json`/rapordan nesil süresini okuyup gömülü `evo-data`'ya `wall_s` olarak ekler; oynatıcı etiketi `Gen 5 · 6/30 · süre 71,2 sn` gösterir (süre yoksa eski davranış). Testler: multigen +4, cli +1, timelapse +4; ruff temiz.
+
+### Changed
+- **W8 — 30 epokluk evrim koşusu (2026-12-22, `artifacts/w8_chain`):** 30/30 tamam, 0 hata, 22.4 dk, ort 44.4 sn/epok (min 40.6, max 51.7 sn); adil twin-real taban gen_000 (%90, p99 3,205, skor 0,5443); şampiyon **gen_014** (skor 0,5515, %95, p99 3,240); yalnız gen_014 `promoted`; gen_003 ve gen_008 %100 tam başarı ama G cezasından `held`; plateau `detected=True`; ayrıntı `docs/w8_chain_report.md`; HTML oynatıcı `artifacts/preview_w8/index.html` (30 nesil, süre etiketli; headless Edge ile doğrulandı).
+
 ## [0.16.0] - 2026-12-22 (W7 — uçuş kalitesi + UX/güvenlik: kalkış geçişi ve max G, `profile.approach_speed`, 54 UX denetimi hatası + 36 eksik özellik düzeltmesi, zincir 7 aynı-tohum taban koşusu)
 
 ### Added

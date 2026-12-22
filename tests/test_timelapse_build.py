@@ -161,3 +161,43 @@ def test_player_js_shows_epoch_duration_when_present() -> None:
 
     assert "wall_s" in APP_JS
     assert "sn" in APP_JS and "süre" in APP_JS
+
+
+def test_render_embeds_wall_s_into_evo_data(tmp_path: Path) -> None:
+    """``wall_s`` payload'dan gömülü ``evo-data`` JSON'una aktarılır (süre etiketi)."""
+    import json
+    import re
+
+    from timelapse.build import PlayerBuilder
+
+    payload = {
+        "generation": 3,
+        "metrics": {"generation": 3, "full_success_rate": 0.9, "max_g_p99": 3.2},
+        "mesh": {"points": [], "edges": []},
+        "flight_rows": [],
+        "mmd": "",
+        "mode": "real",
+        "real": None,
+        "mesh_placeholder": True,
+        "graph_placeholder": True,
+        "wall_s": 42.25,
+    }
+    builder = PlayerBuilder()
+    out = builder._render_and_write([payload], tmp_path / "out", "test")
+    html = out.read_text(encoding="utf-8")
+    match = re.search(
+        r'<script id="evo-data" type="application/json">(.*?)</script>', html, re.DOTALL
+    )
+    assert match is not None
+    data = json.loads(match.group(1))
+    assert data[0]["wall_s"] == 42.25
+
+    # wall_s yoksa alan eklenmez (eski davranış)
+    payload.pop("wall_s")
+    out2 = builder._render_and_write([payload], tmp_path / "out2", "test")
+    html2 = out2.read_text(encoding="utf-8")
+    match2 = re.search(
+        r'<script id="evo-data" type="application/json">(.*?)</script>', html2, re.DOTALL
+    )
+    assert match2 is not None
+    assert "wall_s" not in json.loads(match2.group(1))[0]
