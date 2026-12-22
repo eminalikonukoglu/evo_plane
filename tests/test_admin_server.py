@@ -46,6 +46,24 @@ _TINY = {
     "severities": [1.0],
     "onset_phases": None,
 }
+_FIVE = {
+    "speeds_kt": [0.0, 20.0, 40.0, 60.0, 80.0],
+    "directions_deg": [0.0],
+    "mass_fractions": [1.0],
+    "cg_offsets_m": [0.0],
+    "failure_types": ["none"],
+    "severities": [1.0],
+    "onset_phases": None,
+}
+_SIX = {
+    "speeds_kt": [0.0, 20.0, 40.0],
+    "directions_deg": [0.0],
+    "mass_fractions": [1.0],
+    "cg_offsets_m": [0.0],
+    "failure_types": ["none", "engine"],
+    "severities": [1.0],
+    "onset_phases": None,
+}
 
 
 def _serve(app: AdminApp) -> tuple[Any, threading.Thread, str]:
@@ -81,6 +99,7 @@ def _req(
     token: str | None = None,
     query_token: str | None = None,
     raw_body: bytes | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, Any, bytes, dict[str, str]]:
     url = base + path
     if query_token is not None:
@@ -95,6 +114,8 @@ def _req(
         headers["Content-Type"] = "application/json"
     if token is not None:
         headers["X-Admin-Token"] = token
+    if extra_headers:
+        headers.update(extra_headers)
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
@@ -971,7 +992,11 @@ def test_evaluation_infra_failures_and_weighted(admin: dict[str, Any]) -> None:
         jobs = store.claim(limit=100, worker_id="w-eval", lease_s=60.0)
     assert len(jobs) == 4
     probs = {job["scenario_id"]: float(job["probability"]) for job in jobs}
-    assert sum(probs.values()) == pytest.approx(1.0)
+    # Otomatik başlangıç fazı çizimi (onset_phases=None): satır olasılığı üretim modeli
+    # olasılığıdır (eksen ağırlıkları × P(tür) × P(faz|tür)); fazların tamamı çarpıma
+    # açılmadığından toplam ≤ 1'dir (2 none satırı 0.25 + 2 engine satırı P(faz) ile 0.075).
+    assert sum(probs.values()) == pytest.approx(0.575, abs=1e-9)
+    assert 0.0 < sum(probs.values()) <= 1.0 + 1e-9
     expected_full = 0.0
     expected_g_num = 0.0
     expected_g_den = 0.0
@@ -1237,3 +1262,473 @@ def test_compare_endpoint(admin: dict[str, Any]) -> None:
     assert status == 404
     status, err, _, _ = _req(base, "GET", f"/api/compare?a=yok_boyle&b={bid_b}")
     assert status == 404
+
+
+# ------------------------------------------- W6.2: sayfalama, parti işleri, denetim kaydı
+
+
+def _complete_jobs_sequentially(
+    admin: dict[str, Any], count: int, *, failure_last: bool = True
+) -> list[int]:
+    """Sıradaki ``count`` bekleyen işi tek tek sahiplenip tamamlar (sonuncusu failure)."""
+    ids: list[int] = []
+    for index in range(count):
+        with QueueStore(admin["queue"]) as store:
+            claimed = store.claim(limit=1, worker_id="w-seq", lease_s=60.0)
+        assert len(claimed) == 1
+        job = claimed[0]
+        fail = failure_last and index == count - 1
+        summary = {
+            "scenario_id": job["scenario_id"],
+            "tier": 1,
+            "outcome": "failure" if fail else "full_success",
+            "max_g": 7.0 if fail else 2.5,
+            "failure_reasons": ["crash"] if fail else [],
+            "tailstrike": False,
+        }
+        with QueueStore(admin["queue"]) as store:
+            assert store.complete(
+                job["id"],
+                lease_token=job["lease_token"],
+                summary=summary,
+                run_dir=str(admin["runs"] / safe_name(job["batch_id"])),
+            )
+        ids.append(int(job["id"]))
+    return ids
+
+
+def test_evaluation_rows_pagination(admin: dict[str, Any]) -> None:
+    """``evaluation``: ``rows`` sayfalanır; agregatlar tüm işler üzerinden aynı kalır."""
+    base = admin["base"]
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "sayfalama", "axes": _FIVE, "seed": 3},
+    )
+    assert status == 200 and created["count"] == 5
+    bid = created["batch_id"]
+    _complete_jobs_with_fake_results(admin, bid)
+    status, full, _, _ = _req(base, "GET", f"/api/batches/{bid}/evaluation")
+    assert status == 200
+    assert full["rows_total"] == 5 and full["counts"]["total"] == 5
+    assert full["rows_offset"] == 0 and full["rows_limit"] == 500
+    assert full["rows_truncated"] is False
+    all_ids = [r["id"] for r in full["rows"]]
+    assert len(all_ids) == 5 and all_ids == sorted(all_ids)
+    # 2 satırlık pencere: offset 1 → id 2 ve 3; kalan var → rows_truncated True.
+    status, page, _, _ = _req(
+        base, "GET", f"/api/batches/{bid}/evaluation?rows_limit=2&rows_offset=1"
+    )
+    assert status == 200
+    assert [r["id"] for r in page["rows"]] == [all_ids[1], all_ids[2]]
+    assert page["rows_total"] == 5 and page["rows_offset"] == 1 and page["rows_limit"] == 2
+    assert page["rows_truncated"] is True
+    # Son sayfa: offset 4, limit 2 → 1 satır, kırpılma yok.
+    status, last, _, _ = _req(
+        base, "GET", f"/api/batches/{bid}/evaluation?rows_limit=2&rows_offset=4"
+    )
+    assert status == 200
+    assert [r["id"] for r in last["rows"]] == [all_ids[4]]
+    assert last["rows_truncated"] is False and last["rows_offset"] == 4
+    # Offset toplamın ötesinde → boş sayfa, truncated False.
+    status, beyond, _, _ = _req(base, "GET", f"/api/batches/{bid}/evaluation?rows_offset=10")
+    assert status == 200 and beyond["rows"] == []
+    assert beyond["rows_total"] == 5 and beyond["rows_truncated"] is False
+    # Agregatlar sayfadan bağımsız: tüm yanıtlarda aynı.
+    aggregate_keys = (
+        "metrics", "weighted", "outcomes", "infra_failures", "top_failure_reasons",
+        "max_g", "counts", "evaluated", "ready",
+    )
+    for other in (page, last, beyond):
+        for key in aggregate_keys:
+            assert other[key] == full[key], key
+    assert full["evaluated"] == 5
+    # Sınır dışı parametreler → 400 (Türkçe hata).
+    status, err, _, _ = _req(base, "GET", f"/api/batches/{bid}/evaluation?rows_limit=0")
+    assert status == 400 and "rows_limit" in err["error"]
+    status, err, _, _ = _req(base, "GET", f"/api/batches/{bid}/evaluation?rows_limit=5001")
+    assert status == 400 and "rows_limit" in err["error"]
+    status, err, _, _ = _req(base, "GET", f"/api/batches/{bid}/evaluation?rows_offset=-1")
+    assert status == 400 and "rows_offset" in err["error"]
+    status, err, _, _ = _req(base, "GET", f"/api/batches/{bid}/evaluation?rows_limit=abc")
+    assert status == 400
+    # Bilinmeyen parti → 404.
+    status, _, _, _ = _req(base, "GET", "/api/batches/yok_boyle/evaluation?rows_limit=2")
+    assert status == 404
+
+
+def test_batch_jobs_endpoint_filters_paging_and_order(admin: dict[str, Any]) -> None:
+    """``/api/batches/<id>/jobs``: filtre, arama, sayfalama, sıralama, 400/404."""
+    base = admin["base"]
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "parti-isleri", "axes": _SIX, "seed": 6},
+    )
+    assert status == 200 and created["count"] == 6
+    bid = created["batch_id"]
+    done_ids = _complete_jobs_sequentially(admin, 3, failure_last=True)
+    # Kalan bekleyenlerden biri iptal edilir: 3 done, 2 pending, 1 canceled.
+    status, pending_page, _, _ = _req(
+        base, "GET", f"/api/batches/{bid}/jobs?status=pending&order=asc"
+    )
+    assert status == 200 and pending_page["total"] == 3
+    cancel_id = pending_page["jobs"][0]["id"]
+    status, _, _, _ = _req(base, "POST", f"/api/jobs/{cancel_id}/cancel", {})
+    assert status == 200
+    # Varsayılan yanıt: tüm anahtarlar, asc sıra, limit 200, offset 0.
+    status, all_res, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs")
+    assert status == 200
+    assert set(all_res) == {"batch_id", "jobs", "total", "limit", "offset", "order"}
+    assert all_res["batch_id"] == bid and all_res["total"] == 6
+    assert all_res["limit"] == 200 and all_res["offset"] == 0 and all_res["order"] == "asc"
+    all_ids = [j["id"] for j in all_res["jobs"]]
+    assert len(all_ids) == 6 and all_ids == sorted(all_ids)
+    assert done_ids == sorted(done_ids)
+    # status=done → 3; outcome=failure → 1; canceled → 1.
+    status, res, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?status=done")
+    assert status == 200 and res["total"] == 3 and len(res["jobs"]) == 3
+    assert all(j["status"] == "done" for j in res["jobs"])
+    status, res, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?outcome=failure")
+    assert status == 200 and res["total"] == 1 and len(res["jobs"]) == 1
+    assert res["jobs"][0]["id"] == done_ids[-1] and res["jobs"][0]["outcome"] == "failure"
+    status, cnt, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?status=canceled")
+    assert status == 200 and cnt["total"] == 1 and cnt["jobs"][0]["id"] == cancel_id
+    # search=engine → etikette engine geçen 3 iş.
+    status, res, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?search=engine")
+    assert status == 200 and res["total"] == 3 and len(res["jobs"]) == 3
+    assert all("engine" in j["label"] for j in res["jobs"])
+    # Sayfalama: limit 2, offset 2 → total TÜM filtre toplamı (6), 2 iş.
+    status, res, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?limit=2&offset=2")
+    assert status == 200 and res["total"] == 6 and len(res["jobs"]) == 2
+    assert res["limit"] == 2 and res["offset"] == 2
+    assert [j["id"] for j in res["jobs"]] == all_ids[2:4]
+    # Filtre + sayfalama: status=done&limit=1&offset=1 → total 3, 1 iş.
+    status, res, _, _ = _req(
+        base, "GET", f"/api/batches/{bid}/jobs?status=done&limit=1&offset=1"
+    )
+    assert status == 200 and res["total"] == 3 and len(res["jobs"]) == 1
+    # order=desc → id'ler azalan.
+    status, res, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?order=desc")
+    assert status == 200 and res["order"] == "desc"
+    assert [j["id"] for j in res["jobs"]] == sorted(all_ids, reverse=True)
+    # Geçersiz parametreler → 400.
+    for query in (
+        "order=yanlis", "status=kaos", "outcome=kaos", "limit=0", "limit=2001",
+        "offset=-1", "limit=abc",
+    ):
+        status, err, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?{query}")
+        assert status == 400, query
+        assert err["error"]
+    # Bilinmeyen parti → 404.
+    status, err, _, _ = _req(base, "GET", "/api/batches/yok_boyle/jobs")
+    assert status == 404 and "bulunamadı" in err["error"]
+
+
+def test_api_jobs_total_with_filters(admin: dict[str, Any]) -> None:
+    """``/api/jobs`` yanıtına eklenen ``total`` filtreye uyan tam sayıdır (limit'ten bağımsız)."""
+    base = admin["base"]
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "toplam", "axes": _SIX, "seed": 7},
+    )
+    assert status == 200 and created["count"] == 6
+    bid = created["batch_id"]
+    done_ids = _complete_jobs_sequentially(admin, 3, failure_last=True)
+    # Kalan 3 bekleyenden biri iptal → 3 done, 2 pending, 1 canceled.
+    status, jr, _, _ = _req(base, "GET", f"/api/jobs?batch_id={bid}&status=pending")
+    assert status == 200
+    pending_ids = [j["id"] for j in jr["jobs"]]
+    status, _, _, _ = _req(base, "POST", f"/api/jobs/{pending_ids[0]}/cancel", {})
+    assert status == 200
+    # Filtresiz: total 6; limit 1 iken jobs 1 ama total yine 6.
+    status, res, _, _ = _req(base, "GET", "/api/jobs")
+    assert status == 200 and res["total"] == 6 and len(res["jobs"]) == 6 and res["count"] == 6
+    status, res, _, _ = _req(base, "GET", "/api/jobs?limit=1")
+    assert status == 200 and res["total"] == 6 and len(res["jobs"]) == 1 and res["count"] == 1
+    # status=done → total 3; outcome=failure → total 1; search=engine → total 3.
+    status, res, _, _ = _req(base, "GET", "/api/jobs?status=done")
+    assert status == 200 and res["total"] == 3 and len(res["jobs"]) == 3
+    status, res, _, _ = _req(base, "GET", "/api/jobs?status=done&limit=1")
+    assert status == 200 and res["total"] == 3 and len(res["jobs"]) == 1
+    assert res["jobs"][0]["id"] in done_ids
+    status, res, _, _ = _req(base, "GET", f"/api/jobs?batch_id={bid}&outcome=failure")
+    assert status == 200 and res["total"] == 1 and len(res["jobs"]) == 1
+    status, res, _, _ = _req(base, "GET", "/api/jobs?search=engine")
+    assert status == 200 and res["total"] == 3 and len(res["jobs"]) == 3
+    # Sayfalama toplamı değiştirmez; mevcut alanlar korunur.
+    status, res, _, _ = _req(base, "GET", f"/api/jobs?batch_id={bid}&limit=2&offset=2")
+    assert status == 200 and res["total"] == 6 and len(res["jobs"]) == 2
+    assert {"jobs", "total", "limit", "offset", "count"} <= set(res)
+    assert res["limit"] == 2 and res["offset"] == 2
+
+
+def test_request_actor_header_normalization() -> None:
+    """``_request_actor``: büyük/küçük harf duyarsız, kırpar, 60 karaktere kısar, boşsa admin."""
+    from admin.server import _request_actor
+
+    assert _request_actor(None) == "admin"
+    assert _request_actor({}) == "admin"
+    assert _request_actor({"X-Admin-Actor": ""}) == "admin"
+    assert _request_actor({"X-Admin-Actor": "   "}) == "admin"
+    assert _request_actor({"x-admin-actor": "  ayse  "}) == "ayse"
+    assert _request_actor({"X-ADMIN-ACTOR": "Ali Veli"}) == "Ali Veli"
+    assert _request_actor({"X-Admin-Actor": "  " + "z" * 90 + "  "}) == "z" * 60
+    assert _request_actor({"X-Admin-Token": "gizli"}) == "admin"
+
+
+def test_audit_generate_actor_header(admin: dict[str, Any]) -> None:
+    """``batch.generate`` denetimi: ``X-Admin-Actor`` kırpılır/kısaltılır; yoksa ``admin``."""
+    base = admin["base"]
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "denetim partisi", "axes": _TINY, "seed": 4},
+        extra_headers={"X-Admin-Actor": "  deneme-ajani  "},
+    )
+    assert status == 200
+    bid = created["batch_id"]
+    status, audit, _, _ = _req(base, "GET", "/api/audit?limit=5")
+    assert status == 200
+    assert set(audit) == {"entries"}
+    entry = audit["entries"][0]
+    assert set(entry) == {"id", "at", "actor", "action", "target", "detail"}
+    assert entry["action"] == "batch.generate" and entry["actor"] == "deneme-ajani"
+    assert entry["target"] == bid
+    assert entry["detail"] == "denetim partisi · 4 senaryo · kuyruğa eklendi · reuse 0"
+    assert isinstance(entry["at"], (int, float)) and entry["at"] > 0
+    # Başlık yok → actor "admin"; enqueue=false → "kuyruğa eklenmedi".
+    status, created2, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "basliksiz", "axes": _TINY, "seed": 5, "enqueue": False},
+    )
+    assert status == 200
+    status, audit, _, _ = _req(base, "GET", "/api/audit?limit=1")
+    e2 = audit["entries"][0]
+    assert e2["actor"] == "admin" and e2["target"] == created2["batch_id"]
+    assert e2["detail"] == "basliksiz · 4 senaryo · kuyruğa eklenmedi · reuse 0"
+    # Büyük/küçük harf duyarsız başlık adı; 60 karaktere kırpılır.
+    status, created3, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "uzun", "axes": _TINY, "seed": 6},
+        extra_headers={"x-admin-actor": "  " + "a" * 80 + "  "},
+    )
+    assert status == 200 and created3["batch_id"]
+    status, audit, _, _ = _req(base, "GET", "/api/audit?limit=1")
+    assert audit["entries"][0]["actor"] == "a" * 60
+    # Boş/yalnız boşluk başlık → "admin".
+    status, created4, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "bos", "axes": _TINY, "seed": 7},
+        extra_headers={"X-Admin-Actor": "   "},
+    )
+    assert status == 200 and created4["batch_id"]
+    status, audit, _, _ = _req(base, "GET", "/api/audit?limit=1")
+    assert audit["entries"][0]["actor"] == "admin"
+    # Yeni kayıtlar en yeni önce: id'ler azalan.
+    status, audit, _, _ = _req(base, "GET", "/api/audit?limit=50")
+    ids = [e["id"] for e in audit["entries"]]
+    assert len(ids) == 4 and ids == sorted(ids, reverse=True)
+    # /api/state son 10 kaydı (burada 4) en yeni önce içerir.
+    status, state, _, _ = _req(base, "GET", "/api/state")
+    assert status == 200
+    assert [e["id"] for e in state["audit"]] == ids
+    assert state["audit"][0]["actor"] == "admin"
+
+
+def test_audit_import_job_and_queue_actions(admin: dict[str, Any]) -> None:
+    """import, job.cancel (pending), job.retry ve queue.retry-failed denetim kayıtları."""
+    from scenarios.batch import rows_to_csv
+
+    base = admin["base"]
+    headers = {"X-Admin-Actor": "is-ajani"}
+    csv_text = rows_to_csv(generate_batch(_TINY, seed=5))
+    status, imported, _, _ = _req(
+        base, "POST", "/api/batches/import",
+        {"label": "csv-audit", "csv": csv_text, "seed": 5}, extra_headers=headers,
+    )
+    assert status == 200 and imported["count"] == 4
+    bid = imported["batch_id"]
+    status, jr, _, _ = _req(base, "GET", f"/api/jobs?batch_id={bid}&status=pending&limit=10")
+    assert status == 200 and len(jr["jobs"]) == 4
+    job_id = min(j["id"] for j in jr["jobs"])
+    target = f"iş #{job_id}"
+    status, res, _, _ = _req(
+        base, "POST", f"/api/jobs/{job_id}/cancel", {}, extra_headers=headers
+    )
+    assert status == 200 and res["status"] == "canceled"
+    status, res, _, _ = _req(
+        base, "POST", f"/api/jobs/{job_id}/retry", {}, extra_headers=headers
+    )
+    assert status == 200 and res["status"] == "pending"
+    status, res, _, _ = _req(
+        base, "POST", f"/api/jobs/{job_id}/cancel", {}, extra_headers=headers
+    )
+    assert status == 200 and res["status"] == "canceled"
+    status, res, _, _ = _req(
+        base, "POST", "/api/queue/retry-failed", {}, extra_headers=headers
+    )
+    assert status == 200 and res["retried"] == 1
+    status, audit, _, _ = _req(base, "GET", "/api/audit?limit=50")
+    assert status == 200
+    entries = audit["entries"]
+    assert [e["action"] for e in entries] == [
+        "queue.retry-failed", "job.cancel", "job.retry", "job.cancel", "batch.import",
+    ]
+    assert all(e["actor"] == "is-ajani" for e in entries)
+    assert [e["id"] for e in entries] == sorted((e["id"] for e in entries), reverse=True)
+    qretry, jc2, jretry, jc1, imp = entries
+    assert imp["target"] == bid and imp["detail"] == (
+        "csv-audit · 4 geçerli / 0 hatalı · reuse 0"
+    )
+    assert jc1["target"] == target and jc1["detail"] == "canceled"
+    assert jretry["target"] == target and jretry["detail"] == "pending"
+    assert jc2["target"] == target and jc2["detail"] == "canceled"
+    assert qretry["target"] == "-" and qretry["detail"] == "1 iş"
+
+
+def test_audit_batch_actions_and_running_job_cancel(admin: dict[str, Any]) -> None:
+    """batch.cancel, batch.retry-failed, batch.delete ve running job.cancel (cancel_requested)."""
+    base = admin["base"]
+    headers = {"X-Admin-Actor": "parti-ajani"}
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "parti-a", "axes": _TINY, "seed": 8}, extra_headers=headers,
+    )
+    assert status == 200
+    bid = created["batch_id"]
+    status, res, _, _ = _req(
+        base, "POST", f"/api/batches/{bid}/cancel", {}, extra_headers=headers
+    )
+    assert status == 200 and res["canceled"] == 4
+    status, res, _, _ = _req(
+        base, "POST", f"/api/batches/{bid}/retry-failed", {}, extra_headers=headers
+    )
+    assert status == 200 and res["retried"] == 4
+    status, res, _, _ = _req(
+        base, "POST", f"/api/batches/{bid}/delete", {}, extra_headers=headers
+    )
+    assert status == 200 and res["deleted"] == 4
+    # Yeni parti: bir işi sahiplen (running) ve kooperatif iptal iste.
+    status, created2, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "parti-b", "axes": _TINY, "seed": 9}, extra_headers=headers,
+    )
+    assert status == 200
+    bid2 = created2["batch_id"]
+    with QueueStore(admin["queue"]) as store:
+        claimed = store.claim(limit=1, worker_id="w-audit", lease_s=60.0)
+    assert len(claimed) == 1 and claimed[0]["batch_id"] == bid2
+    running_id = claimed[0]["id"]
+    status, res, _, _ = _req(
+        base, "POST", f"/api/jobs/{running_id}/cancel", {}, extra_headers=headers
+    )
+    assert status == 200 and res["status"] == "cancel_requested"
+    status, audit, _, _ = _req(base, "GET", "/api/audit?limit=50")
+    assert status == 200
+    entries = audit["entries"]
+    assert [e["action"] for e in entries] == [
+        "job.cancel", "batch.generate", "batch.delete", "batch.retry-failed",
+        "batch.cancel", "batch.generate",
+    ]
+    assert all(e["actor"] == "parti-ajani" for e in entries)
+    jc, gen_b, bdel, bretry, bcancel, gen_a = entries
+    assert gen_a["target"] == bid and gen_a["detail"] == (
+        "parti-a · 4 senaryo · kuyruğa eklendi · reuse 0"
+    )
+    assert bcancel["target"] == bid and bcancel["detail"] == "4 iş"
+    assert bretry["target"] == bid and bretry["detail"] == "4 iş"
+    assert bdel["target"] == bid and bdel["detail"] == "4 iş"
+    assert gen_b["target"] == bid2 and gen_b["detail"] == (
+        "parti-b · 4 senaryo · kuyruğa eklendi · reuse 0"
+    )
+    assert jc["target"] == f"iş #{running_id}" and jc["detail"] == "cancel_requested"
+
+
+def test_audit_state_and_limits(admin: dict[str, Any]) -> None:
+    """``/api/state.audit`` son 10 kayıt (en yeni önce); ``/api/audit`` limit sınırları 400."""
+    base = admin["base"]
+    with QueueStore(admin["queue"]) as store:
+        for i in range(1, 13):
+            store.add_audit(
+                "tohum", "test.seed", target=str(i), detail=f"kayıt {i}", now=1000.0 + i
+            )
+    status, state, _, _ = _req(base, "GET", "/api/state")
+    assert status == 200
+    state_audit = state["audit"]
+    assert len(state_audit) == 10
+    assert [e["target"] for e in state_audit] == [str(i) for i in range(12, 2, -1)]
+    assert [e["id"] for e in state_audit] == sorted(
+        (e["id"] for e in state_audit), reverse=True
+    )
+    assert all(
+        set(e) == {"id", "at", "actor", "action", "target", "detail"}
+        and e["actor"] == "tohum" and e["action"] == "test.seed"
+        for e in state_audit
+    )
+    # Varsayılan 50 → tüm 12 kayıt; limit=2 → en yeni 2.
+    status, audit, _, _ = _req(base, "GET", "/api/audit")
+    assert status == 200 and len(audit["entries"]) == 12
+    assert audit["entries"][0]["target"] == "12"
+    status, audit2, _, _ = _req(base, "GET", "/api/audit?limit=2")
+    assert status == 200 and len(audit2["entries"]) == 2
+    assert [e["target"] for e in audit2["entries"]] == ["12", "11"]
+    status, audit500, _, _ = _req(base, "GET", "/api/audit?limit=500")
+    assert status == 200 and len(audit500["entries"]) == 12
+    # Sınır dışı limit → 400.
+    for bad in ("0", "501", "-1", "abc"):
+        status, err, _, _ = _req(base, "GET", f"/api/audit?limit={bad}")
+        assert status == 400 and err["error"], bad
+
+
+def test_audit_persists_across_app_restart(admin: dict[str, Any]) -> None:
+    """Aynı kuyruk dosyasıyla yeni ``AdminApp`` → denetim kayıtları yerinde durur."""
+    base = admin["base"]
+    status, created, _, _ = _req(
+        base, "POST", "/api/batches/generate",
+        {"label": "kalici", "axes": _TINY, "seed": 10},
+        extra_headers={"X-Admin-Actor": "kalici-ajan"},
+    )
+    assert status == 200
+    bid = created["batch_id"]
+    status, before, _, _ = _req(base, "GET", "/api/audit?limit=10")
+    assert status == 200 and len(before["entries"]) == 1
+    reopened = AdminApp(admin["queue"])
+    status, raw, _, _ = reopened.handle("GET", "/api/audit?limit=10")
+    assert status == 200
+    after = json.loads(raw.decode("utf-8"))["entries"]
+    assert after == before["entries"]
+    assert after[0]["actor"] == "kalici-ajan" and after[0]["target"] == bid
+    status, raw_state, _, _ = reopened.handle("GET", "/api/state")
+    assert status == 200
+    state = json.loads(raw_state.decode("utf-8"))
+    assert state["audit"] == before["entries"]
+
+
+def test_new_endpoints_require_token(tmp_path: Path) -> None:
+    """Token'lı uygulamada yeni uçlar tokensız 401, token ile çalışır."""
+    queue_path = tmp_path / "q.sqlite3"
+    app = AdminApp(queue_path, token="tok-w62")
+    server, thread, base = _serve(app)
+    try:
+        status, _, _, _ = _req(base, "GET", "/api/audit")
+        assert status == 401
+        status, _, _, _ = _req(base, "GET", "/api/batches/olmayan/jobs")
+        assert status == 401
+        status, audit, _, _ = _req(base, "GET", "/api/audit", token="tok-w62")
+        assert status == 200 and audit == {"entries": []}
+        status, created, _, _ = _req(
+            base, "POST", "/api/batches/generate",
+            {"label": "tokenli", "axes": _TINY, "seed": 2}, token="tok-w62",
+        )
+        assert status == 200
+        bid = created["batch_id"]
+        status, jobs, _, _ = _req(
+            base, "GET", f"/api/batches/{bid}/jobs?limit=2", token="tok-w62"
+        )
+        assert status == 200 and jobs["total"] == 4 and len(jobs["jobs"]) == 2
+        status, ev, _, _ = _req(
+            base, "GET", f"/api/batches/{bid}/evaluation?rows_limit=1", token="tok-w62"
+        )
+        assert status == 200 and len(ev["rows"]) == 1 and ev["rows_total"] == 4
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

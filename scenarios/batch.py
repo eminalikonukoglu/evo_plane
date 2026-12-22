@@ -11,14 +11,21 @@ Mevcut ``ScenarioGenerator`` (grid + MC) ve ``gen_mission_scenarios`` API'lerini
    kritik-faz dağılımından tohumlu çizilir). Varsayılan eksenler mevcut 1500
    köşelik grid ile **birebir aynı senaryoları** üretir (kimlik ön eki ``g``;
    ``scenario_id`` dışındaki tüm alanlar eşittir). Her satır ``probability``
-   taşır: eksen ağırlıklarının (varsayılan eşit) çarpımı — tam çarpımda
-   toplamı 1'dir (otomatik çizilen başlangıç fazı dağılımı hariç).
+   taşır: eksen ağırlıklarının (varsayılan eşit) çarpımı; otomatik çizilen
+   başlangıç fazının dağılım ağırlığı (``FailureDistribution.phase_weights``)
+   dahil. Otomatik fazda tür başına tek faz çizildiği için satırlar eşit
+   olasılıklı değildir ve satır toplamı 1 değil, tür başına Σ_faz P²
+   beklentisindedir; açık ``onset_phases`` listesinde ``w_phase`` çarpıma
+   girer ve tam çarpımda toplam 1'dir.
 2. **CSV köprüsü** — ``CSV_COLUMNS`` düz başlık düzeni; ``rows_to_csv`` /
    ``csv_bytes`` / ``parse_csv``. İçe aktarmada her satır bağımsız doğrulanır:
    geçerli satırlar ``scenario.schema.json`` (v1.1.0) kayıtlarına dönüşür,
    hatalı satırlar satır numarası + neden listesiyle raporlanır (tüm içe
    aktarma düşmez). Gust/shear/margin boş bırakılırsa üreticinin kurallarıyla
-   türetilir.
+   türetilir. Formül enjeksiyonu sertleştirmesi: dışa aktarımda ``label`` /
+   ``notes`` hücreleri ``=``, ``+``, ``-``, ``@``, sekme ya da CR ile
+   başlıyorsa başına tek ``'`` eklenir; içe aktarımda bu ön ek simetrik
+   olarak çözülür (``export → import`` birebir aynı metni geri verir).
 
 Normalizasyon notu: ``scenarios.models.Failure`` başlangıç fazını 5 değerle
 sınırlar (``descent`` yok); şema v1.1.0 ve koşumcu (A4) ``descent``'i kabul
@@ -51,7 +58,7 @@ from pathlib import Path
 from typing import Any
 
 from .generator import ScenarioGenerator
-from .models import FAILURE_TYPES
+from .models import FAILURE_TYPES, ONSET_PHASES
 
 #: Şema v1.1.0 ``failure.onset_phase`` enum'u (6 değer; ``descent`` dahil).
 ONSET_PHASE_VALUES: tuple[str, ...] = (
@@ -423,6 +430,13 @@ def _margin_for(mass_kg: float, mtow_kg: float) -> float | None:
     return None
 
 
+def _auto_phase_probability(gen: ScenarioGenerator, ftype: str, phase: str) -> float:
+    """Otomatik çizilen başlangıç fazının dağılım olasılığı (``ONSET_PHASES`` sırası)."""
+    weights = gen.failure_distribution.phase_weights(ftype)
+    total = sum(weights)
+    return float(weights[ONSET_PHASES.index(phase)]) / float(total)
+
+
 def _auto_label(
     speed: float,
     direction: float,
@@ -458,6 +472,14 @@ def generate_batch(
     başlangıç fazı her (hız, yön, kütle, CG, tür) için bir kez, türün kritik-faz
     dağılımından tohumlu çizilir (birden çok şiddette aynı faz kullanılır).
 
+    ``probability``: eksen ağırlıklarının çarpımı; otomatik çizilen başlangıç
+    fazının dağılım ağırlığı dahil (``none`` dışı satır: ``p_base * w_sev *
+    P_phase``, ``P_phase = phase_weights(ftype)[faz] / Σ ağırlık``). Açık
+    ``onset_phases`` listesinde ek faz ağırlığı yoktur, ``w_phase`` çarpıma
+    girer ve tam çarpımda toplam olasılık 1'dir. Otomatik fazda her faz
+    kombinasyonu için tek faz çizildiğinden satır toplamı 1'e eşit değildir
+    (tür başına beklenen katkı Σ_faz P² ağırlıklıdır).
+
     Args:
         axes: Eksen sözlüğü (``None`` → ``DEFAULT_AXES``; eksik anahtarlar
             varsayılandan gelir).
@@ -466,7 +488,8 @@ def generate_batch(
         count: ``weighted`` modda satır sayısı.
         seed: Tohum (kimlik ön eki + otomatik faz çizimi + ağırlıklı seçim).
         weights: Eksen başına ağırlık listeleri (eksenle aynı uzunlukta;
-            varsayılan eşit). ``probability`` bu ağırlıkların çarpımıdır.
+            varsayılan eşit). ``probability`` bu ağırlıkların çarpımı; otomatik
+            çizilen başlangıç fazının dağılım ağırlığı dahil.
         base_empty_kg, mtow_kg, wind_max_kt: ``ScenarioGenerator`` ile aynı
             gövde/rüzgâr parametreleri (gust, shear, kütle dönüşümü aynı
             yardımcılarla hesaplanır).
@@ -582,12 +605,14 @@ def generate_batch(
                             if ax["onset_phases"] is None:
                                 # Mevcut grid gibi: faz tohumlu çizilir (tür başına bir kez).
                                 phase = gen.failure_distribution.sample_phase(rng, ftype)
+                                p_phase = _auto_phase_probability(gen, ftype, phase)
                                 for vi, severity in enumerate(ax["severities"]):
                                     rows.append(
                                         make_row(
                                             prefix="g", speed=speed, direction=direction,
                                             fraction=fraction, cg=cg, ftype=ftype, severity=severity,
-                                            phase=phase, probability=p_base * w_sev[vi],
+                                            phase=phase,
+                                            probability=p_base * w_sev[vi] * p_phase,
                                         )
                                     )
                             else:
@@ -634,7 +659,7 @@ def generate_batch(
             prob *= w_sev[vi] * w_phase[pi]
         else:
             phase = gen.failure_distribution.sample_phase(rng, ftype)
-            prob *= w_sev[vi]
+            prob *= w_sev[vi] * _auto_phase_probability(gen, ftype, phase)
         rows.append(
             make_row(
                 prefix="w", speed=ax["speeds_kt"][si], direction=ax["directions_deg"][di],
@@ -674,6 +699,24 @@ def rows_from_scenarios(
 
 # ------------------------------------------------------------------- CSV yazma
 
+#: Excel'in formül olarak yorumladığı hücre başlangıç karakterleri.
+_CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _escape_csv_text(value: str) -> str:
+    """``label``/``notes`` hücresinde formül enjeksiyonunu engeller (başa ``'``)."""
+    text = "" if value is None else str(value)
+    if text and text[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + text
+    return text
+
+
+def _unescape_csv_text(value: str) -> str:
+    """Dışa aktarımın eklediği tek ``'`` ön ekini simetrik olarak çözer."""
+    if len(value) >= 2 and value[0] == "'" and value[1] in _CSV_FORMULA_PREFIXES:
+        return value[1:]
+    return value
+
 
 def _fmt_num(value: Any) -> str:
     """CSV sayı biçimi: bool → 1/0, None → boş, float → kısa ondalık."""
@@ -705,8 +748,8 @@ def row_to_csv_dict(row: BatchRow) -> dict[str, str]:
     probability = row.probability
     return {
         "scenario_id": str(scenario.get("scenario_id", "")),
-        "label": row.label,
-        "notes": row.notes,
+        "label": _escape_csv_text(row.label),
+        "notes": _escape_csv_text(row.notes),
         "probability": "" if probability is None else repr(float(probability)),
         "seed": _fmt_num(scenario.get("seed")),
         "profile": str(scenario.get("profile", "full_mission")),
@@ -897,7 +940,9 @@ def parse_csv(
     ``failure_onset_phase`` (``cruise``), ``failure_severity`` (none → 0.0,
     diğer → 1.0), ``payload_margin_kg`` (MTOW üstünde kütle − MTOW),
     ``scenario_id`` (içerik özetinden ``c-<8 hex>``), ``phases_json``
-    (``full_mission`` için kanonik fazlar).
+    (``full_mission`` için kanonik fazlar). ``label``/``notes`` hücrelerinde
+    dışa aktarımın eklediği tek ``'`` formül ön eki (``'=``, ``'+``, ``'-``,
+    ``'@``, ``'<sekme>``, ``'<CR>``) simetrik olarak çözülür.
 
     Args:
         text: CSV metni (BOM'lu UTF-8 olabilir).
@@ -1025,8 +1070,8 @@ def parse_csv(
             phases = canonical_phases()
         else:
             phases = None
-        label = raw.get("label", "")
-        notes = raw.get("notes", "")
+        label = _unescape_csv_text(raw.get("label", ""))
+        notes = _unescape_csv_text(raw.get("notes", ""))
         if errors:
             result.errors.append(
                 {"row": row_no, "scenario_id": scenario_id, "errors": errors}

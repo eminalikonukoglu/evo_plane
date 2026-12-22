@@ -141,6 +141,9 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   .delta-good { color: var(--green); font-weight: 600; }
   .delta-bad { color: var(--red); font-weight: 600; }
   .delta-zero { color: var(--mut); }
+  .pager { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px;
+           font-size: 12px; color: var(--mut); }
+  .pager .pinfo { font-variant-numeric: tabular-nums; color: #c7d5e8; }
 </style>
 </head>
 <body>
@@ -188,6 +191,10 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <h2>Partiler <span class="hint">senaryo listeleri ve ilerlemeleri</span></h2>
       <div class="tablewrap" id="batches-table"></div>
+    </div>
+    <div class="card">
+      <h2>Son işlemler <span class="hint">denetim kaydı (audit)</span></h2>
+      <div class="tablewrap" id="audit-table"></div>
     </div>
   </section>
 
@@ -298,6 +305,11 @@ ADMIN_HTML = r"""<!DOCTYPE html>
           <span class="hint" id="e-rowcount"></span>
         </div>
         <div class="tablewrap"><table class="tbl" id="e-table"></table></div>
+        <div class="pager">
+          <button id="e-prev" class="btn small" type="button" disabled>&#9664; Önceki</button>
+          <span id="e-page-info" class="pinfo"></span>
+          <button id="e-next" class="btn small" type="button" disabled>Sonraki &#9654;</button>
+        </div>
       </div>
       <div class="card" id="e-detail-card" hidden>
         <h2>Seçili iş: <span id="d-title" class="mono"></span> <span id="d-infra"></span>
@@ -344,6 +356,9 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   var STATE = null, META = null, ACTIVE_TAB = "dash";
   var EVAL_BATCH = null, EVAL_DATA = null, EVAL_ROWS = [], SELECTED_JOB = null;
   var EVAL_BREAKDOWN = null, COMPARE = null;
+  var EVAL_PAGE = { offset: 0, limit: 100, total: 0, loading: false };
+  var EVAL_FILTERS = { status: "", outcome: "", search: "" };
+  var EVAL_PAGE_BATCH = null, EVAL_ROWS_SEQ = 0, evalSearchTimer = null;
   var toastTimer = null;
 
   function $(id) { return document.getElementById(id); }
@@ -551,6 +566,29 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         '">CSV</a></td></tr>';
     }
     $("batches-table").innerHTML = bh + "</tbody></table>";
+
+    if ($("audit-table")) {
+      var au = (STATE && STATE.audit) || [];
+      var ah = '<table class="tbl"><thead><tr><th>Zaman</th><th>Aktör</th><th>İşlem</th>' +
+        '<th>Hedef</th><th>Ayrıntı</th></tr></thead><tbody>';
+      if (!au.length) {
+        ah += '<tr><td colspan="5" class="muted">kayıt yok</td></tr>';
+      }
+      for (var k = 0; k < au.length; k++) {
+        var ae = au[k] || {};
+        ah += "<tr><td>" + esc(fmtTime(ae.at)) + "</td><td>" + esc(ae.actor || "—") +
+          '</td><td><span class="badge">' + esc(ae.action || "—") + "</span></td><td>" +
+          esc(ae.target || "—") + "</td><td>" + esc(auditDetail(ae.detail)) + "</td></tr>";
+      }
+      $("audit-table").innerHTML = ah + "</tbody></table>";
+    }
+  }
+  function auditDetail(v) {
+    if (v === null || v === undefined) return "";
+    if (typeof v === "object") {
+      try { return JSON.stringify(v); } catch (e) { return String(v); }
+    }
+    return String(v);
   }
   $("batches-table").addEventListener("click", async function (ev) {
     var btn = ev.target.closest ? ev.target.closest('button[data-act="eval"]') : null;
@@ -943,9 +981,11 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     EVAL_BATCH = batchId || null;
     if (!EVAL_BATCH) {
       EVAL_DATA = null; EVAL_BREAKDOWN = null; COMPARE = null;
+      resetEvalRows();
       renderEval(false); return;
     }
     var bid = EVAL_BATCH;
+    if (EVAL_PAGE_BATCH !== bid) { EVAL_PAGE_BATCH = bid; EVAL_PAGE.offset = 0; }
     fillCompareSelect();
     var ev = null;
     try {
@@ -953,6 +993,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     } catch (err) {
       if (EVAL_BATCH !== bid) return;
       EVAL_DATA = null; EVAL_BREAKDOWN = null;
+      resetEvalRows();
       toast("Değerlendirme alınamadı: " + err.message, true);
       renderEval(false);
       return;
@@ -968,6 +1009,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     EVAL_BREAKDOWN = bd;
     if (COMPARE && COMPARE.a !== bid) COMPARE = null;
     renderEval(!!keepDetail);
+    await loadEvalRows();
   }
   function eStat(k, v, n, cls) { return statCard(k, v, n, cls); }
   function barRow(label, count, total, color) {
@@ -1045,10 +1087,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 
     renderBreakdown(EVAL_BREAKDOWN);
     renderCompare();
-
-    EVAL_ROWS = d.rows || [];
-    applyEvalFilters();
-    if (!keepDetail && SELECTED_JOB !== null) { /* detay kartı açık kalır */ }
+    /* Tablo satırları burada çizilmez: loadEval bitince loadEvalRows() sunucudan sayfa çeker. */
   }
   function renderBreakdown(data) {
     var host = $("e-breakdown");
@@ -1143,43 +1182,105 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     out.innerHTML = html + "</tbody></table></div>";
     out.hidden = false;
   }
-  function applyEvalFilters() {
-    var st = $("e-filter-status").value, oc = $("e-filter-outcome").value;
-    var qtext = $("e-search").value.trim().toLowerCase();
-    var rows = EVAL_ROWS || [], shown = [];
-    for (var i = 0; i < rows.length; i++) {
-      var r = rows[i];
-      if (st && r.status !== st) continue;
-      if (oc && (r.outcome || "") !== oc) continue;
-      if (qtext && String(r.scenario_id).toLowerCase().indexOf(qtext) < 0 &&
-          String(r.label || "").toLowerCase().indexOf(qtext) < 0) continue;
-      shown.push(r);
-    }
-    var maxRows = 500;
+  function readEvalFilters() {
+    EVAL_FILTERS.status = $("e-filter-status").value || "";
+    EVAL_FILTERS.outcome = $("e-filter-outcome").value || "";
+    EVAL_FILTERS.search = ($("e-search").value || "").trim();
+    return EVAL_FILTERS;
+  }
+  function evalPageCount(total, limit) {
+    var lim = limit > 0 ? limit : 1;
+    return Math.max(1, Math.ceil(Math.max(0, total || 0) / lim));
+  }
+  function updateEvalPager() {
+    var total = isNum(EVAL_PAGE.total) ? EVAL_PAGE.total : 0;
+    var limit = EVAL_PAGE.limit || 100;
+    var offset = EVAL_PAGE.offset || 0;
+    var pages = evalPageCount(total, limit);
+    var page = Math.floor(offset / limit) + 1;
+    if (page > pages) page = pages;
+    var busy = !!EVAL_PAGE.loading;
+    if ($("e-prev")) $("e-prev").disabled = busy || offset <= 0;
+    if ($("e-next")) $("e-next").disabled = busy || (offset + limit) >= total;
+    if ($("e-page-info")) $("e-page-info").textContent = "Sayfa " + page + " / " + pages;
+  }
+  function resetEvalRows() {
+    EVAL_ROWS = [];
+    EVAL_PAGE.offset = 0;
+    EVAL_PAGE.total = 0;
+    EVAL_PAGE.loading = false;
+    EVAL_PAGE_BATCH = null;
+    EVAL_ROWS_SEQ++;
+    renderEvalRows();
+  }
+  function renderEvalRows() {
+    var rows = EVAL_ROWS || [];
+    var total = isNum(EVAL_PAGE.total) ? EVAL_PAGE.total : rows.length;
+    var offset = EVAL_PAGE.offset || 0;
     var html = '<thead><tr><th class="num">#</th><th>scenario_id</th><th>etiket</th><th>durum</th>' +
       '<th>outcome</th><th class="num">max G</th><th>sebepler</th><th class="num">öncelik</th>' +
       '<th class="num">deneme</th><th class="num">duvar sn</th><th>reuse</th><th></th></tr></thead><tbody>';
-    if (!shown.length) html += '<tr><td colspan="12" class="muted">Filtreye uyan iş yok.</td></tr>';
-    for (var j = 0; j < Math.min(shown.length, maxRows); j++) {
-      var x = shown[j];
+    if (!rows.length) html += '<tr><td colspan="12" class="muted">Filtreye uyan iş yok.</td></tr>';
+    for (var j = 0; j < rows.length; j++) {
+      var x = rows[j];
       var act = "";
       if (x.status === "pending") {
-        act = '<button class="btn small" data-eact="cancel" data-id="' + x.id + '" type="button">iptal</button>';
+        act = '<button class="btn small" data-eact="cancel" data-id="' + esc(x.id) + '" type="button">iptal</button>';
       } else if (x.status === "running") {
-        act = '<button class="btn small" data-eact="cancel" data-id="' + x.id + '" type="button">iptal iste</button>';
+        act = '<button class="btn small" data-eact="cancel" data-id="' + esc(x.id) + '" type="button">iptal iste</button>';
       }
-      html += '<tr class="click' + (SELECTED_JOB === x.id ? " sel" : "") + '" data-job="' + x.id + '"><td class="num">' +
-        x.id + '</td><td class="mono">' + esc(x.scenario_id) + '</td><td>' + esc(x.label || "") +
-        "</td><td>" + statusCell(x) + " " + (x.attempts > 1 ? '<span class="muted">(' + x.attempts +
+      html += '<tr class="click' + (SELECTED_JOB === x.id ? " sel" : "") + '" data-job="' + esc(x.id) + '"><td class="num">' +
+        esc(x.id) + '</td><td class="mono">' + esc(x.scenario_id) + '</td><td>' + esc(x.label || "") +
+        "</td><td>" + statusCell(x) + " " + (x.attempts > 1 ? '<span class="muted">(' + esc(x.attempts) +
         ".</span>)" : "") + "</td><td>" + badgeOutcome(x.outcome) + '</td><td class="num">' +
         fmt(x.max_g, 2) + "</td><td>" + esc((x.failure_reasons || []).join(", ") || (x.error ? "hata: " + x.error : "")) +
-        '</td><td class="num">' + x.priority + '</td><td class="num">' + x.attempts + " / " + x.max_attempts +
+        '</td><td class="num">' + esc(x.priority) + '</td><td class="num">' + esc(x.attempts) + " / " + esc(x.max_attempts) +
         '</td><td class="num">' + fmt(x.wall_s, 1) + "</td><td>" + (x.reused ? "&#10003;" : "") +
         "</td><td>" + act + "</td></tr>";
     }
     $("e-table").innerHTML = html + "</tbody>";
-    $("e-rowcount").textContent = shown.length + " / " + rows.length + " iş" +
-      (shown.length > maxRows ? " (ilk " + maxRows + " gösteriliyor)" : "");
+    $("e-rowcount").textContent = EVAL_PAGE.loading ? "yükleniyor…" :
+      (rows.length ? (offset + 1) + "–" + (offset + rows.length) + " / " + total + " iş" :
+        "0 / " + total + " iş");
+    updateEvalPager();
+  }
+  async function loadEvalRows() {
+    if (!EVAL_BATCH) { resetEvalRows(); return; }
+    var bid = EVAL_BATCH;
+    var seq = ++EVAL_ROWS_SEQ;
+    var f = readEvalFilters();
+    var params = [
+      "limit=" + encodeURIComponent(EVAL_PAGE.limit),
+      "offset=" + encodeURIComponent(EVAL_PAGE.offset),
+      "order=asc"
+    ];
+    if (f.status) params.push("status=" + encodeURIComponent(f.status));
+    if (f.outcome) params.push("outcome=" + encodeURIComponent(f.outcome));
+    if (f.search) params.push("search=" + encodeURIComponent(f.search));
+    EVAL_PAGE.loading = true;
+    if ($("e-rowcount")) $("e-rowcount").textContent = "yükleniyor…";
+    updateEvalPager();
+    try {
+      var res = await api("/api/batches/" + encodeURIComponent(bid) + "/jobs?" + params.join("&"));
+      if (seq !== EVAL_ROWS_SEQ || EVAL_BATCH !== bid) return;
+      EVAL_ROWS = (res && res.jobs) || [];
+      EVAL_PAGE.total = (res && isNum(res.total)) ? res.total :
+        ((res && isNum(res.count)) ? res.count : EVAL_ROWS.length);
+      EVAL_PAGE.loading = false;
+      if (EVAL_PAGE.offset > 0 && EVAL_PAGE.offset >= EVAL_PAGE.total) {
+        EVAL_PAGE.offset = 0;
+        await loadEvalRows();
+        return;
+      }
+      renderEvalRows();
+    } catch (err) {
+      if (seq !== EVAL_ROWS_SEQ || EVAL_BATCH !== bid) return;
+      EVAL_PAGE.loading = false;
+      EVAL_ROWS = [];
+      EVAL_PAGE.total = 0;
+      toast("İş listesi alınamadı: " + err.message, true);
+      renderEvalRows();
+    }
   }
   $("e-table").addEventListener("click", async function (ev) {
     var btn = ev.target.closest ? ev.target.closest("button[data-eact]") : null;
@@ -1200,9 +1301,29 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     selectJob(Number(tr.getAttribute("data-job")));
   });
   ["e-filter-status", "e-filter-outcome"].forEach(function (id) {
-    $(id).addEventListener("change", applyEvalFilters);
+    $(id).addEventListener("change", function () {
+      EVAL_PAGE.offset = 0;
+      if (EVAL_BATCH) loadEvalRows(); else renderEvalRows();
+    });
   });
-  $("e-search").addEventListener("input", applyEvalFilters);
+  $("e-search").addEventListener("input", function () {
+    if (evalSearchTimer) clearTimeout(evalSearchTimer);
+    evalSearchTimer = setTimeout(function () {
+      evalSearchTimer = null;
+      EVAL_PAGE.offset = 0;
+      if (EVAL_BATCH) loadEvalRows(); else renderEvalRows();
+    }, 250);
+  });
+  $("e-prev").addEventListener("click", function () {
+    if (EVAL_PAGE.offset <= 0) return;
+    EVAL_PAGE.offset = Math.max(0, EVAL_PAGE.offset - EVAL_PAGE.limit);
+    if (EVAL_BATCH) loadEvalRows(); else renderEvalRows();
+  });
+  $("e-next").addEventListener("click", function () {
+    if (EVAL_PAGE.offset + EVAL_PAGE.limit >= EVAL_PAGE.total) return;
+    EVAL_PAGE.offset += EVAL_PAGE.limit;
+    if (EVAL_BATCH) loadEvalRows(); else renderEvalRows();
+  });
   $("e-batch").addEventListener("change", function () {
     SELECTED_JOB = null; $("e-detail-card").hidden = true; COMPARE = null;
     loadEval($("e-batch").value, false);
@@ -1255,6 +1376,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       toast("Parti silindi");
       EVAL_BATCH = null; EVAL_DATA = null; EVAL_BREAKDOWN = null; COMPARE = null;
       SELECTED_JOB = null; $("e-detail-card").hidden = true;
+      resetEvalRows();
       await refreshState(); fillBatchSelect();
       if ($("e-batch").value) await loadEval($("e-batch").value, false); else renderEval(false);
     } catch (err) { toast(err.message, true); }
@@ -1278,7 +1400,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   }
   async function selectJob(id) {
     SELECTED_JOB = id;
-    applyEvalFilters();
+    renderEvalRows();
     var card = $("e-detail-card");
     card.hidden = false;
     if ($("d-infra")) $("d-infra").innerHTML = "";
@@ -1320,7 +1442,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     }
   }
   $("d-close").addEventListener("click", function () {
-    SELECTED_JOB = null; $("e-detail-card").hidden = true; applyEvalFilters();
+    SELECTED_JOB = null; $("e-detail-card").hidden = true; renderEvalRows();
   });
   function chartCtx(cv) {
     var dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -1424,7 +1546,8 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     params.push("limit=400");
     try {
       var res = await api("/api/jobs?" + params.join("&"));
-      var jobs = res.jobs || [];
+      var jobs = (res && res.jobs) || [];
+      var qtotal = (res && isNum(res.total)) ? res.total : null;
       var html = '<thead><tr><th class="num">#</th><th>parti</th><th>scenario_id</th><th>etiket</th><th>durum</th>' +
         "<th>outcome</th><th class=\"num\">max G</th><th class=\"num\">deneme</th><th class=\"num\">öncelik</th>" +
         "<th>worker</th><th>hata / sebepler</th><th>güncelleme</th><th></th></tr></thead><tbody>";
@@ -1440,7 +1563,9 @@ ADMIN_HTML = r"""<!DOCTYPE html>
           "</td><td>" + jobActions(j) + "</td></tr>";
       }
       $("q-table").innerHTML = html + "</tbody>";
-      $("q-count").textContent = jobs.length + " iş gösteriliyor" + (jobs.length >= 400 ? " (ilk 400)" : "");
+      $("q-count").textContent = qtotal === null ?
+        (jobs.length + " iş gösteriliyor" + (jobs.length >= 400 ? " (ilk 400)" : "")) :
+        (jobs.length + " / " + qtotal + " iş gösteriliyor");
     } catch (err) {
       toast("Kuyruk alınamadı: " + err.message, true);
     }

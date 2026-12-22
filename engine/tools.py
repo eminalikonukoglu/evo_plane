@@ -3,7 +3,8 @@
 Tek kuyruğu (``engine.store.QueueStore``) yönetmek için iki katman sunar:
 
 * **Saf fonksiyonlar** (testler doğrudan çağırır; ``now`` enjekte edilebilir):
-  ``enqueue_csv``, ``enqueue_generated``, ``resolve_def_bundle``, ``purge_batches``.
+  ``enqueue_csv``, ``enqueue_generated``, ``resolve_def_bundle``, ``purge_batches``,
+  ``prune_telemetry``.
 * **CLI** (``python -m engine.tools <alt komut> ...``): ``main(argv) -> int``.
 
 CLI kullanımı::
@@ -22,6 +23,8 @@ CLI kullanımı::
         [--use-twin-commands|--no-twin-commands] [--cruise-speedup 1.0]
     python -m engine.tools purge --queue Q [--older-than-days 0] [--statuses done,failed,canceled]
         [--runs-root DIR] [--dry-run | --yes]
+    python -m engine.tools prune-telemetry --runs-root DIR [--older-than-days 7]
+        [--dry-run | --yes]
 
 Alt komutlar:
 
@@ -41,6 +44,12 @@ Alt komutlar:
     ``--dry-run`` ya da ``--yes`` ikisinden biri zorunludur (ikisi birlikte olamaz).
     ``--runs-root`` verilirse aday partilerin ``runs_root/<safe_name(batch_id)>``
     koşum dizinleri de (yalnız kök altındaysa) silinir.
+``prune-telemetry``
+    ``runs_root/<parti>/telemetry/`` altındaki eski telemetri dosyalarını
+    (``.csv`` / ``.csv.gz``) ``--older-than-days`` eşiğine göre temizler.
+    ``--dry-run`` ya da ``--yes`` ikisinden biri zorunludur (ikisi birlikte
+    olamaz); ``--queue`` gerektirmez. Özet satırı Türkçe: aday sayısı, MB ve
+    ``dry-run`` / ``silindi``.
 
 Çıkış kodları: ``0`` başarı; ``2`` kullanım/veri hatası (``ValueError``, eksik dosya,
 bozuk JSON, geçersiz eksen vb. → ``Hata: ...`` satırı basılır).
@@ -59,6 +68,8 @@ seçenekler ``DEFAULT_OPTIONS``a düşer).
         --label "kucuk-40" --preset small --seed 42
     python -m engine.tools purge --queue artifacts/w6_queue/queue.sqlite3 \\
         --older-than-days 7 --runs-root artifacts/w6_runs --dry-run
+    python -m engine.tools prune-telemetry --runs-root artifacts/w6_runs \\
+        --older-than-days 7 --dry-run
 
 Sahiplik: W6.1 — yalnız ``engine/tools.py`` ve ``tests/test_engine_tools.py``.
 """
@@ -444,6 +455,88 @@ def purge_batches(
     }
 
 
+def prune_telemetry(
+    runs_root: str | Path,
+    *,
+    older_than_days: float = 7.0,
+    dry_run: bool = True,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """``runs_root/<parti>/telemetry/`` altındaki eski telemetri dosyalarını temizler.
+
+    Taranan yol ``runs_root/*/telemetry/*`` (tek seviye parti dizini) olup
+    yalnız düzenli dosyalardan adı ``.csv`` ya da ``.csv.gz`` ile bitenler
+    dikkate alınır. ``mtime <= now − older_than_days * 86400`` olanlar adaydır.
+    ``summary.json`` gibi diğer dosyalara ve yeni telemetriye dokunulmaz.
+
+    Yol güvenliği: yalnız ``runs_root.resolve()`` altındaki, çözümlenmiş
+    yolu ``.../telemetry/<dosya>`` biçiminde kalan dosyalar işlenir
+    (sembolik bağlantılarla kök dışına çıkılamaz).
+
+    Args:
+        runs_root: Koşum çıktı kökü (var olan bir dizin olmalı).
+        older_than_days: Bu günden eski (mtime) dosyalar aday olur.
+        dry_run: ``True`` (varsayılan) yalnız adayları raporlar, silmez.
+        now: Referans zaman (saniye; ``None`` → ``time.time()``).
+
+    Returns:
+        ``{"candidates": [str...], "deleted": [str...], "freed_bytes": int,
+        "dry_run": bool, "runs_root": str}`` — ``freed_bytes`` adayların
+        toplam boyutudur (dry-run'da da raporlanır).
+
+    Raises:
+        ValueError: ``runs_root`` yok/dizin değilse ya da ``older_than_days``
+            negatifse.
+    """
+    days = float(older_than_days)
+    if days < 0.0:
+        raise ValueError("older_than_days negatif olamaz")
+    root = Path(runs_root)
+    if not root.is_dir():
+        raise ValueError(f"runs_root bulunamadı ya da dizin değil: {root}")
+    ts = time.time() if now is None else float(now)
+    cutoff = ts - days * 86400.0
+    root_resolved = root.resolve()
+    candidates: list[str] = []
+    sizes: dict[str, int] = {}
+    for entry in sorted(root.glob("*/telemetry/*"), key=lambda p: str(p)):
+        name = entry.name
+        if not name.endswith((".csv", ".csv.gz")):
+            continue
+        try:
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            resolved = entry.resolve()
+            stat = entry.stat()
+        except OSError:
+            continue
+        if resolved.parent.name != "telemetry" or not resolved.is_relative_to(root_resolved):
+            continue
+        if stat.st_mtime > cutoff:
+            continue
+        candidates.append(str(entry))
+        sizes[str(entry)] = int(stat.st_size)
+    deleted: list[str] = []
+    freed_bytes = 0
+    if dry_run:
+        freed_bytes = sum(sizes.values())
+    else:
+        for path_str in candidates:
+            try:
+                Path(path_str).unlink()
+            except OSError:
+                continue
+            deleted.append(path_str)
+            freed_bytes += sizes[path_str]
+    return {
+        "candidates": candidates,
+        "deleted": deleted,
+        "freed_bytes": int(freed_bytes),
+        "dry_run": bool(dry_run),
+        "runs_root": str(root),
+    }
+
+
 # --------------------------------------------------------------- CLI
 
 
@@ -601,6 +694,23 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="yalnız adayları göster, hiçbir şey silme"
     )
     p_purge.add_argument("--yes", action="store_true", help="adayları gerçekten sil")
+
+    p_prune = sub.add_parser(
+        "prune-telemetry", help="eski telemetri CSV dosyalarını temizle (kuyruk gerekmez)"
+    )
+    p_prune.add_argument(
+        "--runs-root", required=True, metavar="DIR", help="koşum çıktı kökü (parti dizinleri burada)"
+    )
+    p_prune.add_argument(
+        "--older-than-days",
+        type=float,
+        default=7.0,
+        help="bu günden eski telemetri dosyaları aday olur (varsayılan 7)",
+    )
+    p_prune.add_argument(
+        "--dry-run", action="store_true", help="yalnız adayları göster, hiçbir şey silme"
+    )
+    p_prune.add_argument("--yes", action="store_true", help="adayları gerçekten sil")
     return parser
 
 
@@ -780,6 +890,39 @@ def _cmd_purge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_prune_telemetry(args: argparse.Namespace) -> int:
+    if args.dry_run and args.yes:
+        print("Hata: --dry-run ve --yes birlikte kullanılamaz")
+        return 2
+    if not args.dry_run and not args.yes:
+        print(
+            "Hata: prune-telemetry için --dry-run (deneme) ya da --yes (uygula) belirtilmeli"
+        )
+        return 2
+    dry_run = bool(args.dry_run)
+    result = prune_telemetry(
+        args.runs_root,
+        older_than_days=float(args.older_than_days),
+        dry_run=dry_run,
+    )
+    candidates = result["candidates"]
+    freed_mb = result["freed_bytes"] / (1024.0 * 1024.0)
+    mode = "dry-run" if dry_run else "silindi"
+    print(
+        f"Telemetri temizliği: {len(candidates)} telemetri dosyası aday · "
+        f"{freed_mb:.3f} MB · {mode}"
+    )
+    if dry_run:
+        for path in candidates:
+            print(f"  aday: {path}")
+        if candidates:
+            print("  (silmek için --yes)")
+        return 0
+    for path in result["deleted"]:
+        print(f"  silindi: {path}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI giriş noktası; 0 başarı, 2 kullanım/veri hatası döndürür."""
     if hasattr(sys.stdout, "reconfigure"):
@@ -799,6 +942,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_enqueue_generate(args)
         if args.command == "purge":
             return _cmd_purge(args)
+        if args.command == "prune-telemetry":
+            return _cmd_prune_telemetry(args)
     except (ValueError, TypeError, OSError, sqlite3.Error) as exc:
         print(f"Hata: {exc}")
         return 2

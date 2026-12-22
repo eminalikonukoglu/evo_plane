@@ -53,6 +53,8 @@ SPEED_POOL: tuple[float, ...] = (0.0, 20.0, 40.0, 10.0, 30.0)
 FAILURE_TYPES: tuple[str, ...] = ("none", "engine")
 #: Telemetri politikası seçenekleri (``engine.worker --telemetry-mode``).
 TELEMETRY_MODES: tuple[str, ...] = ("failed", "all", "first", "none")
+#: İşçi havuzu kipi seçenekleri (``engine.worker --pool-mode``; W6.2).
+POOL_MODES: tuple[str, ...] = ("auto", "per_chunk", "persistent")
 
 
 # ------------------------------------------------------------------ saf yardımcılar
@@ -93,6 +95,7 @@ def engine_command(
     chunk: int,
     telemetry_mode: str,
     engine_index: int,
+    pool_mode: str = "auto",
 ) -> list[str]:
     """Bir motor sürecinin komut satırı (``python -m engine.worker ... --once``)."""
     return [
@@ -112,6 +115,8 @@ def engine_command(
         "--once",
         "--telemetry-mode",
         telemetry_mode,
+        "--pool-mode",
+        pool_mode,
         "--worker-id",
         f"demo-{engine_index + 1}",
     ]
@@ -421,6 +426,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="telemetri politikası (varsayılan failed)",
     )
     parser.add_argument(
+        "--pool-mode", choices=POOL_MODES, default="auto",
+        help="işçi havuzu kipi: auto (workers>1 → kalıcı havuz), per_chunk (her parça yeni Pool), "
+             "persistent (kalıcı havuz) — varsayılan auto",
+    )
+    parser.add_argument(
         "--queue", default=DEFAULT_QUEUE,
         help=f"kuyruk SQLite dosyası (varsayılan {DEFAULT_QUEUE})",
     )
@@ -518,6 +528,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 chunk=args.chunk,
                 telemetry_mode=args.telemetry_mode,
                 engine_index=i,
+                pool_mode=args.pool_mode,
             )
             for i in range(args.engines)
         ]
@@ -526,7 +537,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         log(
             f"Motorlar   : {args.engines} süreç · chunk={args.chunk} · "
             f"workers/motor={args.workers_per_engine} · telemetri={args.telemetry_mode} · "
-            f"süre sınırı {args.timeout:g} sn"
+            f"havuz={args.pool_mode} · süre sınırı {args.timeout:g} sn"
         )
         engine_exit_codes, outputs, timed_out = run_engines(
             commands, env=env, timeout_s=float(args.timeout), log_paths=log_paths
@@ -607,6 +618,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "engine_logs": [str(path) for path in log_paths],
             "engine_log_tails": engine_log_tails,
             "telemetry_mode": args.telemetry_mode,
+            "pool_mode": args.pool_mode,
             "chunk": int(args.chunk),
             "workers_per_engine": int(args.workers_per_engine),
             "timeout_s": float(args.timeout),

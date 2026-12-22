@@ -25,13 +25,16 @@ from scenarios.batch import (
     main,
     normalize_axes,
     parse_csv,
+    row_to_csv_dict,
     rows_from_scenarios,
     rows_to_csv,
     scenario_hash,
     validate_scenario_record,
 )
+from scenarios.failure_profile import FailureDistribution
 from scenarios.generator import ScenarioGenerator
 from scenarios.mission import gen_mission_scenarios
+from scenarios.models import ONSET_PHASES
 
 _CUSTOM_AXES = {
     "speeds_kt": [0.0, 20.0],
@@ -61,8 +64,30 @@ def test_default_axes_reproduce_existing_grid_exactly() -> None:
         assert a == b
         assert validate_scenario_record(row.scenario) == []
     assert len({r.scenario_id for r in rows}) == 1500
-    assert sum(r.probability or 0.0 for r in rows) == pytest.approx(1.0, abs=1e-9)
-    assert all(r.probability == pytest.approx(1.0 / 1500, abs=1e-12) for r in rows)
+    # Olasılık: eksen ağırlıkları (1/1500) × otomatik çizilen başlangıç fazının
+    # dağılım olasılığı P_phase. Tür başına tek faz çizildiği için (5 fazın
+    # tamamı satır olarak açılmaz) toplam, Σ_faz P = 1 değil Σ_faz P² beklentisiyle
+    # 1'in altındadır; satır bazlı formül bağımsız olarak doğrulanır.
+    dist = FailureDistribution()
+    none_rows = [r for r in rows if r.scenario["failure"]["type"] == "none"]
+    assert len(none_rows) == 300
+    assert all(r.probability == pytest.approx(1.0 / 1500, abs=1e-12) for r in none_rows)
+    expected_total = 300.0 / 1500.0
+    for row in rows:
+        failure = row.scenario["failure"]
+        if failure["type"] == "none":
+            continue
+        phase = failure["onset_phase"]
+        assert phase in ONSET_PHASES
+        weights = dist.phase_weights(failure["type"])
+        p_phase = weights[ONSET_PHASES.index(phase)] / sum(weights)
+        assert row.probability == pytest.approx((1.0 / 1500) * p_phase, abs=1e-12)
+        expected_total += (1.0 / 1500) * p_phase
+    total = sum(r.probability or 0.0 for r in rows)
+    assert total == pytest.approx(expected_total, abs=1e-9)
+    assert 0.0 < total < 1.0
+    # Satırlar artık eşit olasılıklı değil (faz dağılımı ağırlıkları yansır).
+    assert len({round(r.probability or 0.0, 12) for r in rows}) > 1
     # Etiket okunur: ilk satır (0 kt, 0°, boş ağırlık, cg -0.05, none).
     assert rows[0].label == "w0 d0 m0 cg-0.05 none"
     assert rows[0].scenario["mass_kg"] == pytest.approx(6400.0)
@@ -148,12 +173,21 @@ def test_weighted_mode_deterministic_and_probability() -> None:
     assert len({r.scenario_id for r in a}) == 60
     speed_counts = {s: sum(1 for r in a if r.scenario["wind"]["speed_kt"] == s) for s in (0.0, 20.0, 40.0)}
     assert speed_counts[20.0] > speed_counts[0.0]
-    # Olasılık: hız ağırlığı (1/4, 2/4, 1/4) × tür ağırlığı (3/4, 1/4) → 3/16..6/16 arası.
+    # Olasılık: hız ağırlığı (1/4, 2/4, 1/4) × tür ağırlığı (3/4, 1/4);
+    # otomatik fazda ek olarak çizilen fazın dağılım olasılığı P_phase çarpılır.
+    dist = FailureDistribution()
     for row in a:
-        ftype = row.scenario["failure"]["type"]
+        failure = row.scenario["failure"]
+        ftype = failure["type"]
         p_type = 0.75 if ftype == "none" else 0.25
         p_speed = {0.0: 0.25, 20.0: 0.5, 40.0: 0.25}[row.scenario["wind"]["speed_kt"]]
-        assert row.probability == pytest.approx(p_type * p_speed)
+        if ftype == "none":
+            assert row.probability == pytest.approx(p_type * p_speed)
+        else:
+            phase = failure["onset_phase"]
+            phase_weights = dist.phase_weights(ftype)
+            p_phase = phase_weights[ONSET_PHASES.index(phase)] / sum(phase_weights)
+            assert row.probability == pytest.approx(p_type * p_speed * p_phase)
     # Tohum değişince örnek değişir.
     c = generate_batch(axes, mode="weighted", count=60, seed=6, weights=weights)
     assert [r.scenario for r in a] != [r.scenario for r in c]
@@ -161,6 +195,47 @@ def test_weighted_mode_deterministic_and_probability() -> None:
         generate_batch(axes, mode="weighted", count=5, seed=1, weights={"speeds_kt": [1.0, 2.0]})
     with pytest.raises(ValueError, match="onset_phases ağırlığı"):
         generate_batch(axes, mode="weighted", count=5, seed=1, weights={"onset_phases": [1.0]})
+
+
+def test_probability_auto_phase_weighted_and_explicit_phase_axes() -> None:
+    """Weighted + otomatik fazda P_phase çarpıma girer; açık faz listesinde eski davranış."""
+    axes = {"speeds_kt": [0.0, 20.0], "directions_deg": [0.0], "mass_fractions": [1.0],
+            "cg_offsets_m": [0.0], "failure_types": ["none", "engine"],
+            "severities": [0.5, 1.0], "onset_phases": None}
+    weights = {"speeds_kt": [1.0, 3.0], "failure_types": [1.0, 3.0], "severities": [1.0, 1.0]}
+    rows = generate_batch(axes, mode="weighted", count=80, seed=9, weights=weights)
+    dist = FailureDistribution()
+    engine_rows = 0
+    for row in rows:
+        failure = row.scenario["failure"]
+        ftype = failure["type"]
+        p_speed = {0.0: 0.25, 20.0: 0.75}[row.scenario["wind"]["speed_kt"]]
+        if ftype == "none":
+            assert row.probability == pytest.approx(p_speed * 0.25)
+            continue
+        engine_rows += 1
+        phase = failure["onset_phase"]
+        assert phase in ONSET_PHASES
+        phase_weights = dist.phase_weights(ftype)
+        p_phase = phase_weights[ONSET_PHASES.index(phase)] / sum(phase_weights)
+        assert row.probability == pytest.approx(p_speed * 0.75 * 0.5 * p_phase, abs=1e-12)
+    assert engine_rows > 0  # örneklemde en az bir motor arızası var
+    # Açık onset_phases listesi: eski davranış — w_phase çarpımı, ek faz ağırlığı yok;
+    # toplam 1 ve aynı eksen kombinasyonunda tüm (şiddet × faz) satırları eşit olasılıklı.
+    explicit = generate_batch(_CUSTOM_AXES, seed=7)
+    assert sum(r.probability or 0.0 for r in explicit) == pytest.approx(1.0, abs=1e-9)
+    none_rows = [r for r in explicit if r.scenario["failure"]["type"] == "none"]
+    engine = [r for r in explicit if r.scenario["failure"]["type"] == "engine"]
+    assert len(none_rows) == 4 and len(engine) == 16
+    assert all(r.probability == pytest.approx(1.0 / 8, abs=1e-12) for r in none_rows)
+    # p_base = 1/2 × 1/2 × 1 × 1 × 1/2 = 1/8; × w_sev(1/2) × w_phase(1/2) = 1/32.
+    assert all(r.probability == pytest.approx(1.0 / 32, abs=1e-12) for r in engine)
+    # Faz dağılımı (engine: climb %30, cruise %25…) açık listede olasılığı etkilemez.
+    for phase in ("cruise", "approach"):
+        probs = {
+            r.probability for r in engine if r.scenario["failure"]["onset_phase"] == phase
+        }
+        assert len(probs) == 1
 
 
 # ------------------------------------------------------------------- CSV
@@ -183,6 +258,54 @@ def test_csv_roundtrip_preserves_scenario_label_and_probability() -> None:
     raw = csv_bytes(rows)
     assert raw.startswith(b"\xef\xbb\xbf")  # Excel uyumlu UTF-8 BOM
     assert parse_csv(raw.decode("utf-8-sig")).ok
+
+
+def test_csv_formula_injection_escaped_and_roundtrip() -> None:
+    """``label``/``notes`` formül başlangıçlarına tek ``'`` eklenir; içe aktarım simetrik çözer."""
+    base = generate_batch(
+        {"speeds_kt": [10.0], "directions_deg": [0.0], "mass_fractions": [1.0],
+         "cg_offsets_m": [0.0], "failure_types": ["none"]},
+        seed=1,
+    )[0]
+    cases = [
+        ("=SUM(A1:A2)", "@cmd | calc"),
+        ("-tuzak", "+not"),
+        ("\tsekme", "\rCR"),
+        ("'normal", "'normal not"),
+        ("duz", "duz not"),
+    ]
+    rows = [
+        BatchRow(
+            scenario=dict(base.scenario, scenario_id=f"inj-{i}"),
+            label=label,
+            notes=notes,
+            probability=base.probability,
+        )
+        for i, (label, notes) in enumerate(cases)
+    ]
+    dicts = [row_to_csv_dict(r) for r in rows]
+    assert dicts[0]["label"] == "'=SUM(A1:A2)"
+    assert dicts[0]["notes"] == "'@cmd | calc"
+    assert dicts[1]["label"] == "'-tuzak" and dicts[1]["notes"] == "'+not"
+    assert dicts[2]["label"] == "'\tsekme" and dicts[2]["notes"] == "'\rCR"
+    # Formül olmayan tek tırnaklı / düz metin değişmez.
+    assert dicts[3]["label"] == "'normal" and dicts[3]["notes"] == "'normal not"
+    assert dicts[4]["label"] == "duz" and dicts[4]["notes"] == "duz not"
+    # CSV metninde hücre başı tek tırnakla korunur.
+    text = rows_to_csv(rows)
+    assert "'=SUM(A1:A2)" in text and "'@cmd | calc" in text and "'-tuzak" in text
+    # export → import birebir aynı etiket/notu geri verir (csv_bytes + rows_to_csv turları).
+    for csv_text in (text, csv_bytes(rows).decode("utf-8-sig")):
+        result = parse_csv(csv_text)
+        assert result.ok and len(result.rows) == len(cases)
+        for original, parsed in zip(rows, result.rows, strict=True):
+            assert parsed.label == original.label
+            assert parsed.notes == original.notes
+            assert parsed.scenario == original.scenario
+    # Düz metin aynen kalır; içe aktarımda yalnız dışa aktarımın eklediği ön ek çözülür.
+    plain = parse_csv("wind_speed_kt,wind_direction_deg,mass_kg,failure_type,label,notes\n"
+                      "20,90,9000,engine,'normal,metin\n")
+    assert plain.ok and plain.rows[0].label == "'normal" and plain.rows[0].notes == "metin"
 
 
 def test_csv_noncanonical_phases_roundtrip() -> None:

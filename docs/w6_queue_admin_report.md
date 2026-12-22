@@ -55,8 +55,11 @@ Mevcut `ScenarioGenerator` (grid + MC) ve `gen_mission_scenarios` API'leri
     girer: `1 + 4 × len(severities) × len(onset_phases)` arıza varyantı.
   - `weighted` — ağırlıklı örneklem (`count` zorunlu); eksen başına ağırlık
     listesi (`weights`), seçim `random.Random(seed)` ile deterministik.
-- **`probability`** — eksen ağırlıklarının (varsayılan eşit) çarpımı; tam
-  çarpımda toplam 1'e eşittir (otomatik çizilen başlangıç fazı dağılımı hariç).
+- **`probability`** — üretim modeli olasılığı: eksen ağırlıklarının (varsayılan eşit)
+  çarpımı × P(arıza türü) × (otomatik çizilen başlangıç fazı için) P(faz | tür).
+  Açık `onset_phases` listesiyle tam çarpımda toplam 1'e eşittir; `onset_phases`
+  boşken her (hız, yön, kütle, CG, tür) hücresine tek faz çekildiğinden toplam < 1'dir
+  (varsayılan eksenler, seed 42: ≈0,413 — beklenen katkı Σ P²; W6.2 notu, §12).
 - **Güvenlik sınırı:** tam çarpım / örnek sayısı > 200 000 → `ValueError`
   (yanlışlıkla milyonlarca satır üretilmez; panel tahmini gösterir).
 - **Gust/shear/margin** mevcut üreticinin kurallarıyla aynı yardımcılardan:
@@ -304,9 +307,10 @@ Toplam: **338 test yeşil** (297 + 41). `ruff check .` temiz.
 7. **Değerlendirme:** `metrics.evaluate(summaries, 0, scenarios=…)` çağrılır;
    kuyruk işleri nesil zinciri olmadığından `plateau` nötr dolgudur ve
    `generation=0`'dır. RCA kuralları senaryo bağlamıyla çalışır.
-8. **Olasılık kolonu:** `probability` eksen ağırlıklarının çarpımıdır; otomatik
-   (tohumlu) çizilen başlangıç fazının dağılım ağırlığını içermez. Ağırlıklı
-   modda aynı kombinasyon birden çok kez gelebilir (satır başına ayrı kimlik).
+8. **Olasılık kolonu:** `probability` üretim modeli olasılığıdır (eksen ağırlıkları ×
+   P(tür) × P(faz | tür)); otomatik faz çiziminde partinin toplamı 1'den küçüktür
+   (W6.2'den itibaren faz ağırlığı dahil; §12). Ağırlıklı modda aynı kombinasyon
+   birden çok kez gelebilir (satır başına ayrı kimlik).
 9. **CSV:** `phases_json` boşsa `full_mission` için kanonik fazlar yazılır, diğer
    profillerde `phases` yazılmaz; aynı `scenario_id` parti içinde iki kez
    olamaz (satır hatası); `scenario_id` boşsa içerikten `c-<8 hex>` türetilir.
@@ -402,4 +406,81 @@ Sonuç      : BAŞARILI (çıkış 0)
 4. Panel güvenliği: tek paylaşılan token, kullanıcı/rol/audit yok, TLS yok; kuyruk tek makine (yerel SQLite); ileri şema migration aracı yok (yalnız v1→v2 otomatik).
 5. Çok büyük partide (>10k iş) `/evaluation` tüm satırları tek JSON'da döner (sunucu tarafı sayfalama yok); kuyruk kuyruğu için adalet/yaşlanma, backoff ve chunk-içi bisect retry yok.
 6. CSV/kuyruk biçimleri donmuş JSON şeması değil (kod + rapor sözleşmesi); `scenarios.batch` otomatik faz çiziminde `probability` faz dağılımını içermiyor.
+7. W6 dışı: morfoloji geri beslemesi, A5 hız yasası, max G ≤ 3,0 hedefi, Tier-2 toplu doğrulama, LQR/MPC — `plan.md` "KALAN" listesiyle aynı.
+
+## 12. W6.2 (v0.14.0) — ölçek, adalet ve dayanıklılık dalgası
+
+W6.1 sonrası kalan açıkların yazılım tarafı kapatıldı (4 ajan + koordinatör entegrasyonu). Sözleşme şemaları değişmedi.
+
+### 12.1 Kuyruk şeması `w6_queue/3` + denetim kaydı (`engine/store.py`)
+
+- Yeni tablo: `audit(id, at, actor, action, target, detail)` (+ `idx_audit_action`). `w6_queue/1` ve `w6_queue/2` dosyaları açılışta otomatik `w6_queue/3`'e yükseltilir (eksik kolonlar `PRAGMA table_info`, `CREATE TABLE IF NOT EXISTS audit`); bilinmeyen sürüm `ValueError`. Gerçek `artifacts/w6_queue/queue.sqlite3` (v2) açılışta v3 oldu: 10 done korundu.
+- Yeni metotlar: `add_audit(actor, action, *, target="", detail="", now=None) -> int`; `list_audit(*, limit=50, action=None)` (en yeni önce `at DESC, id DESC`; `limit < 1` → `ValueError`, `> 500` → 500'e kırpılır); `count_jobs(*, batch_id=None, status=None, outcome=None, search=None) -> int` (`list_jobs` ile aynı süzgeç).
+- **Adalet (yaşlanma):** `claim(..., aging_s=3600.0)` → sıralama `(priority + MAX(0, now − created_at) / aging_s) DESC, id ASC`; bekleyen iş her `aging_s` saniyede +1 etkin öncelik kazanır (açlık önlenir); `aging_s <= 0` → eski `priority DESC, id ASC`. `DEFAULT_AGING_S = 3600.0`.
+
+### 12.2 Motor işçisi (`engine/worker.py`)
+
+- **Kalıcı işçi havuzu:** `_PersistentPoolRunner(workers, *, batch_size, timeout_s, pool, entry, mp_context="spawn")` — `runner_jsbsim.runner.plan_batches`/`chunked`/`worker_entry`/`summarize` kullanır; `multiprocessing.get_context("spawn").Pool` ilk `run()`'da BİR kez kurulur, sonraki parçalarda yeniden kullanılır; `get(timeout=…)` zaman aşımı ya da `apply_async`/`entry` istisnası → o dilim `summarize(scenario, "failure", 0.0)` düşürülmüş özet. `run_worker(..., pool_mode="auto")` (CLI `--pool-mode {auto,per_chunk,persistent}`): `auto` → `workers > 1` ise kalıcı havuz, değilse `Tier1Runner` (workers=1 süreç içi seri); enjekte `runner`/`runner_factory` (testler) varsa o kullanılır; çıkışta `close()`.
+- **Exponential backoff:** `run_worker(..., retry_max_delay_s=300.0)` (CLI `--retry-max-delay`); iş başına tekrar gecikmesi `min(retry_max_delay_s, retry_delay_s × 2^(attempts−1))` (1 → `retry_delay_s`; `retry_delay_s <= 0` → 0; `retry_max_delay_s <= 0` → sınırsız).
+- **Chunk-içi bisect retry:** `run_worker(..., isolate_runner_errors=True)` (CLI `--no-isolate` kapatır). `_run_isolated`: runner istisnası → grup ikiye bölünüp yarılar ayrı denenir (özyineleme); tekil senaryo hatası `errors[sid] = "<Tür>: <mesaj>"` → yalnız o iş `fail(retry=True)`. Zehir senaryo diğer işleri geciktirmez; `isolate_runner_errors=False` eski toplu davranış.
+- **İptal edilen işin telemetrisi** her modda (`all` dahil) silinir (`_discard_telemetry`).
+- `aging_s` claim'e geçirilir; işçi `info` alanı yeni parametreleri taşır.
+
+### 12.3 Yönetim paneli API (`admin/server.py`)
+
+- `GET /api/batches/<id>/evaluation`: **sayfalı `rows`** — `rows_limit` (varsayılan 500, 1..5000), `rows_offset` (varsayılan 0, ≥0); yeni alanlar `rows_total` (= `counts.total`), `rows_offset`, `rows_limit`, `rows_truncated` (`rows_offset + len(rows) < rows_total`). `metrics`, `weighted`, `outcomes`, `infra_failures`, `top_failure_reasons`, `max_g`, `breakdown` TÜM işler üzerinden (değişmedi; agregat satırları `EVALUATION_MAX_ROWS = 250 000` ile sınırlı — üstü partide kırpılabilir, dokümante).
+- YENİ `GET /api/batches/<id>/jobs?status=&outcome=&search=&limit=&offset=&order=asc|desc` → `{"batch_id", "jobs", "total", "limit", "offset", "order"}`; `limit` 1..2000 (varsayılan 200), `order` yalnız `asc|desc`, geçersiz enum/limit → 400, parti yok → 404. Sunucu taraflı filtreleme + sayfalama (`store.list_jobs` + `store.count_jobs`).
+- `GET /api/jobs` yanıtına `"total"` (filtreye uyan toplam) eklendi.
+- **Denetim kaydı:** mutasyon uçları `store.add_audit` çağırır — `batch.generate`, `batch.import`, `batch.retry-failed`, `batch.cancel`, `batch.delete`, `job.retry`, `job.cancel`, `queue.retry-failed`; aktör `X-Admin-Actor` başlığı (kırpılmış, ≤60 karakter) ya da `"admin"`; `target` batch_id / `iş #<id>` / `"-"`. YENİ `GET /api/audit?limit=` (varsayılan 50, 1..500) → `{"entries": [...]}`; `GET /api/state` → `"audit"` (son 10, en yeni önce).
+- Testler: `tests/test_admin_server.py` 19 → 29 (+10 yeni test).
+
+### 12.4 Panel arayüzü (`admin/assets.py`)
+
+- Değerlendirme tablosu **sunucu taraflı** filtre + sayfalama: `EVAL_PAGE = {offset, limit: 100, total}`, `EVAL_FILTERS = {status, outcome, search}`; `loadEvalRows()` → `/api/batches/<id>/jobs?...&limit=100&offset=…&order=asc`; `#e-rowcount` "başlangıç–bitiş / toplam iş"; sayfalama çubuğu `◀ Önceki` (`#e-prev`), `#e-page-info` ("Sayfa 2 / 2"), `Sonraki ▶` (`#e-next`); filtre değişimleri offset'i sıfırlar, arama 250 ms debounce; batch değişince offset 0; otomatik yenilemede offset korunur; `renderEval` artık tabloyu çizmez (`EVAL_DATA.rows` kullanılmaz). Kartlar/kırılım/karşılaştırma/karşılaştırma seçici aynen.
+- Panel'e **"Son işlemler"** kartı (`#audit-table`): `STATE.audit` → Zaman | Aktör | İşlem (rozet) | Hedef | Ayrıntı.
+- Kuyruk sekmesi `res.total` gösterir (`"x / total iş gösteriliyor"`).
+
+### 12.5 Senaryo partisi + araçlar (`scenarios/batch.py`, `engine/tools.py`)
+
+- **`probability` otomatik faz ağırlığı:** `onset_phases=None` iken çizilen faz için `P(faz | tür) = phase_weights(ftype)[ONSET_PHASES.index(faz)] / Σ` çarpıma eklenir (tam çarpım ve ağırlıklı mod). Açık `onset_phases` listesinde davranış aynı (w_phase). Varsayılan eksenler: `none` satırı 1/1500; `engine` satırı `(1/1500)·P(faz)` (ör. cruise için 0,25 → 1/6000); partinin toplamı **0,4128** (seed 42) — her hücreye tek faz çekildiği için beklenen katkı Σ P²; açık faz listesiyle tam çarpımda toplam 1. Ağırlıklı metrikler orana dayanır (Σp·X/Σp), bu durumdan etkilenmez.
+- **CSV formül enjeksiyonu kaçışı:** `label`/`notes` `=`, `+`, `-`, `@`, `\t`, `\r` ile başlıyorsa dışa aktarımda başa `'` eklenir; içe aktarımda simetrik çözülür (roundtrip birebir).
+- **`python -m engine.tools prune-telemetry --runs-root DIR [--older-than-days 7] [--dry-run | --yes]`:** `runs_root/*/telemetry/` altındaki `.csv`/`.csv.gz` dosyalarından `mtime <= now − gün×86400` olanları siler (dry-run varsayılan; `--dry-run`/`--yes` ikisinden biri zorunlu); `runs_root.resolve()` altı güvenlik kontrolü; özet "N aday · X MB".
+
+### 12.6 Testler ve kanıtlar
+
+| Dosya | W6.1 | W6.2 | Yeni kapsam |
+|-------|------|------|-------------|
+| `tests/test_queue_store.py` | 18 | **23** | v1→v3 ve v2→v3 migration, audit ekle/listele/limit, `count_jobs`, yaşlanan claim (yaşlı düşük öncelik yenisini geçer; `aging_s<=0`; eşitlikte id) |
+| `tests/test_engine_worker.py` | 20 | **36** | backoff (5→10 sn, tavan), bisect izolasyonu (poison senaryo; `--no-isolate`), iptal telemetrisi (runner öncesi/sonrası, `all`), `_PersistentPoolRunner` (tek havuz iki `run`, `close`, timeout/istisna → düşürülmüş özet), `pool_mode` |
+| `tests/test_admin_server.py` | 19 | **29** | evaluation sayfalama (`rows_limit/rows_offset/rows_total/rows_truncated`), `/api/batches/<id>/jobs` (filtre/sıra/limit/total/404/400), `/api/jobs.total`, audit (aktör başlığı, tüm işlem adları, state.audit, limit, kalıcılık, token) |
+| `tests/test_admin_evaluation.py` | 15 | 15 | değişmedi |
+| `tests/test_scenario_batch.py` | 11 | **13** | `probability` faz ağırlığı (factorial + weighted + açık faz), CSV formül kaçışı roundtrip |
+| `tests/test_engine_tools.py` | 10 | **12** | `prune-telemetry` (aday/dry-run/silme, `summary.json` dokunulmaz, CLI bayrakları) |
+| `tests/test_w6_e2e.py` | 3 | **4** | sayfalı evaluation + `/api/batches/<id>/jobs` + audit + `pool_mode` (iki worker + HTTP) |
+| **Toplam** | **393** | **429** | `ruff check .` temiz |
+
+**Gerçek uçuşlu W6.2 demosu — kalıcı havuz** (`python scripts/w6_demo.py --flights 4 --engines 1 --workers-per-engine 2 --chunk 2 --pool-mode persistent --telemetry-mode all --queue artifacts/w6_demo_run2/queue.sqlite3 --runs-dir artifacts/w6_demo_run2/runs`):
+
+```
+Motorlar   : 1 süreç · chunk=2 · workers/motor=2 · telemetri=all · havuz=persistent
+Kuyruk     : toplam 4 · done 4 · failed 0 · pending 0 · running 0 · canceled 0
+İşçiler    : demo-1 (stopped, 4 iş, 0 hata)   → motor log: parça #1: 2 iş · 13.1 sn · parça #2: 2 iş · 8.3 sn
+Sonuçlar   : full_success=4 · partial_success=0 · failure=0 · full_success_rate=1.000 · crash_rate=0.000
+max G      : p99 4.443 · ortalama 4.236 · en yüksek 4.443
+Telemetri  : iş 1 (g42-000000) → 76001 satır · 12 kolon · stride 153 · dönen 497 satır
+Motorlar   : çıkış kodları [0] · Sonuç: BAŞARILI (çıkış 0)
+```
+
+Aynı komut `--pool-mode per_chunk` ile (`artifacts/w6_demo_run3`, `--telemetry-mode none`): parça #1 8,7 sn, parça #2 **11,8 sn** (yeni Pool + alt süreçlerde JSBSim yeniden içe aktarımı; persistent'ta parça #2 8,3 sn). Tek örneklem — yönü gösterir, istatistiksel iddia değildir.
+
+**Diğer doğrulamalar:** gerçek `artifacts/w6_queue` kuyruğu v2→v3 migrate edildi (10 done, audit 0). Panel bu kuyrukla başlatıldı; API ile 120 işlik "Pager demosu" partisi (`enqueue=false` → 120 canceled; `retry-failed` → 120; `cancel` → 120) ve 1 işlik "Audit demo" partisi oluşturuldu: kuyruk 131 iş (10 done + 121 canceled), audit kayıtları `batch.generate` (aktör `demo-ajan`, X-Admin-Actor), `batch.retry-failed` (120 iş), `batch.cancel` (120 iş), `batch.generate` (admin) olarak yazıldı. Headless Edge ekran görüntüleri: Panel (şema `w6_queue/3`, "Son işlemler" kartı 4 kayıt), Değerlendirme sayfa 1 (`#e-rowcount` "1–100 / 120 iş", sayfa çubuğu), proxy ile `#e-next` tıklanınca sayfa 2 ("101–120 / 120 iş", satırlar 111–130), Kuyruk (`#q-count` "131 / 131 iş gösteriliyor" beklenir). 120 işlik partide kırılım kovaları (`n` sayıları) ve "Bekleyen/koşan 0/0" doğru; tüm işler iptal olduğundan tam başarı oranları "—".
+
+### 12.7 W6.2'den sonra kalan açıklar
+
+1. Kooperatif iptal parça sınırında etkili (runner çağrısı içinde kesme yok).
+2. Telemetri ham CSV (gzip opsiyonel); yaş bazlı temizlik `engine.tools prune-telemetry` / `purge` ile elle yapılır (otomatik zamanlanmış politikası yok).
+3. Panel güvenliği: tek paylaşılan token, kullanıcı/rol yok (denetim kaydı aktörü `X-Admin-Actor` başlığından gelir — kimlik doğrulaması değildir), TLS yok; kuyruk tek makine (yerel SQLite) içindir; ileri şema migration aracı yok (v1/v2→v3 otomatik).
+4. Değerlendirme agregatları `EVALUATION_MAX_ROWS = 250 000` satırla sınırlı; `rows` sayfalanır ama kartlar/kırılım için tüm satırlar belleğe alınır.
+5. `probability`: otomatik faz çiziminde parti toplamı 1'den küçük (üretim modeli olasılığı; Σ P²); ağırlıklı örneklemin toplamı örneklem başına 1 civarında salınır; ağırlıklı metrikler orana dayanır.
+6. CSV/kuyruk biçimleri donmuş JSON şeması değil (kod + rapor sözleşmesi).
 7. W6 dışı: morfoloji geri beslemesi, A5 hız yasası, max G ≤ 3,0 hedefi, Tier-2 toplu doğrulama, LQR/MPC — `plan.md` "KALAN" listesiyle aynı.

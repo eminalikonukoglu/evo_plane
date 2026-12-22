@@ -5,7 +5,11 @@ Kapsam: kuyruğu boşaltma (drain), parti tanım/seçeneklerinin runner'a geçme
 özet, karışık partilerin gruplanması, ``--max-chunks``/``--idle-exit``, süresi
 dolmuş lease kurtarma, telemetri dizini ve CLI (boş kuyruk). W6.1: uzun koşuda
 kalp atışı thread'i, kooperatif iptal (runner öncesi/sonrası), telemetri
-politikaları (all/failed/first/none/gzip), altyapı hatası tespiti.
+politikaları (all/failed/first/none/gzip), altyapı hatası tespiti. W6.2:
+yaşlanma (``aging_s``), üstel geri çekilme (``retry_max_delay_s``), chunk-içi
+bisect retry (``isolate_runner_errors`` / ``--no-isolate``), iptal edilen işin
+telemetrisinin silinmesi, kalıcı işçi havuzu (``_PersistentPoolRunner`` /
+``pool_mode``).
 """
 
 from __future__ import annotations
@@ -13,6 +17,8 @@ from __future__ import annotations
 import copy
 import gzip
 import json
+import subprocess
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -20,8 +26,17 @@ from typing import Any
 
 import pytest
 
+import engine.worker as worker_mod
 from engine.store import QueueStore
-from engine.worker import main, run_worker, safe_name
+from engine.worker import (
+    _PersistentPoolRunner,
+    _process_group,
+    _retry_backoff,
+    _run_isolated,
+    main,
+    run_worker,
+    safe_name,
+)
 from scenarios.batch import generate_batch
 
 _AXES5 = {
@@ -61,6 +76,7 @@ class FakeRunner:
         sleep_s: float = 0.0,
         on_run: Callable[[list[dict[str, Any]]], None] | None = None,
         summary_overrides: dict[str, dict[str, Any]] | None = None,
+        poison: set[str] | None = None,
     ) -> None:
         self.calls: list[dict[str, Any]] = []
         self.raise_times = raise_times
@@ -69,9 +85,15 @@ class FakeRunner:
         self.max_g = max_g
         self.sleep_s = sleep_s
         self.on_run = on_run
+        self.poison = set(poison or ())
+        self.close_calls = 0
         self.summary_overrides = {
             sid: dict(fields) for sid, fields in (summary_overrides or {}).items()
         }
+
+    def close(self) -> None:
+        """``run_worker`` çıkışında ``close`` çağrıldığını doğrulamak için."""
+        self.close_calls += 1
 
     def run(
         self,
@@ -97,6 +119,9 @@ class FakeRunner:
             time.sleep(self.sleep_s)
         if self.on_run is not None:
             self.on_run(scenarios)
+        poisoned = [s["scenario_id"] for s in scenarios if s["scenario_id"] in self.poison]
+        if poisoned:
+            raise RuntimeError(f"zehir senaryo: {poisoned[0]}")
         if self.raise_times > 0:
             self.raise_times -= 1
             raise RuntimeError("geçici motor arızası")
@@ -211,16 +236,137 @@ def test_worker_telemetry_flag_creates_telemetry_dir(tmp_path: Path) -> None:
 
 
 def test_worker_retries_after_runner_exception_then_succeeds(tmp_path: Path) -> None:
-    """Runner ilk çağrıda patlar → işler pending'e döner (attempts 1); ikinci turda tamamlanır."""
+    """Bisect izolasyonu: ilk turda grup+iki yarı da patlar (3 çağrı) → işler pending; 2. turda tamamlanır."""
     with QueueStore(tmp_path / "q.sqlite3") as store:
-        store.create_batch(generate_batch(_AXES5, seed=2)[:2], def_bundle=_bundle(), batch_id="R1", now=1.0)
-        fake = FakeRunner(raise_times=1)
+        rows = generate_batch(_AXES5, seed=2)[:2]
+        store.create_batch(rows, def_bundle=_bundle(), batch_id="R1", now=1.0)
+        fake = FakeRunner(raise_times=3)  # grup + sol yarı + sağ yarı (tekil) patlar
         result = run_worker(store, runner=fake, chunk=10, once=True, runs_root=tmp_path / "runs",
                             retry_delay_s=0.0)
         assert result["chunks"] == 2 and result["jobs_done"] == 2 and result["jobs_failed"] == 2
-        assert len(fake.calls) == 2
+        ids = [r.scenario_id for r in rows]
+        assert [c["scenario_ids"] for c in fake.calls] == [
+            ids, [ids[0]], [ids[1]], ids
+        ]
         jobs = store.list_jobs(batch_id="R1", order="asc")
         assert all(j["status"] == "done" and j["attempts"] == 2 and j["error"] is None for j in jobs)
+        assert fake.close_calls == 1
+
+
+def test_worker_isolate_disabled_restores_group_retry_behavior(tmp_path: Path) -> None:
+    """``isolate_runner_errors=False``: grup istisnası tüm işleri dener (eski davranış, bisect yok)."""
+    with QueueStore(tmp_path / "q.sqlite3") as store:
+        store.create_batch(generate_batch(_AXES5, seed=2)[:2], def_bundle=_bundle(),
+                           batch_id="RN", now=1.0)
+        fake = FakeRunner(raise_times=1)
+        result = run_worker(store, runner=fake, chunk=10, once=True, runs_root=tmp_path / "runs",
+                            retry_delay_s=0.0, isolate_runner_errors=False)
+        assert result["chunks"] == 2 and result["jobs_done"] == 2 and result["jobs_failed"] == 2
+        assert len(fake.calls) == 2  # ilk çağrı grup olarak patlar, ikinci çağrı grup olarak başarır
+        assert fake.calls[0]["scenario_ids"] == fake.calls[1]["scenario_ids"]
+        assert len(fake.calls[0]["scenario_ids"]) == 2
+        jobs = store.list_jobs(batch_id="RN", order="asc")
+        assert all(j["status"] == "done" and j["attempts"] == 2 for j in jobs)
+
+
+def test_worker_poison_scenario_isolated_others_done(tmp_path: Path) -> None:
+    """Zehir senaryo chunk-içi bisect ile izole edilir: diğerleri ``done``, zehir 2 denemede ``failed``."""
+    runs_root = tmp_path / "runs"
+    lines: list[str] = []
+    with QueueStore(tmp_path / "q.sqlite3") as store:
+        rows = generate_batch(_AXES5, seed=30)[:3]
+        ids = [r.scenario_id for r in rows]
+        poison = ids[1]
+        store.create_batch(rows, def_bundle=_bundle(), batch_id="PZ", now=1.0)
+        fake = FakeRunner(poison={poison})
+        result = run_worker(store, runner=fake, chunk=10, once=True, runs_root=runs_root,
+                            retry_delay_s=0.0, progress=lines.append)
+        assert result["chunks"] == 2 and result["jobs_done"] == 2 and result["jobs_failed"] == 2
+        # 1. tur: grup(3) → [s0] ok → [s1,s2] patlar → [s1] patlar → [s2] ok; 2. tur: [s1] patlar.
+        assert [c["scenario_ids"] for c in fake.calls] == [
+            ids, [ids[0]], ids[1:], [ids[1]], [ids[2]], [ids[1]]
+        ]
+        jobs = {j["scenario_id"]: j for j in store.list_jobs(batch_id="PZ")}
+        assert jobs[ids[0]]["status"] == "done" and jobs[ids[0]]["outcome"] == "full_success"
+        assert jobs[ids[2]]["status"] == "done" and jobs[ids[2]]["outcome"] == "full_success"
+        bad = jobs[poison]
+        assert bad["status"] == "failed" and bad["attempts"] == 2
+        assert bad["error"] == f"runner hatası: RuntimeError: zehir senaryo: {poison}"
+        assert (runs_root / "PZ" / "summaries" / f"{ids[0]}.json").is_file()
+        assert (runs_root / "PZ" / "summaries" / f"{ids[2]}.json").is_file()
+        assert not (runs_root / "PZ" / "summaries" / f"{poison}.json").exists()
+        joined = "\n".join(lines)
+        assert "2 tamam, 0 iptal, 1 hata·tekrar" in joined
+        assert f"HATA: RuntimeError: zehir senaryo: {poison}" in joined
+
+
+def test_run_isolated_bisect_and_error_map_units() -> None:
+    """``_run_isolated``: bisect sırası, tekil hata metni, isolate=False yükseltir, seçenekler geçer."""
+    rows = [{"scenario_id": f"s{i}", "failure": {"type": "none"}} for i in range(4)]
+    fake = FakeRunner(poison={"s1"})
+    summaries, errors = _run_isolated(
+        fake, rows, "", {"name": "ap"}, telemetry_dir=None, use_twin_commands=True,
+        cruise_speedup=1.5,
+    )
+    assert [s["scenario_id"] for s in summaries] == ["s0", "s2", "s3"]
+    assert errors == {"s1": "RuntimeError: zehir senaryo: s1"}
+    assert [c["scenario_ids"] for c in fake.calls] == [
+        ["s0", "s1", "s2", "s3"], ["s0", "s1"], ["s0"], ["s1"], ["s2", "s3"]
+    ]
+    assert all(
+        c["use_twin_commands"] is True and c["cruise_speedup"] == pytest.approx(1.5)
+        for c in fake.calls
+    )
+    # Tekil senaryo: tek çağrı, errors[sid].
+    single = FakeRunner(poison={"s0"})
+    summaries, errors = _run_isolated(single, [rows[0]], "", {"name": "ap"})
+    assert summaries == [] and errors == {"s0": "RuntimeError: zehir senaryo: s0"}
+    assert len(single.calls) == 1
+    # isolate=False: istisna yükselir (eski davranış).
+    plain = FakeRunner(poison={"s0"})
+    with pytest.raises(RuntimeError, match="zehir senaryo: s0"):
+        _run_isolated(plain, rows, "", {"name": "ap"}, isolate=False)
+    assert len(plain.calls) == 1
+    # Boş liste runner'a gitmez.
+    empty = FakeRunner()
+    assert _run_isolated(empty, [], "", {"name": "ap"}) == ([], {})
+    assert empty.calls == []
+
+
+def test_process_group_reports_first_isolated_error(tmp_path: Path) -> None:
+    """``_process_group``: tekil hatalar ``error`` alanında ilk hata metni; işler retry'a düşer."""
+    with QueueStore(tmp_path / "q.sqlite3") as store:
+        rows = generate_batch(_AXES5, seed=31)[:3]
+        ids = [r.scenario_id for r in rows]
+        store.create_batch(rows, def_bundle=_bundle(), batch_id="PG", now=1.0)
+        jobs = store.claim(limit=10, worker_id="w", lease_s=60.0, now=1.0)
+        batch = store.get_batch("PG")
+        assert batch is not None
+        fake = FakeRunner(poison={ids[1], ids[2]})
+        result = _process_group(
+            store, runner=fake, worker_id="w", jobs=jobs, batch=batch,
+            runs_root=tmp_path / "runs", telemetry=False, lease_s=60.0, retry_delay_s=0.0,
+            clock=time.time,
+        )
+        assert result["done"] == 1 and result["failed"] == 2 and result["canceled"] == 0
+        assert result["error"] == f"RuntimeError: zehir senaryo: {ids[1]}"
+        by_sid = {j["scenario_id"]: j for j in store.list_jobs(batch_id="PG")}
+        assert by_sid[ids[0]]["status"] == "done"
+        assert by_sid[ids[1]]["status"] == "pending" and by_sid[ids[1]]["attempts"] == 1
+        assert by_sid[ids[1]]["error"] == f"runner hatası: RuntimeError: zehir senaryo: {ids[1]}"
+        assert by_sid[ids[2]]["status"] == "pending"
+        # Hata yokken error alanı None.
+        rows2 = generate_batch(_AXES5, seed=32)[:1]
+        store.create_batch(rows2, def_bundle=_bundle(), batch_id="PG2", now=2.0, reuse=False)
+        jobs2 = store.claim(limit=10, worker_id="w", lease_s=60.0, now=2.0)
+        batch2 = store.get_batch("PG2")
+        assert batch2 is not None
+        ok = _process_group(
+            store, runner=FakeRunner(), worker_id="w", jobs=jobs2, batch=batch2,
+            runs_root=tmp_path / "runs", telemetry=False, lease_s=60.0, retry_delay_s=0.0,
+            clock=time.time,
+        )
+        assert ok["done"] == 1 and ok["error"] is None
 
 
 def test_worker_once_waits_for_delayed_retry_with_fake_clock(tmp_path: Path) -> None:
@@ -645,7 +791,8 @@ def test_safe_name_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
     help_text = capsys.readouterr().out
     assert "--once" in help_text and "--workers" in help_text and "--queue" in help_text
     for flag in ("--telemetry-mode", "--telemetry-first", "--telemetry-gzip",
-                 "--heartbeat-interval"):
+                 "--heartbeat-interval", "--aging", "--retry-max-delay", "--no-isolate",
+                 "--pool-mode"):
         assert flag in help_text
     queue_path = tmp_path / "q.sqlite3"
     assert main(["--queue", str(queue_path), "--once", "--quiet"]) == 0
@@ -667,3 +814,455 @@ def test_safe_name_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
     with QueueStore(queue_path) as store:
         modes = [w["info"].get("telemetry_mode") for w in store.list_workers(now=1e12)]
         assert "failed" in modes and "all" in modes
+    # W6.2 bayrakları: --aging / --retry-max-delay / --no-isolate / --pool-mode.
+    with QueueStore(queue_path) as store:
+        before = len(store.list_workers(now=1e12))
+    assert main(["--queue", str(queue_path), "--once", "--quiet", "--workers", "1",
+                 "--aging", "60", "--retry-max-delay", "30", "--no-isolate",
+                 "--pool-mode", "per_chunk"]) == 0
+    with QueueStore(queue_path) as store:
+        workers_now = store.list_workers(now=1e12)
+        assert len(workers_now) == before + 1
+        info = workers_now[0]["info"]
+        assert info["aging_s"] == pytest.approx(60.0)
+        assert info["retry_max_delay_s"] == pytest.approx(30.0)
+        assert info["isolate_runner_errors"] is False
+        assert info["pool_mode"] == "per_chunk"
+    assert main(["--queue", str(queue_path), "--once", "--quiet", "--workers", "1"]) == 0
+    with QueueStore(queue_path) as store:
+        default_info = store.list_workers(now=1e12)[0]["info"]
+        assert default_info["aging_s"] == pytest.approx(3600.0)
+        assert default_info["retry_max_delay_s"] == pytest.approx(300.0)
+        assert default_info["isolate_runner_errors"] is True
+        assert default_info["pool_mode"] == "auto"
+    with pytest.raises(SystemExit) as bad_pool:
+        main(["--queue", str(queue_path), "--pool-mode", "bogus"])
+    assert bad_pool.value.code == 2
+
+
+# ------------------------------------------------- W6.2: backoff / yaşlanma / iptal telemetrisi
+
+
+def test_retry_backoff_exponential_and_cap_units() -> None:
+    """``_retry_backoff``: attempts 1→5, 2→10, 3→20, 4→40; üst sınır; 0 → 0; max<=0 sınırsız."""
+    assert _retry_backoff(5.0, 300.0, 1) == 5.0
+    assert _retry_backoff(5.0, 300.0, 2) == 10.0
+    assert _retry_backoff(5.0, 300.0, 3) == 20.0
+    assert _retry_backoff(5.0, 300.0, 4) == 40.0
+    assert _retry_backoff(5.0, 15.0, 1) == 5.0
+    assert _retry_backoff(5.0, 15.0, 2) == 10.0
+    assert _retry_backoff(5.0, 15.0, 3) == 15.0  # tavan
+    assert _retry_backoff(5.0, 15.0, 50) == 15.0
+    assert _retry_backoff(5.0, 300.0, 0) == 5.0  # attempts<1 → 1 kabul
+    assert _retry_backoff(0.0, 300.0, 1) == 0.0
+    assert _retry_backoff(-3.0, 300.0, 5) == 0.0
+    assert _retry_backoff(5.0, 0.0, 3) == 20.0  # <=0 → sınırsız
+    assert _retry_backoff(5.0, -1.0, 4) == 40.0
+    assert _retry_backoff(5.0, 300.0, 5000) == 300.0  # taşma tavana çekilir
+    assert _retry_backoff(5.0, 0.0, 5000) == float("inf")
+
+
+def test_worker_backoff_delays_double_per_attempt_with_fake_clock(tmp_path: Path) -> None:
+    """İş başına gecikme: 1. deneme 5 sn, 2. deneme 10 sn (available_at 1005 → 1015)."""
+    clock, sleep, state = _fake_clock(1000.0)
+    with QueueStore(tmp_path / "q.sqlite3") as store:
+        store.create_batch(generate_batch(_AXES5, seed=50)[:1], def_bundle=_bundle(),
+                           batch_id="BO", max_attempts=3, now=1.0)
+        fake = FakeRunner(raise_times=100)  # tekil senaryo: her denemede 1 çağrı patlar
+        result = run_worker(store, runner=fake, chunk=5, once=True, runs_root=tmp_path / "runs",
+                            retry_delay_s=5.0, retry_max_delay_s=300.0, poll_s=1.0,
+                            clock=clock, sleep=sleep)
+        assert result["reason"] == "drained" and result["chunks"] == 3
+        assert result["jobs_done"] == 0 and result["jobs_failed"] == 3
+        assert len(fake.calls) == 3
+        job = store.list_jobs(batch_id="BO")[0]
+        assert job["status"] == "failed" and job["attempts"] == 3
+        assert job["error"] == "runner hatası: RuntimeError: geçici motor arızası"
+        raw = _raw_available_at(tmp_path / "q.sqlite3", job["id"])
+        assert raw == pytest.approx(1015.0)  # 1000+5 → 1005; 1005+10 → 1015
+        assert state[0] == pytest.approx(1015.0)
+
+
+def test_worker_backoff_cap_applies(tmp_path: Path) -> None:
+    """``retry_max_delay_s`` tavanı: 1. deneme 5 sn, 2. deneme min(7, 10) = 7 sn."""
+    clock, sleep, state = _fake_clock(1000.0)
+    with QueueStore(tmp_path / "q.sqlite3") as store:
+        store.create_batch(generate_batch(_AXES5, seed=51)[:1], def_bundle=_bundle(),
+                           batch_id="BC", max_attempts=3, now=1.0)
+        fake = FakeRunner(raise_times=100)
+        result = run_worker(store, runner=fake, chunk=5, once=True, runs_root=tmp_path / "runs",
+                            retry_delay_s=5.0, retry_max_delay_s=7.0, poll_s=1.0,
+                            clock=clock, sleep=sleep)
+        assert result["reason"] == "drained" and result["chunks"] == 3
+        job = store.list_jobs(batch_id="BC")[0]
+        assert job["status"] == "failed" and job["attempts"] == 3
+        assert _raw_available_at(tmp_path / "q.sqlite3", job["id"]) == pytest.approx(1012.0)
+        assert state[0] == pytest.approx(1012.0)
+
+
+def _raw_available_at(path: Path, job_id: int) -> float:
+    import sqlite3
+
+    conn = sqlite3.connect(str(path))
+    try:
+        row = conn.execute("SELECT available_at FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        assert row is not None
+        return float(row[0])
+    finally:
+        conn.close()
+
+
+def test_run_worker_passes_aging_to_claim(tmp_path: Path) -> None:
+    """``run_worker(aging_s=...)`` claim'e geçer: varsayılan 3600 eski işi öne alır, 0 almaz."""
+    for name, aging, expected_batch in (
+        ("varsayilan", 3600.0, "eski"),
+        ("kapali", 0.0, "yeni"),
+    ):
+        with QueueStore(tmp_path / f"{name}.sqlite3") as store:
+            store.create_batch(generate_batch(_AXES5, seed=40)[:1], def_bundle=_bundle(),
+                               batch_id="eski", priority=0, now=0.0)
+            store.create_batch(generate_batch(_AXES5, seed=41)[:1], def_bundle=_bundle(),
+                               batch_id="yeni", priority=1, now=4000.0)
+            result = run_worker(store, runner=FakeRunner(), chunk=1, once=False, max_chunks=1,
+                                runs_root=tmp_path / f"runs-{name}", aging_s=aging,
+                                clock=lambda: 5000.0)
+            assert result["jobs_done"] == 1
+            statuses = {j["batch_id"]: j["status"] for j in store.list_jobs()}
+            assert statuses[expected_batch] == "done", (name, statuses)
+            other = "yeni" if expected_batch == "eski" else "eski"
+            assert statuses[other] == "pending"
+
+
+def test_worker_canceled_job_telemetry_removed_even_in_all_mode(tmp_path: Path) -> None:
+    """Kooperatif iptal edilen işin telemetri dosyası ``telemetry_mode="all"`` iken de silinir."""
+    queue_path = tmp_path / "q.sqlite3"
+    runs_root = tmp_path / "runs"
+    with QueueStore(queue_path) as store:
+        rows = generate_batch(_AXES5, seed=12)[:2]
+        store.create_batch(rows, def_bundle=_bundle(), batch_id="CTA", now=1.0)
+        job_list = store.list_jobs(batch_id="CTA", order="asc")
+        cancel_target = job_list[1]
+
+        def on_run(_scenarios: list[dict[str, Any]]) -> None:
+            with QueueStore(queue_path) as other:
+                assert other.request_cancel(cancel_target["id"], now=time.time()) == (
+                    "cancel_requested"
+                )
+
+        result = run_worker(store, runner=FakeRunner(on_run=on_run), chunk=10, once=True,
+                            runs_root=runs_root, telemetry_mode="all")
+        assert result["jobs_done"] == 1 and result["jobs_canceled"] == 1
+        files = _telemetry_files(runs_root, "CTA")
+        assert files == [f"{rows[0].scenario_id}.csv"]
+        assert f"{rows[1].scenario_id}.csv" not in files
+        assert store.get_job(cancel_target["id"])["status"] == "canceled"
+        assert store.get_job(job_list[0]["id"])["status"] == "done"
+
+
+def test_worker_canceled_before_runner_telemetry_removed_even_in_all_mode(tmp_path: Path) -> None:
+    """Runner öncesi iptal edilen işin (önceki denemeden kalan) telemetrisi de silinir."""
+    queue_path = tmp_path / "q.sqlite3"
+    runs_root = tmp_path / "runs"
+    with QueueStore(queue_path) as store:
+        rows_a = generate_batch(_AXES5, seed=13)[:1]
+        rows_b = generate_batch(_AXES5, seed=14)[:2]
+        store.create_batch(rows_a, def_bundle=_bundle(), batch_id="PA", now=1.0)
+        store.create_batch(rows_b, def_bundle=_bundle(), batch_id="PB", now=2.0)
+        target_b, other_b = store.list_jobs(batch_id="PB", order="asc")
+        telemetry_dir = runs_root / "PB" / "telemetry"
+        telemetry_dir.mkdir(parents=True)
+        stale = telemetry_dir / f"{target_b['scenario_id']}.csv"
+        stale.write_text("eski deneme\n", encoding="utf-8")
+
+        def on_run(scenarios: list[dict[str, Any]]) -> None:
+            if [s["scenario_id"] for s in scenarios] == [rows_a[0].scenario_id]:
+                with QueueStore(queue_path) as other:
+                    assert other.request_cancel(target_b["id"], now=time.time()) == (
+                        "cancel_requested"
+                    )
+
+        result = run_worker(store, runner=FakeRunner(on_run=on_run), chunk=10, once=True,
+                            runs_root=runs_root, telemetry_mode="all")
+        assert result["jobs_done"] == 2 and result["jobs_canceled"] == 1
+        assert not stale.exists()
+        assert _telemetry_files(runs_root, "PA") == [f"{rows_a[0].scenario_id}.csv"]
+        assert _telemetry_files(runs_root, "PB") == [f"{other_b['scenario_id']}.csv"]
+        assert store.get_job(target_b["id"])["status"] == "canceled"
+        assert store.get_job(other_b["id"])["status"] == "done"
+
+
+# ------------------------------------------------- W6.2: kalıcı işçi havuzu
+
+
+def _fake_scenarios(count: int) -> list[dict[str, Any]]:
+    return [
+        {"scenario_id": f"s{i:02d}", "failure": {"type": "none"}, "wind": {"speed_kt": 0.0}}
+        for i in range(count)
+    ]
+
+
+def _fake_summary(scenario: dict[str, Any], outcome: str = "full_success") -> dict[str, Any]:
+    return {
+        "scenario_id": scenario["scenario_id"],
+        "tier": "tier1",
+        "outcome": outcome,
+        "max_g": 2.5 if outcome == "full_success" else 0.0,
+        "failure_reasons": [],
+        "tailstrike": False,
+    }
+
+
+def _ok_entry(
+    scenarios: list[dict[str, Any]],
+    aircraft_xml_path: str,
+    autopilot_def: dict[str, Any],
+    telemetry_dir: Any = None,
+    use_twin_commands: bool = False,
+    cruise_speedup: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Saf-Python sahte havuz girişi: ters sırada özet döndürür (eşleme sırayı korumalı)."""
+    return [_fake_summary(s) for s in reversed(list(scenarios))]
+
+
+class _ScriptedResult:
+    def __init__(self, pool: _FakePool, index: int, func: Any, args: tuple[Any, ...]) -> None:
+        self.pool = pool
+        self.index = index
+        self.func = func
+        self.args = args
+
+    def get(self, timeout: float | None = None) -> Any:
+        self.pool.timeouts.append(timeout)
+        action = self.pool.action
+        if action is not None:
+            kind, value = action(self.index, self.args)
+            if kind == "timeout":
+                raise TimeoutError("dilim zaman aşımı")
+            if kind == "error":
+                raise value
+            if kind == "value":
+                return value
+        return self.func(*self.args)
+
+
+class _FakePool:
+    """``apply_async`` → ``get(timeout)`` çağrısında girişi senkron koşturan sahte havuz."""
+
+    def __init__(self, action: Callable[[int, tuple[Any, ...]], tuple[str, Any]] | None = None):
+        self.action = action
+        self.calls: list[tuple[Any, tuple[Any, ...]]] = []
+        self.timeouts: list[float | None] = []
+        self.closed = 0
+        self.terminated = 0
+        self.joined = 0
+
+    def apply_async(self, func: Any, args: tuple[Any, ...] = (), kwds: Any = None) -> Any:
+        index = len(self.calls)
+        self.calls.append((func, args))
+        return _ScriptedResult(self, index, func, args)
+
+    def close(self) -> None:
+        self.closed += 1
+
+    def terminate(self) -> None:
+        self.terminated += 1
+
+    def join(self) -> None:
+        self.joined += 1
+
+
+def _patch_pool_context(monkeypatch: pytest.MonkeyPatch, pools: list[Any]) -> list[int]:
+    created: list[int] = []
+
+    def fake_get_context(name: str) -> Any:
+        assert name == "spawn"
+
+        class _Ctx:
+            def Pool(self, processes: int) -> Any:
+                created.append(processes)
+                return pools[len(created) - 1]
+
+        return _Ctx()
+
+    monkeypatch.setattr(worker_mod.multiprocessing, "get_context", fake_get_context)
+    return created
+
+
+def test_persistent_pool_reused_across_runs_and_closed(tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """(a/b) İki ardışık run'da tek havuz oluşturulur, apply_async sayıları/sıra doğru, close bayrakları."""
+    fake_pool = _FakePool()
+    created = _patch_pool_context(monkeypatch, [fake_pool])
+    scenarios = _fake_scenarios(6)
+    tel_dir = tmp_path / "tel"
+    autopilot_def = {"name": "px4_twin", "gains": {"k": 1.0}}
+    runner = _PersistentPoolRunner(workers=3, batch_size=2, timeout_s=5.0, entry=_ok_entry)
+    assert created == []  # havuz tembel: ilk run'a kadar oluşturulmaz
+    out1 = runner.run(scenarios, "f16.xml", autopilot_def)
+    assert created == [3]  # tek havuz, workers=3
+    assert [s["scenario_id"] for s in out1] == [s["scenario_id"] for s in scenarios]
+    assert len(fake_pool.calls) == 3  # 6 senaryo → plan_batches 3 dilim × batch_size 2 → 3 görev
+    out2 = runner.run(list(reversed(scenarios)), "f16.xml", autopilot_def, telemetry_dir=tel_dir,
+                      use_twin_commands=True, cruise_speedup=1.5)
+    assert created == [3]  # ikinci run yeni havuz açmadı (kalıcı havuz yeniden kullanıldı)
+    assert len(fake_pool.calls) == 6
+    assert [s["scenario_id"] for s in out2] == [s["scenario_id"] for s in reversed(scenarios)]
+    assert all(s["outcome"] == "full_success" for s in out1 + out2)
+    # apply_async çağrı biçimi: (entry, (chunk, xml, autopilot_def, telemetry_dir, twin, speedup))
+    func0, args0 = fake_pool.calls[0]
+    assert func0 is _ok_entry and args0[1] == "f16.xml" and args0[2] == autopilot_def
+    assert args0[3] is None and args0[4] is False and args0[5] == 1.0
+    func3, args3 = fake_pool.calls[3]
+    assert func3 is _ok_entry and args3[3] == tel_dir and args3[4] is True and args3[5] == 1.5
+    assert all(isinstance(a[0], list) for _, a in fake_pool.calls)
+    assert [len(a[0]) for _, a in fake_pool.calls] == [2, 2, 2, 2, 2, 2]
+    assert fake_pool.timeouts == [5.0] * 6
+    # run() sonrası havuz AÇIK kalır.
+    assert fake_pool.closed == 0 and fake_pool.terminated == 0 and fake_pool.joined == 0
+    # close(): close + join; idempotent.
+    runner.close()
+    assert fake_pool.closed == 1 and fake_pool.joined == 1 and fake_pool.terminated == 0
+    runner.close()
+    assert fake_pool.closed == 1 and fake_pool.joined == 1
+
+
+def test_persistent_pool_close_terminate_and_empty_run() -> None:
+    """``close(terminate=True)`` terminate+join çağırır; boş run havuz açmaz."""
+    fake_pool = _FakePool()
+    runner = _PersistentPoolRunner(1, batch_size=2, timeout_s=1.0, pool=fake_pool, entry=_ok_entry)
+    assert runner.run([], "f16.xml", {}) == []
+    assert fake_pool.calls == []  # boş liste → havuz görevi yok
+    runner.close(terminate=True)
+    assert fake_pool.terminated == 1 and fake_pool.joined == 1 and fake_pool.closed == 0
+    runner.close(terminate=True)  # idempotent
+    assert fake_pool.terminated == 1 and fake_pool.joined == 1
+    runner.close()  # kapatıldıktan sonra close() no-op
+    assert fake_pool.closed == 0
+
+
+def test_persistent_pool_timeout_drops_chunk_summaries() -> None:
+    """(c) ``get(timeout)`` TimeoutError → o dilimdeki senaryolar düşürülmüş ``failure`` özeti."""
+    scenarios = _fake_scenarios(10)  # plan_batches: 5 dilim × 2 senaryo
+
+    def action(index: int, _args: tuple[Any, ...]) -> tuple[str, Any]:
+        if index == 1:
+            return ("timeout", None)
+        return ("ok", None)
+
+    fake_pool = _FakePool(action=action)
+    runner = _PersistentPoolRunner(2, batch_size=4, timeout_s=0.5, pool=fake_pool, entry=_ok_entry)
+    out = runner.run(scenarios, "f16.xml", {})
+    assert [s["scenario_id"] for s in out] == [s["scenario_id"] for s in scenarios]
+    assert len(fake_pool.calls) == 5
+    assert fake_pool.timeouts == [0.5] * 5
+    timed_out_sids = {s["scenario_id"] for s in fake_pool.calls[1][1][0]}
+    assert len(timed_out_sids) == 2
+    for summary in out:
+        if summary["scenario_id"] in timed_out_sids:
+            assert summary["outcome"] == "failure"
+            assert summary["failure_reasons"] == []
+            assert summary["max_g"] == 0.0
+            assert summary["tier"] == "tier1"
+        else:
+            assert summary["outcome"] == "full_success" and summary["max_g"] == 2.5
+
+
+def test_persistent_pool_entry_exception_drops_chunk_summaries() -> None:
+    """(d) ``entry`` istisnası (ya da ``get`` hatası) → o dilim düşürülmüş ``failure`` özeti."""
+    scenarios = _fake_scenarios(10)  # 5 dilim × 2 senaryo
+
+    def flaky_entry(
+        batch: list[dict[str, Any]],
+        aircraft_xml_path: str,
+        autopilot_def: dict[str, Any],
+        telemetry_dir: Any = None,
+        use_twin_commands: bool = False,
+        cruise_speedup: float = 1.0,
+    ) -> list[dict[str, Any]]:
+        if any(s["scenario_id"] == "s03" for s in batch):
+            raise RuntimeError("zehir senaryo havuzda patladı")
+        return _ok_entry(batch, aircraft_xml_path, autopilot_def, telemetry_dir,
+                         use_twin_commands, cruise_speedup)
+
+    def action(index: int, _args: tuple[Any, ...]) -> tuple[str, Any]:
+        if index == 0:
+            return ("error", RuntimeError("havuz görevi çöktü"))
+        return ("ok", None)
+
+    fake_pool = _FakePool(action=action)
+    runner = _PersistentPoolRunner(2, batch_size=4, timeout_s=2.0, pool=fake_pool,
+                                   entry=flaky_entry)
+    out = runner.run(scenarios, "f16.xml", {})
+    by_sid = {s["scenario_id"]: s for s in out}
+    assert list(by_sid) == [s["scenario_id"] for s in scenarios]
+    dropped = {"s00", "s01", "s02", "s03"}  # dilim 0 get hatası; dilim 1 ([s02,s03]) entry hatası
+    for sid, summary in by_sid.items():
+        if sid in dropped:
+            assert summary["outcome"] == "failure" and summary["failure_reasons"] == []
+            assert summary["max_g"] == 0.0
+        else:
+            assert summary["outcome"] == "full_success" and summary["max_g"] == 2.5
+    assert len(fake_pool.calls) == 5
+
+
+def test_worker_pool_mode_validation_and_injected_runner(tmp_path: Path) -> None:
+    """(e) Geçersiz ``pool_mode`` → ValueError; enjekte runner varken ``persistent`` yok sayılır."""
+    with QueueStore(tmp_path / "q.sqlite3") as store:
+        fake = FakeRunner()
+        with pytest.raises(ValueError, match="pool_mode"):
+            run_worker(store, runner=fake, pool_mode="bogus")
+        with pytest.raises(ValueError, match="pool_mode"):
+            run_worker(store, runner_factory=lambda: fake, pool_mode="bogus")
+        assert fake.calls == []
+        rows = generate_batch(_AXES5, seed=60)[:2]
+        store.create_batch(rows, def_bundle=_bundle(), batch_id="PM", now=1.0)
+        result = run_worker(store, runner=fake, pool_mode="persistent", workers=3, chunk=10,
+                            once=True, runs_root=tmp_path / "runs")
+        assert result["jobs_done"] == 2 and result["jobs_failed"] == 0
+        assert len(fake.calls) == 1  # enjekte sahte runner kullanıldı; gerçek havuz yok
+        assert fake.close_calls == 1  # run_worker sonunda runner.close() çağrıldı
+        # runner_factory enjekte edilirse o üretir; close yine çağrılır.
+        # (Fiziksel senaryo farklı olmalı: aynı senaryo + tanım reuse ile done gelirdi.)
+        axes_b = {**_AXES5, "speeds_kt": [10.0], "failure_types": ["engine"]}
+        rows_b = generate_batch(axes_b, seed=61)[:1]
+        store.create_batch(rows_b, def_bundle=_bundle(), batch_id="PM2", now=2.0)
+        fake2 = FakeRunner()
+        result2 = run_worker(store, runner_factory=lambda: fake2, pool_mode="per_chunk",
+                             chunk=5, once=True, runs_root=tmp_path / "runs")
+        assert result2["jobs_done"] == 1 and len(fake2.calls) == 1 and fake2.close_calls == 1
+
+
+def test_persistent_runner_defaults_and_lazy_import() -> None:
+    """Varsayılan entry/batch_size/timeout_s çözümü ve ``engine.worker`` importunun tembelliği."""
+    from runner_jsbsim.runner import DEFAULT_BATCH_SIZE, DEFAULT_TIMEOUT_S, worker_entry
+
+    runner = _PersistentPoolRunner(3, pool=object())
+    assert runner.workers == 3 and runner.mp_context == "spawn"
+    assert runner.batch_size == DEFAULT_BATCH_SIZE == 512
+    assert runner.timeout_s == DEFAULT_TIMEOUT_S == 120.0
+    assert runner.entry is worker_entry
+    fake_entry = _ok_entry
+    custom = _PersistentPoolRunner(0, batch_size=7, timeout_s=2.5, entry=fake_entry,
+                                   mp_context="fork", pool=object())
+    assert custom.workers == 1 and custom.batch_size == 7 and custom.timeout_s == 2.5
+    assert custom.entry is fake_entry and custom.mp_context == "fork"
+    with pytest.raises(ValueError, match="batch_size"):
+        _PersistentPoolRunner(1, batch_size=0)
+    with pytest.raises(ValueError, match="timeout_s"):
+        _PersistentPoolRunner(1, timeout_s=0.0)
+    # Tembel import: taze süreçte engine.worker runner_jsbsim.runner'ı yüklemez.
+    code = (
+        "import sys\n"
+        "import engine.worker as w\n"
+        "assert 'runner_jsbsim.runner' not in sys.modules\n"
+        "r = w._PersistentPoolRunner(2)\n"
+        "assert r._entry is None and 'runner_jsbsim.runner' not in sys.modules\n"
+        "assert r.batch_size == 512 and r.timeout_s == 120.0\n"
+        "assert r.entry.__name__ == 'worker_entry'\n"
+    )
+    repo_root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, "-c", code], cwd=str(repo_root), capture_output=True, text=True,
+        timeout=60, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

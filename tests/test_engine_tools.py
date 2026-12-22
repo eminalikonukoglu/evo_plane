@@ -4,13 +4,15 @@ Saf/izole: SQLite + CSV + JSON dosyaları yalnız ``tmp_path`` altında; gerçek
 yoktur. Kapsam: CSV içe aktarma (kısmi hata, ``--no-enqueue``, reuse, özel tanım
 paketi), üretilmiş parti (ön ayar, özel eksen, weighted, ``enqueue=False``), tanım
 paketi çözümü (dosya + seçenek geçersiz kılma), parti temizliği (dry-run/uygula,
-``runs_root`` güvenliği, durum süzgeci) ve CLI alt komutları (``stats``,
-``enqueue-csv``, ``enqueue-generate``, ``purge``).
+``runs_root`` güvenliği, durum süzgeci), telemetri temizliği (yaş süzgeci,
+dry-run/uygula, kapsam dışı dosyalar) ve CLI alt komutları (``stats``,
+``enqueue-csv``, ``enqueue-generate``, ``purge``, ``prune-telemetry``).
 """
 
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ from engine.tools import (
     enqueue_csv,
     enqueue_generated,
     main,
+    prune_telemetry,
     purge_batches,
     resolve_def_bundle,
 )
@@ -434,6 +437,76 @@ def test_purge_batches_runs_root_safety_status_filter_and_missing_dir(tmp_path: 
             purge_batches(store, older_than_days=-1)
 
 
+# --------------------------------------------------------------- prune_telemetry
+
+
+def test_prune_telemetry_candidates_dry_run_then_delete(tmp_path: Path) -> None:
+    """Yalnız eski ``.csv``/``.csv.gz`` telemetri aday; dry-run silmez, uygula siler."""
+    now = 1_700_000_000.0
+    day = 86400.0
+    runs_root = tmp_path / "runs"
+    files = {
+        "B1": ["a.csv", "b.csv.gz", "notes.txt"],
+        "B2": ["eski.csv", "summary.json", "yeni.csv"],
+    }
+    for batch_dir, names in files.items():
+        telemetry = runs_root / batch_dir / "telemetry"
+        telemetry.mkdir(parents=True)
+        for name in names:
+            target = telemetry / name
+            target.write_bytes(b"x" * 1000)
+            age = 1 * day if name == "yeni.csv" else 6 * day
+            os.utime(target, (now - age, now - age))
+    # Kök altındaki başka bir CSV (telemetry dizini değil) ve kök dışı dosya kapsam dışı.
+    stray = runs_root / "B1" / "disarida.csv"
+    stray.write_bytes(b"x" * 500)
+    os.utime(stray, (now - 30 * day, now - 30 * day))
+    outside = tmp_path / "kacis"
+    outside.mkdir()
+    (outside / "koru.csv").write_bytes(b"x" * 500)
+    os.utime(outside / "koru.csv", (now - 30 * day, now - 30 * day))
+
+    expected = [
+        str(runs_root / "B1" / "telemetry" / "a.csv"),
+        str(runs_root / "B1" / "telemetry" / "b.csv.gz"),
+        str(runs_root / "B2" / "telemetry" / "eski.csv"),
+    ]
+    dry = prune_telemetry(runs_root, older_than_days=5, dry_run=True, now=now)
+    assert dry["dry_run"] is True
+    assert dry["runs_root"] == str(runs_root)
+    assert dry["candidates"] == expected
+    assert dry["deleted"] == []
+    assert dry["freed_bytes"] == 3000  # dry-run'da da adayların toplam boyutu
+    for path in expected:
+        assert Path(path).is_file()
+
+    applied = prune_telemetry(runs_root, older_than_days=5, dry_run=False, now=now)
+    assert applied["dry_run"] is False
+    assert applied["candidates"] == expected
+    assert applied["deleted"] == expected
+    assert applied["freed_bytes"] == 3000
+    for path in expected:
+        assert not Path(path).exists()
+    # Kapsam dışı ve yeni dosyalar kalır.
+    assert (runs_root / "B2" / "telemetry" / "summary.json").is_file()
+    assert (runs_root / "B2" / "telemetry" / "yeni.csv").is_file()
+    assert (runs_root / "B1" / "telemetry" / "notes.txt").is_file()
+    assert stray.is_file() and (outside / "koru.csv").is_file()
+    # İkinci tur: aday kalmadı.
+    again = prune_telemetry(runs_root, older_than_days=5, dry_run=False, now=now)
+    assert again["candidates"] == [] and again["deleted"] == [] and again["freed_bytes"] == 0
+    # Varsayılan eşik 7 gün: kalan 1 günlük telemetri aday değil.
+    default = prune_telemetry(runs_root, now=now)
+    assert default["dry_run"] is True and default["candidates"] == []
+    # Hata yolları: olmayan kök, dosya kökü, negatif eşik.
+    with pytest.raises(ValueError, match="runs_root"):
+        prune_telemetry(tmp_path / "yok", older_than_days=5, now=now)
+    with pytest.raises(ValueError, match="runs_root"):
+        prune_telemetry(runs_root / "B2" / "telemetry" / "summary.json", now=now)
+    with pytest.raises(ValueError, match="negatif"):
+        prune_telemetry(runs_root, older_than_days=-1, now=now)
+
+
 # --------------------------------------------------------------- CLI
 
 
@@ -623,3 +696,57 @@ def test_cli_purge_requires_mode_flag_and_applies(
     assert rc == 0
     out = capsys.readouterr().out
     assert "0 aday parti · 0 parti silindi" in out
+
+
+def test_cli_prune_telemetry_requires_mode_flag_and_applies(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``prune-telemetry``: bayraksız/çift bayrak → 2; ``--dry-run`` → 0 silmez; ``--yes`` siler."""
+    now = time.time()
+    day = 86400.0
+    runs_root = tmp_path / "runs"
+    telemetry = runs_root / "B1" / "telemetry"
+    telemetry.mkdir(parents=True)
+    old = telemetry / "eski.csv"
+    fresh = telemetry / "yeni.csv"
+    old.write_bytes(b"a" * 2048)
+    fresh.write_bytes(b"b" * 2048)
+    os.utime(old, (now - 10 * day, now - 10 * day))
+    os.utime(fresh, (now - day, now - day))
+    rc = main(["prune-telemetry", "--runs-root", str(runs_root), "--older-than-days", "5"])
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert "Hata:" in out and "--dry-run" in out
+    rc = main([
+        "prune-telemetry", "--runs-root", str(runs_root), "--older-than-days", "5",
+        "--dry-run", "--yes",
+    ])
+    assert rc == 2 and "birlikte" in capsys.readouterr().out
+    rc = main([
+        "prune-telemetry", "--runs-root", str(tmp_path / "yok"), "--older-than-days", "5",
+        "--dry-run",
+    ])
+    assert rc == 2 and "Hata:" in capsys.readouterr().out
+    rc = main([
+        "prune-telemetry", "--runs-root", str(runs_root), "--older-than-days", "5", "--dry-run",
+    ])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "1 telemetri dosyası aday" in out and "MB" in out and "dry-run" in out
+    assert "eski.csv" in out and "yeni.csv" not in out
+    assert old.is_file() and fresh.is_file()
+    rc = main([
+        "prune-telemetry", "--runs-root", str(runs_root), "--older-than-days", "5", "--yes",
+    ])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "1 telemetri dosyası aday" in out and "MB" in out and "silindi" in out
+    assert "silindi: " in out
+    assert not old.exists() and fresh.is_file()
+    # Aday kalmayınca --yes yine 0.
+    rc = main([
+        "prune-telemetry", "--runs-root", str(runs_root), "--older-than-days", "5", "--yes",
+    ])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "0 telemetri dosyası aday" in out and "silindi" in out

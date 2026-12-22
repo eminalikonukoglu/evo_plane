@@ -22,15 +22,24 @@ Tablolar:
               kooperatif iptal işareti (``cancel_requested``) ve altyapı hatası
               bayrağı (``infra_failure``).
 ``workers`` — engine kayıtları: pid, durum, kalp atışı, parça/iş sayaçları.
+``audit``   — denetim kayıtları (W6.2): zaman, aktör, eylem, hedef, ayrıntı.
 
 Durumlar: ``pending → running → done | failed``; ``pending → canceled``;
 ``running → canceled`` (kooperatif iptal: ``request_cancel`` + ``cancel_running``);
 ``failed | canceled → pending`` (``retry_job``). ``done`` + ``reused=1``:
 aynı fiziksel senaryo + aynı tanım paketiyle daha önce koşulmuş iş.
 
-Şema sürümü ``w6_queue/2``: ``w6_queue/1`` dosyaları açılışta otomatik olarak
-``ALTER TABLE jobs ADD COLUMN`` ile yükseltilir (``cancel_requested`` +
-``infra_failure``, varsayılan 0).
+Şema sürümü ``w6_queue/3``: ``w6_queue/1`` ve ``w6_queue/2`` dosyaları açılışta
+otomatik yükseltilir — eksik ``jobs`` kolonları (``cancel_requested`` +
+``infra_failure``, varsayılan 0) ``PRAGMA table_info(jobs)`` kontrolüyle
+``ALTER TABLE jobs ADD COLUMN`` ile eklenir, ``audit`` tablosu
+``CREATE TABLE IF NOT EXISTS`` ile kurulur; bilinmeyen sürüm ``ValueError``
+ile reddedilir.
+
+Adalet/yaşlanma (``claim(..., aging_s=3600.0)``): etkin öncelik
+``priority + MAX(0.0, now - created_at) / aging_s``; yaşlı iş her ``aging_s``
+saniyede +1 etkin öncelik kazanır. ``aging_s <= 0`` eski davranışa döner
+(``priority DESC, id ASC``).
 """
 
 from __future__ import annotations
@@ -48,14 +57,32 @@ from typing import Any, Self
 from scenarios.batch import scenario_hash
 
 #: Kuyruk şeması sürümü (``meta.schema_version``).
-QUEUE_SCHEMA_VERSION: str = "w6_queue/2"
-#: Otomatik yükseltilebilen önceki şema sürümü.
+QUEUE_SCHEMA_VERSION: str = "w6_queue/3"
+#: Otomatik yükseltilebilen önceki şema sürümleri.
 QUEUE_SCHEMA_VERSION_V1: str = "w6_queue/1"
+QUEUE_SCHEMA_VERSION_V2: str = "w6_queue/2"
 #: ``w6_queue/2`` ile eklenen ``jobs`` kolonları (ad, SQL tanımı).
 _MIGRATION_JOB_COLUMNS: tuple[tuple[str, str], ...] = (
     ("cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
     ("infra_failure", "INTEGER NOT NULL DEFAULT 0"),
 )
+#: ``w6_queue/3`` ile eklenen denetim (audit) tablosu.
+_AUDIT_TABLE_SQL: str = """
+CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    actor TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT ''
+)
+"""
+#: Denetim tablosu eylem süzgeci için indeks.
+_AUDIT_INDEX_SQL: str = "CREATE INDEX IF NOT EXISTS idx_audit_action ON audit(action, id)"
+#: ``list_audit(limit=...)`` üst sınırı (daha büyük değerler bu sayıya kırpılır).
+AUDIT_LIST_MAX_LIMIT: int = 500
+#: ``claim`` için varsayılan yaşlanma penceresi (sn): her 3600 sn'de +1 etkin öncelik.
+DEFAULT_AGING_S: float = 3600.0
 #: Kooperatif iptal gerekçesi (``cancel_running`` varsayılanı).
 CANCEL_REASON_DEFAULT: str = "kullanıcı isteğiyle iptal edildi"
 #: Lease'i dolmuş ``cancel_requested`` işler için iptal gerekçesi.
@@ -145,6 +172,15 @@ CREATE TABLE IF NOT EXISTS workers (
     jobs_failed INTEGER NOT NULL DEFAULT 0,
     info TEXT
 );
+CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at REAL NOT NULL,
+    actor TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_action ON audit(action, id);
 """
 
 
@@ -278,20 +314,27 @@ class QueueStore:
                     "INSERT OR IGNORE INTO meta(key, value) VALUES ('created_at', ?)",
                     (repr(time.time()),),
                 )
-        elif existing == QUEUE_SCHEMA_VERSION_V1:
-            self._migrate_v1_to_v2()
+        elif existing in (QUEUE_SCHEMA_VERSION_V1, QUEUE_SCHEMA_VERSION_V2):
+            self._migrate_to_current()
         elif existing != QUEUE_SCHEMA_VERSION:
             raise ValueError(
                 f"kuyruk şeması uyumsuz: dosyada {existing!r}, bu kod {QUEUE_SCHEMA_VERSION!r} bekliyor ({self.path})"
             )
 
-    def _migrate_v1_to_v2(self) -> None:
-        """``w6_queue/1`` dosyasını yerinde ``w6_queue/2``'ye yükseltir (eksik kolonlar)."""
+    def _migrate_to_current(self) -> None:
+        """``w6_queue/1`` ya da ``w6_queue/2`` dosyasını yerinde ``w6_queue/3``'e yükseltir.
+
+        Eksik ``jobs`` kolonları ``PRAGMA table_info(jobs)`` kontrolüyle eklenir,
+        ``audit`` tablosu + indeksi ``CREATE ... IF NOT EXISTS`` ile kurulur ve
+        ``meta.schema_version`` güncellenir (tek yazma işlemi).
+        """
         with self._tx() as conn:
             columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(jobs)")}
             for name, definition in _MIGRATION_JOB_COLUMNS:
                 if name not in columns:
                     conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
+            conn.execute(_AUDIT_TABLE_SQL)
+            conn.execute(_AUDIT_INDEX_SQL)
             conn.execute(
                 "UPDATE meta SET value = ? WHERE key = 'schema_version'",
                 (QUEUE_SCHEMA_VERSION,),
@@ -333,6 +376,68 @@ class QueueStore:
         normalized = normalize_def_bundle(bundle)
         self.set_meta("default_def", canonical_json(normalized))
         return normalized
+
+    # ------------------------------------------------------------ denetim (audit)
+    def add_audit(
+        self,
+        actor: str,
+        action: str,
+        *,
+        target: str = "",
+        detail: str = "",
+        now: float | None = None,
+    ) -> int:
+        """Denetim kaydı ekler ve satır kimliğini (``id``) döndürür.
+
+        Args:
+            actor: İşlemi yapan (ör. panel kullanıcısı, ``"engine"``, ``"cli"``).
+            action: Eylem adı (ör. ``"retry_job"``, ``"cancel_batch"``).
+            target: Hedef kimlik (ör. iş/parti kimliği; varsayılan boş).
+            detail: Serbest ayrıntı metni (varsayılan boş).
+            now: Test enjeksiyonu (varsayılan ``time.time()``).
+        """
+        ts = time.time() if now is None else float(now)
+        with self._tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO audit(at, actor, action, target, detail) VALUES (?, ?, ?, ?, ?)",
+                (ts, str(actor), str(action), str(target), str(detail)),
+            )
+            audit_id = int(cur.lastrowid)
+        return audit_id
+
+    def list_audit(self, *, limit: int = 50, action: str | None = None) -> list[dict[str, Any]]:
+        """Denetim kayıtları (en yeni önce: ``at DESC, id DESC``).
+
+        Args:
+            limit: En çok kaç kayıt (1..``AUDIT_LIST_MAX_LIMIT``). ``< 1`` →
+                ``ValueError``; üst sınırı aşan değer 500'e kırpılır.
+            action: Yalnız bu eylemin kayıtları (``None`` → tümü).
+
+        Returns:
+            ``{"id", "at", "actor", "action", "target", "detail"}`` sözlükleri.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit ≥ 1 tam sayı olmalı")
+        capped = min(int(limit), AUDIT_LIST_MAX_LIMIT)
+        sql = "SELECT id, at, actor, action, target, detail FROM audit"
+        params: list[Any] = []
+        if action is not None:
+            sql += " WHERE action = ?"
+            params.append(action)
+        sql += " ORDER BY at DESC, id DESC LIMIT ?"
+        params.append(capped)
+        rows = self._conn.execute(sql, params).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "at": float(row["at"]),
+                "actor": str(row["actor"]),
+                "action": str(row["action"]),
+                "target": str(row["target"]),
+                "detail": str(row["detail"]),
+            }
+            for row in rows
+        ]
 
     # ------------------------------------------------------------ partiler
     def create_batch(
@@ -663,13 +768,20 @@ class QueueStore:
         worker_id: str,
         lease_s: float = 600.0,
         now: float | None = None,
+        aging_s: float = DEFAULT_AGING_S,
     ) -> list[dict[str, Any]]:
         """Kuyruktan en çok ``limit`` bekleyen işi atomik olarak sahiplenir.
 
-        Önce lease'i dolmuş ``running`` işler kurtarılır; sonra öncelik
-        (büyük önce) ve id sırasına göre ``pending`` işler seçilir, tek
-        ``BEGIN IMMEDIATE`` işleminde ``running`` yapılır (``attempts`` +1,
-        lease token + süre). İki engine aynı işi alamaz.
+        Önce lease'i dolmuş ``running`` işler kurtarılır; sonra etkin öncelik
+        ve id sırasına göre ``pending`` işler seçilir, tek ``BEGIN IMMEDIATE``
+        işleminde ``running`` yapılır (``attempts`` +1, lease token + süre).
+        İki engine aynı işi alamaz.
+
+        Adalet/yaşlanma: ``aging_s > 0`` iken etkin öncelik
+        ``priority + MAX(0.0, now - created_at) / aging_s``dir; yaşlı iş her
+        ``aging_s`` saniyede +1 etkin öncelik kazanır (eşitlikte ``id ASC``).
+        ``aging_s <= 0`` eski davranışı verir: ``priority DESC, id ASC``.
+        ``available_at <= now`` ve ``cancel_requested = 0`` süzgeçleri aynıdır.
 
         Returns:
             İş sözlükleri: ``id, batch_id, scenario_id, scenario, label, notes,
@@ -679,13 +791,20 @@ class QueueStore:
         if limit < 1:
             raise ValueError("limit ≥ 1 olmalı")
         ts = time.time() if now is None else float(now)
+        aging = float(aging_s)
+        if aging > 0.0:
+            order_sql = "(priority + MAX(0.0, (? - created_at)) / ?) DESC, id ASC"
+            order_params: list[Any] = [ts, aging]
+        else:
+            order_sql = "priority DESC, id ASC"
+            order_params = []
         lease_token = f"{worker_id}:{secrets.token_hex(4)}"
         with self._tx() as conn:
             self._reclaim_expired(conn, ts)
             picked = conn.execute(
                 "SELECT id FROM jobs WHERE status = 'pending' AND cancel_requested = 0 "
-                "AND available_at <= ? ORDER BY priority DESC, id ASC LIMIT ?",
-                (ts, int(limit)),
+                f"AND available_at <= ? ORDER BY {order_sql} LIMIT ?",
+                [ts, *order_params, int(limit)],
             ).fetchall()
             ids = [int(r["id"]) for r in picked]
             if not ids:
@@ -699,8 +818,8 @@ class QueueStore:
                 [lease_token, ts + float(lease_s), worker_id, ts, ts, *ids],
             )
             rows = conn.execute(
-                f"SELECT * FROM jobs WHERE id IN ({placeholders}) ORDER BY priority DESC, id ASC",
-                ids,
+                f"SELECT * FROM jobs WHERE id IN ({placeholders}) ORDER BY {order_sql}",
+                [*ids, *order_params],
             ).fetchall()
         claimed: list[dict[str, Any]] = []
         for row in rows:
@@ -1107,18 +1226,15 @@ class QueueStore:
             },
         }
 
-    def list_jobs(
-        self,
+    @staticmethod
+    def _jobs_where(
         *,
         batch_id: str | None = None,
         status: str | None = None,
         outcome: str | None = None,
         search: str | None = None,
-        limit: int = 500,
-        offset: int = 0,
-        order: str = "desc",
-    ) -> list[dict[str, Any]]:
-        """İş özetleri (senaryo alanları kısa; büyük ``scenario_json`` yok)."""
+    ) -> tuple[str, list[Any]]:
+        """``list_jobs``/``count_jobs`` ortak süzgeç ifadesi + parametreleri."""
         if status is not None and status not in JOB_STATUSES:
             raise ValueError(f"bilinmeyen durum: {status!r}")
         clauses: list[str] = []
@@ -1137,12 +1253,48 @@ class QueueStore:
             like = f"%{search}%"
             params.extend([like, like])
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        return where, params
+
+    def list_jobs(
+        self,
+        *,
+        batch_id: str | None = None,
+        status: str | None = None,
+        outcome: str | None = None,
+        search: str | None = None,
+        limit: int = 500,
+        offset: int = 0,
+        order: str = "desc",
+    ) -> list[dict[str, Any]]:
+        """İş özetleri (senaryo alanları kısa; büyük ``scenario_json`` yok)."""
+        where, params = self._jobs_where(
+            batch_id=batch_id, status=status, outcome=outcome, search=search
+        )
         direction = "ASC" if order.lower() == "asc" else "DESC"
         params.extend([int(limit), int(offset)])
         rows = self._conn.execute(
             f"SELECT * FROM jobs{where} ORDER BY id {direction} LIMIT ? OFFSET ?", params
         ).fetchall()
         return [self._job_brief(r) for r in rows]
+
+    def count_jobs(
+        self,
+        *,
+        batch_id: str | None = None,
+        status: str | None = None,
+        outcome: str | None = None,
+        search: str | None = None,
+    ) -> int:
+        """``list_jobs`` ile aynı süzgeçlerle eşleşen iş sayısı (limit/offset yok).
+
+        ``status`` enum doğrulaması ``list_jobs`` ile aynıdır (bilinmeyen
+        durum ``ValueError``).
+        """
+        where, params = self._jobs_where(
+            batch_id=batch_id, status=status, outcome=outcome, search=search
+        )
+        row = self._conn.execute(f"SELECT COUNT(*) AS n FROM jobs{where}", params).fetchone()
+        return int(row["n"])
 
     def get_job(self, job_id: int) -> dict[str, Any] | None:
         """Tek işin tam kaydı (senaryo + özet çözülmüş)."""

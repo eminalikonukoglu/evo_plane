@@ -577,7 +577,7 @@ def test_complete_infra_failure_marks_job_and_stats(tmp_path: Path) -> None:
         st = store.stats(now=120.0)
         assert st["infra_failures"] == 1
         assert st["counts"]["done"] == 3 and st["outcomes"]["failure"] == 2
-        assert st["schema_version"] == "w6_queue/2"
+        assert st["schema_version"] == "w6_queue/3"
 
 
 def test_touch_worker_updates_heartbeat_only(tmp_path: Path) -> None:
@@ -713,21 +713,27 @@ def _make_v1_db(path: Path) -> None:
         conn.close()
 
 
-def test_migrate_v1_schema_to_v2(tmp_path: Path) -> None:
-    """w6_queue/1 dosyası açılışta otomatik w6_queue/2'ye yükseltilir; eski satırlar okunur."""
+def _table_columns(path: Path, table: str) -> dict[str, tuple[Any, ...]]:
+    conn = sqlite3.connect(str(path))
+    try:
+        return {row[1]: tuple(row) for row in conn.execute(f"PRAGMA table_info({table})")}
+    finally:
+        conn.close()
+
+
+def test_migrate_v1_schema_to_v3(tmp_path: Path) -> None:
+    """w6_queue/1 dosyası açılışta otomatik w6_queue/3'e yükseltilir; eski satırlar okunur."""
     path = tmp_path / "v1.sqlite3"
     _make_v1_db(path)
-    assert engine.QUEUE_SCHEMA_VERSION == QUEUE_SCHEMA_VERSION == "w6_queue/2"
+    assert engine.QUEUE_SCHEMA_VERSION == QUEUE_SCHEMA_VERSION == "w6_queue/3"
     with QueueStore(path) as store:
-        assert store.get_meta("schema_version") == "w6_queue/2"
-        conn = sqlite3.connect(str(path))
-        try:
-            cols = {row[1]: row for row in conn.execute("PRAGMA table_info(jobs)")}
-        finally:
-            conn.close()
+        assert store.get_meta("schema_version") == "w6_queue/3"
+        cols = _table_columns(path, "jobs")
         for name in ("cancel_requested", "infra_failure"):
             assert name in cols
             assert cols[name][2] == "INTEGER" and cols[name][3] == 1 and cols[name][4] == "0"
+        audit_cols = _table_columns(path, "audit")
+        assert list(audit_cols) == ["id", "at", "actor", "action", "target", "detail"]
         # Eski satırlar default 0 bayraklarla okunur.
         old_done = store.get_job(1)
         assert old_done is not None and old_done["status"] == "done"
@@ -738,18 +744,256 @@ def test_migrate_v1_schema_to_v2(tmp_path: Path) -> None:
         assert [j["id"] for j in jobs] == [1, 2]
         assert all(j["cancel_requested"] is False and j["infra_failure"] is False for j in jobs)
         st = store.stats(now=120.0)
-        assert st["schema_version"] == "w6_queue/2"
+        assert st["schema_version"] == "w6_queue/3"
         assert st["counts"]["done"] == 1 and st["counts"]["pending"] == 1
         assert st["infra_failures"] == 0
-        # Yeni kolonlar/methods migrate edilmiş dosyada çalışır.
+        # Yeni kolonlar/metotlar migrate edilmiş dosyada çalışır.
         claimed = store.claim(limit=5, worker_id="w", lease_s=60.0, now=120.0)
         assert [j["id"] for j in claimed] == [2]
         assert store.request_cancel(2, now=121.0) == "cancel_requested"
         assert store.is_cancel_requested(2) is True
         assert store.cancel_running(2, lease_token=claimed[0]["lease_token"], now=122.0) is True
         assert store.get_job(2)["status"] == "canceled"
-    # Yeniden açılış idempotent (artık w6_queue/2).
+        audit_id = store.add_audit("migrasyon", "deneme", target="B1", detail="v1→v3", now=123.0)
+        assert audit_id >= 1
+        assert store.list_audit()[0]["action"] == "deneme"
+        assert store.count_jobs(batch_id="B1") == 2
+    # Yeniden açılış idempotent (artık w6_queue/3).
     with QueueStore(path) as store:
-        assert store.get_meta("schema_version") == "w6_queue/2"
+        assert store.get_meta("schema_version") == "w6_queue/3"
         assert store.get_job(1)["cancel_requested"] is False
         assert store.get_job(2)["status"] == "canceled"
+        assert [a["action"] for a in store.list_audit()] == ["deneme"]
+
+
+# --------------------------------------------- W6.2: migration v2→v3 / audit / yaşlanma
+
+
+_V2_SCHEMA = _V1_SCHEMA.replace(
+    "    reused INTEGER NOT NULL DEFAULT 0,\n",
+    "    reused INTEGER NOT NULL DEFAULT 0,\n"
+    "    cancel_requested INTEGER NOT NULL DEFAULT 0,\n"
+    "    infra_failure INTEGER NOT NULL DEFAULT 0,\n",
+)
+
+
+def _make_v2_db(path: Path) -> None:
+    """Elle ``w6_queue/2`` şemasıyla (audit tablosu olmadan) kuyruk dosyası kurar."""
+    scenario = {"scenario_id": "v2-1", "wind": {"speed_kt": 5.0, "direction_deg": 0.0},
+                "failure": {"type": "none"}}
+    summary = {"scenario_id": "v2-1", "tier": 1, "outcome": "partial_success", "max_g": 2.5,
+               "failure_reasons": [], "tailstrike": False}
+    assert "cancel_requested" in _V2_SCHEMA and "infra_failure INTEGER" in _V2_SCHEMA
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.executescript(_V2_SCHEMA)
+        conn.execute("INSERT INTO meta VALUES ('schema_version', 'w6_queue/2')")
+        conn.execute("INSERT INTO meta VALUES ('created_at', '50.0')")
+        conn.execute(
+            "INSERT INTO batches(batch_id, label, source, created_at, scenario_count, def_hash, "
+            "def_json, options_json, meta_json) VALUES ('B2', 'v2 parti', 'generated', 50.0, 2, "
+            "'dh2', '{}', '{}', '{}')"
+        )
+        conn.execute(
+            "INSERT INTO jobs(batch_id, scenario_id, scenario_hash, def_hash, scenario_json, "
+            "status, attempts, max_attempts, outcome, max_g, failure_reasons_json, summary_json, "
+            "wall_s, run_dir, reused, infra_failure, created_at, started_at, finished_at, "
+            "updated_at) VALUES ('B2', 'v2-1', 'sh1', 'dh2', ?, 'done', 1, 2, 'partial_success', "
+            "2.5, '[]', ?, 3.0, 'runs/B2', 0, 1, 50.0, 51.0, 52.0, 52.0)",
+            (json.dumps(scenario), json.dumps(summary)),
+        )
+        conn.execute(
+            "INSERT INTO jobs(batch_id, scenario_id, scenario_hash, def_hash, scenario_json, "
+            "status, attempts, max_attempts, created_at, updated_at) VALUES "
+            "('B2', 'v2-2', 'sh2', 'dh2', ?, 'pending', 0, 2, 50.0, 50.0)",
+            (json.dumps({**scenario, "scenario_id": "v2-2"}),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_migrate_v2_schema_to_v3_adds_audit_and_keeps_rows(tmp_path: Path) -> None:
+    """w6_queue/2 dosyası açılışta w6_queue/3'e yükseltilir; audit eklenir, veriler korunur."""
+    path = tmp_path / "v2.sqlite3"
+    _make_v2_db(path)
+    conn = sqlite3.connect(str(path))
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='audit'"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()
+    with QueueStore(path) as store:
+        assert store.get_meta("schema_version") == "w6_queue/3"
+        assert list(_table_columns(path, "audit")) == [
+            "id", "at", "actor", "action", "target", "detail"
+        ]
+        done = store.get_job(1)
+        assert done is not None and done["status"] == "done"
+        assert done["outcome"] == "partial_success" and done["infra_failure"] is True
+        assert done["cancel_requested"] is False
+        assert store.stats(now=60.0)["infra_failures"] == 1
+        # pending iş yeni audit/yaşlanma ile sahiplenilebilir.
+        claimed = store.claim(limit=5, worker_id="w", lease_s=60.0, now=60.0)
+        assert [j["id"] for j in claimed] == [2]
+        assert store.add_audit("engine", "claim", target="2", now=61.0) == 1
+        listed = store.list_audit()
+        assert len(listed) == 1 and listed[0]["actor"] == "engine"
+        assert listed[0]["target"] == "2" and listed[0]["detail"] == ""
+    with QueueStore(path) as store:  # idempotent yeniden açılış
+        assert store.get_meta("schema_version") == "w6_queue/3"
+        assert [a["action"] for a in store.list_audit()] == ["claim"]
+
+
+def test_audit_add_list_filter_limit_and_fields(tmp_path: Path) -> None:
+    """add_audit/list_audit: artan id, en yeni önce, action süzgeci, limit doğrulama/kırpma."""
+    from engine.store import AUDIT_LIST_MAX_LIMIT
+
+    with _store(tmp_path) as store:
+        assert store.list_audit() == []
+        a1 = store.add_audit("admin", "retry_job", target="7", detail="elle", now=100.0)
+        a2 = store.add_audit("engine", "complete", target="7", now=200.0)
+        a3 = store.add_audit("engine", "claim", target="9", detail="öncelik=1", now=300.0)
+        assert (a1, a2, a3) == (1, 2, 3)
+        listed = store.list_audit()
+        assert [row["id"] for row in listed] == [3, 2, 1]  # en yeni önce
+        first = listed[0]
+        assert set(first) == {"id", "at", "actor", "action", "target", "detail"}
+        assert first == {
+            "id": 3, "at": 300.0, "actor": "engine", "action": "claim", "target": "9",
+            "detail": "öncelik=1",
+        }
+        assert listed[1]["target"] == "7" and listed[1]["detail"] == ""
+        assert listed[2]["actor"] == "admin" and listed[2]["action"] == "retry_job"
+        # action süzgeci actor'a değil eylem adına bakar.
+        assert [r["id"] for r in store.list_audit(action="claim")] == [3]
+        assert store.list_audit(action="engine") == []
+        assert store.list_audit(action="yok") == []
+        assert [r["id"] for r in store.list_audit(limit=2)] == [3, 2]
+        assert [r["id"] for r in store.list_audit(limit=1, action="claim")] == [3]
+        with pytest.raises(ValueError, match="limit"):
+            store.list_audit(limit=0)
+        with pytest.raises(ValueError, match="limit"):
+            store.list_audit(limit=-5)
+        # Aynı at → id DESC (son eklenen önce).
+        a4 = store.add_audit("admin", "retry_job", target="8", now=300.0)
+        a5 = store.add_audit("admin", "retry_job", target="9", now=300.0)
+        assert [r["id"] for r in store.list_audit(limit=3)] == [a5, a4, 3]
+    # Üst sınır: 500'den büyük limit kırpılır (ve 500'den fazla kayıt varsa 500 döner).
+    path = tmp_path / "audit_cap.sqlite3"
+    with QueueStore(path) as store:
+        with store._tx() as conn:  # hızlı toplu ekleme (test içi)
+            conn.executemany(
+                "INSERT INTO audit(at, actor, action, target, detail) VALUES (?, 'toplu', ?, '', '')",
+                [(float(i), "batch") for i in range(AUDIT_LIST_MAX_LIMIT + 7)],
+            )
+        assert len(store.list_audit(limit=500)) == AUDIT_LIST_MAX_LIMIT
+        assert len(store.list_audit(limit=10_000)) == AUDIT_LIST_MAX_LIMIT
+        assert store.list_audit(limit=10_000, action="batch")[0]["at"] == float(
+            AUDIT_LIST_MAX_LIMIT + 6
+        )
+
+
+def test_count_jobs_matches_list_jobs_filters(tmp_path: Path) -> None:
+    """count_jobs: batch/status/outcome/search süzgeçleri list_jobs ile aynı; durum enum doğrulanır."""
+    with _store(tmp_path) as store:
+        axes = {**_AXES, "failure_types": ["none", "engine"], "speeds_kt": [10.0, 20.0]}
+        rows = generate_batch(axes, seed=3)  # 4 satır: 2 none + 2 engine
+        store.create_batch(rows, def_bundle=_bundle(), batch_id="A", label="alpha", now=10.0)
+        store.create_batch(_rows(2, seed=9), def_bundle=_bundle(), batch_id="B", label="beta",
+                           now=11.0)
+        assert store.count_jobs() == 6
+        assert store.count_jobs(batch_id="A") == 4 and store.count_jobs(batch_id="B") == 2
+        assert store.count_jobs(batch_id="yok") == 0
+        assert store.count_jobs(status="pending") == 6 and store.count_jobs(status="done") == 0
+        jobs = store.claim(limit=10, worker_id="w", lease_s=600.0, now=12.0)
+        engine_jobs = [j for j in jobs if j["scenario"]["failure"]["type"] == "engine"]
+        assert len(engine_jobs) == 2
+        for job in engine_jobs:
+            store.complete(job["id"], lease_token=job["lease_token"],
+                           summary=_summary(job["scenario_id"], "failure", 6.0), now=13.0)
+        cases = [
+            {},
+            {"batch_id": "A"},
+            {"batch_id": "B"},
+            {"status": "done"},
+            {"status": "running"},
+            {"outcome": "failure"},
+            {"outcome": "full_success"},
+            {"batch_id": "A", "outcome": "failure", "status": "done"},
+            {"batch_id": "A", "search": "engine"},
+            {"batch_id": "A", "search": "yok-boyle-bir-sey"},
+            {"search": "alpha"},
+        ]
+        for filters in cases:
+            expected = len(store.list_jobs(limit=1000, **filters))
+            assert store.count_jobs(**filters) == expected, filters
+        assert store.count_jobs(batch_id="A", search="engine") == 2
+        assert store.count_jobs(outcome="failure") == 2
+        assert store.count_jobs(status="running") == 4
+        with pytest.raises(ValueError, match="durum"):
+            store.count_jobs(status="bilinmeyen")
+        with pytest.raises(ValueError, match="durum"):
+            store.list_jobs(status="bilinmeyen")
+        with pytest.raises(ValueError, match="durum"):
+            store.count_jobs(status="DONE")
+
+
+def test_claim_aging_lets_old_low_priority_job_overtake_new_high_priority(tmp_path: Path) -> None:
+    """Yaşlanma: eski düşük öncelikli iş, yeni yüksek öncelikli işi devralır; aging_s<=0 eski sıra."""
+    with _store(tmp_path) as store:
+        old = store.create_batch(_rows(2, seed=1), def_bundle=_bundle(), batch_id="eski",
+                                 priority=0, now=0.0)
+        store.create_batch(_rows(1, seed=2), def_bundle=_bundle(), batch_id="yeni",
+                           priority=1, now=4000.0)
+        assert old["pending"] == 2
+        # now=5000, aging=3600: eski etkin = 0 + 5000/3600 ≈ 1.389;
+        # yeni etkin = 1 + 1000/3600 ≈ 1.278 → eski öne geçer.
+        first = store.claim(limit=1, worker_id="w", lease_s=60.0, now=5000.0)
+        assert [j["batch_id"] for j in first] == ["eski"]
+        assert first[0]["id"] == 1
+        # Kalanlar: eski #2 (etkin 1.389) hâlâ yeni #3'ün (1.278) önünde.
+        rest = store.claim(limit=5, worker_id="w", lease_s=60.0, now=5000.0)
+        assert [j["batch_id"] for j in rest] == ["eski", "yeni"]
+
+    # aging_s <= 0 → eski davranış: yüksek öncelik (yeni) önce.
+    for etiket, aging in (("sifir", 0.0), ("negatif", -10.0)):
+        with _store(tmp_path / f"kapali_{etiket}") as store:
+            store.create_batch(_rows(2, seed=1), def_bundle=_bundle(), batch_id="eski",
+                               priority=0, now=0.0)
+            store.create_batch(_rows(1, seed=2), def_bundle=_bundle(), batch_id="yeni",
+                               priority=1, now=4000.0)
+            claimed = store.claim(limit=1, worker_id="w", lease_s=60.0, now=5000.0, aging_s=aging)
+            assert [j["batch_id"] for j in claimed] == ["yeni"]
+
+
+def test_claim_aging_tie_breaks_by_id_and_custom_window(tmp_path: Path) -> None:
+    """Eşit etkin öncelikte id ASC; aging penceresi küçülünce eski iş daha hızlı öne geçer."""
+    with _store(tmp_path) as store:
+        # eski: priority 0, created_at 0; yeni: priority 1, created_at 3600.
+        # now=4000, aging=3600 → ikisi de 4000/3600 etkin öncelik → eşitlik → id ASC (eski #1).
+        store.create_batch(_rows(1, seed=1), def_bundle=_bundle(), batch_id="eski",
+                           priority=0, now=0.0)
+        store.create_batch(_rows(1, seed=2), def_bundle=_bundle(), batch_id="yeni",
+                           priority=1, now=3600.0)
+        claimed = store.claim(limit=2, worker_id="w", lease_s=60.0, now=4000.0)
+        assert [(j["batch_id"], j["id"]) for j in claimed] == [("eski", 1), ("yeni", 2)]
+        # Aynı anda eşit öncelikli iki eski iş → id sırası korunur.
+        assert [j["id"] for j in claimed if j["batch_id"] == "eski"] == [1]
+
+    with _store(tmp_path / "pencere") as store:
+        # Fark 1800 sn: aging=3600 ile yeni önde (fark -0.5), aging=1800 ile eski önde (+0.0 → eşit).
+        store.create_batch(_rows(1, seed=1), def_bundle=_bundle(), batch_id="eski",
+                           priority=0, now=0.0)
+        store.create_batch(_rows(1, seed=2), def_bundle=_bundle(), batch_id="yeni",
+                           priority=1, now=1800.0)
+        eski_ilk = store.claim(limit=1, worker_id="w", lease_s=60.0, now=2000.0, aging_s=1800.0)
+        assert [j["batch_id"] for j in eski_ilk] == ["eski"]  # eşit etkin öncelik → id ASC
+    with _store(tmp_path / "pencere2") as store:
+        store.create_batch(_rows(1, seed=1), def_bundle=_bundle(), batch_id="eski",
+                           priority=0, now=0.0)
+        store.create_batch(_rows(1, seed=2), def_bundle=_bundle(), batch_id="yeni",
+                           priority=1, now=1800.0)
+        yeni_ilk = store.claim(limit=1, worker_id="w", lease_s=60.0, now=2000.0, aging_s=3600.0)
+        assert [j["batch_id"] for j in yeni_ilk] == ["yeni"]

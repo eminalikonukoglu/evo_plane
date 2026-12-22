@@ -7,28 +7,49 @@ Kullanım::
 
 Akış (her döngü):
 
-1. ``store.claim(limit=chunk, worker_id, lease_s)`` → sahiplenilen işler (yoksa
-   poll / çıkış koşulları).
+1. ``store.claim(limit=chunk, worker_id, lease_s, aging_s=aging_s)`` →
+   sahiplenilen işler (yoksa poll / çıkış koşulları). Yaşlanma: etkin öncelik
+   ``priority + max(0, now - created_at) / aging_s`` (``aging_s <= 0`` → eski
+   ``priority DESC, id ASC``).
 2. İşler partiye (``batch_id``) göre gruplanır; parti tanım paketi (``aircraft_def``
    + ``autopilot_def`` + ``options``) önbellekten alınır.
 3. ``runner.run(scenarios, "", autopilot_def, telemetry_dir=…,
    use_twin_commands=…, cruise_speedup=…)`` çağrılır. Varsayılan runner
-   ``runner_jsbsim.runner.Tier1Runner``'dır (gerçek JSBSim + PX4 ikizi; tembel
-   import). Testler ``runner=`` ile sahte bir runner enjekte eder.
+   ``pool_mode`` ile belirlenir (madde 8): ``workers > 1`` iken
+   ``_PersistentPoolRunner`` (gerçek giriş ``runner_jsbsim.runner.worker_entry``;
+   tembel import), ``workers == 1`` iken ``runner_jsbsim.runner.Tier1Runner``
+   (süreç içi seri; gerçek JSBSim + PX4 ikizi). Testler ``runner=`` ile sahte
+   bir runner enjekte eder.
 4. Dönen ``flight_summary`` kayıtları senaryo kimliğiyle eşlenir; her iş için
    ``runs/<batch_id>/summaries/<scenario_id>.json`` yazılır ve
    ``store.complete`` ile kuyruk güncellenir. Özet dönmeyen işler
-   ``store.fail(retry=True)`` ile kapatılır (deneme hakkı bitince ``failed``).
-   Runner istisnası parçadaki tüm işleri aynı kuralla yeniden dener.
+   ``store.fail(retry=True, retry_delay_s=<backoff>)`` ile kapatılır (deneme
+   hakkı bitince ``failed``). Tekrar gecikmesi iş başına üstel geri çekilme
+   ile hesaplanır: ``min(retry_max_delay_s, retry_delay_s * 2 ** (attempts - 1))``
+   (``attempts`` = claim'de artırılmış deneme numarası; ``retry_delay_s <= 0``
+   → 0; ``retry_max_delay_s <= 0`` → üst sınır yok).
+   Chunk-içi bisect (``isolate_runner_errors=True``, varsayılan): runner
+   istisna fırlatırsa senaryo grubu ikiye bölünüp yarılar ayrı ayrı koşulur;
+   zehir senaryo tekil çağrıda ``errors[scenario_id]`` olarak izole edilir,
+   gruptaki diğer işler normal tamamlanır. ``isolate_runner_errors=False``
+   eski davranıştır: grup istisnası tüm işleri yeniden dener.
 5. Kooperatif iptal: ``cancel_requested=1`` işler runner'a verilmeden ya da
    runner döndükten sonra ``cancel_running`` ile ``canceled`` yapılır (özet
-   yazılmaz; ``complete``/``fail`` çağrılmaz).
+   yazılmaz; ``complete``/``fail`` çağrılmaz). İptal edilen işin telemetri
+   dosyası her kiplinde (``all`` dâhil) silinir.
 6. Telemetri politikası (``telemetry_mode``): ``all`` hepsini, ``failed``
    yalnız başarısızların, ``first`` ilk ``telemetry_first_n`` işin dosyasını
    tutar (mevcut dosyalar restart'ta korunur), ``none`` telemetri üretmez;
    ``telemetry_gzip`` kalan ``.csv`` dosyalarını ``.csv.gz`` yapar.
 7. Altyapı hatası: ``outcome == "failure"`` + ``failure_reasons`` boş +
    ``max_g == 0.0`` (watchdog/istisna düşmesi) → ``complete(infra_failure=True)``.
+8. İşçi havuzu (``pool_mode``): ``auto`` (varsayılan) ``workers > 1`` iken
+   ``_PersistentPoolRunner`` (tek kalıcı ``multiprocessing.Pool``, parça
+   başına yeni havuz yok), ``workers == 1`` iken süreç içi seri
+   ``Tier1Runner``; ``persistent`` kalıcı havuzu, ``per_chunk`` ise eski
+   ``Tier1Runner(workers)`` davranışını zorlar. ``runner=`` /
+   ``runner_factory=`` enjekte edilmişse o kullanılır ve ``pool_mode`` yok
+   sayılır. ``run_worker`` çıkışında runner'ın ``close`` metodu varsa çağrılır.
 
 İşçi kalp atışı her döngüde ``workers`` tablosuna yazılır; ayrıca uzun runner
 çağrısı sürerken daemon bir thread her ``heartbeat_interval_s`` saniyede
@@ -42,6 +63,7 @@ import argparse
 import contextlib
 import gzip
 import json
+import multiprocessing
 import os
 import re
 import secrets
@@ -54,12 +76,16 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
-from engine.store import QueueStore, normalize_def_bundle
+from engine.store import DEFAULT_AGING_S, QueueStore, normalize_def_bundle
 
 #: Varsayılan koşum çıktı kökü (gitignored).
 DEFAULT_RUNS_ROOT: str = "artifacts/w6_runs"
 #: Geçerli telemetri saklama kipleri.
 TELEMETRY_MODES: tuple[str, ...] = ("all", "failed", "first", "none")
+#: Geçerli işçi havuzu kipleri (``run_worker(pool_mode=...)`` / ``--pool-mode``).
+POOL_MODES: tuple[str, ...] = ("auto", "per_chunk", "persistent")
+#: Varsayılan üstel geri çekilme üst sınırı (sn); ``<= 0`` → sınırsız.
+DEFAULT_RETRY_MAX_DELAY_S: float = 300.0
 #: Güvenli dosya adı için izinli karakterler dışındakiler ``_`` yapılır.
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
 
@@ -79,6 +105,260 @@ def default_runner_factory(workers: int) -> Callable[[], Any]:
         return Tier1Runner(workers=max(1, int(workers)))
 
     return factory
+
+
+def _retry_backoff(retry_delay_s: float, retry_max_delay_s: float, attempts: int) -> float:
+    """İş başına üstel geri çekilme gecikmesi (saniye).
+
+    ``attempts`` claim'de artırılmış deneme numarasıdır (ilk deneme = 1):
+
+    * ``attempts = 1`` → ``retry_delay_s``; her sonraki denemede iki katı
+      (``retry_delay_s * 2 ** (attempts - 1)``).
+    * ``retry_max_delay_s > 0`` → üst sınır (``min``); ``<= 0`` → üst sınır
+      yok (sınırsız, yalnız üstel büyüme).
+    * ``retry_delay_s <= 0`` → her denemede ``0.0``.
+    """
+    base = float(retry_delay_s)
+    if base <= 0.0:
+        return 0.0
+    exponent = max(0, int(attempts) - 1)
+    try:
+        delay = base * float(2**exponent)
+    except OverflowError:  # pragma: no cover — aşırı deneme sayısı
+        delay = float("inf")
+    cap = float(retry_max_delay_s)
+    if cap > 0.0:
+        delay = min(cap, delay)
+    return delay
+
+
+def _retry_delay_for(
+    job: dict[str, Any], retry_delay_s: float, retry_max_delay_s: float
+) -> float:
+    """Kuyruktan gelen iş sözlüğü için geri çekilme gecikmesi."""
+    return _retry_backoff(retry_delay_s, retry_max_delay_s, int(job.get("attempts", 1)))
+
+
+def _run_isolated(
+    runner: Any,
+    scenarios: Sequence[dict[str, Any]],
+    aircraft_xml_path: str,
+    autopilot_def: dict[str, Any],
+    *,
+    telemetry_dir: Path | None = None,
+    use_twin_commands: bool = False,
+    cruise_speedup: float = 1.0,
+    isolate: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Runner'ı çağırır; hata durumunda senaryo grubunu bisect ederek izole eder.
+
+    Args:
+        runner: ``.run(scenarios, aircraft_xml_path, autopilot_def, ...)`` nesnesi.
+        scenarios: Aynı partiden senaryo sözlükleri.
+        aircraft_xml_path, autopilot_def, telemetry_dir, use_twin_commands,
+        cruise_speedup: Runner'a aynen geçirilir.
+        isolate: ``True`` (varsayılan) → runner istisna fırlatırsa grup > 1 ise
+            ikiye bölünüp yarılar özyinelemeli çağrılır; tekil senaryoda istisna
+            ``errors[scenario_id] = "<Tür>: <mesaj>"`` olur. ``False`` → istisna
+            olduğu gibi yükselir (eski davranış: tüm grup düşer).
+
+    Returns:
+        ``(summaries, errors)``: başarılı alt çağrıların özet sözlükleri (dict
+        olanlar) ve senaryo kimliğine göre hata metinleri.
+    """
+    items = list(scenarios)
+    if not items:
+        return [], {}
+    kwargs: dict[str, Any] = {
+        "telemetry_dir": telemetry_dir,
+        "use_twin_commands": use_twin_commands,
+        "cruise_speedup": cruise_speedup,
+    }
+    try:
+        raw = runner.run(items, aircraft_xml_path, autopilot_def, **kwargs)
+    except Exception as exc:
+        if not isolate:
+            raise
+        if len(items) == 1:
+            sid = str(items[0].get("scenario_id"))
+            return [], {sid: f"{type(exc).__name__}: {exc}"}
+        mid = len(items) // 2
+        left = _run_isolated(
+            runner, items[:mid], aircraft_xml_path, autopilot_def, isolate=True, **kwargs
+        )
+        right = _run_isolated(
+            runner, items[mid:], aircraft_xml_path, autopilot_def, isolate=True, **kwargs
+        )
+        summaries = [*left[0], *right[0]]
+        errors = {**left[1], **right[1]}
+        return summaries, errors
+    if isinstance(raw, Sequence):
+        return [item for item in raw if isinstance(item, dict)], {}
+    return [], {}
+
+
+class _PersistentPoolRunner:
+    """Kalıcı işçi havuzu koşumcusu: parça başına yeni ``Pool`` yerine bir kez açılır.
+
+    ``run()`` senaryoları ``runner_jsbsim.runner.plan_batches`` +
+    ``chunked(..., batch_size)`` ile görev dilimlerine böler; her dilim
+    ``pool.apply_async(entry, (chunk, aircraft_xml_path, autopilot_def,
+    telemetry_dir, use_twin_commands, cruise_speedup))`` ile havuza gider.
+    Sonuçlar ``async_result.get(timeout=timeout_s)`` ile beklenir; ``TimeoutError``
+    ya da başka bir istisna o dilimdeki senaryolar için düşürülmüş
+    ``summarize(scenario, "failure", 0.0)`` özeti üretir (Tier1Runner'daki
+    ``_dropped_summary`` eşdeğeri). Özet dönmeyen senaryolar da aynı düşürülmüş
+    özetle kapatılır; sonuçlar ``scenario_id`` ile eşlenip giriş sırasıyla döner.
+
+    Havuz ilk ``run()`` çağrısında (tembel) ``multiprocessing.get_context(
+    mp_context).Pool(processes=max(1, workers))`` ile BİR KEZ oluşturulur ve
+    sonraki ``run()`` çağrılarında yeniden kullanılır; ``run()`` sonrası AÇIK
+    kalır, ``close()`` ile kapatılır (idempotent).
+
+    ``entry`` / ``batch_size`` / ``timeout_s`` verilmezse ``runner_jsbsim.runner``
+    içinden tembel olarak çözülür (``worker_entry``, ``DEFAULT_BATCH_SIZE``,
+    ``DEFAULT_TIMEOUT_S``) — ``engine.worker`` importu runner_jsbsim'i yüklemez.
+    """
+
+    def __init__(
+        self,
+        workers: int,
+        *,
+        batch_size: int | None = None,
+        timeout_s: float | None = None,
+        pool: Any = None,
+        entry: Any = None,
+        mp_context: str = "spawn",
+    ) -> None:
+        self.workers = max(1, int(workers))
+        self.mp_context = str(mp_context)
+        if batch_size is not None and int(batch_size) < 1:
+            raise ValueError(f"batch_size en az 1 olmalı: {batch_size}")
+        if timeout_s is not None and float(timeout_s) <= 0.0:
+            raise ValueError(f"timeout_s pozitif olmalı: {timeout_s}")
+        self._batch_size = None if batch_size is None else int(batch_size)
+        self._timeout_s = None if timeout_s is None else float(timeout_s)
+        self._entry = entry
+        self._pool = pool
+
+    @property
+    def entry(self) -> Any:
+        """Havuz görevi hedefi (varsayılan: ``runner_jsbsim.runner.worker_entry``)."""
+        if self._entry is None:
+            from runner_jsbsim.runner import worker_entry  # tembel import
+
+            self._entry = worker_entry
+        return self._entry
+
+    @property
+    def batch_size(self) -> int:
+        """Görev dilimi başına senaryo sayısı (varsayılan: ``DEFAULT_BATCH_SIZE``)."""
+        if self._batch_size is None:
+            from runner_jsbsim.runner import DEFAULT_BATCH_SIZE  # tembel import
+
+            self._batch_size = int(DEFAULT_BATCH_SIZE)
+        return self._batch_size
+
+    @property
+    def timeout_s(self) -> float:
+        """Dilim başına watchdog süresi (varsayılan: ``DEFAULT_TIMEOUT_S``)."""
+        if self._timeout_s is None:
+            from runner_jsbsim.runner import DEFAULT_TIMEOUT_S  # tembel import
+
+            self._timeout_s = float(DEFAULT_TIMEOUT_S)
+        return self._timeout_s
+
+    def _ensure_pool(self) -> Any:
+        if self._pool is None:
+            context = multiprocessing.get_context(self.mp_context)
+            self._pool = context.Pool(processes=self.workers)
+        return self._pool
+
+    def run(
+        self,
+        scenarios: Sequence[dict[str, Any]],
+        aircraft_xml_path: str,
+        autopilot_def: dict[str, Any],
+        *,
+        telemetry_dir: Path | None = None,
+        use_twin_commands: bool = False,
+        cruise_speedup: float = 1.0,
+    ) -> list[dict[str, Any]]:
+        """Senaryoları kalıcı havuza dilimler hâlinde dağıtır; sıra korunur."""
+        if not scenarios:
+            return []
+        from runner_jsbsim.runner import chunked, plan_batches, summarize  # tembel import
+
+        scenario_list = list(scenarios)
+        pool = self._ensure_pool()
+        entry = self.entry
+        batch_size = self.batch_size
+        timeout_s = self.timeout_s
+        tasks: list[list[dict[str, Any]]] = [
+            list(chunk)
+            for batch in plan_batches(scenario_list)
+            for chunk in chunked(batch, batch_size)
+        ]
+        by_id: dict[str, dict[str, Any]] = {}
+
+        def _drop(chunk: Sequence[dict[str, Any]]) -> None:
+            for scenario in chunk:
+                by_id[str(scenario["scenario_id"])] = summarize(scenario, "failure", 0.0)
+
+        pending: list[tuple[list[dict[str, Any]], Any]] = []
+        for chunk in tasks:
+            try:
+                async_result = pool.apply_async(
+                    entry,
+                    (
+                        chunk,
+                        aircraft_xml_path,
+                        autopilot_def,
+                        telemetry_dir,
+                        use_twin_commands,
+                        cruise_speedup,
+                    ),
+                )
+            except Exception:  # noqa: BLE001 — dilim hatası düşürülür, havuz asla kilitlenmez
+                _drop(chunk)
+                continue
+            pending.append((chunk, async_result))
+        for chunk, async_result in pending:
+            try:
+                raw = async_result.get(timeout=timeout_s)
+            except Exception:  # noqa: BLE001 — TimeoutError dâhil: dilim düşürülür
+                _drop(chunk)
+                continue
+            if isinstance(raw, Sequence):
+                for summary in raw:
+                    if isinstance(summary, dict) and isinstance(summary.get("scenario_id"), str):
+                        by_id[str(summary["scenario_id"])] = summary
+        out: list[dict[str, Any]] = []
+        for scenario in scenario_list:
+            summary = by_id.get(str(scenario["scenario_id"]))
+            if summary is None:
+                summary = summarize(scenario, "failure", 0.0)
+            out.append(summary)
+        return out
+
+    def close(self, *, terminate: bool = False) -> None:
+        """Havuzu kapatır (``terminate=True`` → ``terminate``; değilse ``close(); join()``).
+
+        İdempotenttir: ikinci çağrı hiçbir şey yapmaz. ``run()`` sonrasında havuz
+        açık kalır; kapatma yalnız bu metotla (ya da ``run_worker`` çıkışında) olur.
+        """
+        pool = self._pool
+        self._pool = None
+        if pool is None:
+            return
+        if terminate:
+            pool.terminate()
+            join = getattr(pool, "join", None)
+            if callable(join):
+                join()
+            return
+        pool.close()
+        pool.join()
 
 
 def _write_summary(run_root: Path, scenario_id: str, summary: dict[str, Any]) -> Path:
@@ -266,8 +546,19 @@ def _process_group(
     telemetry_first_n: int = 1,
     telemetry_gzip: bool = False,
     heartbeat_interval_s: float = 0.0,
+    retry_max_delay_s: float = DEFAULT_RETRY_MAX_DELAY_S,
+    isolate_runner_errors: bool = True,
 ) -> dict[str, Any]:
-    """Aynı partiden bir iş grubunu koşar ve sonuçları kuyruğa yazar."""
+    """Aynı partiden bir iş grubunu koşar ve sonuçları kuyruğa yazar.
+
+    Tekrar gecikmesi her iş için ``_retry_backoff(retry_delay_s,
+    retry_max_delay_s, attempts)`` ile hesaplanır. ``isolate_runner_errors``
+    ``True`` iken runner istisnası chunk içinde bisect edilerek zehir senaryo
+    izole edilir (``_run_isolated``); ``False`` iken grup istisnası eski
+    davranışla tüm işleri yeniden dener. Dönüşteki ``error`` alanı tekil
+    hatalar varsa ilk hata metni (``"<Tür>: <mesaj>"``), yoksa ``None``; grup
+    düzeyi istisnada (``isolate_runner_errors=False``) istisna metnidir.
+    """
     mode = _resolve_telemetry_mode(telemetry, telemetry_mode)
     batch_id = str(batch["batch_id"])
     bundle = normalize_def_bundle(batch["def_bundle"])
@@ -290,6 +581,8 @@ def _process_group(
         job_id = int(job["id"])
         if store.is_cancel_requested(job_id):
             store.cancel_running(job_id, lease_token=lease_token, now=clock())
+            if telemetry_dir is not None:
+                _discard_telemetry(telemetry_dir, str(job["scenario_id"]))
             canceled += 1
         else:
             active_jobs.append(job)
@@ -322,19 +615,23 @@ def _process_group(
             current_job=current_job,
             interval_s=float(heartbeat_interval_s),
         ):
-            summaries = runner.run(
+            summaries, isolated_errors = _run_isolated(
+                runner,
                 scenarios,
                 "",
                 autopilot_def,
                 telemetry_dir=telemetry_dir,
                 use_twin_commands=bool(options["use_twin_commands"]),
                 cruise_speedup=float(options["cruise_speedup"]),
+                isolate=bool(isolate_runner_errors),
             )
-    except Exception as exc:  # noqa: BLE001 — parça hatası işleri yeniden dener
+    except Exception as exc:  # noqa: BLE001 — isolate=False: parça hatası işleri dener
         for job in active_jobs:
             job_id = int(job["id"])
             if store.is_cancel_requested(job_id):
                 store.cancel_running(job_id, lease_token=lease_token, now=clock())
+                if telemetry_dir is not None:
+                    _discard_telemetry(telemetry_dir, str(job["scenario_id"]))
                 canceled += 1
                 continue
             store.fail(
@@ -342,7 +639,7 @@ def _process_group(
                 lease_token=lease_token,
                 error=f"runner hatası: {type(exc).__name__}: {exc}",
                 retry=True,
-                retry_delay_s=retry_delay_s,
+                retry_delay_s=_retry_delay_for(job, retry_delay_s, retry_max_delay_s),
                 now=clock(),
             )
             failed += 1
@@ -368,6 +665,7 @@ def _process_group(
         for summary in summaries:
             if isinstance(summary, dict) and isinstance(summary.get("scenario_id"), str):
                 by_id[str(summary["scenario_id"])] = summary
+    first_error: str | None = None
     for job in active_jobs:
         job_id = int(job["id"])
         sid = str(job["scenario_id"])
@@ -378,8 +676,25 @@ def _process_group(
         # Kooperatif iptal: runner döndüyse iptal istenen iş için özet yazılmaz.
         if store.is_cancel_requested(job_id):
             store.cancel_running(job_id, lease_token=lease_token, now=clock())
+            if telemetry_dir is not None:
+                _discard_telemetry(telemetry_dir, sid)
             canceled += 1
             outcomes.append((sid, outcome_for_telemetry, infra_detected))
+            continue
+        isolated_error = isolated_errors.get(sid)
+        if isolated_error is not None:
+            if first_error is None:
+                first_error = isolated_error
+            store.fail(
+                job_id,
+                lease_token=lease_token,
+                error=f"runner hatası: {isolated_error}",
+                retry=True,
+                retry_delay_s=_retry_delay_for(job, retry_delay_s, retry_max_delay_s),
+                now=clock(),
+            )
+            failed += 1
+            outcomes.append((sid, None, False))
             continue
         if summary is None:
             store.fail(
@@ -387,7 +702,7 @@ def _process_group(
                 lease_token=lease_token,
                 error="runner bu senaryo için flight_summary döndürmedi",
                 retry=True,
-                retry_delay_s=retry_delay_s,
+                retry_delay_s=_retry_delay_for(job, retry_delay_s, retry_max_delay_s),
                 now=clock(),
             )
             failed += 1
@@ -401,7 +716,7 @@ def _process_group(
                 lease_token=lease_token,
                 error=f"özet dosyası yazılamadı: {exc}",
                 retry=True,
-                retry_delay_s=retry_delay_s,
+                retry_delay_s=_retry_delay_for(job, retry_delay_s, retry_max_delay_s),
                 now=clock(),
             )
             failed += 1
@@ -453,7 +768,7 @@ def _process_group(
         "failed": failed,
         "canceled": canceled,
         "elapsed_s": elapsed,
-        "error": None,
+        "error": first_error,
     }
 
 
@@ -481,6 +796,10 @@ def run_worker(
     sleep: Callable[[float], None] = time.sleep,
     progress: Callable[[str], None] | None = None,
     host: str | None = None,
+    aging_s: float = DEFAULT_AGING_S,
+    retry_max_delay_s: float = DEFAULT_RETRY_MAX_DELAY_S,
+    isolate_runner_errors: bool = True,
+    pool_mode: str = "auto",
 ) -> dict[str, Any]:
     """İşçi döngüsü: kuyruktan çek → koş → yaz; çıkış koşuluna kadar sürer.
 
@@ -488,8 +807,9 @@ def run_worker(
         store: Açık ``QueueStore``.
         worker_id: İşçi kimliği (varsayılan: ``w-<host>-<pid>-<4hex>``).
         runner / runner_factory: Koşumcu nesnesi (``.run(...)``) ya da onu üreten
-            fabrika; ikisi de yoksa ``Tier1Runner(workers=workers)``.
-        workers: Varsayılan runner'ın Tier-1 işçi süreç sayısı.
+            fabrika. Enjekte edilmişse o kullanılır ve ``pool_mode`` yok
+            sayılır (testler / özel koşumcular).
+        workers: Varsayılan runner'ın işçi süreç sayısı (havuz boyutu).
         chunk: Tek ``claim``'de sahiplenilecek en çok iş sayısı (parti başına
             ayrı koşulur).
         poll_s: Kuyruk boşken bekleme (saniye).
@@ -497,7 +817,9 @@ def run_worker(
         max_chunks: En çok kaç parça koştuktan sonra çık (0 = sınırsız).
         idle_exit_s: Bu süre boyunca boş kalırsa çık (0 = kapalı).
         lease_s: Sahiplenilen işler için lease süresi (saniye).
-        retry_delay_s: Başarısız işin yeniden denenmeden önce bekleme süresi.
+        retry_delay_s: Başarısız işin ilk tekrar gecikmesi (saniye); sonraki
+            denemelerde iki katına çıkar ve ``retry_max_delay_s`` ile sınırlanır
+            (``<= 0`` → gecikme yok).
         runs_root: Koşum çıktı kökü (``runs_root/<batch_id>/summaries/…``).
         telemetry: Eski bayrak; ``telemetry_mode`` verilmezse ``True`` → ``"all"``,
             ``False`` → ``"none"``.
@@ -509,6 +831,22 @@ def run_worker(
         heartbeat_interval_s: Uzun runner çağrısı sırasında daemon kalp atışı
             thread'inin aralığı (saniye); ``<= 0`` kapatır.
         clock, sleep, progress, host: Test/gözlem enjeksiyonu.
+        aging_s: ``claim`` yaşlanma penceresi (saniye): yaşlı iş her
+            ``aging_s`` saniyede +1 etkin öncelik kazanır; ``<= 0`` → eski sıra
+            (``priority DESC, id ASC``).
+        retry_max_delay_s: Üstel geri çekilme üst sınırı (saniye): iş başına
+            gecikme ``min(retry_max_delay_s, retry_delay_s * 2 ** (attempts - 1))``;
+            ``<= 0`` → üst sınır yok (sınırsız).
+        isolate_runner_errors: ``True`` (varsayılan) → chunk-içi bisect: runner
+            istisnası gruptaki diğer senaryoları düşürmez, zehir senaryo tekil
+            çağrıda izole edilip yeniden denenir. ``False`` → eski davranış
+            (grup istisnası tüm işleri yeniden dener).
+        pool_mode: ``"auto"`` (varsayılan: ``workers > 1`` → kalıcı
+            ``_PersistentPoolRunner``, ``workers == 1`` → süreç içi seri
+            ``Tier1Runner``) | ``"persistent"`` (kalıcı havuz) |
+            ``"per_chunk"`` (eski ``Tier1Runner(workers)``). Geçersiz değer
+            ``ValueError``. ``runner``/``runner_factory`` enjekte edilmişse yok
+            sayılır.
 
     Returns:
         ``{"worker_id", "chunks", "jobs_done", "jobs_canceled", "jobs_failed",
@@ -518,9 +856,17 @@ def run_worker(
         raise ValueError("chunk ≥ 1 olmalı")
     if runner is not None and runner_factory is not None:
         raise ValueError("runner ile runner_factory birlikte verilemez")
+    if pool_mode not in POOL_MODES:
+        raise ValueError(f"geçersiz pool_mode: {pool_mode!r} (izinli: {list(POOL_MODES)})")
     mode = _resolve_telemetry_mode(telemetry, telemetry_mode)
-    if runner is None:
-        runner = (runner_factory or default_runner_factory(workers))()
+    if runner is not None:
+        pass  # enjekte runner kullanılır; pool_mode yok sayılır
+    elif runner_factory is not None:
+        runner = runner_factory()
+    elif pool_mode == "persistent" or (pool_mode == "auto" and int(workers) > 1):
+        runner = _PersistentPoolRunner(workers=workers)
+    else:
+        runner = default_runner_factory(workers)()
     runs_root_path = Path(runs_root)
     runs_root_path.mkdir(parents=True, exist_ok=True)
     host_name = host or socket.gethostname()
@@ -539,6 +885,10 @@ def run_worker(
             "telemetry": bool(telemetry),
             "telemetry_mode": mode,
             "heartbeat_interval_s": float(heartbeat_interval_s),
+            "aging_s": float(aging_s),
+            "retry_max_delay_s": float(retry_max_delay_s),
+            "isolate_runner_errors": bool(isolate_runner_errors),
+            "pool_mode": pool_mode,
             "pid": os.getpid(),
         },
         now=started_at,
@@ -559,7 +909,9 @@ def run_worker(
             if max_chunks and chunks >= max_chunks:
                 reason = "max_chunks"
                 break
-            jobs = store.claim(limit=chunk, worker_id=worker_id, lease_s=lease_s, now=clock())
+            jobs = store.claim(
+                limit=chunk, worker_id=worker_id, lease_s=lease_s, now=clock(), aging_s=aging_s
+            )
             if not jobs:
                 store.heartbeat_worker(
                     worker_id,
@@ -629,6 +981,8 @@ def run_worker(
                     telemetry_first_n=int(telemetry_first_n),
                     telemetry_gzip=bool(telemetry_gzip),
                     heartbeat_interval_s=float(heartbeat_interval_s),
+                    retry_max_delay_s=float(retry_max_delay_s),
+                    isolate_runner_errors=bool(isolate_runner_errors),
                 )
                 jobs_done += int(result["done"])
                 jobs_canceled += int(result["canceled"])
@@ -656,6 +1010,9 @@ def run_worker(
         reason = "interrupted"
     finally:
         store.stop_worker(worker_id, now=clock())
+        close_runner = getattr(runner, "close", None)
+        if callable(close_runner):
+            close_runner()
     finished_at = clock()
     notify(
         f"[{worker_id}] motor durdu ({reason}) · parça {chunks} · tamam {jobs_done} · "
@@ -683,7 +1040,37 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--chunk", type=int, default=10, help="tek claim'de iş sayısı (varsayılan 10)")
     parser.add_argument("--poll", type=float, default=1.0, help="kuyruk boşken bekleme sn (varsayılan 1.0)")
     parser.add_argument("--lease", type=float, default=600.0, help="iş lease süresi sn (varsayılan 600)")
-    parser.add_argument("--retry-delay", type=float, default=5.0, help="başarısız işin tekrar beklemesi sn")
+    parser.add_argument(
+        "--retry-delay",
+        type=float,
+        default=5.0,
+        help="başarısız işin ilk tekrar beklemesi sn (her denemede iki katı, --retry-max-delay sınırı)",
+    )
+    parser.add_argument(
+        "--retry-max-delay",
+        type=float,
+        default=DEFAULT_RETRY_MAX_DELAY_S,
+        metavar="S",
+        help="üstel geri çekilme üst sınırı sn (varsayılan 300; <=0 sınırsız)",
+    )
+    parser.add_argument(
+        "--aging",
+        type=float,
+        default=DEFAULT_AGING_S,
+        metavar="S",
+        help="adalet/yaşlanma penceresi sn: her S sn'de +1 etkin öncelik (varsayılan 3600; <=0 kapalı)",
+    )
+    parser.add_argument(
+        "--no-isolate",
+        action="store_true",
+        help="chunk-içi bisect retry kapalı: runner istisnası gruptaki tüm işleri yeniden dener",
+    )
+    parser.add_argument(
+        "--pool-mode",
+        choices=POOL_MODES,
+        default="auto",
+        help="işçi havuzu: auto (workers>1 kalıcı havuz) / persistent / per_chunk (varsayılan auto)",
+    )
     parser.add_argument("--runs-dir", default=DEFAULT_RUNS_ROOT, help="koşum çıktı kökü")
     parser.add_argument(
         "--telemetry", action="store_true", help="100 Hz telemetri CSV'lerini de yaz (mode=all)"
@@ -748,6 +1135,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             telemetry_first_n=int(args.telemetry_first),
             telemetry_gzip=bool(args.telemetry_gzip),
             heartbeat_interval_s=float(args.heartbeat_interval),
+            aging_s=float(args.aging),
+            retry_max_delay_s=float(args.retry_max_delay),
+            isolate_runner_errors=not bool(args.no_isolate),
+            pool_mode=str(args.pool_mode),
             progress=None if args.quiet else (lambda line: print(line, flush=True)),
         )
     finally:

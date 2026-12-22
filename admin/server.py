@@ -13,7 +13,8 @@ Uçlar (hepsi JSON; CSV uçları ``text/csv``)::
     GET  /                                      → tek sayfa HTML (admin.assets)
     GET  /api/health                            → {"ok": true, ...}
     GET  /api/defaults                          → varsayılan tanım paketi, eksenler, presetler, CSV kolonları
-    GET  /api/state                             → kuyruk özeti + işçiler + partiler
+    GET  /api/state                             → kuyruk özeti + işçiler + partiler + son 10
+                                                  denetim kaydı (``audit``)
     POST /api/batches/estimate                  → kombinasyon sayısı + süre tahmini  {mode, count, axes}
     POST /api/csv/export                        → üretilen senaryolar CSV (indirme)
     POST /api/batches/generate                  → parti oluştur (+ kuyruğa ekle)
@@ -26,7 +27,10 @@ Uçlar (hepsi JSON; CSV uçları ``text/csv``)::
     POST /api/batches/<id>/retry-failed         → failed/canceled işleri yeniden kuyruğa al
     POST /api/batches/<id>/cancel               → bekleyen işleri iptal et
     POST /api/batches/<id>/delete               → partiyi sil (çalışan iş yoksa)
+    GET  /api/batches/<id>/jobs?status=&outcome=&search=&limit=&offset=&order=
     GET  /api/jobs?status=&outcome=&search=&batch_id=&limit=&offset=
+                                                → iş listesi + filtreye uyan ``total``
+    GET  /api/audit?limit=                      → denetim kayıtları (en yeni önce)
     GET  /api/jobs/<id>                         → iş detayı (senaryo + flight_summary)
     GET  /api/jobs/<id>/telemetry               → 100 Hz CSV (seyreltilmiş, en çok 500 satır;
                                                   .csv ya da .csv.gz)
@@ -95,6 +99,17 @@ MAX_BODY_BYTES: int = 32 * 1024 * 1024
 TELEMETRY_MAX_ROWS: int = 500
 #: Değerlendirme satırı üst sınırı (JSON yanıtı şişmesin).
 EVALUATION_MAX_ROWS: int = 250_000
+#: Değerlendirme yanıtındaki ``rows`` sayfası: varsayılan ve en çok satır.
+EVALUATION_PAGE_DEFAULT: int = 500
+EVALUATION_PAGE_MAX: int = 5000
+#: ``/api/batches/<id>/jobs`` sayfalama sınırları.
+BATCH_JOBS_DEFAULT_LIMIT: int = 200
+BATCH_JOBS_MAX_LIMIT: int = 2000
+#: ``/api/audit`` kayıt sayısı sınırları.
+AUDIT_DEFAULT_LIMIT: int = 50
+AUDIT_MAX_LIMIT: int = 500
+#: ``/api/state`` içine konan son denetim kaydı sayısı.
+STATE_AUDIT_LIMIT: int = 10
 #: Ölçülen Tier-1 hızı (5 işçi, zincir 6/7): ≈0,44 uçuş/sn — süre tahmini için.
 DEFAULT_FLIGHTS_PER_SECOND: float = 0.44
 #: CSV içe aktarımında API yanıtına konacak en çok hata satırı.
@@ -163,6 +178,21 @@ def _coerce_int(value: Any, name: str, default: int | None = None) -> int | None
         except ValueError as exc:
             raise ApiError(400, f"{name} tam sayı olmalı: {value!r}") from exc
     raise ApiError(400, f"{name} tam sayı olmalı")
+
+
+def _request_actor(headers: dict[str, str] | None) -> str:
+    """``X-Admin-Actor`` başlığından denetim aktörünü çıkarır (boşsa ``"admin"``).
+
+    Başlık adı büyük/küçük harf duyarsızdır; değerin baştaki/sondaki boşlukları
+    kırpılır ve en çok 60 karakter tutulur.
+    """
+    for key, value in (headers or {}).items():
+        if str(key).lower() == "x-admin-actor":
+            actor = str(value or "").strip()[:60]
+            if actor:
+                return actor
+            break
+    return "admin"
 
 
 def _prepare_axes(raw: Any) -> dict[str, Any]:
@@ -464,6 +494,7 @@ class AdminApp:
         query = parse_qs(parsed.query)
         if not self._authorized(query, headers or {}):
             return self._json(401, {"error": "yetkisiz: X-Admin-Token başlığı ya da ?token= gerekli"})
+        actor = _request_actor(headers)
         method = method.upper()
         try:
             if method == "GET" and path == "/":
@@ -474,16 +505,18 @@ class AdminApp:
                 return self._api_defaults()
             if method == "GET" and path == "/api/state":
                 return self._api_state()
+            if method == "GET" and path == "/api/audit":
+                return self._api_audit(query)
             if method == "POST" and path == "/api/batches/estimate":
                 return self._api_estimate(self._json_body(body))
             if method == "POST" and path == "/api/csv/export":
                 return self._api_csv_export(self._json_body(body))
             if method == "POST" and path == "/api/batches/generate":
-                return self._api_generate(self._json_body(body))
+                return self._api_generate(self._json_body(body), actor)
             if method == "POST" and path == "/api/batches/import":
-                return self._api_import(self._json_body(body))
+                return self._api_import(self._json_body(body), actor)
             if method == "POST" and path == "/api/queue/retry-failed":
-                return self._api_queue_retry_failed()
+                return self._api_queue_retry_failed(actor)
             if method == "GET" and path == "/api/batches":
                 with self.store() as store:
                     return self._json(200, {"batches": store.list_batches()})
@@ -496,19 +529,22 @@ class AdminApp:
                 return self._api_batch_csv(unquote(match.group(1)))
             match = re.fullmatch(r"/api/batches/([^/]+)/evaluation", path)
             if match and method == "GET":
-                return self._api_evaluation(unquote(match.group(1)))
+                return self._api_evaluation(unquote(match.group(1)), query)
+            match = re.fullmatch(r"/api/batches/([^/]+)/jobs", path)
+            if match and method == "GET":
+                return self._api_batch_jobs(unquote(match.group(1)), query)
             match = re.fullmatch(r"/api/batches/([^/]+)/breakdown", path)
             if match and method == "GET":
                 return self._api_breakdown(unquote(match.group(1)))
             match = re.fullmatch(r"/api/batches/([^/]+)/(retry-failed|cancel|delete)", path)
             if match and method == "POST":
-                return self._api_batch_action(unquote(match.group(1)), match.group(2))
+                return self._api_batch_action(unquote(match.group(1)), match.group(2), actor)
             match = re.fullmatch(r"/api/jobs/(\d+)/telemetry", path)
             if match and method == "GET":
                 return self._api_telemetry(int(match.group(1)))
             match = re.fullmatch(r"/api/jobs/(\d+)/(retry|cancel)", path)
             if match and method == "POST":
-                return self._api_job_action(int(match.group(1)), match.group(2))
+                return self._api_job_action(int(match.group(1)), match.group(2), actor)
             match = re.fullmatch(r"/api/jobs/(\d+)", path)
             if match and method == "GET":
                 return self._api_job(int(match.group(1)))
@@ -620,6 +656,7 @@ class AdminApp:
             stats = store.stats(now=now, stale_s=self.stale_s)
             workers = store.list_workers(now=now, stale_s=self.stale_s)
             batches = store.list_batches()
+            audit = store.list_audit(limit=STATE_AUDIT_LIMIT)
             default_def = store.get_default_def() or default_def_bundle()
         return self._json(
             200,
@@ -629,6 +666,7 @@ class AdminApp:
                 "queue": stats,
                 "workers": workers,
                 "batches": batches,
+                "audit": audit,
                 "default_def": {
                     "def_hash": def_bundle_hash(default_def),
                     "options": default_def["options"],
@@ -665,7 +703,75 @@ class AdminApp:
                 batch_id=batch_id, status=status, outcome=outcome, search=search,
                 limit=limit, offset=offset, order="desc",
             )
-        return self._json(200, {"jobs": jobs, "limit": limit, "offset": offset, "count": len(jobs)})
+            total = store.count_jobs(
+                batch_id=batch_id, status=status, outcome=outcome, search=search
+            )
+        return self._json(
+            200,
+            {"jobs": jobs, "total": total, "limit": limit, "offset": offset, "count": len(jobs)},
+        )
+
+    def _api_batch_jobs(
+        self, batch_id: str, query: dict[str, list[str]]
+    ) -> tuple[int, bytes, str, dict[str, str]]:
+        """Partinin işleri: filtre + sıralama + sayfalama; ``total`` filtre toplamıdır."""
+        status = (query.get("status") or [""])[0] or None
+        outcome = (query.get("outcome") or [""])[0] or None
+        search = (query.get("search") or [""])[0] or None
+        limit_raw = _coerce_int(
+            (query.get("limit") or [str(BATCH_JOBS_DEFAULT_LIMIT)])[0],
+            "limit",
+            BATCH_JOBS_DEFAULT_LIMIT,
+        )
+        offset_raw = _coerce_int((query.get("offset") or ["0"])[0], "offset", 0)
+        limit = BATCH_JOBS_DEFAULT_LIMIT if limit_raw is None else limit_raw
+        offset = 0 if offset_raw is None else offset_raw
+        order = str((query.get("order") or ["asc"])[0] or "asc")
+        if not 1 <= limit <= BATCH_JOBS_MAX_LIMIT:
+            raise ApiError(400, "limit 1..2000 aralığında olmalı")
+        if offset < 0:
+            raise ApiError(400, "offset negatif olamaz")
+        if order not in ("asc", "desc"):
+            raise ApiError(400, "order 'asc' ya da 'desc' olmalı")
+        if status is not None and status not in JOB_STATUSES:
+            raise ApiError(400, f"bilinmeyen durum: {status!r}")
+        if outcome is not None and outcome not in JOB_OUTCOMES:
+            raise ApiError(400, f"bilinmeyen outcome: {outcome!r}")
+        with self.store() as store:
+            if store.get_batch(batch_id) is None:
+                raise ApiError(404, f"parti bulunamadı: {batch_id}")
+            jobs = store.list_jobs(
+                batch_id=batch_id, status=status, outcome=outcome, search=search,
+                limit=limit, offset=offset, order=order,
+            )
+            total = store.count_jobs(
+                batch_id=batch_id, status=status, outcome=outcome, search=search
+            )
+        return self._json(
+            200,
+            {
+                "batch_id": batch_id,
+                "jobs": jobs,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "order": order,
+            },
+        )
+
+    def _api_audit(self, query: dict[str, list[str]]) -> tuple[int, bytes, str, dict[str, str]]:
+        """Denetim kayıtları (en yeni önce); ``limit`` 1..500 (varsayılan 50)."""
+        limit_raw = _coerce_int(
+            (query.get("limit") or [str(AUDIT_DEFAULT_LIMIT)])[0],
+            "limit",
+            AUDIT_DEFAULT_LIMIT,
+        )
+        limit = AUDIT_DEFAULT_LIMIT if limit_raw is None else limit_raw
+        if not 1 <= limit <= AUDIT_MAX_LIMIT:
+            raise ApiError(400, "limit 1..500 aralığında olmalı")
+        with self.store() as store:
+            entries = store.list_audit(limit=limit)
+        return self._json(200, {"entries": entries})
 
     def _api_job(self, job_id: int) -> tuple[int, bytes, str, dict[str, str]]:
         with self.store() as store:
@@ -708,8 +814,18 @@ class AdminApp:
             and not isinstance(row.get("probability"), bool)
         }
 
-    def _compute_evaluation(self, batch_id: str) -> dict[str, Any]:
-        """Partinin değerlendirme yanıtını hesaplar (parti yoksa 404)."""
+    def _compute_evaluation(
+        self, batch_id: str, *, rows_limit: int = EVALUATION_PAGE_DEFAULT, rows_offset: int = 0
+    ) -> dict[str, Any]:
+        """Partinin değerlendirme yanıtını hesaplar (parti yoksa 404).
+
+        Kartlar/metrics/weighted/outcome/sebep/``max_g`` hesapları tüm işler
+        üzerinden yapılır; yalnız ``rows`` sayfalanır (``rows_limit`` /
+        ``rows_offset``). ``rows_total`` partideki tüm iş sayısıdır
+        (``counts.total``); ``EVALUATION_MAX_ROWS`` üstü partilerde ``all_rows``
+        kırpılmış olabileceğinden son sayfalar eksik dönebilir, ``rows_total``
+        yine gerçek toplamı gösterir.
+        """
         with self.store() as store:
             batch = store.get_batch(batch_id)
             if batch is None:
@@ -744,6 +860,8 @@ class AdminApp:
         infra_failures = sum(1 for row in rows if row.get("infra_failure"))
         weighted = weighted_metrics(summaries, self._done_probabilities(rows))
         batch_public = {k: v for k, v in batch.items() if k != "def_bundle"}
+        page = rows[rows_offset : rows_offset + rows_limit]
+        rows_total = int(counts["total"])
         return {
             "schema": ADMIN_SCHEMA,
             "batch": batch_public,
@@ -758,12 +876,32 @@ class AdminApp:
                 {"reason": reason, "count": count} for reason, count in reasons.most_common(20)
             ],
             "max_g": max_g_stats,
-            "rows": rows,
-            "rows_truncated": len(rows) < int(counts["total"]),
+            "rows": page,
+            "rows_total": rows_total,
+            "rows_offset": rows_offset,
+            "rows_limit": rows_limit,
+            "rows_truncated": (rows_offset + len(page)) < rows_total,
         }
 
-    def _api_evaluation(self, batch_id: str) -> tuple[int, bytes, str, dict[str, str]]:
-        return self._json(200, self._compute_evaluation(batch_id))
+    def _api_evaluation(
+        self, batch_id: str, query: dict[str, list[str]]
+    ) -> tuple[int, bytes, str, dict[str, str]]:
+        limit_raw = _coerce_int(
+            (query.get("rows_limit") or [str(EVALUATION_PAGE_DEFAULT)])[0],
+            "rows_limit",
+            EVALUATION_PAGE_DEFAULT,
+        )
+        offset_raw = _coerce_int((query.get("rows_offset") or ["0"])[0], "rows_offset", 0)
+        rows_limit = EVALUATION_PAGE_DEFAULT if limit_raw is None else limit_raw
+        rows_offset = 0 if offset_raw is None else offset_raw
+        if not 1 <= rows_limit <= EVALUATION_PAGE_MAX:
+            raise ApiError(400, "rows_limit 1..5000 aralığında olmalı")
+        if rows_offset < 0:
+            raise ApiError(400, "rows_offset negatif olamaz")
+        payload = self._compute_evaluation(
+            batch_id, rows_limit=rows_limit, rows_offset=rows_offset
+        )
+        return self._json(200, payload)
 
     def _api_breakdown(self, batch_id: str) -> tuple[int, bytes, str, dict[str, str]]:
         with self.store() as store:
@@ -918,7 +1056,9 @@ class AdminApp:
             },
         )
 
-    def _api_generate(self, payload: dict[str, Any]) -> tuple[int, bytes, str, dict[str, str]]:
+    def _api_generate(
+        self, payload: dict[str, Any], actor: str = "admin"
+    ) -> tuple[int, bytes, str, dict[str, str]]:
         rows, mode, axes, seed, count = self._generate_rows(payload)
         enqueue = bool(payload.get("enqueue", True))
         reuse = bool(payload.get("reuse", True))
@@ -956,6 +1096,16 @@ class AdminApp:
             if not enqueue:
                 canceled = store.cancel_batch(created["batch_id"])
                 pending_out = max(0, created["pending"] - canceled)
+            queue_note = "kuyruğa eklendi" if enqueue else "kuyruğa eklenmedi"
+            store.add_audit(
+                actor,
+                "batch.generate",
+                target=created["batch_id"],
+                detail=(
+                    f"{label} · {created['count']} senaryo · {queue_note} · "
+                    f"reuse {created['reused']}"
+                ),
+            )
         estimate = count_combinations(axes, mode=mode, count=count)
         return self._json(
             200,
@@ -972,7 +1122,9 @@ class AdminApp:
             },
         )
 
-    def _api_import(self, payload: dict[str, Any]) -> tuple[int, bytes, str, dict[str, str]]:
+    def _api_import(
+        self, payload: dict[str, Any], actor: str = "admin"
+    ) -> tuple[int, bytes, str, dict[str, str]]:
         csv_text = payload.get("csv")
         if not isinstance(csv_text, str) or not csv_text.strip():
             raise ApiError(400, "csv alanı boş olamaz (CSV dosyasının metni gerekli)")
@@ -1031,6 +1183,15 @@ class AdminApp:
             if not enqueue:
                 canceled = store.cancel_batch(created["batch_id"])
                 pending_out = max(0, created["pending"] - canceled)
+            store.add_audit(
+                actor,
+                "batch.import",
+                target=created["batch_id"],
+                detail=(
+                    f"{label} · {created['count']} geçerli / {len(result.errors)} hatalı · "
+                    f"reuse {created['reused']}"
+                ),
+            )
         return self._json(
             200,
             {
@@ -1050,40 +1211,56 @@ class AdminApp:
         )
 
     def _api_batch_action(
-        self, batch_id: str, action: str
+        self, batch_id: str, action: str, actor: str = "admin"
     ) -> tuple[int, bytes, str, dict[str, str]]:
         with self.store() as store:
             if store.get_batch(batch_id) is None:
                 raise ApiError(404, f"parti bulunamadı: {batch_id}")
             if action == "retry-failed":
-                return self._json(200, {"retried": store.retry_failed(batch_id=batch_id)})
+                retried = store.retry_failed(batch_id=batch_id)
+                store.add_audit(
+                    actor, "batch.retry-failed", target=batch_id, detail=f"{retried} iş"
+                )
+                return self._json(200, {"retried": retried})
             if action == "cancel":
-                return self._json(200, {"canceled": store.cancel_batch(batch_id)})
+                canceled = store.cancel_batch(batch_id)
+                store.add_audit(
+                    actor, "batch.cancel", target=batch_id, detail=f"{canceled} iş"
+                )
+                return self._json(200, {"canceled": canceled})
             try:
                 deleted = store.delete_batch(batch_id)
             except ValueError as exc:
                 raise ApiError(409, str(exc)) from exc
+            store.add_audit(actor, "batch.delete", target=batch_id, detail=f"{deleted} iş")
             return self._json(200, {"deleted": deleted, "batch_id": batch_id})
 
     def _api_job_action(
-        self, job_id: int, action: str
+        self, job_id: int, action: str, actor: str = "admin"
     ) -> tuple[int, bytes, str, dict[str, str]]:
         with self.store() as store:
             job = store.get_job(job_id)
             if job is None:
                 raise ApiError(404, f"iş bulunamadı: {job_id}")
+            target = f"iş #{job_id}"
             if action == "retry":
                 if not store.retry_job(job_id):
                     raise ApiError(409, "yalnız failed/canceled işler yeniden denenebilir")
+                store.add_audit(actor, "job.retry", target=target, detail="pending")
                 return self._json(200, {"ok": True, "job_id": job_id, "status": "pending"})
             result = store.request_cancel(job_id)
             if result is None:
                 raise ApiError(409, "iş zaten bitmiş ya da iptal edilemez")
+            store.add_audit(actor, "job.cancel", target=target, detail=result)
             return self._json(200, {"ok": True, "job_id": job_id, "status": result})
 
-    def _api_queue_retry_failed(self) -> tuple[int, bytes, str, dict[str, str]]:
+    def _api_queue_retry_failed(
+        self, actor: str = "admin"
+    ) -> tuple[int, bytes, str, dict[str, str]]:
         with self.store() as store:
-            return self._json(200, {"retried": store.retry_failed()})
+            retried = store.retry_failed()
+            store.add_audit(actor, "queue.retry-failed", target="-", detail=f"{retried} iş")
+            return self._json(200, {"retried": retried})
 
 
 # ------------------------------------------------------------------ HTTP sunucusu

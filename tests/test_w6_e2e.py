@@ -388,3 +388,84 @@ def test_state_workers_jobs_summaries_and_telemetry_404(admin: dict[str, Any]) -
     # Sahte runner telemetri yazmaz → telemetri ucu 404 döner (hata değil, bilinen durum).
     status, err, _, _ = _req(base, "GET", f"/api/jobs/{first_done['id']}/telemetry")
     assert status == 404 and "telemetri" in err["error"]
+
+
+def test_paged_evaluation_batch_jobs_audit_and_pool_mode(admin: dict[str, Any]) -> None:
+    """W6.2: sayfalı değerlendirme + ``/api/batches/<id>/jobs`` + denetim kaydı + havuz kipi."""
+    base = admin["base"]
+    run = _drain_pipeline(admin)
+    bid = run["batch_id"]
+    ev = run["evaluation"]
+
+    # 1) Değerlendirme sayfalama: 9 iş → 4 + 4 + 1; agregatlar her sayfada aynı.
+    assert ev["rows_total"] == _N and ev["rows_offset"] == 0 and ev["rows_truncated"] is False
+    pages: list[list[dict[str, Any]]] = []
+    truncated: list[bool] = []
+    for offset in (0, 4, 8):
+        status, page, _, _ = _req(
+            base, "GET", f"/api/batches/{bid}/evaluation?rows_limit=4&rows_offset={offset}"
+        )
+        assert status == 200, page
+        assert page["rows_total"] == _N and page["rows_limit"] == 4 and page["rows_offset"] == offset
+        assert page["metrics"]["full_success_rate"] == pytest.approx(
+            ev["metrics"]["full_success_rate"]
+        )
+        assert page["weighted"] == ev["weighted"] and page["infra_failures"] == 0
+        assert page["rows_total"] == ev["counts"]["total"]
+        pages.append(page["rows"])
+        truncated.append(page["rows_truncated"])
+    assert [len(p) for p in pages] == [4, 4, 1]
+    assert truncated == [True, True, False]
+    assert [r["id"] for p in pages for r in p] == [r["id"] for r in ev["rows"]]
+    status, _, _, _ = _req(base, "GET", f"/api/batches/{bid}/evaluation?rows_limit=0")
+    assert status == 400
+    status, _, _, _ = _req(base, "GET", f"/api/batches/{bid}/evaluation?rows_offset=-1")
+    assert status == 400
+
+    # 2) /api/batches/<id>/jobs: sunucu taraflı filtre + sayfalama + sıralama.
+    status, jr, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?status=done&limit=3&offset=3")
+    assert status == 200, jr
+    assert jr["total"] == _N and len(jr["jobs"]) == 3 and jr["order"] == "asc"
+    all_ids = [r["id"] for r in ev["rows"]]
+    assert [j["id"] for j in jr["jobs"]] == all_ids[3:6]
+    status, jr, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?outcome=failure&order=desc&limit=2")
+    assert status == 200 and jr["total"] == 6 and len(jr["jobs"]) == 2
+    assert [j["id"] for j in jr["jobs"]] == sorted(
+        [r["id"] for r in ev["rows"] if r["outcome"] == "failure"], reverse=True
+    )[:2]
+    status, jr, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?search=engine")
+    assert status == 200 and jr["total"] == 3
+    assert all("engine" in j["label"] for j in jr["jobs"])
+    status, _, _, _ = _req(base, "GET", f"/api/batches/{bid}/jobs?order=yanlis")
+    assert status == 400
+    status, _, _, _ = _req(base, "GET", "/api/batches/olmayan/jobs")
+    assert status == 404
+
+    # 3) /api/jobs total (sayfadan bağımsız).
+    status, listed, _, _ = _req(base, "GET", "/api/jobs?status=done&limit=2")
+    assert status == 200 and len(listed["jobs"]) == 2 and listed["total"] == _N
+
+    # 4) Denetim kaydı: generate _drain_pipeline içinde yazıldı; toplu retry yeni kayıt ekler.
+    status, audit, _, _ = _req(base, "GET", "/api/audit?limit=10")
+    assert status == 200
+    actions = [(e["action"], e["actor"], e["target"]) for e in audit["entries"]]
+    assert ("batch.generate", "admin", bid) in actions
+    status, res, _, _ = _req(base, "POST", f"/api/batches/{bid}/retry-failed", {})
+    assert status == 200 and res["retried"] == 0
+    status, audit, _, _ = _req(base, "GET", "/api/audit?limit=5")
+    assert audit["entries"][0]["action"] == "batch.retry-failed"
+    assert audit["entries"][0]["target"] == bid and audit["entries"][0]["detail"] == "0 iş"
+    status, state, _, _ = _req(base, "GET", "/api/state")
+    assert status == 200 and state["audit"][0]["action"] == "batch.retry-failed"
+    assert len(state["audit"]) <= 10
+
+    # 5) pool_mode: enjekte runner ile persistent kabul edilir (kuyruk boş → drained);
+    #    geçersiz kip ValueError.
+    with QueueStore(admin["queue"]) as store:
+        idle = run_worker(
+            store, runner=FakeRunner(sync=False), worker_id="e2e-pool", chunk=5, once=True,
+            runs_root=admin["runs"], pool_mode="persistent", host="e2e",
+        )
+        assert idle["reason"] == "drained" and idle["jobs_done"] == 0
+        with pytest.raises(ValueError, match="pool_mode"):
+            run_worker(store, runner=FakeRunner(sync=False), pool_mode="kaos")

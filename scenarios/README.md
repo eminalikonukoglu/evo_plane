@@ -500,9 +500,15 @@ değişmedi; `batch.py` üzerine iki yetenek ekler:
   `failure_types`, `severities`, `onset_phases` (boş/`None` = tohumlu otomatik
   faz çizimi). Varsayılan eksenler mevcut 1500 köşelik grid ile **birebir aynı**
   senaryoları üretir (kimlik ön eki `g`). `weighted` modda her eksen için ağırlık
-  listesi verilebilir (`weights`); `probability` = seçilen eksen ağırlıklarının
-  çarpımıdır (tam çarpımda toplam 1). `count_combinations(...)` sayı + kırılım
-  döner; `max_rows` güvenlik sınırı aşılırsa `ValueError`.
+  listesi verilebilir (`weights`); `probability` = eksen ağırlıklarının çarpımı;
+  otomatik çizilen başlangıç fazının dağılım ağırlığı dahil
+  (`p_base * w_sev * P_phase`, `P_phase = FailureDistribution.phase_weights(ftype)[faz] /
+  Σ ağırlık`). Böylece `none` satırı `1/1500`, `none` dışı satır
+  `(1/1500) * P_phase(ftype, çizilen_faz)` olur (satırlar eşit olasılıklı değildir;
+  tür başına tek faz çizildiği için satır toplamı 1 değil `Σ_faz P²` beklentisindedir).
+  Açık `onset_phases` listesinde `w_phase` çarpıma girer, ek faz ağırlığı yoktur;
+  tam çarpımda toplam 1'dir. `count_combinations(...)` sayı + kırılım döner;
+  `max_rows` güvenlik sınırı aşılırsa `ValueError`.
 - **CSV köprüsü:** `CSV_COLUMNS` (18 kolon: `scenario_id, label, notes,
   probability, seed, profile, wind_speed_kt, wind_direction_deg, wind_gust_kt,
   wind_shear_enabled, wind_shear_top_alt_m, mass_kg, cg_offset_m, failure_type,
@@ -515,7 +521,12 @@ değişmedi; `batch.py` üzerine iki yetenek ekler:
   `{row, scenario_id, errors[]}` olarak raporlanır; geçerli satırlar döner.
   `scenario_hash(scenario)` fiziksel içerik özetidir (`scenario_id`/`seed` hariç;
   kuyruk reuse eşleşmesi buna dayanır). `validate_scenario_record(record)` tek
-  kaydı doğrular.
+  kaydı doğrular. **Formül enjeksiyonu sertleştirmesi:** dışa aktarımda `label`
+  ve `notes` hücreleri `=`, `+`, `-`, `@`, sekme (`\t`) ya da CR (`\r`) ile
+  başlıyorsa başına tek `'` eklenir (Excel formül yorumlamasını engeller); diğer
+  hücreler değişmez. İçe aktarımda aynı ön ek simetrik olarak çözülür (`'` +
+  formül karakteri → baştaki tek `'` atılır), böylece `export → import` birebir
+  aynı etiket/notu geri verir; `'normal` gibi formül olmayan değer değişmez.
 
 CLI::
 
