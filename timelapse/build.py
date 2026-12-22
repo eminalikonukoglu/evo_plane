@@ -31,8 +31,14 @@ max G p99, RCA dağılımı). Tel kafes/şema yer tutucu kalırsa panelde
 
 Çok-nesil birleşim (W3): ``--from-run`` birden çok kez verilebilir; kökler
 ``collect_from_runs`` ile tek HTML'de birleşir ve panel1'de nesil seçici +
-0.6 sn/nesil oynatma + CSS geçişli kanat morfu etkinleşir (5-nesil tasarım
+0.6 sn/nesil oynatma + önceki nesil hayaleti etkinleşir (5-nesil tasarım
 evrimi animasyonu). Tek kök verildiğinde eski tek-nesil davranış aynen kalır.
+Panel1 her iki modda da **dolgulu 3B uçak yüzeyini** canvas 2D yazılım
+renderer'ıyla çizer (W9b): yüzey ``timelapse.mesh3d.derive_surface`` ile
+mesh JSON'un ``points``/``wing``/``meta``/``morph_genes`` alanlarından
+deterministik türetilir ve ``evo-data`` içinde ``surf`` olarak gömülür; mesh
+JSON'un kendisi değişmez. Canvas 2D yoksa SVG tel kafes/morf yedeği devreye
+girer.
 Gerçeklik rozetleri dosyadan sussuz saptanır: ``aircraft_mesh.json`` için
 ``source`` imzası + geometri eşiği (``_mesh_is_placeholder``), ``.mmd`` için
 açık imza + Mermaid bağ eşiği (``_mmd_is_placeholder``).
@@ -62,6 +68,7 @@ from snapshots.reader import (
     resolve_manifest_paths,
     verify_hashes,
 )
+from timelapse.mesh3d import derive_surface
 
 #: Oynatıcının kullandığı tek dış bağımlılık: Mermaid 11 CDN (blok şemaları).
 #: Yüklenemezse (offline) 2. panel ham ``.mmd`` metnini ``<pre>`` ile gösterir.
@@ -178,8 +185,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .panel h2 { margin: 0 0 8px; font-size: 14px; font-weight: 600;
               color: #9fb4d0; }
   .panel .where { float: right; font-size: 11px; color: #5d7290; }
-  #mesh-canvas { width: 100%; height: auto; background: #0b111c;
-                 border-radius: 6px; }
+  #mesh-canvas { width: 100%; height: auto; aspect-ratio: 560 / 330;
+                 display: block; background: #0b111c; border-radius: 6px;
+                 cursor: grab; touch-action: none; }
+  #mesh-canvas.dragging { cursor: grabbing; }
   #mesh-svg { display: none; width: 100%; aspect-ratio: 560 / 300;
               background: #0b111c; border-radius: 6px; }
   .mesh-gens { display: flex; align-items: center; gap: 8px; margin: 6px 0 0;
@@ -262,7 +271,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <h2>1 · 3D Jet Morfolojisi <span class="where">üst sol</span><span
         class="ph-badge" id="badge-mesh" hidden>yer tutucu — A2/A5 devrede
         olunca gerçek</span></h2>
-    <canvas id="mesh-canvas" width="560" height="300"></canvas>
+    <canvas id="mesh-canvas" width="560" height="330"
+            aria-label="3B uçak morfolojisi (sürükle: döndür)"></canvas>
     <svg id="mesh-svg" viewBox="0 0 560 300" role="img"
          aria-label="Kanat morfolojisi nesil geçişi (CSS morf)">
       <g id="mesh-ghost"></g>
@@ -273,7 +283,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button id="btn-play-mesh" type="button">▶ Oynat (0.6 sn/nesil)</button>
       <span id="mesh-chips">%%MESH_CHIPS%%</span>
     </div>
-    <div class="legend"><span class="sw current"></span>Aktif nesil
+    <div class="legend"><span class="sw current"></span>Aktif nesil (3B yüzey)
       <span class="sw ghost"></span>Önceki nesil (hayalet)</div>
     <div id="mesh-info" class="info"></div>
   </section>
@@ -329,9 +339,11 @@ APP_JS = r"""(function () {
     MMD[el.getAttribute("data-gen")] = el.getAttribute("data-mmd");
   });
 
-  /* Çoklu-nesil modu: --from-run birden çok kökle üretildiğinde panel1,
-     nesil seçici + 0.6 sn/nesil yerel oynatma + SVG morf geçişine geçer
-     (tek nesilde bu blok pasiftir — eski davranış aynen). */
+  /* Panel1 (3B Jet Morfolojisi): --from-run birden çok kökle üretildiğinde
+     nesil seçici + 0.6 sn/nesil yerel oynatma + hayalet overlay açılır.
+     Çizim her iki modda da canvas 2D yazılım 3B renderer'ıdır (dolgulu uçak
+     yüzeyi evo-data'daki "surf" alanında gömülüdür); canvas 2D yoksa eski
+     SVG tel kafes/morf yedeği devreye girer. */
   var canvas = document.getElementById("mesh-canvas");
   var svgMesh = document.getElementById("mesh-svg");
   var gensRow = document.getElementById("mesh-gens");
@@ -339,11 +351,19 @@ APP_JS = r"""(function () {
   var btnMesh = document.getElementById("btn-play-mesh");
   var MESH_PERIOD_MS = 600;   /* nesil başına 0.6 sn (çok-nesil morf) */
   var multiGen = N > 1;
-  if (multiGen) {
+  var ctx2d = null;
+  try {
+    ctx2d = (canvas && canvas.getContext) ? canvas.getContext("2d") : null;
+  } catch (err) { ctx2d = null; }
+  var svgMode = !ctx2d;
+  if (svgMode) {
     canvas.style.display = "none";
     svgMesh.style.display = "block";
-    gensRow.hidden = false;
+  } else {
+    canvas.style.display = "block";
+    svgMesh.style.display = "none";
   }
+  if (multiGen) gensRow.hidden = false;
 
   var slider = document.getElementById("gen-slider");
   var label = document.getElementById("gen-label");
@@ -386,17 +406,21 @@ APP_JS = r"""(function () {
       return [dx + s * q[0], dy - s * q[1]];
     };
   }
-  function drawWire(ctx, mesh, map, color, alpha, dash) {
-    if (!mesh || !mesh.points) return;
+  function drawWire(ctx, mesh, map, color, alpha, dash, lw) {
+    var pts = meshPts(mesh);
+    if (!pts.length) return;
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.strokeStyle = color;
-    ctx.lineWidth = 1.6;
+    ctx.lineWidth = lw || 1.5;
+    ctx.lineJoin = "round";
     if (dash) ctx.setLineDash([4, 3]);
-    (mesh.edges || []).forEach(function (e) {
-      var a = mesh.points[e[0]], b = mesh.points[e[1]];
+    meshEdgeList(mesh).forEach(function (e) {
+      if (!e) return;
+      var a = pts[e[0]], b = pts[e[1]];
       if (!a || !b) return;
       var pa = map(a), pb = map(b);
+      if (!isFinite(pa[0]) || !isFinite(pb[0])) return;
       ctx.beginPath();
       ctx.moveTo(pa[0], pa[1]);
       ctx.lineTo(pb[0], pb[1]);
@@ -404,16 +428,62 @@ APP_JS = r"""(function () {
     });
     ctx.restore();
   }
-  function drawDots(ctx, mesh, map, color) {
-    if (!mesh || !mesh.points) return;
+  function drawDots(ctx, mesh, map, color, radius) {
+    var pts = meshPts(mesh);
+    if (!pts.length) return;
+    var r = radius || 2.2;
+    ctx.save();
     ctx.fillStyle = color;
-    mesh.points.forEach(function (p) {
+    pts.forEach(function (p) {
       var q = map(p);
+      if (!isFinite(q[0]) || !isFinite(q[1])) return;
       ctx.beginPath();
-      ctx.arc(q[0], q[1], 2.2, 0, 6.2832);
+      ctx.arc(q[0], q[1], r, 0, 6.2832);
       ctx.fill();
     });
+    ctx.restore();
   }
+  /* Sayı biçimi: Türkçe ondalık virgül; eksik/geçersiz değer "—". */
+  function fmtNum(v, digits) {
+    return num(v) ? v.toFixed(digits).replace(".", ",") : "—";
+  }
+  function meshGenes(mesh) {
+    var meta = (mesh && mesh.meta) || mesh || {};
+    var g = meta.morph_genes || (mesh && mesh.morph_genes) || null;
+    return (g && typeof g === "object") ? g : null;
+  }
+  /* #mesh-info metni: açıklık, alan, taper, uç burulma, morph_genes özeti ve
+     tel kafes boyutu (gerçek paket alanları üst düzeyde de olabilir). */
+  function meshInfoText(mesh, ptsCount, edgesCount) {
+    var meta = (mesh && mesh.meta) || mesh || {};
+    var genes = meshGenes(mesh);
+    var parts = [];
+    parts.push("kanat açıklığı " + (num(meta.wing_span_m) ?
+      fmtNum(meta.wing_span_m, 2) + " m" : "—"));
+    parts.push("kanat alanı " + (num(meta.wing_area_m2) ?
+      fmtNum(meta.wing_area_m2, 2) + " m²" : "—"));
+    parts.push("taper " + (num(meta.taper_ratio) ?
+      fmtNum(meta.taper_ratio, 2) : "—"));
+    parts.push("uç burulma " + (num(meta.twist_tip_deg) ?
+      fmtNum(meta.twist_tip_deg, 1) + "°" : "—"));
+    if (genes) {
+      parts.push("kamber " + (num(genes.camber) ?
+        "%" + fmtNum(100 * genes.camber, 1) : "—") +
+        " (x" + (num(genes.camber_pos) ? fmtNum(genes.camber_pos, 2) : "—") +
+        ") · kalınlık " + (num(genes.thickness) ?
+          "%" + fmtNum(100 * genes.thickness, 0) : "—"));
+      parts.push("morf geni: taper " + (num(genes.taper) ?
+        fmtNum(genes.taper, 2) : "—") + " · uç burulma " + (num(genes.tip_twist_deg) ?
+        fmtNum(genes.tip_twist_deg, 1) + "°" : "—"));
+    } else {
+      parts.push("morf geni yok (taban geometri)");
+    }
+    if (num(ptsCount) && num(edgesCount)) {
+      parts.push("tel kafes " + ptsCount + " nokta/" + edgesCount + " kesim");
+    }
+    return parts.join(" · ");
+  }
+  /* Eski tek-nesil SVG/canvas tel kafes yedeği (yalnız svgMode'da çizilir). */
   function drawMeshCanvas() {
     var cv = document.getElementById("mesh-canvas");
     var ctx = cv.getContext("2d");
@@ -426,10 +496,9 @@ APP_JS = r"""(function () {
     if (prev) drawWire(ctx, prev, map, "#8aa0b8", 0.35, true);
     drawWire(ctx, cur, map, "#4fd1c5", 1.0, false);
     drawDots(ctx, cur, map, "#ffd166");
-    var meta = cur.meta || cur;   /* gerçek paket alanları üst düzeydedir */
-    var span = num(meta.wing_span_m) ? meta.wing_span_m.toFixed(1) + " m" : "—";
-    info.textContent = "Gen " + GEN[idx].generation +
-      " · kanat açıklığı ≈ " + span;
+    var pts = meshPts(cur);
+    info.textContent = "Gen " + GEN[idx].generation + " · " +
+      meshInfoText(cur, pts.length, meshEdgeList(cur).length);
   }
 
   /* ---- 1b. panel (çoklu nesil): SVG morf + nesil seçici + 0.6 sn oynatma --
@@ -559,18 +628,583 @@ APP_JS = r"""(function () {
       morphSig = sig;
     }
     updateMorphPositions(pts, edges, map);
-    /* Metrik etiketi nesil başına değişir: açıklık + alan + tel kafes boyutu */
-    var meta = cur.meta || cur;
-    var span = num(meta.wing_span_m) ? meta.wing_span_m.toFixed(2) + " m" : "—";
-    var area = num(meta.wing_area_m2) ? meta.wing_area_m2.toFixed(2) + " m²" : "—";
-    info.textContent = "Gen " + GEN[idx].generation +
-      " · kanat açıklığı " + span + " · kanat alanı " + area +
-      " · tel kafes " + pts.length + " nokta/" + edges.length + " kesim";
+    /* Metrik etiketi nesil başına değişir: açıklık + alan + morf + tel kafes */
+    info.textContent = "Gen " + GEN[idx].generation + " · " +
+      meshInfoText(cur, pts.length, edges.length);
   }
+
+  /* ---- 1c. 3B sahne — canvas 2D yazılım renderer'ı ----------------------
+     Yüzey verisi Python tarafında (timelapse/mesh3d.py) mesh JSON'dan
+     türetilip evo-data'ya "surf" olarak gömülür: {"v": [[x,y,z]...],
+     "q": [[mat,i,j,k,l]...], "t": [[mat,i,j,k]...]}. Burada perspektif
+     projeksiyon, arka yüz eleme, ressam sıralaması (uzaktan yakına), Lambert
+     + speküler ışık, zemin ızgarası, eğik gölge, hayalet nesil yüzeyi, ince
+     tel kafes overlay'i ve eksen üçlüsü çizilir. Etkileşim: sürükle→orbit,
+     tekerlek→zoom, çift tık→sıfırla; boştayken yavaş turntable. */
+  var MESH_W = 560, MESH_H = 330;
+  var MATS = [
+    { base: [120, 136, 162], spec: 0.42, shin: 22, amb: 0.34, sf: 1.0 }, /* gövde */
+    { base: [152, 168, 194], spec: 0.50, shin: 26, amb: 0.36, sf: 1.0 }, /* kanat */
+    { base: [128, 144, 172], spec: 0.42, shin: 22, amb: 0.34, sf: 1.0 }, /* yatay stab. */
+    { base: [126, 142, 170], spec: 0.42, shin: 22, amb: 0.34, sf: 1.0 }, /* dikey stab. */
+    { base: [24, 42, 74],    spec: 1.00, shin: 46, amb: 0.30, sf: 1.0 }, /* kokpit camı */
+    { base: [44, 50, 64],    spec: 0.55, shin: 18, amb: 0.26, sf: 1.0 }, /* nozzle */
+    { base: [255, 158, 64],  spec: 0.55, shin: 28, amb: 0.40, sf: 1.0 }  /* vurgu */
+  ];
+  var LIGHT3D = [0.42, 0.72, -0.55];    /* görünüm uzayı: ışığa doğru (sağ-üst-ön) */
+  var FILL3D = [-0.62, 0.18, -0.62];    /* dolgu ışığı (sol-alt-ön) */
+  var HALF3D = [0.0, 0.0, 0.0];
+  (function () {
+    function unit(v) {
+      var l = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) || 1;
+      return [v[0] / l, v[1] / l, v[2] / l];
+    }
+    LIGHT3D = unit(LIGHT3D);
+    FILL3D = unit(FILL3D);
+    HALF3D = unit([LIGHT3D[0], LIGHT3D[1], LIGHT3D[2] - 1.0]);
+  })();
+  var DEFAULT_YAW = 0.84, DEFAULT_PITCH = 0.36;
+  var view3D = { yaw: DEFAULT_YAW, pitch: DEFAULT_PITCH, zoom: 1 };
+  var scene3D = null;
+  var prefersReduced = false;
+  try {
+    prefersReduced = !!(window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  } catch (err) { prefersReduced = false; }
+  var meshAnim = {
+    dragging: false, active: false, last: 0, idleUntil: 0,
+    auto: !prefersReduced
+  };
+
+  function clampByte(v) {
+    var n = Math.round(v);
+    return n < 0 ? 0 : (n > 255 ? 255 : n);
+  }
+  function rgbStr(r, g, b) {
+    return "rgb(" + clampByte(r) + "," + clampByte(g) + "," + clampByte(b) + ")";
+  }
+
+  /* Surf verilerini bir kez hazırla: düz köşe dizisi + dünya normali/merkezli
+     yüzler + tüm nesiller için ortak sahne sınırları (tek ölçek, zıplama yok). */
+  function buildScene3D() {
+    if (scene3D) return scene3D;
+    var minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, minZ = 1e9, maxZ = -1e9;
+    var gens = [];
+    GEN.forEach(function (g) {
+      var surf = g && g.surf;
+      if (!surf || !surf.v || !surf.v.length) { gens.push(null); return; }
+      var src = surf.v;
+      var flat = new Float64Array(src.length * 3);
+      var i;
+      for (i = 0; i < src.length; i += 1) {
+        var p = src[i];
+        flat[i * 3] = p[0]; flat[i * 3 + 1] = p[1]; flat[i * 3 + 2] = p[2];
+        if (p[0] < minX) minX = p[0];
+        if (p[0] > maxX) maxX = p[0];
+        if (p[1] < minY) minY = p[1];
+        if (p[1] > maxY) maxY = p[1];
+        if (p[2] < minZ) minZ = p[2];
+        if (p[2] > maxZ) maxZ = p[2];
+      }
+      var faces = [];
+      function addFace(raw) {
+        if (!raw || raw.length < 4) return;
+        var m = raw[0], idxs = raw.slice(1), n = idxs.length;
+        var nx = 0, ny = 0, nz = 0, k;
+        for (k = 0; k < n; k += 1) {
+          var a = idxs[k] * 3, b = idxs[(k + 1) % n] * 3;
+          var ax = flat[a], ay = flat[a + 1], az = flat[a + 2];
+          var bx = flat[b], by = flat[b + 1], bz = flat[b + 2];
+          nx += (ay - by) * (az + bz);
+          ny += (az - bz) * (ax + bx);
+          nz += (ax - bx) * (ay + by);
+        }
+        var len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+        if (len < 1e-9) return;
+        faces.push({ m: m, a: idxs, nx: nx / len, ny: ny / len, nz: nz / len });
+      }
+      (surf.q || []).forEach(addFace);
+      (surf.t || []).forEach(addFace);
+      gens.push({ v: flat, faces: faces });
+    });
+    if (minX > maxX) { scene3D = { gens: gens, bounds: null }; return scene3D; }
+    var cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, cz = (minZ + maxZ) / 2;
+    var radius = 1e-6;
+    gens.forEach(function (b) {
+      if (!b) return;
+      for (var k = 0; k < b.v.length; k += 3) {
+        var dx = b.v[k] - cx, dy = b.v[k + 1] - cy, dz = b.v[k + 2] - cz;
+        var d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (d > radius) radius = d;
+      }
+    });
+    scene3D = {
+      gens: gens, bounds: {
+        cx: cx, cy: cy, cz: cz, radius: radius, minZ: minZ, maxZ: maxZ,
+        ground: minZ - 0.10 * radius
+      }
+    };
+    return scene3D;
+  }
+
+  /* Perspektif kamera: hedef sahne merkezi, yaw/pitch yörüngesi, sabit FOV. */
+  function makeCamera(W, H) {
+    var b = scene3D.bounds;
+    var cp = Math.cos(view3D.pitch), sp = Math.sin(view3D.pitch);
+    var dist = b.radius * 1.90 / (view3D.zoom || 1);
+    var ox = Math.cos(view3D.yaw) * cp, oy = Math.sin(view3D.yaw) * cp, oz = sp;
+    var cx = b.cx + ox * dist, cy = b.cy + oy * dist, cz = b.cz + oz * dist;
+    var fx = -ox, fy = -oy, fz = -oz;               /* ileri: kameradan hedefe */
+    var rx = fy, ry = -fx, rz = 0;                  /* sağ = normalize(ileri × yukarı) */
+    var rl = Math.sqrt(rx * rx + ry * ry) || 1;
+    rx /= rl; ry /= rl;
+    var ux = ry * fz - rz * fy, uy = rz * fx - rx * fz, uz = rx * fy - ry * fx;
+    var focal = (H / 2) / Math.tan(20 * Math.PI / 180);   /* dikey FOV 40° */
+    return {
+      fx: fx, fy: fy, fz: fz, rx: rx, ry: ry, rz: rz, ux: ux, uy: uy, uz: uz,
+      /* dünya noktası → [ekran x, ekran y, derinlik] */
+      at: function (x, y, z) {
+        var dx = x - cx, dy = y - cy, dz = z - cz;
+        var depth = dx * fx + dy * fy + dz * fz;
+        if (depth < 0.02) depth = 0.02;
+        var s = focal / depth;
+        return [W / 2 + (dx * rx + dy * ry + dz * rz) * s,
+                H / 2 - (dx * ux + dy * uy + dz * uz) * s, depth];
+      },
+      /* dünya yön vektörü → görünüm uzayı [sağ, yukarı, ileri] */
+      dir: function (x, y, z) {
+        return [x * rx + y * ry + z * rz, x * ux + y * uy + z * uz,
+                x * fx + y * fy + z * fz];
+      }
+    };
+  }
+
+  function niceStep(raw) {
+    if (!(raw > 0)) return 1;
+    var exp = Math.floor(Math.log(raw) / Math.LN10);
+    var f = raw / Math.pow(10, exp);
+    var nf = f < 1.5 ? 1 : (f < 3.5 ? 2 : (f < 7.5 ? 5 : 10));
+    return nf * Math.pow(10, exp);
+  }
+
+  /* Zemin: perspektif ızgara (uçak altında, ince + ana çizgiler). */
+  function drawGround(ctx, cam) {
+    var b = scene3D.bounds;
+    var gz = b.ground;
+    var step = niceStep(b.radius / 5.5);
+    var count = Math.max(3, Math.min(11, Math.floor(1.85 * b.radius / step)));
+    var gx0 = Math.round(b.cx / step) * step;
+    var gy0 = Math.round(b.cy / step) * step;
+    var ext = count * step;
+    ctx.save();
+    ctx.lineWidth = 1;
+    var pass, i;
+    for (pass = 0; pass < 2; pass += 1) {
+      ctx.strokeStyle = pass === 0 ? "rgba(50, 76, 116, 0.36)" :
+        "rgba(88, 126, 184, 0.30)";
+      ctx.beginPath();
+      for (i = -count; i <= count; i += 1) {
+        var major = (i % 3 === 0);
+        if ((pass === 0) === major) continue;
+        var xs = gx0 + i * step;
+        var a1 = cam.at(xs, gy0 - ext, gz);
+        var a2 = cam.at(xs, gy0 + ext, gz);
+        ctx.moveTo(a1[0], a1[1]); ctx.lineTo(a2[0], a2[1]);
+        var ys = gy0 + i * step;
+        var b1 = cam.at(gx0 - ext, ys, gz);
+        var b2 = cam.at(gx0 + ext, ys, gz);
+        ctx.moveTo(b1[0], b1[1]); ctx.lineTo(b2[0], b2[1]);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  /* Zemin ışık halesi: ızgaranın altına yumuşak aydınlık disk; koyu gölgenin
+     üzerinde okunabilmesini sağlar (koyu zeminde gölge kaybolmasın). */
+  function drawFloorGlow(ctx, cam, W) {
+    var b = scene3D.bounds;
+    var p = cam.at(b.cx, b.cy, b.ground);
+    var rad = W * 0.46;
+    var g = ctx.createRadialGradient(p[0], p[1], rad * 0.04, p[0], p[1], rad);
+    g.addColorStop(0, "rgba(76, 118, 178, 0.36)");
+    g.addColorStop(0.5, "rgba(48, 80, 130, 0.17)");
+    g.addColorStop(1, "rgba(10, 18, 32, 0)");
+    ctx.save();
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.ellipse(p[0], p[1], rad, rad * 0.44, 0, 0, 6.2832);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  /* Eğik gölge: tüm yüz köşeleri zemin düzlemine izdüşürülür, tek birleşik
+     yol olarak (alfa yığılması olmadan) bulanık koyu dolgu. */
+  function drawShadow(ctx, cam, built) {
+    var b = built.v, gz = scene3D.bounds.ground;
+    var path = new Path2D();
+    var any = false, fi, k;
+    for (fi = 0; fi < built.faces.length; fi += 1) {
+      var idxs = built.faces[fi].a, n = idxs.length;
+      for (k = 0; k < n; k += 1) {
+        var base = idxs[k] * 3;
+        var h = Math.max(0, b[base + 2] - gz);
+        var q = cam.at(b[base] + 0.62 * h, b[base + 1] - 0.30 * h, gz);
+        if (k === 0) path.moveTo(q[0], q[1]); else path.lineTo(q[0], q[1]);
+      }
+      path.closePath();
+      any = true;
+    }
+    if (!any) return;
+    ctx.save();
+    if ("filter" in ctx) ctx.filter = "blur(2px)";
+    ctx.fillStyle = "rgba(2, 5, 11, 0.70)";
+    ctx.fill(path);
+    ctx.restore();
+  }
+
+  /* Önceki neslin yüzeyi: soluk yarı saydam dolgu (morfo hacim farkı). */
+  function drawGhostSurface(ctx, cam, built) {
+    var b = built.v;
+    var path = new Path2D();
+    var any = false, fi, k;
+    for (fi = 0; fi < built.faces.length; fi += 1) {
+      var f = built.faces[fi];
+      var nv = cam.dir(f.nx, f.ny, f.nz);
+      if (nv[2] >= 0) continue;
+      var idxs = f.a, n = idxs.length;
+      for (k = 0; k < n; k += 1) {
+        var base = idxs[k] * 3;
+        var q = cam.at(b[base], b[base + 1], b[base + 2]);
+        if (k === 0) path.moveTo(q[0], q[1]); else path.lineTo(q[0], q[1]);
+      }
+      path.closePath();
+      any = true;
+    }
+    if (!any) return;
+    ctx.save();
+    ctx.fillStyle = "rgba(150, 174, 210, 0.15)";
+    ctx.fill(path);
+    ctx.strokeStyle = "rgba(160, 184, 220, 0.26)";
+    ctx.lineWidth = 0.7;
+    ctx.stroke(path);
+    ctx.restore();
+  }
+
+  /* Eksen üçlüsü (X burun, Y kanat, Z yukarı) — sol alt köşe. */
+  function drawAxes(ctx, W, H, cam) {
+    var ox = 44, oy = H - 34, len = 22;
+    ctx.save();
+    ctx.fillStyle = "rgba(8, 13, 22, 0.58)";
+    ctx.strokeStyle = "rgba(72, 96, 132, 0.55)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.rect(22, H - 58, 48, 46);
+    ctx.fill();
+    ctx.stroke();
+    ctx.lineCap = "round";
+    ctx.font = "600 9px 'Segoe UI', system-ui, sans-serif";
+    function axis(dx, dy, dz, color, label) {
+      var v = cam.dir(dx, dy, dz);
+      var ex = ox + v[0] * len, ey = oy - v[1] * len;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(ox, oy);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.fillText(label, ox + v[0] * (len + 8) - 3, oy - v[1] * (len + 8) + 3);
+    }
+    axis(1, 0, 0, "#ff8577", "X");
+    axis(0, 1, 0, "#6fdd93", "Y");
+    axis(0, 0, 1, "#74b2ff", "Z");
+    ctx.restore();
+  }
+
+  function drawHint(ctx, W, H, text) {
+    ctx.save();
+    ctx.font = "10px 'Segoe UI', system-ui, sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillStyle = "rgba(143, 163, 189, 0.82)";
+    ctx.fillText(text, W - 10, H - 9);
+    ctx.restore();
+  }
+
+  /* Boş/yer tutucu mesh: tuval ortasında bilgilendirici not. */
+  function drawCenterNote(ctx, W, H, line1, line2) {
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(143, 163, 189, 0.90)";
+    ctx.font = "600 13px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText(line1, W / 2, H / 2 - 4);
+    ctx.fillStyle = "rgba(93, 114, 144, 0.95)";
+    ctx.font = "11px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText(line2, W / 2, H / 2 + 16);
+    ctx.restore();
+  }
+
+  function sizeMeshCanvas() {
+    if (!ctx2d || !canvas) return;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var cssW = canvas.clientWidth || MESH_W;
+    var cssH = canvas.clientHeight || Math.round(cssW * MESH_H / MESH_W);
+    var bw = Math.max(1, Math.round(cssW * dpr));
+    var bh = Math.max(1, Math.round(cssH * dpr));
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
+    canvas._meshW = cssW;
+    canvas._meshH = cssH;
+    canvas._meshDpr = dpr;
+  }
+
+  /* Sahnenin tamamını çizen ana 3B render fonksiyonu. */
+  function render3D() {
+    if (!ctx2d) return;
+    var W = canvas._meshW || MESH_W, H = canvas._meshH || MESH_H;
+    var dpr = canvas._meshDpr || 1;
+    var ctx = ctx2d;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    var bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, "#0c1626");
+    bg.addColorStop(0.62, "#0a121f");
+    bg.addColorStop(1, "#070c15");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+    var halo = ctx.createRadialGradient(W * 0.5, H * 0.42, 8, W * 0.5, H * 0.42,
+      W * 0.62);
+    halo.addColorStop(0, "rgba(56, 92, 146, 0.30)");
+    halo.addColorStop(0.55, "rgba(32, 54, 92, 0.12)");
+    halo.addColorStop(1, "rgba(8, 12, 20, 0)");
+    ctx.fillStyle = halo;
+    ctx.fillRect(0, 0, W, H);
+
+    var curGen = GEN[idx];
+    var curMesh = curGen.mesh || {};
+    var curPts = meshPts(curMesh);
+    var curEdges = meshEdgeList(curMesh);
+    var info = document.getElementById("mesh-info");
+    var scene = buildScene3D();
+    var built = scene.gens[idx];
+    if (!scene.bounds) {
+      meshAnim.active = false;
+      info.textContent = "Bu nesil için tel kafes verisi yok.";
+      drawCenterNote(ctx, W, H, "Bu nesil için 3B yüzey verisi yok",
+        "aircraft_mesh.json eksik veya yer tutucu");
+      return;
+    }
+    var cam = makeCamera(W, H);
+    var map = function (p) {
+      var q = cam.at(p[0], p[1], p[2]);
+      return [q[0], q[1]];
+    };
+    drawFloorGlow(ctx, cam, W);
+    drawGround(ctx, cam);
+    if (!built) {
+      /* Yüzey türetilemedi (ör. eski/yer tutucu stub): kamerayla tel kafes. */
+      meshAnim.active = false;
+      drawWire(ctx, curMesh, map, "#4fd1c5", 0.95, false, 1.5);
+      drawDots(ctx, curMesh, map, "#ffd166", 2.0);
+      drawAxes(ctx, W, H, cam);
+      drawHint(ctx, W, H, "yüzey türetilemedi — tel kafes");
+      if (!curPts.length) {
+        info.textContent = "Bu nesil için tel kafes verisi yok.";
+        drawCenterNote(ctx, W, H, "Bu nesil için 3B yüzey verisi yok",
+          "aircraft_mesh.json eksik veya yer tutucu");
+      } else {
+        info.textContent = "Gen " + curGen.generation + " · " +
+          meshInfoText(curMesh, curPts.length, curEdges.length);
+      }
+      return;
+    }
+    meshAnim.active = true;
+    var hasPrevGen = multiGen && idx > 0;
+    var prevBuilt = hasPrevGen ? scene.gens[idx - 1] : null;
+    drawShadow(ctx, cam, built);
+    if (prevBuilt) drawGhostSurface(ctx, cam, prevBuilt);
+
+    /* Görünür yüzler: arka yüz eleme + köşe projeksiyonu + gölgeleme. */
+    var visible = [], fi, k;
+    /* Kokpit camı gövde sırtının üstündedir; painter sıralamasında gövde
+       dörtgenlerinin camı örtmemesi için kameraya hafif öncelik verilir. */
+    var canopyBias = 0.055 * scene.bounds.radius;
+    for (fi = 0; fi < built.faces.length; fi += 1) {
+      var f = built.faces[fi];
+      var nv = cam.dir(f.nx, f.ny, f.nz);
+      if (nv[2] >= -0.0001) continue;               /* arka yüz (kameraya dönük değil) */
+      var mat = MATS[f.m] || MATS[0];
+      var diff = Math.max(0, nv[0] * LIGHT3D[0] + nv[1] * LIGHT3D[1] +
+        nv[2] * LIGHT3D[2]);
+      var fill = Math.max(0, nv[0] * FILL3D[0] + nv[1] * FILL3D[1] +
+        nv[2] * FILL3D[2]);
+      var shade = mat.amb + 0.74 * diff + 0.22 * fill;
+      var specD = Math.max(0, nv[0] * HALF3D[0] + nv[1] * HALF3D[1] +
+        nv[2] * HALF3D[2]);
+      var spec = Math.pow(specD, mat.shin) * mat.spec;
+      var rim = Math.pow(1 - Math.min(1, -nv[2]), 2.4) * 0.16;
+      var color = rgbStr(
+        mat.base[0] * shade + 66 * rim + 255 * spec,
+        mat.base[1] * shade + 108 * rim + 255 * spec,
+        mat.base[2] * shade + 164 * rim + 255 * spec
+      );
+      var idxs = f.a, n = idxs.length;
+      var xs = [], ys = [], depth = 0;
+      for (k = 0; k < n; k += 1) {
+        var base = idxs[k] * 3;
+        var q = cam.at(built.v[base], built.v[base + 1], built.v[base + 2]);
+        xs.push(q[0]); ys.push(q[1]); depth += q[2];
+      }
+      visible.push({ xs: xs, ys: ys,
+        d: depth / n - (f.m === 4 ? canopyBias : 0), c: color });
+    }
+    /* Ressam algoritması: uzaktan yakına. */
+    visible.sort(function (a, b) { return b.d - a.d; });
+    ctx.lineJoin = "round";
+    for (fi = 0; fi < visible.length; fi += 1) {
+      var vf = visible[fi];
+      ctx.beginPath();
+      ctx.moveTo(vf.xs[0], vf.ys[0]);
+      for (k = 1; k < vf.xs.length; k += 1) ctx.lineTo(vf.xs[k], vf.ys[k]);
+      ctx.closePath();
+      ctx.fillStyle = vf.c;
+      ctx.fill();
+      ctx.strokeStyle = vf.c;      /* döşemeler arasında ince dikiş boşluğu kalmasın */
+      ctx.lineWidth = 0.6;
+      ctx.stroke();
+    }
+    /* Önceki nesil hayalet: gri kesikli iskelet + yüzey (soluk) üstte. */
+    if (hasPrevGen) {
+      var prevMesh = GEN[idx - 1].mesh || {};
+      if (meshPts(prevMesh).length) {
+        drawWire(ctx, prevMesh, map, "#9fb4d0", 0.34, true, 1.1);
+      }
+    }
+    /* Aktif nesil tel kafes overlay'i (orijinal 28 nokta / 38 kesim). */
+    drawWire(ctx, curMesh, map, "#4fd1c5", 0.34, false, 1.0);
+    drawDots(ctx, curMesh, map, "#ffd166", 1.6);
+    drawAxes(ctx, W, H, cam);
+    drawHint(ctx, W, H, "sürükle: döndür · tekerlek: zoom · çift tık: sıfırla");
+    info.textContent = "Gen " + curGen.generation + " · " +
+      meshInfoText(curMesh, curPts.length, curEdges.length);
+  }
+
+  function drawMesh3D() {
+    if (!ctx2d) return;
+    sizeMeshCanvas();
+    render3D();
+  }
+
   function drawMesh() {
-    if (multiGen) { drawMeshMorph(); return; }
-    drawMeshCanvas();
+    if (svgMode) {
+      if (multiGen) drawMeshMorph(); else drawMeshCanvas();
+      return;
+    }
+    drawMesh3D();
   }
+
+  if (!svgMode && canvas) {
+    /* Orbit (sürükle-döndür), tekerlek zoom, çift tık sıfırla. */
+    var dragState = null;
+    canvas.addEventListener("pointerdown", function (ev) {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      dragState = { x: ev.clientX, y: ev.clientY };
+      meshAnim.dragging = true;
+      if (canvas.setPointerCapture && ev.pointerId !== undefined) {
+        try { canvas.setPointerCapture(ev.pointerId); } catch (err) { /* yok */ }
+      }
+      canvas.className = "dragging";
+      if (ev.preventDefault) ev.preventDefault();
+    });
+    canvas.addEventListener("pointermove", function (ev) {
+      if (!dragState || !meshAnim.dragging) return;
+      var dx = ev.clientX - dragState.x, dy = ev.clientY - dragState.y;
+      dragState.x = ev.clientX;
+      dragState.y = ev.clientY;
+      view3D.yaw -= dx * 0.0075;
+      view3D.pitch = Math.max(0.06, Math.min(1.35,
+        view3D.pitch + dy * 0.006));
+      render3D();
+    });
+    function endDrag(ev) {
+      if (!dragState) return;
+      dragState = null;
+      meshAnim.dragging = false;
+      canvas.className = "";
+      var nowMs = (window.performance && performance.now) ?
+        performance.now() : Date.now();
+      meshAnim.idleUntil = nowMs + 1800;
+      if (ev && canvas.releasePointerCapture && ev.pointerId !== undefined) {
+        try { canvas.releasePointerCapture(ev.pointerId); } catch (err) { /* yok */ }
+      }
+    }
+    canvas.addEventListener("pointerup", endDrag);
+    canvas.addEventListener("pointercancel", endDrag);
+    canvas.addEventListener("wheel", function (ev) {
+      if (ev.preventDefault) ev.preventDefault();
+      var factor = ev.deltaY > 0 ? 0.92 : 1.08;
+      view3D.zoom = Math.max(0.55, Math.min(2.2, view3D.zoom * factor));
+      render3D();
+    }, { passive: false });
+    canvas.addEventListener("dblclick", function () {
+      view3D.yaw = DEFAULT_YAW;
+      view3D.pitch = DEFAULT_PITCH;
+      view3D.zoom = 1;
+      render3D();
+    });
+    window.addEventListener("resize", function () {
+      sizeMeshCanvas();
+      if (meshAnim.active) render3D();
+    });
+    if (typeof ResizeObserver !== "undefined") {
+      try {
+        new ResizeObserver(function () {
+          sizeMeshCanvas();
+          if (meshAnim.active) render3D();
+        }).observe(canvas);
+      } catch (err) { /* yok */ }
+    }
+    /* Boştayken yavaş turntable (sürükleme/etkileşimde durur). */
+    function tick(now) {
+      window.requestAnimationFrame(tick);
+      var prevT = meshAnim.last || now;
+      var dt = Math.min(0.06, Math.max(0, (now - prevT) / 1000));
+      meshAnim.last = now;
+      if (!meshAnim.active || meshAnim.dragging) return;
+      if (!canvas.clientWidth) return;   /* panel gizli (ör. W5): boşuna çizme */
+      if (meshAnim.auto && now >= meshAnim.idleUntil) {
+        view3D.yaw += 0.16 * dt;
+        render3D();
+      }
+    }
+    if (window.requestAnimationFrame) window.requestAnimationFrame(tick);
+  }
+  /* Test/görsel doğrulama kancası: window.Mesh3D (jump/setView/state). */
+  window.Mesh3D = {
+    setView: function (yaw, pitch, zoom) {
+      if (num(yaw)) view3D.yaw = yaw;
+      if (num(pitch)) view3D.pitch = Math.max(0.06, Math.min(1.35, pitch));
+      if (num(zoom)) view3D.zoom = Math.max(0.55, Math.min(2.2, zoom));
+      if (!svgMode && meshAnim.active) render3D();
+    },
+    getView: function () {
+      return { yaw: view3D.yaw, pitch: view3D.pitch, zoom: view3D.zoom };
+    },
+    setAuto: function (on) { meshAnim.auto = !!on; },
+    redraw: function () { if (!svgMode) { sizeMeshCanvas(); render3D(); } },
+    getState: function () {
+      var scene = buildScene3D();
+      var built = scene.gens[idx];
+      return {
+        is3D: !svgMode, active: meshAnim.active,
+        surface: !!built, faces: built ? built.faces.length : 0,
+        verts: built ? built.v.length / 3 : 0,
+        multiGen: multiGen, svgFallback: svgMode
+      };
+    }
+  };
   if (multiGen) {
     /* Statik HTML'den gelen nesil çiplerini bağla (nesil seçici). */
     chipsBox.querySelectorAll(".mesh-chip").forEach(function (b, i) {
@@ -1313,6 +1947,11 @@ class PlayerBuilder:
                 "mesh_placeholder": bool(p.get("mesh_placeholder")),
                 "graph_placeholder": bool(p.get("graph_placeholder")),
             }
+            # 3B panel yüzeyi: mesh JSON'dan deterministik türetim (mesh'in
+            # kendisi değişmez; iskelet sayısal değilse/eksikse alan eklenmez).
+            surf = derive_surface(p.get("mesh"))
+            if surf is not None:
+                entry["surf"] = surf
             wall = p.get("wall_s")
             if (
                 isinstance(wall, (int, float))

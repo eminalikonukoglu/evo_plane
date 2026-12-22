@@ -15,7 +15,7 @@ oynatıcı çevrimdışı çalışır.
 
 | Panel | Konum | İçerik | Veri kaynağı |
 |---|---|---|---|
-| 1 · 3D Jet Morfolojisi | üst sol | Tel kafesin sabit açılı izometrik çizimi; önceki nesil hayalet (soluk/kesikli) overlay | `aircraft_mesh.json` |
+| 1 · 3D Jet Morfolojisi | üst sol | Dolgulu 3B uçak yüzeyi (gövde, kanat, stabilize, kokpit camı): perspektif projeksiyon, ışıklandırma, zemin ızgarası + gölge, ince tel kafes overlay; önceki nesil hayalet; sürükle-döndür + otomatik turntable | `aircraft_mesh.json` (+ `wing`/`meta`/`morph_genes` türetimi) |
 | 2 · Otopilot Mimari Evrimi | üst sağ | Aktif neslin Mermaid blok şeması; CDN yoksa ham metin | `autopilot_graph.mmd` |
 | 3 · Temsili Görev Karşılaştırması | alt sol | X=mesafe, Y=irtifa; aktif nesil turuncu, tüm nesiller gri | `champion_flight.jsonl` (`.parquet`: Faz 1) |
 | 4 · Performans ve Risk Eğrisi | alt sağ | X=nesil; yeşil tam başarı, kırmızı max G p99 (ters eksen), dikey imleç | `metrics.json` |
@@ -83,7 +83,7 @@ nesil başına panel durumları raporlanır.
 
 | Panel | Gerçek mod davranışı |
 |---|---|
-| 1 · 3D Jet Morfolojisi | Paket tel kafesi yer tutucuysa panelde **"yer tutucu — A2/A5 devrede olunca gerçek"** rozeti görünür (kural aşağıdaki rozet matrisinde). Gerçek tel kafes (`points`/`edges` dolu, `source` imzası temiz) rozetsizdir ve `nodes`/`segments` takma adları yedek olarak okunur |
+| 1 · 3D Jet Morfolojisi | Gerçek mesh iskeleti + `wing`/`meta`/`morph_genes` alanlarından türetilen **dolgulu 3B uçak yüzeyi** çizilir (ayrıntı: aşağıdaki "3B mesh paneli" bölümü). Paket mesh'i yer tutucuysa panelde **"yer tutucu — A2/A5 devrede olunca gerçek"** rozeti görünür (kural aşağıdaki rozet matrisinde); yüzey türetilemeyen stub'da yalnız tel kafes/bilgi mesajı kalır. Gerçek tel kafes (`points`/`edges` dolu, `source` imzası temiz) rozetsizdir ve `nodes`/`segments` takma adları yedek olarak okunur |
 | 2 · Otopilot Mimari Evrimi | Rozet **dosyadan sussuz saptanır** (rozet matrisi aşağıda): metinde açık "yer tutucu" imzası olan eski dosyalarda rozet DURUR; koşumun gerçek autopilot tanımından türeyen bağlı şemada (PX4 zinciri, ≥ 5 Mermaid bağı) rozet GİZLİDİR — `kazançları:` düğümü o türetimin gerçek kazanç notudur, tek başına yer tutucu kanıtı değildir |
 | 3 · Temsili Görev Karşılaştırması | `champion_flight.jsonl` gerçek zaman serisi okunur; **alan adları dosyadan tespit edilir** (zaman: `t_s`→`t`→…, irtifa: `alt_ft`→`alt_m`→`alt`→`agl_ft`→…, sapma: `cross_m`→`cross_track_m`→`x_m`→…). Üst alt grafik **irtifa-zaman**, alt alt grafik **yatay sapma-zaman**; uydurma demo referansı biçim karşılaştırması için üstte ölçekli gri kesikli örtülür. Gerçek dosya yoksa eski tek grafik (uydurma referans) + sarı dürüstlük notu gösterilir |
 | 4 · Performans ve Risk Eğrisi | `metrics.json` gerçek sayıları: sonuç yığını çubuğu (tam/kısmi/kaza/diğer başarısız), `max_g_p99` + `tailstrike_rate` + `plateau` rozetleri, **RCA dağılımı** (fiziksel/kontrol sayımları — varsa). Nesil sayısı 1 ise eğri yerine tek nokta + **"Gen 1 bekleniyor"** notu |
@@ -104,9 +104,10 @@ W3-A2 bağlantısından itibaren `aircraft_mesh.json` **gerçek VLM
 geometrisidir** (`airframe.mesh_export.export_aircraft_mesh`): `points`
 (28) + `edges` (38) birincil anahtarlar, `nodes`/`segments` şema-uyum
 takma adları, `wing_span_m`/`wing_area_m2` üst düzey alanlar ve
-`source: "airframe.mesh_export (VLM gerçek)"`. Panel1 bu tel kafesi
-izometrik projeksiyonla çizer; `--from-run` birden çok kökle üretildiğinde
-aynı panel **nesil morfu** moduna geçer.
+`source: "airframe.mesh_export (VLM gerçek)"`. Panel1 bu iskeleti **dolgulu
+3B uçak yüzeyi** olarak çizer (W9b; `points`/`edges` artık yalnız ince tel
+kafes overlay'idir); `--from-run` birden çok kökle üretildiğinde aynı panel
+**nesil morfu** moduna geçer (çipler + 0.6 sn/nesil oynatma + hayalet).
 
 ### Çok-nesil animasyon (`--from-run` birden çok kez)
 
@@ -124,18 +125,20 @@ python -m timelapse.build \
   artan sıra; aynı nesil iki kökte de varsa İLK kökteki kazanır, Türkçe
   uyarı basılır). Tek `--from-run` eski davranışın aynısıdır.
 * Çoklu nesilde panel1: **nesil seçici çipleri** (Gen 0 / Gen 1 / …), panel
-  yerel **Oynat (0.6 sn/nesil)** düğmesi ve CSS geçişli **SVG morf** —
-  kanat istasyon düğümleri transform geçişiyle (0.45 s) bir önceki
-  nesilden yeni nesle yumuşak kayar; kenarlar da x1/y1/x2/y2 CSS geçişi
-  destekleyen tarayıcılarda morflar (desteklemeyenlerde anında konumlanır —
-  WebGL gerekmez). Hayalet katman (önceki nesil, gri kesikli) korunur.
+  yerel **Oynat (0.6 sn/nesil)** düğmesi ve **3B sahne** — aktif neslin
+  dolgulu yüzeyi çizilir; önceki neslin yüzeyi yarı saydam gri hayalet +
+  kesikli iskelet olarak üstte kalır (aynı ölçek: tüm nesillerin birleşik
+  sahne sınırları kullanılır, nesil değişince zıplama olmaz). Canvas 2D
+  yoksa eski CSS geçişli **SVG morf** yedeği (kanat istasyon düğümleri
+  transform 0.45 s; `#mesh-svg`, `drawMeshMorph`) devreye girer.
 * **Metrik etiketi nesil başına değişir**: "Gen N · kanat açıklığı X m ·
-  kanat alanı Y m² · tel kafes P nokta/E kesim" (`wing_span_m`,
-  `wing_area_m2`; alan yoksa "—").
+  kanat alanı Y m² · taper T · uç burulma B° · kamber … · morf geni: … ·
+  tel kafes P nokta/E kesim" (`wing_span_m`, `wing_area_m2`, `taper_ratio`,
+  `twist_tip_deg`, `morph_genes`; alan yoksa "—").
 * Çoklu nesilde alt genel Oynat düğmesi 1.2 sn/nesil hızını korur; panel1
   düğmesi 0.6 sn/nesildir — iki hızdan biri çalışırken diğeri basılırsa
   o hızda yeniden başlar. Tek nesilde panel1 çipleri/oynatıcısı görünmez
-  (canvas çizim + eski etiket biçimi aynen).
+  (3B sahne + bilgi satırı yine çizilir).
 
 ### Rozet matrisi (gerçek vs yer tutucu)
 
@@ -161,6 +164,73 @@ boş, kural 2: açık imza, kural 3: `_GRAPH_MIN_EDGES = 5` bağ eşiği). Eski
 "faz2'den beri `kazançları:` imzası koşumun GERÇEK autopilot türetiminde de
 geçtiği için tek başına rozet sebebi değildir; açık 'yer tutucu' imzası ise
 daima rozetlendirir."
+
+## 3B mesh paneli (W9b — canvas 2D yazılım renderer'ı)
+
+Panel1 düz 28 noktalık tel kafes yerine **dolgulu, ışıklandırmalı 3B uçak**
+gösterir; harici CDN/kütüphane yoktur (offline tek HTML, vanilla JS + Canvas 2D).
+
+* **Veri kaynağı ve değişmezlik:** `aircraft_mesh.json` olduğu gibi okunur ve
+  `evo-data` içinde değiştirilmeden gömülür (SHA-256 pinleri korunur). Yüzey,
+  `build.py` içindeki `_render_and_write` sırasında
+  `timelapse.mesh3d.derive_surface(mesh)` ile **deterministik** türetilir ve
+  nesil girdisine `surf: {"v": [[x,y,z]...], "q": [[mat,i,j,k,l]...],
+  "t": [[mat,i,j,k]...]}` olarak eklenir (iskelet sayısal değilse/eksikse alan
+  eklenmez). Malzeme kimlikleri `mesh3d.MATERIAL_NAMES` sırasıyla: gövde,
+  kanat, yatay stabilize, dikey stabilize, kokpit camı, nozzle, vurgu.
+* **Türetilen yüzeyler (yaklaşık):** gövde — gövde boyu `fuselage_length_m`
+  (yoksa burun-kuyruk iskeleti) üzerine 19 halka × 12 dilim süper-elips kesit;
+  omurga z'si iskelet noktaları `0..4`'ten interpole edilir, kuyruk ucu koyu
+  nozzle malzemesidir. Kanat — gerçek `wing.stations` (kord, süpürme, `twist_deg`,
+  `z_te_m`) istasyonlarından iki aynalı yarım; istasyon yoksa (demo/yalın mesh)
+  iskelet uç noktalarından 5 doğrusal istasyon. Kesit NACA 4-dijit benzeridir:
+  kalınlık/kamber/kamber konumu `morph_genes` → `wing.airfoil` adı → varsayılan
+  sırasıyla belirlenir; negatif uç burulması firar kenarını yukarı kaldırır.
+  Yatay stabilize — iskelet kök LE/TE + uç noktalarından (`23..26`; demo
+  `11..14`) 3 istasyon, uç kord = 0.42·kök kord. Dikey stabilize — kuyruk
+  `3`/`4` + fin tepesi (`27`; demo `15`) üzerinden süpürük düzlem, kök kord =
+  0.215·L, uç kord = 0.30·kök kord; fin tepesi vurgu rengindedir. Kokpit camı —
+  gövde sırtına oturan, yan kenarları gövdeye gömülen yarım-elips kabarcık.
+  Kapalı parçalar (gövde, kanat yarımları, stabilizeler) işaretli hacimle dışa
+  bakan sargıya yönlendirilir; kanat ucu ve fin tepesi kapakları turuncu vurgu
+  malzemesidir.
+* **Renderer (`APP_JS`):** perspektif kamera (dikey FOV 40°; yaw/pitch yörüngesi,
+  tüm nesiller için ortak sahne merkezi/yarıçapı → tek ölçek), arka yüz eleme,
+  ressam (painter) sıralaması (uzaktan yakına; cam yüzlerine küçük derinlik
+  önceliği), görünüm-uzayı ana + dolgu ışığıyla Lambert gölgeleme, Blinn
+  speküler + kenar (rim) ışığı; çelik mavi-gri gövde/kanat paleti, koyu cam,
+  koyu nozzle, turuncu vurgu. Zemin: yumuşak ışık halesi + perspektif ızgara +
+  eğik bulanık gölge (tüm yüzlerin zemin düzlemine izdüşümü tek yol olarak).
+  Aktif neslin orijinal 28 nokta/38 kesim iskeleti ince tel kafes overlay +
+  sarı noktalar olarak çizilir; çoklu nesilde önceki nesil yarı saydam gri
+  yüzey + kesikli iskelet hayaleti olarak kalır. Sol altta X/Y/Z eksen üçlüsü,
+  sağ altta ipucu satırı vardır.
+* **Etkileşim:** fareyle **sürükle → döndür** (orbit; yatay yaw, dikey pitch
+  0.06–1.35 rad), **tekerlek → zoom** (0.55–2.2×), **çift tık → varsayılan
+  görünüm**. Boştayken yavaş **turntable** (0.16 rad/s) döner; sürükleme
+  sırasında durur, bırakınca 1.8 sn sonra devam eder;
+  `prefers-reduced-motion: reduce` ise otomatik dönüş kapalıdır. Tuval
+  `devicePixelRatio` (en çok 2×) ve `ResizeObserver` ile keskin kalır; panel
+  gizliyken (ör. W5 stüdyosu `#panel-mesh`'i gizler) çizim döngüsü duraklar.
+  Otomasyon kancası: `window.Mesh3D` (`setView`, `getView`, `setAuto`,
+  `redraw`, `getState`).
+* **Morfoloji vurgusu:** nesil çipleri + "Oynat (0.6 sn/nesil)" + önceki nesil
+  hayaleti korunur; taper/twist/kamber/kalınlık değişimi yüzeyde görünür,
+  `#mesh-info` satırı `wing_span_m`, `wing_area_m2`, `taper_ratio`,
+  `twist_tip_deg` ve `morph_genes` özetini (yoksa "morf geni yok") Türkçe
+  ondalıkla yazar. Yer tutucu rozeti (`_mesh_is_placeholder`) ve eksik mesh
+  mesajı ("Bu nesil için tel kafes verisi yok.") korunur; yüzey türetilemeyen
+  sayısal stub'da kamerayla tel kafes çizilir.
+* **Yedek SVG:** `#mesh-svg` (hayalet/kenar/düğüm katmanları) ve eski
+  `drawMeshCanvas` / `drawMeshMorph` / `buildGhostLayer` / `buildMorphLayers` /
+  `updateMorphPositions` fonksiyonları HTML'de kalır; `canvas.getContext("2d")`
+  yoksa panel otomatik olarak SVG tel kafes/morf yedeğine düşer.
+* **Sınırlar:** uçak geometrisi `wing`/`meta`/`morph_genes` alanlarından
+  **yaklaşık** türetilir (gövde profili F-16 referans oranlı çizim kabuğudur;
+  VLM gövdeyi modellemez; stabilize/kanopi ölçüleri varsayılan oranlardır;
+  kanopi tabanı açıktır). Derinlik sıralaması ressam algoritmasıdır (z-buffer
+  yoktur); `mesh3d.py` mesh JSON'unu değiştirmez. Gömme boyutu nesil başına
+  ≈ 16–19 KB'dir. Birim testler: `tests/test_timelapse_mesh3d.py`.
 
 ## Sahiplik (plan.md §14.2, §14.4)
 
