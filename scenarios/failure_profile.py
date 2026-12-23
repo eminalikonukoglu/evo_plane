@@ -37,6 +37,14 @@ okunarak hizalandı):
 * ``engine`` (0.60-1.00): A4 itki tavanını ``max(0.05, 1 - sev)`` ile
   kırpar; %60 altı itki kaybı otopilotun itki marjı içinde kompanize
   edilip profil bilgisi taşımaz. 1.00 = tam kayıp (%5 taban itki zemini).
+  W12 D1 (A1, ``runner_jsbsim/flight.py``): çok motorlu uçakta varsayılan
+  kapsam **tek motor kaybıdır** (engine[0] ``ENGINE_SPOOL_TAU_S`` ile
+  kalıntıya söner, diğer motor(lar) komut edilen gazda kalır); tek motorlu
+  uçakta davranış eskisiyle aynıdır (toplam kayıp). Eski toplam itki kaybı
+  senaryo ``failure`` sözlüğünde opsiyonel ``engine_scope: "all"`` (ya da
+  ``scope: "all"``) alanıyla seçilir — alan şema sözleşmesine henüz
+  eklenmedi (A5 şema notu; ``Failure.to_dict`` şimdilik yazmaz, flight.py
+  yalnız ``failure.get`` ile opsiyonel okur; varsayılan ``"single"``).
 * ``flap_gear`` (0.20-1.00): A4 0.3 eşiği altında takımı normal indirir
   (sağlıklı davranış); bant, sınır davranışı da örneklensin diye eşiğin
   hemen altına iner, ağırlık eşiğin üstündedir.

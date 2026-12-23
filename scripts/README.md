@@ -23,6 +23,25 @@ hatası (`Hata: ...`).
 | [`w6_demo.py`](w6_demo.py) | W6 uçtan uca duman demosu: paneli gerçek HTTP ile başlatır, `--flights` senaryoluk parti üretir, `--engines` adet ayrı `engine.worker` sürecini aynı kuyruktan koşturur, `/api/state` + `/evaluation` + `/api/jobs/<id>/telemetry` okur. `ok` için tüm işler `done`, `failed == 0`, `evaluated == flights`, **tüm motor çıkış kodları 0 ve zaman aşımı yok** gerekir. | `artifacts/w6_demo_run/queue.sqlite3`, `artifacts/w6_demo_run/runs/`, `artifacts/w6_demo_run/demo_summary.json`, `runs/demo_engine_<i>.log` |
 | [`w63_demo.py`](w63_demo.py) | W6.3 demosu: `admin.auth.add_user` ile kullanıcı dosyası (admin + viewer), 401/403/200 rol doğrulaması, çerezli oturum, gerçek uçuşlu partide **parça-içi kooperatif iptal** (`--cancel-index`), otomatik telemetri saklama (`--telemetry-retention-days`; sahte eski dosya eşiğin her zaman üstündedir), isteğe bağlı büyük sentetik parti (`--big-batch`, SQL agregasyonlu `/evaluation` + `/breakdown` süreleri), denetim kaydı kontrolü. | `artifacts/w63_demo_run1/queue.sqlite3`, `artifacts/w63_demo_run1/runs/`, `users.json`, `demo_summary.json`, `demo_worker.log` |
 | [`w7_batch.py`](w7_batch.py) | W7 uçuş kalitesi toplu koşusu: sabit **90 senaryoluk** `W7_AXES` setini (3 hız × 3 yön × 2 kütle × 5 arıza türü) kuyruk + panel + tek `engine.worker` süreciyle (gerçek JSBSim + PX4 ikizi) boşaltır; değerlendirme/`/breakdown` özetini, `--compare-with-batch` verilmişse `/api/compare` yanıtını yazar. | `artifacts/w7_quality/queue.sqlite3`, `artifacts/w7_quality/runs/`, `w7_<slug>[_<YYYYmmdd-HHMMSS>].json`, `..._compare.json`, `..._worker.log` |
+| [`baseline_gate.py`](baseline_gate.py) | W12 D1 **KAPI 1 taban kapısı** (jsbsim'i yalnız koşum anında kullanır; diğer betiklerin aksine kuyruk/panel açmaz): `--mode gate` (varsayılan; tohum 44+145 × `--count` gerçek uçuş, `example()` 2×76000 N + `DEFAULT_AUTOPILOT_DEF`, `use_twin_commands=True`, paralel `ProcessPoolExecutor` + `worker_entry`; eşik `--min-full 38`), `continuity` (450↔449 kt aynı senaryolarda; fark ≤ `--max-diff 1`), `symmetry` (gaz 0.5, 2 s; iki motor itki farkı < %1), `static-thrust` (statik tam gaz; toplam itki tanımın ±%3'ü), `all` (hepsi tek JSON; herhangi biri başarısızsa çıkış 1). | `artifacts/w12_gate1/<mode>.json` (`all` → `gate1.json`); `--json <yol>` ile değiştirilir |
+
+### `baseline_gate.py` (W12 D1)
+
+| Parametre | Varsayılan | Açıklama |
+|-----------|-----------|----------|
+| `--mode` | `gate` | `gate\|continuity\|symmetry\|static-thrust\|all`. |
+| `--seeds` | `44,145` | Virgülle ayrılmış tohumlar (kapı havuzu: 44 ve 145). |
+| `--count` | `20` | Tohum başına senaryo (40 uçuşluk kapı; PR CI'da `4` → 8 uçuş). |
+| `--min-full` | `38` | `gate` için en az `full_success` sayısı (PR CI'da `7`). |
+| `--workers` | `min(max(1, cpu-4), uçuş)` | Paralel uçuş işçi süreç sayısı. |
+| `--aircraft` | `example` | `example` ya da aile adı (`conventional`, `tandem`, ...). |
+| `--max-diff` | `1` | `continuity` için izinli en çok farklı uçuş. |
+| `--json` | `artifacts/w12_gate1/<mode>.json` | JSON çıktı yolu. |
+
+```powershell
+.\.venv\Scripts\python scripts/baseline_gate.py --mode all --json artifacts/w12_gate1/gate1.json
+.\.venv\Scripts\python scripts/baseline_gate.py --mode gate --seeds 44,145 --count 4 --min-full 7 --json artifacts/w12_gate1/gate_pr.json
+```
 
 ### `w6_demo.py` parametreleri
 

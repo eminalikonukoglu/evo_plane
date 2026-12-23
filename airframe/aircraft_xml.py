@@ -123,7 +123,9 @@ _SLUGFT2_PER_KGM2: float = 0.7375621492772654
 _DEG_PER_RAD: float = 180.0 / math.pi
 _RAD_PER_DEG: float = math.pi / 180.0
 
-#: Stok motor/itrüker dosyaları (out_dir'e aynen kopyalanır, bkz. xml_export).
+#: Stok motor/itrüker dosyaları (out_dir'e kopyalanır; motor dosyasına tanımın
+#: itki ölçeği ``xml_export`` motor yaması mekanizmasıyla yazılır, bant dışıysa
+#: stok kopya kalır — bkz. ``_apply_engine_patch``).
 _ENGINE_FILE: str = "F100-PW-229"
 _THRUSTER_FILE: str = "direct"
 #: Stok F100-PW-229 toplam itki ölçeği (çapa: 129000 N) — tank ölçeği için.
@@ -1178,6 +1180,102 @@ def _propulsion_plan(
     }
 
 
+def _apply_engine_patch(
+    parsed: AircraftDefinition,
+    out_dir_path: Path,
+    propulsion: dict[str, Any],
+) -> dict[str, Any]:
+    """Kopyalanan motor dosyasına itki kapısı yamasını uygular (legacy ile aynı kural).
+
+    Uygulanabilirlik kararı ``xml_export.engine_patch_blocker`` ile tek
+    kaynaktan gelir (yalnız turbofan; toplam itki ölçeği
+    ``total_thrust_scale(count, max_thrust_n) = count × max_thrust_n / 129000``
+    ``ENGINE_THRUST_SCALE_BAND`` içinde; ``spool_tau_s``/``sfc_scale``
+    bantları). Uygulanabilirse legacy yolun aynı mekanizması
+    ``xml_export._write_engine_patch`` çağrılır: ``out_dir/engine/<motor>.xml``
+    motor-başı ölçekle yeniden yazılır — ``milthrust``/``maxthrust`` ×
+    ``per_engine_thrust_scale = thrust_scale / count = max_thrust_n / 129000``,
+    ``tsfc``/``atsfc`` × ``sfc_scale``, ``bypassratio`` ``spool_tau_s``'ten
+    ölçülmüş FGSpoolUp yasasıyla (kimlikte kaynak baytları aynen kalır).
+    Formül, biçim ve imza hesabı ``xml_export``'ten gelir (kopya yok).
+
+    Bant dışıysa sessiz kırpma yapılmaz: kopyalanan stok motor dosyasına
+    dokunulmaz; dönen blok ``applied=False``, açık ``skip_reason`` ve diskteki
+    stok ``values`` ile rapora yazılır (``verify_generated_variant`` stok
+    bayt-eşitliğini ve gerçek bir engelin varlığını denetler).
+
+    Returns:
+        Rapordaki ``engine_patch`` bloğu: legacy blok alanları (``engine_name``,
+        ``engine_file``, imzalar, ``identity``, ``thrust_scale``,
+        ``per_engine_thrust_scale``, ``count``, ``max_thrust_n``,
+        ``per_engine_thrust_n``, ``total_thrust_n``, ``thrust_scale_band``,
+        ``spool_tau_s``, ``bypass_ratio``, ``sfc_scale``, ``values``,
+        ``changes``, ``notes``) + ``applied``, ``skip_reason``, ``engine_type``.
+    """
+    engine_rel = f"engine/{propulsion['engine_file']}.xml"
+    stock_name, stock_path = xml_export.locate_stock_engine_xml()
+    raw = stock_path.read_bytes()
+    stock_sha = hashlib.sha256(raw).hexdigest()
+    stock_values = xml_export._engine_tag_values(
+        raw.decode("utf-8"), xml_export._ENGINE_PATCH_TAGS
+    )
+    if propulsion["engine_file"] != stock_name:
+        blocker: str | None = (
+            f"motor dosyası {propulsion['engine_file']!r} stok turbine "
+            f"şablonu {stock_name!r} değil"
+        )
+    else:
+        blocker = xml_export.engine_patch_blocker(parsed, count=parsed.engine.count)
+    if blocker is None:
+        result, block = xml_export._write_engine_patch(
+            parsed, out_dir_path, count=parsed.engine.count
+        )
+        if result.engine_file != engine_rel:
+            raise ValueError(
+                f"engine_patch motor dosyası yolu uyuşmuyor: "
+                f"{result.engine_file!r} != {engine_rel!r}"
+            )
+        block = dict(block)
+        block["applied"] = True
+        block["skip_reason"] = None
+        block["engine_type"] = parsed.engine.type
+        return block
+    count = int(parsed.engine.count)
+    max_thrust_n = float(parsed.engine.max_thrust_n)
+    scale = xml_export.total_thrust_scale(count, max_thrust_n)
+    return {
+        "engine_name": stock_name,
+        "engine_file": engine_rel,
+        "source_sha256": stock_sha,
+        "output_sha256": stock_sha,
+        "identity": True,
+        "applied": False,
+        "skip_reason": blocker,
+        "engine_type": parsed.engine.type,
+        "thrust_scale": scale,
+        "per_engine_thrust_scale": scale / count,
+        "count": count,
+        "max_thrust_n": max_thrust_n,
+        "per_engine_thrust_n": max_thrust_n,
+        "total_thrust_n": count * max_thrust_n,
+        "thrust_scale_band": list(xml_export.ENGINE_THRUST_SCALE_BAND),
+        "spool_tau_s": None,
+        "bypass_ratio": stock_values["bypassratio"],
+        "sfc_scale": 1.0,
+        "requested": {
+            "spool_tau_s": parsed.engine.spool_tau_s,
+            "sfc_scale": parsed.engine.sfc_scale,
+        },
+        "values": dict(stock_values),
+        "changes": {},
+        "notes": [
+            "engine_patch atlandı: stok motor dosyası aynen kopyalandı (sessiz kırpma yok)",
+            f"skip_reason: {blocker}",
+            "itki kolları tanım değerine zorlanmadı; motor dosyası stok değerlerde",
+        ],
+    }
+
+
 # ---------------------------------------------------------------------------
 # XML bölümleri
 # ---------------------------------------------------------------------------
@@ -1471,7 +1569,14 @@ def _fcs_plan(mixer: dict[str, Any], aero: dict[str, Any]) -> dict[str, Any]:
             "max_rad": _SPEEDBRAKE_MAX_DEG * _RAD_PER_DEG,
         },
         "steer": {"max_deg": _STEER_MAX_DEG, "max_rad": _STEER_MAX_DEG * _RAD_PER_DEG},
-        "throttle_gain": 1.0,
+        # Stok f16 `fcs/throttle1` pure_gain kazancı (2 = 1 / THR_MIL): flight.py
+        # gaz komutunu THR_MIL=0.5'te askerî güce (pos-norm 1.0), 1.0'da tam
+        # art-yakıcıya (pos-norm 2.0) eşler. Üretilen FCS aynı sözleşmeyi
+        # kullanır: skaler `fcs/throttle-cmd-norm` ×2, her motorun kendi
+        # `fcs/throttle-pos-norm[i]` çıkışına yazılır (çok motorlu uçakta da
+        # skaler komut tüm motorları eşit sürer; flight.py'nin ek `[i]`
+        # yazımları FCS çıkışıyla ezilir — zararsız).
+        "throttle_gain": 2.0,
         "brake_property": "fcs/brake-cmd",
     }
 
@@ -1480,7 +1585,10 @@ def _flight_control_lines(ctx: dict[str, Any]) -> list[str]:
     """``<flight_control>``: sade doğrudan kanallar (FBW yok).
 
     Kanallar: Pitch (``fcs/elevator-cmd-norm`` → ``fcs/elevator-pos-rad``),
-    Roll (aileron), Yaw (rudder), Throttle (``fcs/throttle-pos-norm``),
+    Roll (aileron), Yaw (rudder), Throttle (skaler ``fcs/throttle-cmd-norm``
+    ×2 gain — stok f16 ``fcs/throttle1`` sözleşmesi: 0.5 = askerî güç, 1.0 =
+    tam art-yakıcı — tek motorda ``fcs/throttle-pos-norm``, çok motorda her
+    motor için ``fcs/throttle-pos-norm[i]``),
     Speedbrake (``fcs/speedbrake-pos-rad``), Landing Gear (kinematic
     ``gear/gear-pos-norm``, ``fcs/steer-pos-rad`` + ``fcs/steer-pos-deg``),
     Brakes (``fcs/brake-cmd`` → ``fcs/{left,right,center}-brake-cmd-norm``).
@@ -1723,8 +1831,23 @@ def export_jsbsim_aircraft(
         ``source: {"path": "<generated>", "sha256"}``, ``sha256`` (üretilen/
         kopyalanan tüm dosyaların out_dir-göreli özetleri), ``mass_balance``,
         ``aero_model`` (özet: stability, mixer, timing_s, aero_sha256, işaretler,
-        tablo örnekleri), ``mixer``, ``geometry``, ``propulsion``, ``payload``,
+        tablo örnekleri), ``mixer``, ``geometry``, ``propulsion``,
+        ``engine_patch`` (motor dosyası itki kapısı: ``applied``,
+        ``skip_reason``, ``engine_type``, ``engine_file``, ``identity``,
+        ``thrust_scale``, ``per_engine_thrust_scale``, ``count``,
+        ``max_thrust_n``, ``total_thrust_n``, ``values``, ``changes`` …;
+        legacy ``export_f16_variant`` bloğuyla aynı alanlar), ``payload``,
         ``fcs``, ``notes``, ``verification`` (``verify_generated_variant``).
+
+        Motor kuralı (legacy ``export_f16_variant(engine_patch=True)`` ile
+        aynı): toplam itki ölçeği ``total_thrust_scale(engine.count,
+        engine.max_thrust_n)`` ``ENGINE_THRUST_SCALE_BAND`` içindeyse
+        ``out_dir/engine/<motor>.xml`` motor-başı ölçekle yamalanır
+        (``milthrust``/``maxthrust`` × ``max_thrust_n / 129000``,
+        ``tsfc``/``atsfc`` × ``engine.sfc_scale``, ``bypassratio``
+        ``engine.spool_tau_s``'ten). Bant dışıysa (ya da turbofan değilse)
+        sessiz kırpma yoktur: yama atlanır, stok motor kopyası kalır ve neden
+        ``engine_patch.skip_reason`` + ``notes`` alanlarına yazılır.
 
     Raises:
         ValueError: Tanım/aero/mass tutarsız ya da eksikse (Türkçe mesaj).
@@ -1860,6 +1983,11 @@ def export_jsbsim_aircraft(
         system_copies = xml_export._copy_dependencies(
             system_names, (pkg_root / "systems",), out_dir_path / "Systems"
         )
+    # --- motor itki kapısı (legacy ile aynı kural; stok kopya SONRASI) --------
+    # Bant içiyse motor dosyası motor-başı ölçekle yamalanır; bant dışıysa stok
+    # kopya dokunulmadan kalır ve nedeni engine_patch bloğuna yazılır.
+    parsed_definition = AircraftDefinition.from_dict(defn)
+    engine_patch_info = _apply_engine_patch(parsed_definition, out_dir_path, propulsion)
     sha256_map: dict[str, str] = {
         aircraft_rel: _sha256_text(aircraft_text),
         reset_rel: _sha256_text(reset_text),
@@ -2019,8 +2147,15 @@ def export_jsbsim_aircraft(
         "thrusters": propulsion["thrusters"],
         "notes": [
             (
-                "motor dosyasi stok F100-PW-229 aynen kopyalanir; itki olcekleme yok "
-                "(engine.max_thrust_n rapor/tank kapasitesi icin kullanilir)"
+                "motor dosyasi F100-PW-229 out_dir/engine altina kopyalanip motor-basi "
+                f"itki olcegi {engine_patch_info['per_engine_thrust_scale']:.6f} ile "
+                f"yamalandi (count={engine_patch_info['count']}, toplam "
+                f"{engine_patch_info['total_thrust_n']:g} N); ayrinti 'engine_patch' blogunda"
+                if engine_patch_info["applied"]
+                else (
+                    "motor dosyasi stok F100-PW-229 aynen kopyalandi; engine_patch "
+                    f"atlandi: {engine_patch_info['skip_reason']}"
+                )
             ),
             "tank[0..3] flight.py sozlesmesiyle uyumlu (2 ic + 2 dis); kapasite >= stok taban",
         ],
@@ -2029,7 +2164,17 @@ def export_jsbsim_aircraft(
         "stok f16 sablonu kullanilmadi: fdm_config tamamen bu tanimdan uretildi",
         "AERORP = CG; agirlik merkezi z=0 referans, inis takimi z=+gear_height",
         "deterministik cikti: sabit tarih/bicim/dugum sirasi; ayni girdi -> bayt-esit XML",
-        "motor dosyasi F100-PW-229 + thruster direct out_dir/engine altina kopyalanir",
+        (
+            "motor dosyasi F100-PW-229 + thruster direct out_dir/engine altina kopyalanir; "
+            "engine_patch uygulandi (per_engine_thrust_scale="
+            f"{engine_patch_info['per_engine_thrust_scale']:.6f}, count="
+            f"{engine_patch_info['count']}, toplam {engine_patch_info['total_thrust_n']:g} N)"
+            if engine_patch_info["applied"]
+            else (
+                "motor dosyasi F100-PW-229 + thruster direct out_dir/engine altina kopyalanir; "
+                f"engine_patch atlandi: {engine_patch_info['skip_reason']}"
+            )
+        ),
         (
             "fcs/brake-cmd -> left/right/center-brake-cmd-norm eslemesi; fcs/steer-pos-deg "
             "JSBSim direksiyon okuyucusu icin ayrica yazilir"
@@ -2054,6 +2199,18 @@ def export_jsbsim_aircraft(
                 f"(+-{max(abs(elev_range[0]), abs(elev_range[1])):g} deg) asiyor: "
                 "JSBSim tabloyu kenarda kirpar"
             )
+    if engine_patch_info["applied"]:
+        notes.append(
+            "engine-patch aktif: motor dosyasi motor-basi itki olcegi "
+            f"{engine_patch_info['per_engine_thrust_scale']:.6f} ile yamalandi "
+            f"(count={engine_patch_info['count']}, toplam "
+            f"{engine_patch_info['total_thrust_n']:g} N); ayrinti 'engine_patch' blogunda"
+        )
+    else:
+        notes.append(
+            f"engine-patch atlandi: {engine_patch_info['skip_reason']}; "
+            "motor dosyasi stok kopya olarak kaldi"
+        )
 
     report: dict[str, Any] = {
         "kind": "generated",
@@ -2079,6 +2236,7 @@ def export_jsbsim_aircraft(
         "mixer": mixer,
         "geometry": geometry_info,
         "propulsion": propulsion_info,
+        "engine_patch": engine_patch_info,
         "payload": payload_info,
         "fcs": fcs_info,
         "notes": notes,
@@ -2177,6 +2335,250 @@ def _parse_table2(function: ET.Element, where: str) -> dict[str, Any]:
     return {"row_var": row_var, "col_var": col_var, "cols": cols, "rows": rows}
 
 
+def _verify_generated_engine_patch(
+    out_dir_path: Path, prop_info: dict[str, Any], info: dict[str, Any]
+) -> dict[str, Any]:
+    """``engine_patch`` bloğunu motor dosyası + stok şablon karşısında kanıtlar.
+
+    Kontroller (``verify_generated_variant``'ın 7. adımı):
+
+    1. ``engine_file`` = ``engine/<motor>.xml`` ve ``propulsion.engine_file``
+       ile uyumlu; ``count`` = ``propulsion.count``; ``max_thrust_n`` =
+       ``propulsion.thrust_per_engine_n``; ``thrust_scale = total_thrust_scale(
+       count, max_thrust_n)``; ``per_engine_thrust_scale = thrust_scale / count``;
+       ``total_thrust_n = count × max_thrust_n`` (propulsion ile tutarlı).
+    2. Motor dosyası diskte, well-formed; beş etiketin değeri ``values`` ile
+       (6 ondalık yazım → 1e-6) ve ``source_sha256``/``output_sha256`` gerçek
+       baytlarla (stok şablon + yazılan dosya) uyumlu.
+    3. ``applied=True``: yama bant içi (turbofan, thrust ölçeği
+       ``ENGINE_THRUST_SCALE_BAND``, spool/sfc bantları); ``milthrust``/
+       ``maxthrust`` oranı motor-başı ölçek, ``tsfc``/``atsfc`` oranı
+       ``sfc_scale``, ``bypassratio`` spool yasası (ya da stok) ile uyumlu;
+       ``identity=True`` ise motor dosyası stok bayt-eşit ve ``changes`` boş.
+    4. ``applied=False``: ``skip_reason`` boş değil; motor dosyası stok şablonun
+       bayt-eşit kopyası, ``values`` stok etiket değerleri, ``identity=True``,
+       ``changes`` boş ve tanım gerçekten engelli (turbofan değil ya da
+       ``requested`` içindeki spool/sfc ya da thrust ölçeği bant dışı — sessiz
+       atlama yakalanır).
+
+    Returns:
+        Doğrulama özeti (``report["verification"]["engine_patch"]``).
+    """
+    if not isinstance(info, dict):
+        raise TypeError("engine_patch doğrulaması: rapor bloğu sözlük olmalı")
+    engine_file = str(info["engine_file"])
+    expected_rel = f"engine/{prop_info['engine_file']}.xml"
+    if engine_file != expected_rel:
+        raise ValueError(
+            f"engine_patch doğrulaması: engine_file {engine_file!r}, beklenen {expected_rel!r}"
+        )
+    count = int(info["count"])
+    if count < 1:
+        raise ValueError(f"engine_patch doğrulaması: count geçersiz: {count}")
+    if count != int(prop_info["count"]):
+        raise ValueError(
+            f"engine_patch doğrulaması: count {count}, propulsion.count "
+            f"{prop_info['count']} ile uyuşmuyor"
+        )
+    max_thrust_n = float(info["max_thrust_n"])
+    if abs(max_thrust_n - float(prop_info["thrust_per_engine_n"])) > 1e-6:
+        raise ValueError(
+            "engine_patch doğrulaması: max_thrust_n "
+            f"{max_thrust_n} != propulsion.thrust_per_engine_n "
+            f"{prop_info['thrust_per_engine_n']}"
+        )
+    expected_total = count * max_thrust_n
+    if abs(float(info["total_thrust_n"]) - expected_total) > 1e-6:
+        raise ValueError(
+            "engine_patch doğrulaması: total_thrust_n = count × max_thrust_n değil "
+            f"({info['total_thrust_n']} != {expected_total})"
+        )
+    if abs(float(prop_info["total_thrust_n"]) - expected_total) > 1e-6:
+        raise ValueError(
+            "engine_patch doğrulaması: propulsion.total_thrust_n, engine_patch "
+            f"toplamı ({expected_total}) ile uyuşmuyor: {prop_info['total_thrust_n']}"
+        )
+    thrust_scale = float(info["thrust_scale"])
+    expected_scale = xml_export.total_thrust_scale(count, max_thrust_n)
+    if abs(thrust_scale - expected_scale) > 1e-9:
+        raise ValueError(
+            "engine_patch doğrulaması: thrust_scale = count × max_thrust_n / 129000 "
+            f"değil ({thrust_scale} != {expected_scale})"
+        )
+    per_engine_scale = float(info["per_engine_thrust_scale"])
+    if abs(per_engine_scale - thrust_scale / count) > 1e-9:
+        raise ValueError(
+            "engine_patch doğrulaması: per_engine_thrust_scale = thrust_scale/count "
+            f"değil ({per_engine_scale} != {thrust_scale / count})"
+        )
+    engine_path = out_dir_path / engine_file
+    try:
+        engine_bytes = engine_path.read_bytes()
+        text = engine_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"engine_patch dosyası okunamadı: {engine_path} ({exc})") from exc
+    try:
+        minidom.parseString(text)
+    except Exception as exc:
+        raise ValueError(f"{engine_path} well-formed değil: {exc}") from exc
+    actual = xml_export._engine_tag_values(text, xml_export._ENGINE_PATCH_TAGS)
+    stock_name, _stock_path, raw = xml_export._resolve_turbine_template()
+    if stock_name != str(prop_info["engine_file"]) or stock_name != str(info["engine_name"]):
+        raise ValueError(
+            f"engine_patch doğrulaması: motor şablonu {stock_name!r}, propulsion "
+            f"{prop_info['engine_file']!r}, manifest {info['engine_name']!r}"
+        )
+    stock_sha = hashlib.sha256(raw).hexdigest()
+    actual_sha = hashlib.sha256(engine_bytes).hexdigest()
+    if str(info["source_sha256"]) != stock_sha:
+        raise ValueError(
+            "engine_patch doğrulaması: source_sha256 stok şablon imzasıyla uyuşmuyor"
+        )
+    if str(info["output_sha256"]) != actual_sha:
+        raise ValueError(
+            "engine_patch doğrulaması: output_sha256 yazılan motor dosyasıyla uyuşmuyor"
+        )
+    stock = xml_export._engine_tag_values(raw.decode("utf-8"), xml_export._ENGINE_PATCH_TAGS)
+    values = info.get("values")
+    if not isinstance(values, dict) or set(values) != set(xml_export._ENGINE_PATCH_TAGS):
+        raise ValueError(
+            "engine_patch doğrulaması: values beş motor etiketini (milthrust, maxthrust, "
+            "tsfc, atsfc, bypassratio) içermeli"
+        )
+    for tag in xml_export._ENGINE_PATCH_TAGS:
+        if abs(actual[tag] - float(values[tag])) > 1e-6:
+            raise ValueError(
+                f"engine_patch doğrulaması: {tag} beklenen={values[tag]} gerçek={actual[tag]}"
+            )
+    applied = bool(info.get("applied", True))
+    if applied:
+        if str(info.get("engine_type", "turbofan")) != "turbofan":
+            raise ValueError(
+                "engine_patch doğrulaması: applied=True ama engine_type turbofan değil: "
+                f"{info.get('engine_type')!r}"
+            )
+        scale_low, scale_high = xml_export.ENGINE_THRUST_SCALE_BAND
+        if not scale_low - 1e-12 <= thrust_scale <= scale_high + 1e-12:
+            raise ValueError(
+                "engine_patch doğrulaması: uygulanmış yama bant dışı thrust_scale "
+                f"{thrust_scale:.6g} (bant [{scale_low}, {scale_high}])"
+            )
+        spool_tau = info.get("spool_tau_s")
+        if spool_tau is not None:
+            tau_low, tau_high = xml_export.ENGINE_SPOOL_TAU_BAND_S
+            if not tau_low <= float(spool_tau) <= tau_high:
+                raise ValueError(
+                    f"engine_patch doğrulaması: spool_tau_s bant dışı: {spool_tau} "
+                    f"(bant [{tau_low}, {tau_high}])"
+                )
+        sfc_scale = float(info.get("sfc_scale", 1.0))
+        sfc_low, sfc_high = xml_export.ENGINE_SFC_SCALE_BAND
+        if not sfc_low - 1e-12 <= sfc_scale <= sfc_high + 1e-12:
+            raise ValueError(
+                f"engine_patch doğrulaması: sfc_scale bant dışı: {sfc_scale} "
+                f"(bant [{sfc_low}, {sfc_high}])"
+            )
+        ratios = {
+            "milthrust": per_engine_scale,
+            "maxthrust": per_engine_scale,
+            "tsfc": sfc_scale,
+            "atsfc": sfc_scale,
+        }
+        for tag, ratio in sorted(ratios.items()):
+            expected = stock[tag] * ratio
+            tolerance = max(1e-6, abs(expected) * 1e-6)
+            if abs(actual[tag] - expected) > tolerance:
+                raise ValueError(
+                    "engine_patch doğrulaması: "
+                    f"{tag} motor-başı ölçekle uyuşmuyor (gerçek={actual[tag]}, "
+                    f"beklenen={expected} = stok {stock[tag]} × {ratio})"
+                )
+        bypass_expected = (
+            stock["bypassratio"]
+            if spool_tau is None
+            else xml_export.bypass_ratio_from_spool_tau(float(spool_tau))
+        )
+        if (
+            "bypass_ratio" in info
+            and abs(float(info["bypass_ratio"]) - bypass_expected) > 1e-6
+        ):
+            raise ValueError(
+                "engine_patch doğrulaması: bypass_ratio spool_tau_s/stok ile uyuşmuyor "
+                f"(manifest={info['bypass_ratio']}, beklenen={bypass_expected})"
+            )
+        bypass_tol = max(1e-6, abs(bypass_expected) * 1e-6)
+        if abs(actual["bypassratio"] - bypass_expected) > bypass_tol:
+            raise ValueError(
+                "engine_patch doğrulaması: bypassratio motor dosyası değeri uyuşmuyor "
+                f"(gerçek={actual['bypassratio']}, beklenen={bypass_expected})"
+            )
+        identity = bool(info.get("identity", False))
+        if identity:
+            if engine_bytes != raw:
+                raise ValueError(
+                    "engine_patch doğrulaması: identity=True ama motor dosyası stok "
+                    "şablon baytlarından farklı"
+                )
+            if info.get("changes"):
+                raise ValueError(
+                    "engine_patch doğrulaması: identity=True iken changes boş olmalı"
+                )
+        elif engine_bytes == raw:
+            raise ValueError(
+                "engine_patch doğrulaması: identity=False ama motor dosyası stok "
+                "şablonla bayt-eşit"
+            )
+        return {
+            "applied": True,
+            "identity": identity,
+            "values": {tag: actual[tag] for tag in xml_export._ENGINE_PATCH_TAGS},
+        }
+    skip_reason = info.get("skip_reason")
+    if not isinstance(skip_reason, str) or not skip_reason.strip():
+        raise ValueError(
+            "engine_patch doğrulaması: applied=False için boş olmayan skip_reason gerekli"
+        )
+    if engine_bytes != raw:
+        raise ValueError(
+            "engine_patch doğrulaması: atlanan yamada motor dosyası stok şablonun "
+            "bayt-eşit kopyası olmalı"
+        )
+    if not bool(info.get("identity", True)):
+        raise ValueError("engine_patch doğrulaması: atlanan yamada identity True olmalı")
+    if info.get("changes"):
+        raise ValueError("engine_patch doğrulaması: atlanan yamada changes boş olmalı")
+    for tag in xml_export._ENGINE_PATCH_TAGS:
+        if abs(actual[tag] - stock[tag]) > 1e-9:
+            raise ValueError(
+                f"engine_patch doğrulaması: atlanan yamada {tag} stok değerde değil "
+                f"(gerçek={actual[tag]}, stok={stock[tag]})"
+            )
+    requested = info.get("requested") if isinstance(info.get("requested"), dict) else {}
+    spool_req = requested.get("spool_tau_s", info.get("spool_tau_s"))
+    sfc_req = requested.get("sfc_scale", info.get("sfc_scale"))
+    engine_type = str(info.get("engine_type", "turbofan"))
+    scale_low, scale_high = xml_export.ENGINE_THRUST_SCALE_BAND
+    tau_low, tau_high = xml_export.ENGINE_SPOOL_TAU_BAND_S
+    sfc_low, sfc_high = xml_export.ENGINE_SFC_SCALE_BAND
+    in_band = (
+        engine_type == "turbofan"
+        and scale_low - 1e-12 <= thrust_scale <= scale_high + 1e-12
+        and (spool_req is None or tau_low <= float(spool_req) <= tau_high)
+        and (sfc_req is None or sfc_low <= float(sfc_req) <= sfc_high)
+    )
+    if in_band:
+        raise ValueError(
+            "engine_patch doğrulaması: yama atlanmış ama tanım bant içi/turbofan "
+            "(gizli atlama?)"
+        )
+    return {
+        "applied": False,
+        "identity": True,
+        "skip_reason": skip_reason,
+        "values": {tag: actual[tag] for tag in xml_export._ENGINE_PATCH_TAGS},
+    }
+
+
 def verify_generated_variant(report: dict[str, Any]) -> bool:
     """``kind="generated"`` export raporunu ve üretilen dosyaları doğrular.
 
@@ -2199,10 +2601,11 @@ def verify_generated_variant(report: dict[str, Any]) -> bool:
        brake_group NOSE/LEFT/RIGHT; z = gear_height; burun ana tekerlerin
        önünde; sol/sağ simetrik; pozitif yay/sönüm; burun ``max_steer`` > 0)
        + 2–4 STRUCTURE kontağı; rappordaki kontak konumlarıyla uyum.
-    7. ``<propulsion>``: ``count`` kadar ``<engine file="F100-PW-229">`` (4
-       feed) + ``<thruster file="direct">`` konumları rapordakiyle; 4 FUEL
-       tankı, kapasiteler rapordakiyle ve stok taban (3486/3486/2991/2991)
-       altında değil.
+    7. ``engine_patch`` bloğu (``_verify_generated_engine_patch``): motor
+       dosyası ``engine/<motor>.xml`` tanımın itki ölçeğiyle mi yamalı
+       (``values`` + motor-başı oranlar + imzalar) ya da bant dışı diye
+       atlanıp stok kopya mı bırakılmış (``applied=False`` + ``skip_reason`` +
+       stok bayt-eşitlik); tüm motor klonları aynı dosyaya bakıyor.
     8. ``<flight_control>``: ``fcs/brake-cmd`` tanımlı; Pitch/Roll/Yaw
        ``aerosurface_scale`` çıkışları ``fcs/*-pos-rad`` sınırları mixer
        ``max_deg`` (rad) ile uyumlu; speedbrake, steer (rad + deg), gear
@@ -2237,6 +2640,7 @@ def verify_generated_variant(report: dict[str, Any]) -> bool:
         "mixer",
         "geometry",
         "propulsion",
+        "engine_patch",
         "fcs",
     ):
         if key not in report:
@@ -2536,6 +2940,12 @@ def verify_generated_variant(report: dict[str, Any]) -> bool:
         tank_capacities.append(capacity)
     checks.append("propulsion")
 
+    # 6b) engine_patch: motor dosyası itki ölçeği (ya da bant dışı stok kopya)
+    engine_patch_summary = _verify_generated_engine_patch(
+        out_dir, prop_info, report["engine_patch"]
+    )
+    checks.append("engine_patch")
+
     # 7) flight_control
     fcs_el = _require(aircraft_root, "flight_control", "fdm_config")
     declared = [((prop.text or "").strip()) for prop in fcs_el.findall("property")]
@@ -2743,6 +3153,7 @@ def verify_generated_variant(report: dict[str, Any]) -> bool:
         "engines": len(engines),
         "tanks": len(tanks),
         "tank_capacities_lbs": tank_capacities,
+        "engine_patch": engine_patch_summary,
         "aero_table_mode": tables_info.get("mode"),
         "aero_sample_checked": sample_checked,
     }

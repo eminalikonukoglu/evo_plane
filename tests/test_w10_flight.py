@@ -3,8 +3,10 @@ hover/grace/flare, G-sınırlı go-around, DEFAULT_AUTOPILOT_DEF tutarlılığı
 kayıpsız tanım turu.
 
 Jsbsim'siz birim testleri sahte FDM / saf sözlüklerle hızlıdır; yalnız
-``test_profile_approach_speed_160_vs_180_changes_real_flight`` gerçek JSBSim
-koşumu ister (``sim``; jsbsim/aerosandbox yoksa atlanır).
+``test_profile_approach_speed_160_vs_180_and_cruise_450_vs_449_real_flight``
+gerçek JSBSim koşumu ister (``sim``; jsbsim/aerosandbox yoksa atlanır).
+W12 S2 (tek yaklaşma hızı kuralı) pinleri bu dosyada güncellendi; ayrıntılı
+birim testleri ``test_w12_d1_autopilot.py`` içindedir.
 """
 
 from __future__ import annotations
@@ -383,11 +385,16 @@ def test_twin_phase_targets_default_is_bit_identical_to_legacy() -> None:
 
 
 def test_twin_profile_approach_160_vs_180_changes_targets_and_commands() -> None:
+    """W12 S2 tek kural: hedef = fw_approach_speed_kt + (profil faz-4 − 180).
+
+    160 kt profili → 150 + (160−180) = 130 → 140 kt tabanı; 180 kt kanonik
+    profil → 150 kt. Eski W10 dalı (profil hedefi doğrudan 160 kt) kaldırıldı.
+    """
     gains = {"fw_throttle_kp": 0.4}
     spd_160 = list(FULL_SPD)
     spd_160[4] = 160.0
     spd_180 = list(FULL_SPD)
-    spd_180[4] = 180.0  # canonical FULL_MISSION → eski yol (fw_approach_speed_kt 150)
+    spd_180[4] = 180.0  # canonical FULL_MISSION → fw_approach_speed_kt 150
     state = _air_state(
         phase=4.0, alt=1500.0, agl=1000.0, vc=155.0 * KT2FPS, vt=155.0 * KT2FPS
     )
@@ -400,16 +407,17 @@ def test_twin_profile_approach_160_vs_180_changes_targets_and_commands() -> None
             out = twin.step({**state, "t": 100.0 + step * 0.05}, 0.05)
         outputs[speed] = out
         twins[speed] = twin
-    # 160 özgün profildir → hedef 160 kt; 180 canonical FULL_MISSION'dır →
-    # W9 VC yasası (fw_approach_speed_kt 150 kt) bayt-bayt korunur.
-    assert twins[160.0].approach_speed_ref_kt == pytest.approx(160.0, abs=1e-6)
+    # 160 kt profili: 130 kt hesaplanır ama 140 kt tabanı uygulanır; 180 kt → 150.
+    assert twins[160.0]._approach_target_kt(4) == pytest.approx(140.0)
+    assert twins[180.0]._approach_target_kt(4) == pytest.approx(150.0)
+    assert twins[160.0].approach_speed_ref_kt == pytest.approx(140.0, abs=1e-6)
     assert twins[180.0].approach_speed_ref_kt == pytest.approx(150.0, abs=1e-6)
-    # vt=155: 160 kt hedefte PI pozitif (gaz doygun 0.5), 150 kt eski yolda negatif (0.0).
-    assert outputs[160.0]["fcs/throttle-cmd-norm"] == pytest.approx(0.5, abs=1e-6)
+    # vt=155 her iki hedefin de üstünde → PI negatif, gaz 0.0 (eski 160→0.5 pini değil).
+    assert outputs[160.0]["fcs/throttle-cmd-norm"] == pytest.approx(0.0, abs=1e-6)
     assert outputs[180.0]["fcs/throttle-cmd-norm"] == pytest.approx(0.0, abs=1e-6)
 
-    # Speedbrake eşiği (hedef + 15 kt): 160 kt profilde 175 kt, eski yolda 165 kt.
-    # vc=172 kt: 160 profilde fren kapalı; eski yolda aşım 7 kt → 0.7 hedef.
+    # Speedbrake eşiği (hedef + 15 kt): 160 profilde 155 kt, 180'de 165 kt.
+    # vc=172 kt: 160 profilde aşım 17 kt → doygun 1.0; 180'de aşım 7 kt → 0.7.
     sb_state = _air_state(
         phase=4.0, alt=1500.0, agl=1000.0, vc=172.0 * KT2FPS, vt=172.0 * KT2FPS
     )
@@ -421,28 +429,34 @@ def test_twin_profile_approach_160_vs_180_changes_targets_and_commands() -> None
         st = {**sb_state, "t": 100.0 + step * 0.02}
         out_160 = sb_160.step(st, 0.02)
         out_180 = sb_180.step(st, 0.02)
-    assert out_160["fcs/speedbrake-cmd-norm"] == pytest.approx(0.0, abs=1e-6)
+    assert out_160["fcs/speedbrake-cmd-norm"] == pytest.approx(1.0, abs=1e-6)
     assert out_180["fcs/speedbrake-cmd-norm"] == pytest.approx(0.7, abs=1e-6)
-    # Faz 5 de aynı yaklaşma hedefini paylaşır (W9 tek referans yapısı).
-    assert sb_160._approach_speed_target_fps(5) == pytest.approx(160.0 * KT2FPS)
+    # Faz 4/5 aynı yaklaşma hedefini paylaşır (W12 tek kural, faz-bağımsız).
+    assert sb_160._approach_speed_target_fps(5) == pytest.approx(140.0 * KT2FPS)
     assert sb_180._approach_speed_target_fps(5) == pytest.approx(150.0 * KT2FPS)
 
 
-def test_twin_profile_low_approach_speed_is_not_masked_by_140kt_floor() -> None:
+def test_twin_profile_low_approach_speed_is_masked_by_140kt_floor() -> None:
+    """W12 S2: 123 kt profili 150 + (123−180) = 93 → 140 kt tabanıyla 140 olur.
+
+    Eski W10 pini (profil hedefi doğrudan 123 kt, taban uygulanmaz) artık
+    geçersiz: taban her durumda uygulanır; daha düşük taban yalnız stall
+    bilgisiyle açılır (``test_w12_d1_autopilot.py``).
+    """
     spd = list(FULL_SPD)
     spd[4] = 123.0
     twin = _twin({"fw_throttle_kp": 0.4}, phase_targets=(ALT_TARGETS, tuple(spd)))
-    assert twin._approach_target_kt(4) == pytest.approx(123.0)
+    assert twin._approach_target_kt(4) == pytest.approx(140.0)
     state = _air_state(
         phase=4.0, alt=1500.0, agl=1000.0, vc=123.0 * KT2FPS, vt=123.0 * KT2FPS
     )
     out: dict[str, float] = {}
     for step in range(10):
         out = twin.step({**state, "t": 100.0 + step * 0.02}, 0.02)
-    assert twin.approach_speed_ref_kt == pytest.approx(123.0, abs=1e-6)
-    # Hedef gerçekten 123 kt: vt=123 → PI hatası 0, gaz yalnız faz-4 tabanı 0.08.
-    # 140 kt tabanı maskeleseydi hata +17 kt olur, gaz doygunluğa (0.5) giderdi.
-    assert out["fcs/throttle-cmd-norm"] == pytest.approx(0.08, abs=1e-6)
+    # Rampa 123'ten 5 kt/sn × 0.02 × 10 = +1.0 kt → 124.0.
+    assert twin.approach_speed_ref_kt == pytest.approx(124.0, abs=1e-6)
+    # Hedef 140, vt=123 → PI hatası +17 kt → gaz doygun 0.5.
+    assert out["fcs/throttle-cmd-norm"] == pytest.approx(0.5, abs=1e-6)
 
 
 def test_twin_profile_altitude_and_throttle_base_use_profile() -> None:
@@ -490,11 +504,12 @@ def test_twin_set_phase_targets_validates_inputs() -> None:
     spd[4] = 160.0
     twin.set_phase_targets(list(ALT_TARGETS), spd)
     twin.reset()
-    assert twin._profile_speed_bound is True
+    # W12 S2: profil hedefi tek kuraldan geçer (160 → 130 → 140 kt tabanı).
     assert twin._phase_spd_kt[4] == pytest.approx(160.0)
+    assert twin._approach_target_kt(4) == pytest.approx(140.0)
     twin.set_phase_targets(None, None)
     assert twin._phase_spd_kt == tuple(_SPD_TARGETS_KT)
-    assert twin._profile_speed_bound is False
+    assert twin._approach_target_kt(4) == pytest.approx(150.0)
 
 
 # --------------------------------------- 3c) taban otopilot profil hedefleri
@@ -819,80 +834,104 @@ def test_twin_extra_top_level_fields_roundtrip_lossless() -> None:
         "structure": {"blocks": ["position_ctrl", "rate_ctrl"]},
         "architecture": {"name": "tecs", "version": 1},
     }
-    assert with_targets._profile_speed_bound is True
+    # W12 S2: ayrı ``_profile_speed_bound`` bayrağı kaldırıldı; profil hedefi
+    # tek kuraldan geçer (160 → 140 kt tabanı) ve to_definition'a sızmaz.
+    assert with_targets._phase_spd_kt[4] == pytest.approx(160.0)
+    assert with_targets._approach_target_kt(4) == pytest.approx(140.0)
 
 
-# ------------------------------------- 9) gerçek uçuş: profil 160 vs 180
+# ------------------- 9) gerçek uçuş: W12 tek kural (160/180, 450/449)
+
+
+def _assert_w10_summary_contract(result: dict[str, Any]) -> None:
+    """W10 uçuş özeti alanları (max_g tutarlılığı, crash_cause, touchdown)."""
+    assert result["touchdown"] is not None
+    assert set(result["touchdown"]) == {"agl_ft", "sink_ms", "vc_kt", "timestamp"}
+    # W10 özet max_g = max(100 Hz uçuş max'ı, temas ±0,5 sn 120 Hz iniş G'si).
+    assert result["max_g_land"] is not None
+    assert result["max_g_flight"] >= 0.0
+    assert result["max_g"] == pytest.approx(
+        max(result["max_g_flight"], result["max_g_land"]), abs=1e-4
+    )
+    # Kaza yoksa crash_cause None; hard_landing özet G'si > 3.0 ile tutarlı.
+    if not result["crashed"]:
+        assert result["crash_cause"] is None
+    if "hard_landing" in result["reasons"]:
+        assert result["max_g"] > 3.0
+        assert result["max_g_land"] > 3.0
+    assert isinstance(result["crash_cause"], (str, type(None)))
 
 
 @pytest.mark.sim
-def test_profile_approach_speed_160_vs_180_changes_real_flight(
+def test_profile_approach_speed_160_vs_180_and_cruise_450_vs_449_real_flight(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Gerçek JSBSim uçuşu: profil YAKLASMA 160 vs 180 farklı uçuş üretir.
+    """Gerçek JSBSim uçuşu (W12 S2): tek kural hedefi sıçratmaz / 450↔449 sürekli.
 
-    ``AircraftDefinition.example()`` (jet_f16class_g000; gen0 kimliği) + twin
-    real; 180 kanonik FULL_MISSION hızıdır (eski yol), 160 özgün profildir.
-    Ayrıca W10 özet alanları gerçek uçuşta doğrulanır (max_g tutarlılığı,
-    crash_cause, touchdown bloğu değişmezliği).
+    ``AircraftDefinition.example()`` + twin real. Eski W10 pini "160 profili
+    farklı uçuş üretir" idi; W12 tek kuralıyla hedef
+    ``150 + (profil faz-4 − 180)`` + 140 kt tabanıdır: 160 → 140, 180 → 150;
+    seyir 450 ↔ 449 profilleri ise aynı 150 kt yaklaşma hedefini paylaşır.
+    Pin: iki profil çifti de (160/180 ve 450/449) aynı sonuç etiketini
+    (outcome, failure_reasons) verir — sıçrama yok; W10 özet alanları korunur.
     """
     if importlib.util.find_spec("jsbsim") is None or importlib.util.find_spec(
         "aerosandbox"
     ) is None:
         pytest.skip("jsbsim/aerosandbox kurulu değil")
     from airframe.definition import AircraftDefinition
+    from px4_twin.controller import PX4Twin
+    from runner_jsbsim.flight import _scenario_phase_plan
 
     monkeypatch.setenv("EVO_VARIANT_CACHE", str(tmp_path / "variants"))
     aircraft_def = AircraftDefinition.example().to_dict()
     base = gen_mission_scenarios(20, 43)[0]
+    assert base["phases"][2]["speed_kt"] == pytest.approx(450.0)
     assert base["phases"][4]["speed_kt"] == pytest.approx(180.0)
 
-    def with_approach_speed(speed_kt: float) -> dict[str, Any]:
+    def challenge(kind: str, speed_kt: float) -> dict[str, Any]:
         variant = copy.deepcopy(base)
-        variant["phases"][4]["speed_kt"] = speed_kt
+        index = 2 if kind == "cruise" else 4
+        variant["phases"][index]["speed_kt"] = speed_kt
         return variant
 
-    result_160 = run_flight(
-        with_approach_speed(160.0),
-        dict(DEFAULT_AUTOPILOT_DEF),
-        use_twin_commands=True,
-        aircraft_def=aircraft_def,
-    )
-    result_180 = run_flight(
-        with_approach_speed(180.0),
-        dict(DEFAULT_AUTOPILOT_DEF),
-        use_twin_commands=True,
-        aircraft_def=aircraft_def,
-    )
-    # Uçuş gerçekten değişir (aynı senaryo, yalnız profil YAKLASMA hızı farkı).
-    assert (
-        result_160["outcome"],
-        tuple(result_160["reasons"]),
-        result_160.get("touchdown"),
-    ) != (
-        result_180["outcome"],
-        tuple(result_180["reasons"]),
-        result_180.get("touchdown"),
-    )
-    assert result_160["go_around"] is False or result_180["go_around"] is False
+    def approach_target_kt(scenario: dict[str, Any]) -> float:
+        plan = _scenario_phase_plan(scenario)
+        twin = PX4Twin.from_definition(dict(DEFAULT_AUTOPILOT_DEF))
+        if plan.custom_targets:
+            twin.set_phase_targets(plan.alt_targets, plan.spd_targets)
+        return float(twin._approach_target_kt(4))
 
-    for result in (result_160, result_180):
-        assert result["touchdown"] is not None
-        assert set(result["touchdown"]) == {"agl_ft", "sink_ms", "vc_kt", "timestamp"}
-        # W10 özet max_g = max(100 Hz uçuş max'ı, temas ±0,5 sn 120 Hz iniş G'si).
-        assert result["max_g_land"] is not None
-        assert result["max_g_flight"] >= 0.0
-        assert result["max_g"] == pytest.approx(
-            max(result["max_g_flight"], result["max_g_land"]), abs=1e-4
+    scenario_160 = challenge("approach", 160.0)
+    scenario_449 = challenge("cruise", 449.0)
+    # Tek kural: 160 → 130 → 140 kt tabanı; 180 → 150; 450 ve 449 → 150.
+    assert approach_target_kt(base) == pytest.approx(150.0)
+    assert approach_target_kt(scenario_160) == pytest.approx(140.0)
+    assert approach_target_kt(scenario_449) == pytest.approx(150.0)
+
+    results = {}
+    for label, scenario in (
+        ("180_450", base),
+        ("160_450", scenario_160),
+        ("180_449", scenario_449),
+    ):
+        results[label] = run_flight(
+            scenario,
+            dict(DEFAULT_AUTOPILOT_DEF),
+            use_twin_commands=True,
+            aircraft_def=aircraft_def,
         )
-        # Kaza yoksa crash_cause None; hard_landing özet G'si > 3.0 ile tutarlı.
-        if not result["crashed"]:
-            assert result["crash_cause"] is None
-        if "hard_landing" in result["reasons"]:
-            assert result["max_g"] > 3.0
-            assert result["max_g_land"] > 3.0
-        # Profil hedefleri hızlı yolda doğrulandı; tip kontrolü.
-        assert isinstance(result["crash_cause"], (str, type(None)))
-    assert result_160["outcome"] != result_180["outcome"] or (
-        result_160.get("touchdown") != result_180.get("touchdown")
+    for result in results.values():
+        _assert_w10_summary_contract(result)
+
+    def labels(result: dict[str, Any]) -> tuple[Any, tuple[str, ...]]:
+        return (result["outcome"], tuple(result["reasons"]))
+
+    # W12: 160 profili 180 ile aynı sonucu verir (sıçrama yok) ve 450↔449 süreklidir.
+    assert labels(results["160_450"]) == labels(results["180_450"])
+    assert labels(results["180_449"]) == labels(results["180_450"])
+    assert labels(results["180_450"]) == ("full_success", ())
+    # 450 ↔ 449 aynı yaklaşma hedefine sahip: temas hızları aynı kalır.
+    assert results["180_449"]["touchdown"]["vc_kt"] == pytest.approx(
+        results["180_450"]["touchdown"]["vc_kt"], abs=1.0
     )

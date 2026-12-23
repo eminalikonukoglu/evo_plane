@@ -345,21 +345,25 @@ _THETA_FLARE_AGL_FT: float = 60.0
 #:       servosunda).
 #:   (2) GAZ PI'ı + speedbrake kıskacı = hız: faz 4 (YAKLAŞMA) ve 5 (İNİŞ)'te,
 #:       ``set_targets(speed_fps=...)`` override'ı yokken, hız hedefi
-#:       rampalı yaklaşma-hız referansıdır (``_approach_speed_ref``:
-#:       ``fw_approach_speed_kt`` kazancı — A7 ``fw.approach_speed_kt``
-#:       hedefinin canlı yolu, ``_VC_REF_SLEW_KTPS`` 5 kt/sn rampa,
-#:       [_VC_REF_MIN_KT, _VC_REF_MAX_KT] = [90, 200] kt kıskacı). Uçak
-#:       böylece gerçekten ``fw_approach_speed_kt``'ye (varsayılan 150 kt)
-#:       yavaşlar; speedbrake eşiği (hedef + 15 kt) aynı kazancın
-#:       kıskanmış/tabanlı durağan hedefini izler (``_approach_speed_target_fps``;
-#:       rampa yalnız gaz PI'ının faz-4 giriş adımını yumuşatır — rampalı
-#:       referansla frenin 2-3 sn geri çekilmesi W7-90'da 5 outcome bozuyordu).
-#:   (3) ALT GÜVENLİK TABANI ``_VC_SPEED_FLOOR_KT`` (140 kt): gaz/speedbrake
-#:       hedefi bu tabanın altına inmez — GA düşük-hız eşiği 130 kt'nin
+#:       rampalı yaklaşma-hız referansıdır (``_approach_speed_ref``;
+#:       ``_VC_REF_SLEW_KTPS`` 5 kt/sn rampa). TEK KURAL (W12 S2):
+#:       yaklaşma hedefi = ``fw_approach_speed_kt`` + (profil YAKLASMA hızı
+#:       − 180); varsayılan profilde (180 kt) 150 kt kalır, seyir 450 ↔ 449
+#:       gibi profil farkları hedefi sıçratmaz. Fiziksel kıskaç
+#:       [_VC_REF_MIN_KT, _VC_REF_MAX_KT] = [90, 200] kt. Speedbrake eşiği
+#:       (hedef + 15 kt) aynı tek kuralın tabanlı durağan hedefini izler
+#:       (``_approach_speed_target_fps``; rampa yalnız gaz PI'ının faz-4
+#:       giriş adımını yumuşatır — rampalı referansla frenin 2-3 sn geri
+#:       çekilmesi W7-90'da 5 outcome bozuyordu).
+#:   (3) ALT GÜVENLİK TABANI: gaz/speedbrake hedefi
+#:       ``_approach_speed_floor_kt`` altına inmez — varsayılan
+#:       ``_VC_SPEED_FLOOR_KT`` (140 kt): GA düşük-hız eşiği 130 kt'nin
 #:       (``runner_jsbsim.flight.GA_MIN_SPEED_KT``) 10 kt üstünde; evrim
 #:       kazancı aşağı çekse bile uçak yavaş-hız go-around'una / stall'a
-#:       itilmez. Rampa referansı (gözlem: ``approach_speed_ref_kt``) kendi
-#:       [90, 200] kıskacını korur.
+#:       itilmez. Daha düşük taban YALNIZ ``autopilot_def["limits"]``
+#:       içinde sayısal stall hızı (``stall_speed_kt``/``v_stall_kt``)
+#:       verilmişse açılır: taban = max(1.30 × Vs, 90) (güvenlik çarpanı
+#:       1.30; zemin ``_VC_REF_MIN_KT`` = 90 kt). Bilgi yoksa taban 140 kt.
 #:   (4) Faz 0-3 ve açık ``speed_fps`` override'ı BAYT-BAYT eski davranıştadır
 #:       (GA penceresi: go-around'da taban otopilot yetkiyi alır; faz ≤3'te
 #:       referans hiç üretilmez). ``_VC_LAW_ENABLED=False`` (monkeypatch)
@@ -375,7 +379,18 @@ _VC_REF_MAX_KT: float = 200.0
 #: yasayı kilitlemesin.
 _VC_SPEED_FLOOR_KT: float = 140.0
 #: Gaz PI'ı ve speedbrake kıskacının alt güvenlik tabanı (kt) — bkz. üstteki
-#: (3); GA düşük-hız eşiği 130 kt'nin 10 kt üstü.
+#: (3); GA düşük-hız eşiği 130 kt'nin 10 kt üstü. Stall hızı bilgisi yoksa
+#: (ya da geçersizse) her durumda bu taban uygulanır.
+_APPROACH_PROFILE_REF_KT: float = 180.0
+#: Tek kuralın referans noktası (kt): FULL_MISSION / ``_SPD_TARGETS_KT[4]``
+#: (faz 4 YAKLASMA) kanonik hızı; profil yaklaşma hızı buradan saptığı kadar
+#: hedefe eklenir — varsayılan profilde (180 kt) hedef ``fw_approach_speed_kt``.
+_STALL_SPEED_SAFETY_FACTOR: float = 1.30
+#: Stall hızı bilgisi verildiğinde alt taban çarpanı: taban =
+#: max(1.30 × Vs, 90) (zemin ``_VC_REF_MIN_KT``; Vs yoksa 140 kt).
+_STALL_SPEED_KEYS: tuple[str, ...] = ("stall_speed_kt", "v_stall_kt")
+#: ``autopilot_def["limits"]`` içinde aranan opsiyonel stall hızı (kt)
+#: anahtarları; bool/sayısal olmayan/sonlu olmayan/≤0 değer yok sayılır.
 _PHASE5_GEAR_UP_SINK_BIAS_FPS: float = 24.0
 #: Faz 5 (INIS) pitch yasasına takım YUKARIYKEN eklenen batış ön-yükü (ft/s,
 #: aşağı pozitif; ``raw -= fw_pitch_vs_kp * ön_yük``). Opsiyonel durum anahtarı
@@ -551,14 +566,6 @@ class PX4Twin:
     _phase_spd_kt: tuple[float, ...] = field(
         default=_SPD_TARGETS_KT, init=False, repr=False, compare=False
     )
-    _profile_speed_bound: bool = field(
-        default=False, init=False, repr=False, compare=False
-    )
-    #: ``set_phase_targets`` ile özgün (FULL_MISSION'dan farklı) bir hız profili
-    #: bağlandıysa True: faz 4/5 hız hedefi artık ``fw_approach_speed_kt``
-    #: kazancı + 140 kt tabanı değil, profilin YAKLASMA/INIS hızıdır (rampalı
-    #: referans aynı kalır; fiziksel kıskaç [_VC_REF_MIN_KT, _VC_REF_MAX_KT]).
-    #: False iken W9-B4 VC yasası bayt-bayt eski davranıştadır.
     _integrals: dict[str, float] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
@@ -678,9 +685,10 @@ class PX4Twin:
 
         ``phase_targets`` (W10, opsiyonel): senaryo/profil faz hedefleri
         ``(altitude_ft_tuple, speed_kt_tuple)`` — 6 fazlı; verilmezse
-        ``FULL_MISSION`` sabitleri kullanılır ve davranış bayt-bayt eskisidir.
-        Varsayılan ``FULL_MISSION`` değerleriyle aynı tuple'lar da eski
-        (``fw_approach_speed_kt`` + 140 kt tabanı) davranışa düşer.
+        ``FULL_MISSION`` sabitleri kullanılır. Yaklaşma hedefi tek kuraldır
+        (W12 S2): ``fw_approach_speed_kt`` + (profil faz-4 hızı − 180),
+        ``_approach_speed_floor_kt`` tabanı ve [90, 200] kt kıskacıyla;
+        varsayılan profilde sonuç 150 kt'tir.
 
         Args:
             definition: Şemaya uygun (veya alt kümesinde zorunlu alanları
@@ -771,17 +779,17 @@ class PX4Twin:
         altitude_ft: object = None,
         speed_kt: object = None,
     ) -> None:
-        """Opsiyonel profil faz hedeflerini bağlar (W10; 6 fazlı).
+        """Opsiyonel profil faz hedeflerini bağlar (W10; 6 fazlı; W12 S2).
 
         ``None`` verilen eksen varsayılan ``_ALT_TARGETS_FT``/``_SPD_TARGETS_KT``
-        (FULL_MISSION) kalır. Varsayılan hız tuple'ıyla aynı bir hız profili
-        verilirse ``_profile_speed_bound`` False kalır ve faz 4/5 yaklaşma-hız
-        yasası W9-B4'teki gibi ``fw_approach_speed_kt`` + 140 kt tabanını
-        izler (bayt-bayt eski davranış). Özgün hız profilinde (ör. YAKLASMA
-        160 kt) faz 4/5 gaz/speedbrake hedefi doğrudan profilin ilgili faz
-        hızıdır: [_VC_REF_MIN_KT, _VC_REF_MAX_KT] kıskacına alınır, 140 kt
-        tabanı UYGULANMAZ (profilin 123 kt'si maskelenmez; güvenlik 130 kt
-        GA düşük-hız eşiğinde dürüstçe görünür).
+        (FULL_MISSION) kalır. Doğrulama W10'daki gibidir (6 faz; tip/aralık).
+        Profilin yaklaşma hızı faz 4 (YAKLASMA) hücresinde saklanır; faz 4 ve 5
+        aynı yaklaşma hedefini paylaşır (W12 S2 tek kural):
+        ``fw_approach_speed_kt`` + (profil faz-4 hızı − 180), alt güvenlik
+        tabanı (varsayılan 140 kt; stall bilgisi varsa max(1.30 × Vs, 90)) ve
+        fiziksel kıskaç [_VC_REF_MIN_KT, _VC_REF_MAX_KT] = [90, 200] kt.
+        Profil hedefleri diğer fazların (0-3, 5 hız/irtifa) yasalarında aynen
+        kullanılır (ör. faz-5 gaz eşiği ``_phase_spd_kt[5]``).
 
         Args:
             altitude_ft: 6 uzunlukta irtifa hedefi dizisi (ft, MSL; ≥ 0) ya da
@@ -799,9 +807,6 @@ class PX4Twin:
         )
         self._phase_spd_kt = (
             _SPD_TARGETS_KT if speed_kt is None else _phase_tuple(speed_kt, "speed_kt", 1e-6, 1e6)
-        )
-        self._profile_speed_bound = any(
-            abs(a - b) > 1e-9 for a, b in zip(self._phase_spd_kt, _SPD_TARGETS_KT)
         )
         # Hedef değişince rampalı yaklaşma-hız referansı ölçülen hızdan
         # yeniden başlasın (adım sıçraması yok).
@@ -1041,86 +1046,122 @@ class PX4Twin:
         self._prev_att = raw
         self._prev_t = t
 
-    def _profile_speed_target_kt(self, phase: int) -> float:
-        """Profilin yaklaşma hız hedefi (kt; W10): [_VC_REF_MIN_KT, _VC_REF_MAX_KT] kıskacı.
+    def _stall_speed_kt(self) -> float | None:
+        """``autopilot_def["limits"]`` içindeki opsiyonel stall hızını (kt) okur.
 
-        Yalnız ``set_phase_targets`` ile özgün hız profili bağlandığında
-        (``_profile_speed_bound``) kullanılır. 140 kt tabanı bilinçli olarak
-        UYGULANMAZ: profil YAKLASMA hızı 123 kt ise hedef 123 kt olur ve
-        uçak gerçekten o hızı uçurur (fiziksel kıskaç 90-200 kt korunur;
-        güvenlik 130 kt GA düşük-hız eşiğinde dürüstçe görünür).
-
-        Faz 4 (YAKLASMA) ve 5 (INIS) aynı yaklaşma-hız referansını paylaşır:
-        W9-B4 VC yasası da her iki fazda tek yaklaşma hedefi kullanıyordu
-        (``fw_approach_speed_kt``); profil bağlandığında o tek hedefin yerini
-        profilin YAKLASMA hızı alır. Profilin INIS hızı taban otopilotun
-        faz-5 gaz eşiğinde ve VC yasası kapalı yolda (``_phase_spd_kt[phase]``)
-        ayrıca kullanılır.
+        Stall hızı bilgisi YALNIZ tanımla gelir (``_extra["limits"]``; W10
+        kayıpsız turda saklanır): ``limits`` sözlüğünde ``stall_speed_kt`` ya
+        da ``v_stall_kt`` anahtarı sayısal (bool değil), sonlu ve pozitifse
+        döner. Uydurma stall hızı hesaplanmaz, ``airframe`` import edilmez;
+        bilgi yoksa/geçersizse ``None`` (taban 140 kt kalır).
         """
-        target_phase = min(4, phase)
-        return saturation(
-            self._phase_spd_kt[target_phase], _VC_REF_MIN_KT, _VC_REF_MAX_KT
-        )
+        limits = self._extra.get("limits")
+        if not isinstance(limits, dict):
+            return None
+        for key in _STALL_SPEED_KEYS:
+            raw = limits.get(key)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                continue
+            value = float(raw)
+            if math.isfinite(value) and value > 0.0:
+                return value
+        return None
 
-    def _approach_target_kt(self, phase: int) -> float:
-        """Yaklaşma-hız rampasının ham hedefi (kt): profil bağlıysa profilden.
+    def _approach_speed_floor_kt(self) -> float:
+        """Yaklaşma hızı alt güvenlik tabanı (kt).
 
-        Profil bağlı değilken (varsayılan) W9-B4 davranışı birebir eski:
-        ``fw_approach_speed_kt`` kazancı kıskanmış hali; 140 kt tabanı step
-        içinde hedefe uygulanır.
+        Varsayılan ``_VC_SPEED_FLOOR_KT`` = 140 kt (GA düşük-hız eşiği 130
+        kt'nin 10 kt üstü) her durumda uygulanır. Daha düşük taban YALNIZ
+        tanımın ``limits`` sözlüğünde sayısal bir stall hızı
+        (``stall_speed_kt`` ya da ``v_stall_kt``) verilmişse açılır:
+        ``max(1.30 × Vs, 90)`` — güvenlik çarpanı
+        ``_STALL_SPEED_SAFETY_FACTOR`` = 1.30, zemin kıskacı
+        ``_VC_REF_MIN_KT`` = 90 kt. Stall hızı yoksa/geçersizse taban 140 kt.
         """
-        if self._profile_speed_bound:
-            return self._profile_speed_target_kt(phase)
-        return saturation(
-            self._gain("fw_approach_speed_kt"), _VC_REF_MIN_KT, _VC_REF_MAX_KT
+        stall_kt = self._stall_speed_kt()
+        if stall_kt is None:
+            return _VC_SPEED_FLOOR_KT
+        return max(_STALL_SPEED_SAFETY_FACTOR * stall_kt, _VC_REF_MIN_KT)
+
+    def _profile_speed_target_kt(self, phase: int = 4) -> float:
+        """Yaklaşma (faz 4/5) hız hedefi (kt) — TEK KURAL (W12 S2).
+
+        ``hedef = fw_approach_speed_kt + (profil yaklaşma hızı − 180)``;
+        profil yaklaşma hızı faz 4 (YAKLASMA) hücresidir
+        (``_phase_spd_kt[4]``; varsayılan 180 kt → varsayılan kazanç 150 kt
+        ile sonuç 150 kt). Örnek: profil 160 kt → 150 + (160 − 180) = 130 →
+        taban 140 kt; profil 200 kt → 170 kt. Alt güvenlik tabanı
+        (``_approach_speed_floor_kt``: varsayılan 140 kt; stall bilgisi varsa
+        max(1.30 × Vs, 90)) ``max`` ile uygulanır, ardından fiziksel kıskaç
+        [_VC_REF_MIN_KT, _VC_REF_MAX_KT] = [90, 200] kt gelir.
+
+        Faz 4 (YAKLASMA) ve 5 (INIS) aynı hedefi paylaşır (W10 sözleşmesi
+        korunur); ``phase`` parametresi geriye uyum için kabul edilir, kural
+        faz-bağımsızdır. Profilin INIS hızı (``_phase_spd_kt[5]``) taban
+        otopilotun faz-5 gaz eşiğinde ve VC yasası kapalı yolda ayrıca
+        kullanılmaya devam eder.
+        """
+        del phase
+        profile_kt = self._phase_spd_kt[4]
+        calculated_kt = self._gain("fw_approach_speed_kt") + (
+            profile_kt - _APPROACH_PROFILE_REF_KT
         )
+        target_kt = max(calculated_kt, self._approach_speed_floor_kt())
+        return saturation(target_kt, _VC_REF_MIN_KT, _VC_REF_MAX_KT)
+
+    def _approach_target_kt(self, phase: int = 4) -> float:
+        """Yaklaşma-hız rampasının tabanlı/kıskanmış hedefi (kt).
+
+        Tek kural ``_profile_speed_target_kt`` (W12 S2): alt güvenlik tabanı
+        ve fiziksel kıskaç dahil; ``_approach_speed_ref`` rampası, gaz PI'ı ve
+        speedbrake kıskacı bu hedefi paylaşır.
+        """
+        return self._profile_speed_target_kt(phase)
 
     def _approach_speed_target_fps(self, phase: int | None = None) -> float:
         """Kıskanmış ve tabanlı yaklaşma hızı hedefi (fps) — speedbrake kıskacı.
 
-        ``fw_approach_speed_kt`` kazancının [_VC_REF_MIN_KT, _VC_REF_MAX_KT]
-        kıskacı ve ``_VC_SPEED_FLOOR_KT`` alt güvenlik tabanı uygulanmış hali:
+        ``_profile_speed_target_kt`` tek kuralının fps karşılığıdır:
+        ``fw_approach_speed_kt`` + (profil yaklaşma hızı − 180), alt güvenlik
+        tabanı (``_approach_speed_floor_kt``: varsayılan 140 kt; stall
+        bilgisi varsa max(1.30 × Vs, 90)) ve [90, 200] kt kıskacı.
         ``_approach_speed_ref`` rampasının durağan (kararlı) hedefiyle aynı
         sayı; rampa yalnız gaz PI'ının faz-4 girişindeki adımını yumuşatır.
-        Speedbrake kıskacı bu durağan hedefi kullanır: rampalı ``vc_ref``
-        kullanılsaydı faz-4 girişinde referans ölçülen hıza eşit başladığı
-        için fren 2-3 sn geri çekilir, 40 kt rüzgârlı dalışta hız profili
-        kayar ve W7-90'da 5 senaryonun outcome'u bozulurdu (W9-B4 ölçümü;
-        düz referans deneyi bu 5 senaryoyu birebir W7 sonucuna döndürdü).
+        Speedbrake kıskacı bu durağan hedefi (+15 kt eşik) kullanır: rampalı
+        ``vc_ref`` kullanılsaydı faz-4 girişinde referans ölçülen hıza eşit
+        başladığı için fren 2-3 sn geri çekilir, 40 kt rüzgârlı dalışta hız
+        profili kayar ve W7-90'da 5 senaryonun outcome'u bozulurdu (W9-B4
+        ölçümü; düz referans deneyi bu 5 senaryoyu birebir W7 sonucuna
+        döndürdü).
 
-        W10: özgün profil hızı bağlıyken (``_profile_speed_bound``) hedef
-        profilin ilgili faz hızıdır (faz verilmezse faz 5); 140 kt tabanı
-        uygulanmaz — speedbrake karşılaştırması bu değerle (profile göre) yapılır.
+        Faz 4 ve 5 aynı hedefi paylaşır (W12 S2); ``phase`` verilmezse faz 5
+        kabul edilir (geriye uyum; kural faz-bağımsızdır).
         """
-        if self._profile_speed_bound:
-            target_phase = 5 if phase is None else phase
-            return self._profile_speed_target_kt(target_phase) * KT2FPS
-        raw_kt = saturation(
-            self._gain("fw_approach_speed_kt"), _VC_REF_MIN_KT, _VC_REF_MAX_KT
-        )
-        return max(raw_kt, _VC_SPEED_FLOOR_KT) * KT2FPS
+        target_phase = 4 if phase is None else phase
+        return self._profile_speed_target_kt(target_phase) * KT2FPS
 
     def _approach_speed_ref(self, vc: float, dt_f: float, phase: int = 4) -> float:
-        """Yaklaşma hız referansını rampalı üretir (plan §2b; W9-B4).
+        """Yaklaşma hız referansını rampalı üretir (plan §2b; W9-B4; W12 S2).
 
-        Ham referans ``fw_approach_speed_kt`` kazancıdır (kt; A7'nin
-        ``fw.approach_speed_kt`` hedefinin canlı uygulama yolu): sözleşmede
-        yoksa Gen-0 varsayılanı 150.0 kullanılır; fiziksel kıskaca
-        [_VC_REF_MIN_KT, _VC_REF_MAX_KT] = [90, 200] kt alınır (bozuk/sıfır
-        kazanç yasayı kilitlemesin). Referans belleği boşsa (faz 4'e ilk
-        giriş) ölçülen hızdan başlar: faz sınırında sıfır hata, adım
-        sıçraması yok; sonrasında ``_VC_REF_SLEW_KTPS`` (5 kt/sn) hızına
-        kıskanılır. W9-B4'ten itibaren referans gaz PI'ının hız hedefidir
-        (TECS-benzeri hız/irtifa ayrımı: pitch irtifa/glide yolu, gaz hız);
-        alt güvenlik tabanı ``_VC_SPEED_FLOOR_KT`` step içinde hedefe
-        uygulanır. Speedbrake kıskacı aynı kazancın kıskanmış/tabanlı durağan
-        hedefini kullanır (``_approach_speed_target_fps``).
+        Ham hedef tek kuraldır (``_approach_target_kt`` →
+        ``_profile_speed_target_kt``): ``fw_approach_speed_kt`` + (profil
+        yaklaşma hızı − 180); sözleşmede kazanç yoksa Gen-0 varsayılanı 150.0
+        kullanılır. Alt güvenlik tabanı ``_approach_speed_floor_kt`` (varsayılan
+        ``_VC_SPEED_FLOOR_KT`` = 140 kt; stall bilgisi varsa max(1.30 × Vs,
+        90)) ve fiziksel kıskaç [_VC_REF_MIN_KT, _VC_REF_MAX_KT] = [90, 200] kt
+        hedefe dahildir. Referans belleği boşsa (faz 4'e ilk giriş) ölçülen
+        hızdan başlar: faz sınırında sıfır hata, adım sıçraması yok;
+        sonrasında ``_VC_REF_SLEW_KTPS`` (5 kt/sn) hızına kıskanılır. W9-B4'ten
+        itibaren referans gaz PI'ının hız hedefidir (TECS-benzeri hız/irtifa
+        ayrımı: pitch irtifa/glide yolu, gaz hız); alt güvenlik tabanı step
+        içinde hedefe ayrıca uygulanır. Speedbrake kıskacı aynı tek kuralın
+        tabanlı durağan hedefini kullanır (``_approach_speed_target_fps``).
 
         Args:
             vc: Ölçülen kalibre hız (fps).
             dt_f: Adım süresi (sn).
-            phase: Geçerli faz (W10; yalnız profil bağlıyken hedef seçer:
-                faz 4 YAKLASMA hızı, faz 5 INIS hızı; varsayılan 4 eski yol).
+            phase: Geçerli faz (W12 S2: faz 4 ve 5 aynı tek hedefi paylaşır;
+                parametre geriye uyum için korunur).
 
         Returns:
             float: Sürüklenmiş hız referansı (fps); ``_vc_ref`` slotuna yazılır.
@@ -1625,18 +1666,13 @@ class PX4Twin:
             speed_target = override_spd
         elif vc_ref is not None:
             # W9-B4 TECS-benzeri hız/irtifa ayrımı: gaz PI'ı ve speedbrake
-            # kıskacı rampalı yaklaşma-hız referansını izler; alt güvenlik
-            # tabanı (_VC_SPEED_FLOOR_KT) hedefi GA düşük-hız eşiğinin
-            # (130 kt) üstünde tutar. Faz ≤3 / override / _VC_LAW_ENABLED=
-            # False yolları eski _SPD_TARGETS_KT davranışındadır.
-            # W10: özgün profil hızı bağlıyken hedef doğrudan profildir
-            # (_approach_speed_ref profilin faz hızına rampalar; 140 kt
-            # tabanı uygulanmaz — profilin 123 kt'si maskelenmez).
-            speed_target = (
-                vc_ref
-                if self._profile_speed_bound
-                else max(vc_ref, _VC_SPEED_FLOOR_KT * KT2FPS)
-            )
+            # kıskacı rampalı yaklaşma-hız referansını izler. W12 S2: alt
+            # güvenlik tabanı her durumda uygulanır (_approach_speed_floor_kt;
+            # varsayılan 140 kt, stall bilgisi varsa max(1.30 × Vs, 90)); tek
+            # kural hedefi (profil 180 → 150 kt) rampa ve speedbrake ile aynı.
+            # Faz ≤3 / override / _VC_LAW_ENABLED=False yolları eski
+            # _SPD_TARGETS_KT davranışındadır.
+            speed_target = max(vc_ref, self._approach_speed_floor_kt() * KT2FPS)
         else:
             speed_target = self._phase_spd_kt[phase] * KT2FPS
         cross_m = self._read_cross_m(state)

@@ -203,33 +203,49 @@ def test_approach_speed_ref_ramps_at_5kt_per_second_from_measured_speed() -> Non
 
 
 def test_approach_speed_ref_clamps_gain_to_90_200_kt() -> None:
-    """Kazanç uçlarda olsa da referans [90, 200] kt kıskacında kalır."""
+    """Kazanç uçlarda olsa da referans [90, 200] kt kıskacında kalır.
+
+    W12 S2: alt uçta 140 kt güvenlik tabanı devreye girer (kazanç 10 →
+    hedef 140; eski W10 pini 90 kt fiziksel kıskacına iniyordu). Yükselen
+    rampa 80 → 140 kt: 161 adım (8,05 sn) → 120,25 kt; 241 adımda (12,05 sn)
+    140 kt tabanına oturur.
+    """
     dt = 0.05
     high = _twin({"fw_approach_speed_kt": 500.0})
     st_high = _air_state(phase=4.0, alt=5000.0, agl=4000.0, vc=220.0 * KT2FPS, vt=300.0)
     for index in range(41):  # 2 sn: 220 → 209.75 kt (henüz kıskaca değmedi)
         high.step({**st_high, "t": 100.0 + index * dt}, dt)
     assert high.approach_speed_ref_kt == pytest.approx(220.0 - 5.0 * dt * 41, abs=1e-6)
-    for index in range(41, 161):  # 8 sn: 200 kt tabanına iner ve orada kalır
+    for index in range(41, 161):  # 8 sn: 200 kt tavanına iner ve orada kalır
         high.step({**st_high, "t": 100.0 + index * dt}, dt)
     assert high.approach_speed_ref_kt == pytest.approx(200.0, abs=1e-9)
 
     low = _twin({"fw_approach_speed_kt": 10.0})
+    assert low._approach_target_kt(4) == pytest.approx(140.0)  # taban 90 değil 140
     st_low = _air_state(phase=4.0, alt=5000.0, agl=4000.0, vc=80.0 * KT2FPS, vt=120.0)
-    for index in range(161):  # 8 sn: 80 → 90 kt tabanına çıkar ve orada kalır
+    for index in range(161):  # 8,05 sn: 80 → 120,25 kt (rampa 5 kt/sn)
         low.step({**st_low, "t": 100.0 + index * dt}, dt)
-    assert low.approach_speed_ref_kt == pytest.approx(90.0, abs=1e-9)
+    assert low.approach_speed_ref_kt == pytest.approx(120.25, abs=1e-6)
+    for index in range(161, 241):  # 12,05 sn: 140 kt tabanına oturur
+        low.step({**st_low, "t": 100.0 + index * dt}, dt)
+    assert low.approach_speed_ref_kt == pytest.approx(140.0, abs=1e-9)
 
 
 def test_approach_speed_floor_protects_gas_target(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Alt güvenlik tabanı (140 kt) gaz hedefini GA düşük-hız eşiğinin üstünde tutar."""
+    """Alt güvenlik tabanı (140 kt) gaz hedefini GA düşük-hız eşiğinin üstünde tutar.
+
+    W12 S2: kazanç 120 olsa da hedef 140 kt tabanıdır; rampa 120 → 140
+    5 kt/sn: 20 adımda (0,4 sn) 122 kt. Gaz hedefi max(vc_ref, 140) = 140 kt
+    → vt=140'ta PI hatası 0, gaz tabanı 0.08 (değişmedi).
+    """
     gains = {"fw_throttle_kp": 0.4}
     state = _air_state(
         phase=4.0, alt=1500.0, agl=1000.0, vc=120.0 * KT2FPS, vt=140.0 * KT2FPS
     )
     twin = _twin({**gains, "fw_approach_speed_kt": 120.0})
     out = _steps(twin, state, 20)
-    assert twin.approach_speed_ref_kt == pytest.approx(120.0, abs=1e-9)
+    assert twin._approach_target_kt(4) == pytest.approx(140.0)
+    assert twin.approach_speed_ref_kt == pytest.approx(122.0, abs=1e-6)
     # Gaz hedefi max(vc_ref, 140) = 140 kt → vt=140'te PI hatası 0, gaz tabanı 0.08.
     assert out[-1][THROTTLE] == pytest.approx(0.08, abs=1e-9)
 
@@ -237,7 +253,9 @@ def test_approach_speed_floor_protects_gas_target(monkeypatch: pytest.MonkeyPatc
         mp.setattr(controller, "_VC_SPEED_FLOOR_KT", 100.0)
         twin2 = _twin({**gains, "fw_approach_speed_kt": 120.0})
         out2 = _steps(twin2, state, 20)
-    # Taban düşürülünce hedef 120 kt olur; vt=140 → PI negatif → gaz 0.
+        # Taban düşürülünce hedef 120 kt olur (monkeypatch bağlamı içinde).
+        assert twin2._approach_target_kt(4) == pytest.approx(120.0)
+    # vt=140 → PI negatif → gaz 0.
     assert out2[-1][THROTTLE] == pytest.approx(0.0, abs=1e-9)
 
 

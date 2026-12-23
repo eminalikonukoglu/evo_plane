@@ -63,16 +63,31 @@ Tanım-bazlı (parametrik) model (B1 — W8 analizi kök neden 3): ``run_flight`
 opsiyonel ``aircraft_def`` alır. ``None`` (varsayılan) → eski stok davranış
 aynen (paket-içi ``f16`` + ``reset00``). Sözlük verilirse
 ``AircraftDefinition.from_dict`` → ``airframe.xml_export.export_f16_variant``
-(``aero_scaling=True`` + motor kapısı; motor kolları xml_export'un evrim
-bandı dışındaysa yalnız motor yaması atlanır ve neden kayda geçer) ile
-self-contained varyant dizini üretilir/önbellekten alınır, JSBSim'e
-``set_aircraft_path`` + ``load_model(model)`` + ``load_ic(reset_<model>, True)``
-ile yüklenir. Geometri/kütle/CG/iniş takımı/aero ölçekleme artık Tier-1
-uçuşunu değiştirir. Önbellek anahtarı kanonik ``aircraft_def`` + export
-seçenekleri + export kodu imzasıdır; dizin ``EVO_VARIANT_CACHE`` ya da
+(``aero_scaling=True`` + motor kapısı; motor kolları **toplam itki** bandı
+``count × max_thrust_n / 129000 N`` xml_export'un evrim bandı dışındaysa
+yalnız motor yaması atlanır ve neden kayda geçer; sözleşme örneği
+2×76000 N = 152 kN → 1.178294 bant içidir) ile self-contained varyant dizini
+üretilir/önbellekten alınır, JSBSim'e ``set_aircraft_path`` +
+``load_model(model)`` + ``load_ic(reset_<model>, True)`` ile yüklenir.
+Geometri/kütle/CG/iniş takımı/aero ölçekleme artık Tier-1 uçuşunu değiştirir.
+Önbellek anahtarı kanonik ``aircraft_def`` + export seçenekleri + export kodu
+imzasıdır; dizin ``EVO_VARIANT_CACHE`` ya da
 ``<repo>/artifacts/w6_variants/<hash>/`` altındadır (tmp dizin → atomik
 rename; eşzamanlı iki süreçten biri kazanır). Export/şema hatası stok f16'ya
 DÜŞMEZ: açık Türkçe ``ValueError``/``RuntimeError`` fırlatılır.
+
+Çok motorlu uçuş (W12 D1): motor sayısı varyant manifesti
+``propulsion.count`` → tanım ``engine.count`` → FDM özelliği
+(``propulsion/num-engines`` / motor indeksleri) → varsayılan 1 sırasıyla
+çözülür (stok f16 tek motor). İlk adımda her motor için
+``propulsion/engine[i]/set-running = 1`` yazılır; gaz komutu ortak ``_write``
+yolunda skaler ``fcs/throttle-cmd-norm`` yanında her motor için
+``fcs/throttle-cmd-norm[i]`` kanalına fan-out edilir (ikiz, flare ve
+go-around yolları dahil). Motor arızası çok motorluda varsayılan olarak
+**tek motor kaybıdır** (engine[0] spool-down ile kalıntıya söner, diğer
+motorlar komut edilen gazda kalır); eski toplam itki kaybı
+``failure.engine_scope = "all"`` (ya da ``failure.scope = "all"``) ile
+seçilir.
 
 Sahiplik: A4 (plan.md §14.2) — yazma hakkı yalnızca ``runner_jsbsim/``.
 """
@@ -84,6 +99,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import tempfile
 import time
@@ -392,6 +408,25 @@ ENGINE_SPOOL_TAU_S: float = 1.8
 #: güçten rölanti/windmill'e dönüş tipik 3-6 sn sürer; ani %0 kesme
 #: fiziksel değildir (rotor ataleti). Restart modellenmez.
 
+ENGINE_FAILURE_DEFAULT_SCOPE: str = "single"
+#: W12 D1 çok motorlu ``engine`` arızası varsayılan kapsamı: TEK motor kaybı —
+#: yalnız ``engine[0]`` spool-down ile kalıntıya (``max(0.05, 1 - severity)``)
+#: söner, diğer motor(lar) komut edilen gazda kalır (asimetrik itki). Tek
+#: motorlu uçakta (``engine_count == 1``) davranış eski toplam kayıpla
+#: birebirdir (tek motor = toplam itki).
+ENGINE_FAILURE_ALL_SCOPE: str = "all"
+#: Eski "toplam itki kaybı" davranışı: tüm motorlar aynı spool-down ile söner.
+#: Senaryo ``failure`` sözlüğünde opsiyonel ``engine_scope`` (ya da ``scope``)
+#: alanı ``"all"`` verilerek seçilir; alan şema sözleşmesine henüz eklenmedi
+#: (A5 şema notu — ``flight.py`` yalnız ``failure.get`` ile opsiyonel okur).
+ENGINE_THROTTLE_FANOUT_GAIN: float = 2.0
+#: Stok f16 FCS ``fcs/throttle1`` pure_gain kazancı (2 = 1 / THR_MIL): skaler
+#: ``fcs/throttle-cmd-norm`` yalnız engine[0] konumunu 2×komut ile sürer.
+#: ``engine_count > 1`` iken ``fcs/throttle-cmd-norm[i]`` (i ≥ 1) girişi
+#: motor konumunu 1:1 sürdüğünden aynı fiziksel gaz için ``2 × komut``
+#: (üst sınır 2.0) yazılır; üretilmiş (v2) FCS tüm motorları skalardan
+#: sürdüğünde ek ``[i]`` yazımı FCS çıkışıyla ezilir (zararsız).
+
 CG_SHIFT_TAU_S: float = 1.5
 #: ``cg_shift`` rampa zaman sabiti (sn): ani sıçrama yerine yük/kütle
 #: kaymasının üstel yayılması (darbeler arası sıralı kaymanın KABA modeli;
@@ -649,13 +684,20 @@ def _engine_patch_blocker(definition: Any) -> str | None:
     """Motor yaması bu tanımla uygulanabilir mi? Uygulanamazsa Türkçe neden döner.
 
     ``airframe/xml_export.py::export_f16_variant(engine_patch=True)`` motor
-    kollarını evrim bantlarına (itki ölçeği 0.7-1.3 × Gen 0 129 kN, spool
-    1.6-2.6 sn, sfc 0.7-1.4; yalnız turbofan) karşı doğrular ve bant dışında
-    ``ValueError`` fırlatır. Sözleşme örneği ``AircraftDefinition.example()``
-    (W8 gen_000 tabanı: 2×76000 N) bu bant dışındadır (0.589). Bu durumda
-    motor dosyası yaması atlanır — varyant YİNE tanım-bazlı üretilir
-    (geometri/kütle/CG/gear/aero ölçekleme) ve atlama nedeni varyant
-    bilgisine/manifeste açıkça yazılır; stok f16'ya dönüş yoktur. Bant
+    kollarını evrim bantlarına karşı doğrular ve bant dışında ``ValueError``
+    fırlatır. İtki bandı **toplam itkiye** göredir:
+    ``scale = total_thrust_scale(engine.count, engine.max_thrust_n) =
+    count × max_thrust_n / 129000 N``; bant ``ENGINE_THRUST_SCALE_BAND``
+    (0.7-1.3) bu toplam orana uygulanır. Sözleşme örneği
+    ``AircraftDefinition.example()`` (2 motor × 76000 N = 152000 N) toplam
+    ölçek 1.178294 ile bant İÇİNDEDİR → motor yaması uygulanır (motor dosyasına
+    yazılan motor-başı ölçek ``thrust_scale / count = 76000 / 129000 =
+    0.589147``'dir; W10/W11 export'u bunu zaten böyle yazar). Bant dışı
+    tanımda (ör. tek motor 76000 N → 0.589) yalnız motor dosyası yaması
+    atlanır — varyant YİNE tanım-bazlı üretilir (geometri/kütle/CG/gear/aero
+    ölçekleme) ve atlama nedeni varyant bilgisine/manifeste açıkça yazılır;
+    stok f16'ya dönüş yoktur. turbofan-only, ``spool_tau_s``
+    (1.6-2.6 sn) ve ``sfc_scale`` (0.7-1.4) kontrolleri aynen kalır. Bant
     sabitleri xml_export'un GENEL sabitlerinden okunur (kopya tanım yok).
     """
     from airframe import xml_export
@@ -667,13 +709,15 @@ def _engine_patch_blocker(definition: Any) -> str | None:
             f"engine_patch yalnız turbofan destekler: engine.type={engine.type!r}"
         )
     anchor = float(F16_GEN0_SOURCE["engine"]["max_thrust_n"])
-    scale = float(engine.max_thrust_n) / anchor
+    scale = xml_export.total_thrust_scale(int(engine.count), float(engine.max_thrust_n))
     low, high = xml_export.ENGINE_THRUST_SCALE_BAND
     if not (low - 1e-12 <= scale <= high + 1e-12):
+        total_n = float(engine.count) * float(engine.max_thrust_n)
         return (
-            f"thrust_scale bant dışı: {scale:.6g} (engine.max_thrust_n="
-            f"{engine.max_thrust_n} N, bant [{low}, {high}], Gen 0 ankajı "
-            f"{anchor:g} N)"
+            f"thrust_scale bant dışı: {scale:.6g} (toplam={engine.count}×"
+            f"{engine.max_thrust_n} N = {total_n:g} N; bant [{low}, {high}], "
+            f"Gen 0 ankajı {anchor:g} N; motor başına dosya ölçeği "
+            f"{scale / float(engine.count):.6g})"
         )
     if engine.spool_tau_s is not None:
         t_low, t_high = xml_export.ENGINE_SPOOL_TAU_BAND_S
@@ -780,6 +824,49 @@ def _publish_variant_dir(tmp_dir: Path, cache_dir: Path, model: str) -> bool:
     )
 
 
+def _generated_engine_patch_meta(
+    report: dict[str, Any] | None,
+) -> tuple[bool, bool, str | None]:
+    """Generated export raporundan ``(requested, applied, skip_reason)`` türetir.
+
+    A3 ``aircraft_xml.export_jsbsim_aircraft`` raporu ``engine_patch`` bloğu
+    taşır: ``applied`` (bool), ``skip_reason`` (str | None). Blok yoksa eski
+    davranış korunur: ``(False, False, None)``. ``requested`` = blok var ve
+    ``applied`` ya da ``skip_reason`` dolu. Dikkat: A3 atlanan yamada
+    ``requested`` anahtarına spool/sfc istek sözlüğünü yazar (bool bayrak
+    değildir); bu yüzden bool kapı için kullanılmaz.
+    """
+    block = report.get("engine_patch") if isinstance(report, dict) else None
+    if not isinstance(block, dict):
+        return False, False, None
+    applied = bool(block.get("applied", False))
+    raw_skip = block.get("skip_reason")
+    skip_reason = raw_skip if isinstance(raw_skip, str) and raw_skip else None
+    requested = bool(applied or skip_reason is not None)
+    return requested, applied, skip_reason
+
+
+def _attach_generated_engine_patch_entry(
+    entry: dict[str, Any], report: dict[str, Any] | None
+) -> None:
+    """Entry'ye legacy ile tutarlı ``engine_patch`` alanlarını ekler (generated).
+
+    Legacy davranışı: yama uygulanamadıysa ``entry["engine_patch"] = False`` +
+    ``entry["engine_patch_skip_reason"] = skip_reason``; uygulandıysa alan
+    eklenmez (kanıt ``entry["manifest"]["engine_patch"]`` içindedir). Rapor
+    ``engine_patch`` bloğu taşımıyorsa hiçbir alan eklenmez (eski davranış).
+    """
+    block = report.get("engine_patch") if isinstance(report, dict) else None
+    if not isinstance(block, dict):
+        return
+    if bool(block.get("applied", False)):
+        return
+    raw_skip = block.get("skip_reason")
+    skip_reason = raw_skip if isinstance(raw_skip, str) and raw_skip else None
+    entry["engine_patch"] = False
+    entry["engine_patch_skip_reason"] = skip_reason
+
+
 def _prepare_generated_aircraft_variant(
     definition: Any,
     aircraft_def: dict[str, Any],
@@ -791,10 +878,19 @@ def _prepare_generated_aircraft_variant(
     Akış: ``variant_cache_key(..., export_kind="generated")`` → önbellek
     isabeti (manifest + model + reset hazırsa export YOK) → ıskada geçici
     dizine ``aircraft_xml.export_jsbsim_aircraft`` (stok şablondan bağımsız
-    tam ``fdm_config``) + ``verify_variant`` self-check → raporun
-    ``out_dir``/``paths`` alanları yayınlanacak ``cache_dir``'e göre
-    güncellenir, ``variant_cache`` bloğu (``export_kind="generated"``,
-    motor yaması yok) ve ``manifest.json`` yazılır → atomik rename ile yayın.
+    tam ``fdm_config``; motor dosyası itki yaması A3 tarafından uygulanır ya
+    da bant dışıysa açık ``skip_reason`` ile atlanır) + ``verify_variant``
+    self-check → raporun ``out_dir``/``paths`` alanları yayınlanacak
+    ``cache_dir``'e göre güncellenir, ``variant_cache`` bloğu
+    (``export_kind="generated"``; ``engine_patch_requested/applied/
+    skip_reason`` değerleri raporun ``engine_patch`` bloğundan doldurulur) ve
+    ``manifest.json`` yazılır → atomik rename ile yayın.
+
+    Entry ``engine_patch`` alanları legacy ile tutarlıdır: yama atlandıysa
+    (``applied=False``) ``entry["engine_patch"]=False`` +
+    ``entry["engine_patch_skip_reason"]=skip_reason``; uygulandıysa alan
+    eklenmez (kanıt ``manifest["engine_patch"]``). Önbellek isabetinde de
+    aynı alanlar manifestten türetilir/taşınır.
 
     Returns:
         ``prepare_aircraft_variant`` sözleşmesi + ``variant_cache`` bloğu ve
@@ -812,7 +908,21 @@ def _prepare_generated_aircraft_variant(
         if isinstance(manifest, dict) and isinstance(
             manifest.get("variant_cache"), dict
         ):
-            cached["variant_cache"] = dict(manifest["variant_cache"])
+            vc_block = dict(manifest["variant_cache"])
+            if isinstance(manifest.get("engine_patch"), dict):
+                requested, applied, skip_reason = _generated_engine_patch_meta(
+                    manifest
+                )
+                vc_block.update(
+                    {
+                        "engine_patch_requested": requested,
+                        "engine_patch_applied": applied,
+                        "engine_patch_skip_reason": skip_reason,
+                    }
+                )
+                manifest["variant_cache"] = dict(vc_block)
+            cached["variant_cache"] = vc_block
+        _attach_generated_engine_patch_entry(cached, manifest)
         cached["race_lost"] = False
         return cached
 
@@ -849,14 +959,17 @@ def _prepare_generated_aircraft_variant(
             "reset": str((cache_dir / f"reset_{model}.xml").resolve()),
         }
         report["genome_version"] = 2
+        patch_requested, patch_applied, patch_skip_reason = (
+            _generated_engine_patch_meta(report)
+        )
         variant_cache_block: dict[str, Any] = {
             "key": key,
             "schema": VARIANT_CACHE_SCHEMA,
             "aircraft_def_hash": key,
             "export_kind": "generated",
-            "engine_patch_requested": False,
-            "engine_patch_applied": False,
-            "engine_patch_skip_reason": None,
+            "engine_patch_requested": patch_requested,
+            "engine_patch_applied": patch_applied,
+            "engine_patch_skip_reason": patch_skip_reason,
             "genome_version": 2,
         }
         report["variant_cache"] = variant_cache_block
@@ -883,6 +996,7 @@ def _prepare_generated_aircraft_variant(
     entry["race_lost"] = not published
     entry["empty_mass_kg"] = float(definition.mass.empty_kg)
     entry["variant_cache"] = dict(variant_cache_block)
+    _attach_generated_engine_patch_entry(entry, report)
     return entry
 
 
@@ -893,8 +1007,12 @@ def prepare_aircraft_variant(aircraft_def: dict[str, Any]) -> dict[str, Any]:
     (generated) yol** — ``aircraft_xml.export_jsbsim_aircraft`` ile stok
     şablondan bağımsız tam ``fdm_config`` (``kind="generated"``,
     ``genome_version=2``, ``variant_cache.export_kind="generated"``); motor
-    yaması bu yolda yoktur. ``topology`` yoksa **eski (legacy) yol** bayt-eşit
-    kalır: ``export_f16_variant`` (``aero_scaling=True``, ``engine_patch``).
+    dosyası itki yaması A3 hattında uygulanır ya da bant dışıysa açık
+    ``skip_reason`` ile atlanır ve raporun ``engine_patch`` bloğundan
+    ``variant_cache.engine_patch_requested/applied/skip_reason`` ile entry
+    ``engine_patch`` alanlarına yansıtılır. ``topology`` yoksa **eski (legacy)
+    yol** bayt-eşit kalır: ``export_f16_variant`` (``aero_scaling=True``,
+    ``engine_patch``).
 
     Legacy akış: ``AircraftDefinition.from_dict`` (şema doğrulaması) → motor
     yaması uygulanabilirlik ön kontrolü (bant dışı motor → yama atlanır, neden
@@ -1193,6 +1311,38 @@ def _setpoint_axis(values: Any, default: tuple[float, ...]) -> tuple[float, ...]
     return tuple(out)
 
 
+def _engine_failure_scope(failure: Any) -> str:
+    """``engine`` arızasının kapsamını okur: ``"single"`` (varsayılan) | ``"all"``.
+
+    Opsiyonel senaryo alanı ``failure["engine_scope"]`` (yoksa
+    ``failure["scope"]``) ``"all"`` ise eski toplam itki kaybı (tüm motorlar
+    spool-down ile söner) seçilir; alan yoksa/``"single"`` ise W12 D1
+    varsayılanı tek motor kaybıdır (çok motorluda yalnız ``engine[0]`` söner).
+    Alan şema sözleşmesinde henüz tanımlı değildir; burada yalnız opsiyonel
+    ``dict.get`` ile okunur (A5 şema notu). Geçersiz değer Türkçe
+    ``ValueError`` fırlatır (sessiz maskeleme yok).
+    """
+    if not isinstance(failure, dict):
+        return ENGINE_FAILURE_DEFAULT_SCOPE
+    raw: Any = None
+    for key in ("engine_scope", "scope"):
+        if failure.get(key) is not None:
+            raw = failure[key]
+            break
+    if raw is None:
+        return ENGINE_FAILURE_DEFAULT_SCOPE
+    if isinstance(raw, str):
+        normalized = raw.strip().lower()
+        if normalized in (ENGINE_FAILURE_DEFAULT_SCOPE, "one", "default"):
+            return ENGINE_FAILURE_DEFAULT_SCOPE
+        if normalized == ENGINE_FAILURE_ALL_SCOPE:
+            return ENGINE_FAILURE_ALL_SCOPE
+    raise ValueError(
+        f"failure.engine_scope geçersiz: {raw!r} "
+        f"(izinli: {ENGINE_FAILURE_DEFAULT_SCOPE!r}, {ENGINE_FAILURE_ALL_SCOPE!r})"
+    )
+
+
 class _BaselineAutopilot:
     """Gen-0 taban otopilotu: kaba dış-döngü otomati (ikiz stub yedeği).
 
@@ -1221,9 +1371,39 @@ class _BaselineAutopilot:
         alt_targets: Any = None,
         spd_targets: Any = None,
         gains: Any = None,
+        engine_count: int = 1,
     ) -> None:
         self.psi0 = psi0
         self.failure = failure
+        # W12 D1 çok motorlu uçuş: motor sayısı ``run_flight``'ta çözülür
+        # (varyant manifesti propulsion.count → tanım engine.count → FDM →
+        # 1). Doğrudan kurulan taban otopilot (testler) varsayılan 1 ile
+        # eski stok davranışı birebir korur.
+        if (
+            isinstance(engine_count, bool)
+            or not isinstance(engine_count, int)
+            or engine_count < 1
+        ):
+            raise ValueError(
+                f"engine_count en az 1 tam sayı olmalı: {engine_count!r}"
+            )
+        self.engine_count = engine_count
+        self.engine_scope = _engine_failure_scope(failure)
+        if engine_count > 1:
+            if self.engine_scope == ENGINE_FAILURE_ALL_SCOPE:
+                self._engine_fail_indices: frozenset[int] = frozenset(
+                    range(engine_count)
+                )
+            else:
+                self._engine_fail_indices = frozenset({0})
+        else:
+            self._engine_fail_indices = frozenset()
+        #: ``engine`` arızasında kalıntıya sönen motor indeksleri (W12 D1:
+        #: çok motorluda varsayılan yalnız engine[0]; ``all`` kapsamında tümü;
+        #: tek motorluda boş — eski toplam kayıp tavanı aynen işler).
+        self._engine_fail_decay: float = 1.0
+        #: Etkin motor arızası spool-down çarpanı (1.0 = arıza yok/başlamadı);
+        #: ``_write`` gaz fan-out'unda yalnız arızalı motorlara uygulanır.
         # W10 profil bağlama: senaryo phases'ından gelen faz hedefleri
         # (varsayılan: modül sabitleri → eski davranış bayt-bayt).
         self.alt_targets = _setpoint_axis(alt_targets, ALT_TARGETS)
@@ -1348,6 +1528,23 @@ class _BaselineAutopilot:
 
         Sıkıştırma aralığı rolden okunur (A5 dönüş sözleşmesi): THROTTLE
         kanalı [0, 1], diğer sürülebilir kanallar [-1, 1].
+
+        Çok motorlu gaz fan-out (W12 D1): kanal ``fcs/throttle-cmd-norm`` ve
+        ``engine_count > 1`` iken skaler yazıma ek olarak her motor için
+        ``fcs/throttle-cmd-norm[i]`` (i = 0..engine_count-1) yazılır — ikiz
+        komutları (``_apply_twin_commands``), flare ve go-around servo
+        yazımları bu ortak yoldan geçtiği için hepsi kapsanır. Skaler yazım
+        motor[0]'ın FCS girişidir (stok f16 ``fcs/throttle1`` pure_gain
+        kazancı 2 → konum 2×komut); ``i ≥ 1`` girişleri konumu 1:1 sürdüğünden
+        aynı fiziksel gaz için ``ENGINE_THROTTLE_FANOUT_GAIN × komut`` (üst
+        sınır 2.0) yazılır (üretilmiş v2 FCS'te bu ek yazım FCS çıkışıyla
+        ezilir). ``engine_count == 1`` yolunda yalnız skaler yazım kalır —
+        eski davranış bayt-eşit.
+
+        Motor arızası (yalnız ``engine_count > 1``): arızalı motorun gaz
+        komutu etkin spool-down ``decay`` çarpanıyla ölçeklenir; sağlam
+        motorlar komut edilen gazda kalır (varsayılan engine[0] tek kayıp;
+        ``engine_scope="all"`` tüm motorlar).
         """
         if channel not in _DRIVABLE_SET:
             raise KeyError(
@@ -1356,7 +1553,21 @@ class _BaselineAutopilot:
             )
         role = F16_CHANNEL_MAP.get(channel).role
         lo, hi = (0.0, 1.0) if role is FcsRole.THROTTLE else (-1.0, 1.0)
-        fdm.set_property_value(channel, _clamp(value, lo, hi))
+        clamped = _clamp(value, lo, hi)
+        if channel == "fcs/throttle-cmd-norm" and self.engine_count > 1:
+            failed = self._engine_fail_indices
+            decay = self._engine_fail_decay
+            cmd0 = clamped * decay if 0 in failed else clamped
+            fdm.set_property_value(channel, cmd0)
+            fdm.set_property_value("fcs/throttle-cmd-norm[0]", cmd0)
+            for index in range(1, self.engine_count):
+                cmd_i = clamped * decay if index in failed else clamped
+                fdm.set_property_value(
+                    f"fcs/throttle-cmd-norm[{index}]",
+                    min(ENGINE_THROTTLE_FANOUT_GAIN * cmd_i, ENGINE_THROTTLE_FANOUT_GAIN),
+                )
+            return
+        fdm.set_property_value(channel, clamped)
 
     def _filt(self, key: str, value: float, tau: float, dt: float) -> float:
         """Komutu 1. derece alçak geçirenden geçirir (tau saniye, dt adım süresi)."""
@@ -1412,10 +1623,16 @@ class _BaselineAutopilot:
             self.theta_s = theta
             self._phase_last = phase
         if not self.engine_started:
-            fdm.set_property_value("propulsion/engine[0]/set-running", 1)
+            # W12 D1: bütün motorları çalıştır — her motor için
+            # propulsion/engine[i]/set-running = 1 (tek motorda engine[0]
+            # yazımı eski davranışla birebir aynı).
+            for index in range(self.engine_count):
+                fdm.set_property_value(f"propulsion/engine[{index}]/set-running", 1)
             self.engine_started = True
 
         thr_cap = THR_MIL
+        thr_limit = THR_MIL
+        self._engine_fail_decay = 1.0
         if ftype == "engine" and phase >= int(s.get("failure_phase", 99)):
             # Spool-down: ani %0 kesme DEĞİL — F100 sınıfı turbofan rotor
             # ataleti nedeniyle itki, arıza anından itibaren ~3-6 sn içinde
@@ -1426,9 +1643,29 @@ class _BaselineAutopilot:
             decay = residual + (1.0 - residual) * math.exp(
                 -max(0.0, t - ft) / ENGINE_SPOOL_TAU_S
             )
-            thr_cap = THR_MIL * decay
+            if self.engine_count <= 1:
+                # Tek motor = toplam kayıp: eski davranış birebir (taban
+                # otopilot komutu thr_cap ile kısılır, gaz tek motora gider).
+                thr_cap = THR_MIL * decay
+                thr_limit = thr_cap
+            else:
+                # Çok motorlu: varsayılan tek motor kaybı (engine[0]; ``all``
+                # kapsamında tümü). Sağlam motorlar komut edilen gazda kalır;
+                # arızalı motorun gaz komutu ``_write`` fan-out'unda decay ile
+                # ölçeklenir (asimetrik itki). Taban otopilot komut tavanı
+                # THR_MIL kalır; thr_cap yalnız kalan toplam kapasiteyi
+                # raporlar (go-around itki şartı bunu okur).
+                self._engine_fail_decay = decay
+                failed_n = len(self._engine_fail_indices)
+                capacity = (
+                    (self.engine_count - failed_n) + failed_n * decay
+                ) / self.engine_count
+                thr_cap = THR_MIL * capacity
+                thr_limit = THR_MIL
         self.thr_cap = thr_cap
-        #: Karar anındaki gaz kapasitesi (go-around itki şartı bunu okur).
+        #: Karar anındaki gaz kapasitesi (go-around itki şartı bunu okur):
+        #: tek motorda eski ``THR_MIL × decay``; çok motorluda kalan motor
+        #: paylarıyla ağırlıklı kapasite (sağlam motor 1, arızalı decay).
         self.flare_servo_cmd = None
         self.flare_thr_cmd = None
         #: Her adım sıfırdan başlar; flare penceresinde FİLTRELİ elevator
@@ -1443,7 +1680,7 @@ class _BaselineAutopilot:
         #: kurar (aşağıda). Ortak kuyrukta flare_servo_cmd bu bayrakla dolar.
 
         if phase == 0:  # KALKIS: idle→askeri rampa, rotasyon, takım aşağı
-            thr = 0.0 if t < 0.5 else _clamp((t - 0.5) / 3.0, 0.0, 1.0) * thr_cap
+            thr = 0.0 if t < 0.5 else _clamp((t - 0.5) / 3.0, 0.0, 1.0) * thr_limit
             if not on_ground:
                 theta_t = 0.16 if agl < 200.0 else 0.12
             elif vc > (135.0 + 25.0 * s["mass_frac"]) * KT2FPS:
@@ -1463,7 +1700,7 @@ class _BaselineAutopilot:
                 climb_fast = vc > (self.spd_targets[1] + 30.0) * KT2FPS
                 thr = 0.50 if agl < 1500.0 else (0.30 if climb_fast else 0.42)
             elif phase == 2:  # SEYIR
-                thr = _clamp(0.30 + (vt_t - vt) * 0.0010, 0.16, thr_cap)
+                thr = _clamp(0.30 + (vt_t - vt) * 0.0010, 0.16, thr_limit)
                 if alt_err_c > 400.0:  # seyir yakalaması: tırmanış öne çıksın
                     thr = max(thr, 0.42)
             elif phase == 3:  # ALCALMA: itki destekli sığ dalış
@@ -1653,12 +1890,12 @@ class _BaselineAutopilot:
             # ~GA_NZ_SOFT + pay bandında tutar (hedef tepe ≤ ~3,5 g).
             vc_kt_ga = vc / KT2FPS
             if vc_kt_ga > GA_THETA_FAST_KT:
-                thr = min(thr_cap, GA_FAST_THROTTLE_CAP)
+                thr = min(thr_limit, GA_FAST_THROTTLE_CAP)
                 scale_ga = (GA_THETA_FAST_KT / vc_kt_ga) ** 2
                 theta_t = GA_THETA_RAD * scale_ga
                 self._write(fdm, "fcs/speedbrake-cmd-norm", 1.0)
             else:
-                thr = thr_cap
+                thr = thr_limit
                 theta_t = (
                     GA_THETA_RAD if vc_kt_ga > 150.0 else GA_THETA_LOW_RAD
                 )
@@ -1952,6 +2189,83 @@ def _variant_empty_weight_lbs(fdm: Any, variant: dict[str, Any]) -> float:
             f"±{tolerance:.1f} lb)"
         )
     return empty_lbs
+
+
+def _positive_engine_count(value: Any) -> int | None:
+    """Pozitif tam sayı motor sayısı mı? Değilse ``None`` (bool dışlanır)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
+def _fdm_engine_count(fdm: Any) -> int | None:
+    """Motor sayısını FDM'den okumayı dener: önce ``propulsion/num-engines``,
+    yoksa (JSBSim 1.3.3'te yok; okuma 0.0 döner) özellik kataloğundaki
+    ``propulsion/engine[i]/...`` indekslerinin en büyüğünden türetir.
+    Sahte FDM'lerde (katalog yok) ``None`` döner.
+    """
+    getter = getattr(fdm, "get_property_value", None)
+    if callable(getter):
+        try:
+            raw = float(getter("propulsion/num-engines"))
+        except (AttributeError, TypeError, ValueError):
+            raw = 0.0
+        if math.isfinite(raw) and raw >= 1.0:
+            return round(raw)
+    catalog_fn = getattr(fdm, "get_property_catalog", None)
+    if not callable(catalog_fn):
+        return None
+    try:
+        catalog = catalog_fn()
+    except Exception:  # noqa: BLE001 — savunmacı FDM yoklaması
+        return None
+    lines = (
+        catalog if isinstance(catalog, (list, tuple, set)) else str(catalog).splitlines()
+    )
+    indices: list[int] = []
+    for line in lines:
+        match = re.search(r"propulsion/engine\[(\d+)\]/", str(line))
+        if match is not None:
+            indices.append(int(match.group(1)))
+    if indices:
+        return max(indices) + 1
+    return None
+
+
+def _resolve_engine_count(
+    aircraft_def: dict[str, Any] | None,
+    variant: dict[str, Any] | None,
+    fdm: Any,
+) -> int:
+    """Motor sayısını güvenilir sırayla çözer (W12 D1).
+
+    Sıra: (1) varyant manifesti ``propulsion.count`` (varsa; legacy
+    ``export_f16_variant`` ve W11 ``generated`` raporlarının ikisi de yazar) →
+    (2) tanım ``engine.count`` → (3) FDM özelliği (``propulsion/num-engines``
+    ya da motor indeks kataloğu) → (4) varsayılan 1 (stok f16 tek motor).
+    Stok yol (``aircraft_def=None`` ve ``variant=None``) sorgusuz 1 döner —
+    eski davranış birebir.
+    """
+    if variant is None and not isinstance(aircraft_def, dict):
+        return 1
+    if isinstance(variant, dict):
+        manifest = variant.get("manifest")
+        if isinstance(manifest, dict):
+            propulsion = manifest.get("propulsion")
+            if isinstance(propulsion, dict):
+                count = _positive_engine_count(propulsion.get("count"))
+                if count is not None:
+                    return count
+    if isinstance(aircraft_def, dict):
+        engine = aircraft_def.get("engine")
+        if isinstance(engine, dict):
+            count = _positive_engine_count(engine.get("count"))
+            if count is not None:
+                return count
+    fdm_count = _fdm_engine_count(fdm)
+    if fdm_count is not None:
+        return fdm_count
+    return 1
 
 
 def _setup_fdm(
@@ -2350,6 +2664,16 @@ def run_flight(
     * ``engine``: ani %0 kesme değil F100 sınıfı spool-down — itki
       ``ENGINE_SPOOL_TAU_S`` zaman sabitiyle arıza anından itibaren ~3-6
       sn içinde kalıntıya (``1 - severity``, taban %5) söner; restart yok.
+      **Kapsam (W12 D1):** varsayılan **tek motor kaybıdır** — çok motorlu
+      uçakta (``engine_count > 1``) yalnız ``engine[0]`` kalıntıya söner,
+      diğer motor(lar) komut edilen gazda kalır (asimetrik itki); tek
+      motorlu uçakta (``engine_count == 1``) davranış eskisiyle aynıdır
+      (tek motor = toplam kayıp). Eski "toplam itki kaybı" davranışı
+      senaryo ``failure`` sözlüğünde opsiyonel ``engine_scope: "all"``
+      (ya da ``scope: "all"``) alanıyla seçilir; alan şema sözleşmesinde
+      henüz yoktur, ``flight.py`` yalnız ``failure.get`` ile okur (A5 şema
+      notu: ``failure`` nesline opsiyonel ``engine_scope`` enum
+      ``["single", "all"]``, varsayılan ``"single"``).
     * ``flap_gear``: mekanik süreç — severity ≥ 0.5'te kol arıza anındaki
       konumda DONAR (takım yukarıda kalır), 0.3-0.5 bandında takım uzaması
       2-4 sn rampaya yayar, ≤ 0.3'te normal. Flap (TEF) f16 modelinde
@@ -2438,6 +2762,9 @@ def run_flight(
     fdm, psi0, lat0, lon0, mass_real, mass_frac, variant_mass = _setup_fdm(
         jsbsim, scenario, variant
     )
+    engine_count = _resolve_engine_count(aircraft_def, variant, fdm)
+    #: W12 D1 motor sayısı: varyant manifesti propulsion.count → tanım
+    #: engine.count → FDM özelliği/kataloğu → 1 (stok f16 tek motor).
     rng = random.Random(int(str(scenario["scenario_id"]).split("-")[-1]) + int(scenario["seed"]))
     gains_cfg = definition.get("gains")
     ap = _BaselineAutopilot(
@@ -2446,6 +2773,7 @@ def run_flight(
         alt_targets=plan.alt_targets,
         spd_targets=plan.spd_targets,
         gains=gains_cfg if isinstance(gains_cfg, dict) else None,
+        engine_count=engine_count,
     )
     twin = PX4Twin.from_definition(definition)
     if plan.custom_targets:

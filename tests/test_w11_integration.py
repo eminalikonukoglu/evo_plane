@@ -329,20 +329,25 @@ def test_prepare_aircraft_variant_legacy_path_unchanged(
     assert len(calls) == 1
     assert calls[0]["aircraft_id"] == legacy["aircraft_id"]
     assert calls[0]["aero_scaling"] is True
-    assert calls[0]["engine_patch"] is False  # 76000 N bant dışı → yama yok
+    # W12 D1: example 2×76000 N = 152 kN toplam ölçek 1.178294 bant içidir →
+    # motor yaması istenir (eski W10 pini "76000 N bant dışı → yama yok" idi).
+    assert calls[0]["engine_patch"] is True
     assert entry["manifest"].get("kind") != "generated"
     assert "export_kind" not in entry["manifest"]["variant_cache"]
     assert entry["manifest"]["variant_cache"]["engine_patch_requested"] is True
-    assert entry["manifest"]["variant_cache"]["engine_patch_applied"] is False
+    assert entry["manifest"]["variant_cache"]["engine_patch_applied"] is True
+    assert entry["manifest"]["variant_cache"]["engine_patch_skip_reason"] is None
     assert "variant_cache" not in entry  # generated yolda eklenir
-    assert entry["engine_patch"] is False
-    assert "engine_patch_skip_reason" in entry
+    assert "engine_patch" not in entry  # uygulanan legacy yamada entry alanı eklenmez
+    assert "engine_patch_skip_reason" not in entry
     assert entry["cache_key"] == flight_mod.variant_cache_key(
-        legacy, engine_patch=False
+        legacy, engine_patch=True
     )
     second = flight_mod.prepare_aircraft_variant(copy.deepcopy(legacy))
     assert second["from_cache"] is True
     assert len(calls) == 1
+    assert second["manifest"]["variant_cache"]["engine_patch_applied"] is True
+    assert "engine_patch_skip_reason" not in second
 
 
 @pytest.mark.parametrize("layout", ["conventional", "flying_wing"])
@@ -374,20 +379,51 @@ def test_prepare_aircraft_variant_generated_path_and_cache(
     assert manifest["kind"] == "generated"
     assert manifest["genome_version"] == 2
     assert manifest["variant_cache"]["export_kind"] == "generated"
-    assert manifest["variant_cache"]["engine_patch_requested"] is False
+    # W12 D1 (A3 + A1): generated yol da motor yaması bloğu taşır; iki aile de
+    # 1×76000 N (conventional/v_tail/canard/bwb → 0.589) ya da 1×12000 N
+    # (flying_wing → 0.093) toplam itkiyle bant DIŞIDIR → applied False,
+    # identity True (stok motor kopyası) ve açık skip_reason.
+    assert manifest["variant_cache"]["engine_patch_requested"] is True
     assert manifest["variant_cache"]["engine_patch_applied"] is False
+    skip_reason = manifest["variant_cache"]["engine_patch_skip_reason"]
+    assert isinstance(skip_reason, str) and "thrust_scale bant dışı" in skip_reason
     assert manifest["variant_cache"]["key"] == first["cache_key"]
-    assert "engine_patch" not in manifest
+    assert "engine_patch" in manifest
+    engine_patch = manifest["engine_patch"]
+    assert engine_patch["applied"] is False
+    assert engine_patch["identity"] is True
+    assert engine_patch["skip_reason"] == skip_reason
+    assert engine_patch["count"] == definition["engine"]["count"]
+    assert engine_patch["total_thrust_n"] == pytest.approx(
+        float(definition["engine"]["count"]) * float(definition["engine"]["max_thrust_n"])
+    )
+    assert engine_patch["per_engine_thrust_scale"] == pytest.approx(
+        float(definition["engine"]["max_thrust_n"]) / 129000.0
+    )
+    assert engine_patch["changes"] == {}
     assert manifest["out_dir"] == first["out_dir"]
     assert manifest["paths"]["aircraft"] == str(xml_path.resolve())
     assert manifest["paths"]["reset"] == str(reset_path.resolve())
+    # Entry (A1 ek düzeltmesi): atlanan yamada legacy ile aynı alanlar.
+    assert first["engine_patch"] is False
+    assert first["engine_patch_skip_reason"] == skip_reason
     assert first["manifest"]["kind"] == "generated"
     assert first["variant_cache"]["export_kind"] == "generated"
+    assert first["variant_cache"]["engine_patch_requested"] is True
+    assert first["variant_cache"]["engine_patch_applied"] is False
+    assert first["variant_cache"]["engine_patch_skip_reason"] == skip_reason
     assert first["cache_key"] == flight_mod.variant_cache_key(
         definition, export_kind="generated"
     )
     assert first["cache_key"] != flight_mod.variant_cache_key(definition)
     assert xml_path.read_text(encoding="utf-8").find("evo_plane W11-XML") >= 0
+    # Atlanan yamada motor dosyası stok şablonun bayt-eşit kopyasıdır.
+    from airframe import xml_export
+
+    _name, stock_engine = xml_export.locate_stock_engine_xml()
+    assert (Path(first["out_dir"]) / "engine/F100-PW-229.xml").read_bytes() == (
+        stock_engine.read_bytes()
+    )
 
     started = time.perf_counter()
     second = flight_mod.prepare_aircraft_variant(copy.deepcopy(definition))
@@ -397,6 +433,10 @@ def test_prepare_aircraft_variant_generated_path_and_cache(
     assert second["cache_key"] == first["cache_key"]
     assert second["out_dir"] == first["out_dir"]
     assert second["variant_cache"]["export_kind"] == "generated"
+    assert second["variant_cache"]["engine_patch_applied"] is False
+    assert second["variant_cache"]["engine_patch_skip_reason"] == skip_reason
+    assert second["engine_patch"] is False
+    assert second["engine_patch_skip_reason"] == skip_reason
     assert second["race_lost"] is False
     assert cached_s < 2.0  # önbellek isabeti export yapmaz
 

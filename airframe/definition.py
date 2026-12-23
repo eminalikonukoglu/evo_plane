@@ -22,7 +22,22 @@ from typing import Any
 
 from .limit_box import LimitBox
 
-__all__ = ["AircraftDefinition", "Engine", "Geometry", "Mass"]
+__all__ = [
+    "DEFAULT_ENGINE_COUNT_OVERRIDE",
+    "AircraftDefinition",
+    "Engine",
+    "Geometry",
+    "Mass",
+    "default_aircraft_definition",
+]
+
+#: W12 D1 KAPI 1 kararı (plan §5 D1 fallback): iki motorlu taban 36/40 (< 38/40)
+#: kaldı → **varsayılan tanım geçici olarak tek motorla** koşar (``engine.count``
+#: 2 → 1, ``max_thrust_n`` 76000 N aynı; ölçüm 39/40). ``None`` yapılınca
+#: ``default_aircraft_definition()`` donmuş sözleşme örneğini (2 motor) döndürür.
+#: İki motorlu uçuş açık iş olarak kalır (``AircraftDefinition.example()`` ve
+#: ``scripts/baseline_gate.py --aircraft example_two_engine``).
+DEFAULT_ENGINE_COUNT_OVERRIDE: int | None = 1
 
 _ENGINE_TYPES: tuple[str, ...] = ("turbofan", "turbojet", "piston")
 # Şema enum'u ile birebir: aircraft_def.schema.json → engine.type.
@@ -504,3 +519,27 @@ class AircraftDefinition:
                     f"geometry.{f.name}={value} limit kutusu [{low}, {high}] dışında"
                 )
         return violations
+
+
+def default_aircraft_definition() -> AircraftDefinition:
+    """W12 varsayılan taban tanımı: ``example()`` + geçici motor sayısı düzeltmesi.
+
+    KAPI 1 (W12 D1) ölçümü iki motorlu ``example()`` ile 36/40 (< 38/40) kaldı;
+    plan §5 D1 fallback'i uygulandı: varsayılan tanım geçici olarak tek motor
+    (``engine.count=1``, ``max_thrust_n=76000 N`` aynı) ile koşar — ölçüm 39/40.
+    Donmuş sözleşme örneği ``AircraftDefinition.example()`` (2 motor) ve
+    ``contracts/examples/aircraft_def.example.json`` DEĞİŞMEZ; iki motorlu yol
+    açık iş olarak kalır (``DEFAULT_ENGINE_COUNT_OVERRIDE = None`` eski davranışı
+    geri getirir; gate betiğinde ``--aircraft example_two_engine``).
+    """
+    definition = AircraftDefinition.example()
+    if DEFAULT_ENGINE_COUNT_OVERRIDE is not None:
+        engine = definition.engine
+        definition.engine = Engine(
+            type=engine.type,
+            count=int(DEFAULT_ENGINE_COUNT_OVERRIDE),
+            max_thrust_n=engine.max_thrust_n,
+            spool_tau_s=engine.spool_tau_s,
+            sfc_scale=engine.sfc_scale,
+        )
+    return definition

@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import inspect
 import math
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -78,9 +80,30 @@ def test_run_flight_defaults_to_fallback_mode_for_v1_compatibility() -> None:
 
 
 def test_import_chain_stays_jsbsim_free() -> None:
-    """flight modülü importu jsbsim'i YÜKLEMEMELİ (tembel ``require_jsbsim``)."""
-    assert "jsbsim" not in sys.modules
+    """flight modülü importu jsbsim'i YÜKLEMEMELİ (tembel ``require_jsbsim``).
+
+    W12 D1 notu: A3'ün motor yaması (legacy + generated) stok motor şablonunu
+    bulmak için jsbsim paket dizinini ``import jsbsim`` ile çözer; bu yüzden
+    motor yaması koşturan başka testler aynı pytest sürecinde jsbsim'i
+    ``sys.modules``'a bırakabilir. Pin sıra-bağımsız olsun diye import zinciri
+    taze bir alt süreçte doğrulanır (ana süreçteki modül durumu kirletilmez).
+    """
     assert flight.require_jsbsim is _lazy.require_jsbsim, "tembel kapı devre dışı"
+    repo_root = Path(__file__).resolve().parents[1]
+    code = (
+        "import sys; import runner_jsbsim.flight; "
+        "assert 'jsbsim' not in sys.modules, 'flight importu jsbsim yukledi'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-1000:]
 
 
 def test_drivable_channels_match_twin_command_channels() -> None:

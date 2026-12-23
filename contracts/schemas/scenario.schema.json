@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "scenario.schema.json",
-  "x-version": "1.1.0",
+  "x-version": "1.2.0",
   "title": "scenario",
-  "description": "Senaryo kaydı sözleşmesi: rüzgâr + gust + shear, kütle, CG kayması, arıza enjeksiyonu ve görev faz profili. Üretici: A3 (Senaryo Üretici, grid + Monte Carlo hibrit). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur. v1.1.0 (geriye-uyumlu): opsiyonel payload.margin_kg, failure.onset_phase enum'una 'descent' ve opsiyonel phases görev-faz detay dizisi eklendi; tüm eklemeler opsiyonel olduğundan v1.0.0 üretimleri bu şema altında geçerli kalır.",
+  "description": "Senaryo kaydı sözleşmesi: rüzgâr + gust + shear, kütle, CG kayması, arıza enjeksiyonu ve görev faz profili. Üretici: A3 (Senaryo Üretici, grid + Monte Carlo hibrit). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur. v1.1.0 (geriye-uyumlu): opsiyonel payload.margin_kg, failure.onset_phase enum'una 'descent' ve opsiyonel phases görev-faz detay dizisi eklendi. v1.2.0 (geriye-uyumlu, W12 D1): failure.engine_scope enum ['single','all'] (varsayılan 'single' = tek motor kaybı; 'all' = eski toplam itki kaybı) opsiyonel alan olarak eklendi; tüm eklemeler opsiyonel olduğundan v1.0.0/v1.1.0 üretimleri bu şema altında geçerli kalır.",
   "type": "object",
   "required": [
     "scenario_id",
@@ -142,6 +142,15 @@
           "minimum": 0,
           "maximum": 1,
           "description": "Arıza şiddeti (0 = yok etkisi, 1 = tam şiddet)."
+        },
+        "engine_scope": {
+          "type": "string",
+          "enum": [
+            "single",
+            "all"
+          ],
+          "default": "single",
+          "description": "Motor arızasının kapsamı (v1.2.0, opsiyonel; W12 D1). 'single' (varsayılan): tek motor kaybı — çok motorlu uçakta yalnız engine[0] spool-down ile söner, diğer motor(lar) komut edilen gazda kalır; tek motorlu uçakta toplam kayıpla aynıdır. 'all': eski toplam itki kaybı — tüm motorlar söner. Yalnız failure.type='engine' için anlamlıdır; alan yoksa 'single' kabul edilir."
         }
       }
     },

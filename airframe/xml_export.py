@@ -121,6 +121,7 @@ __all__ = [
     "GEN0_SPOOL_TAU_S",
     "EnginePatchResult",
     "bypass_ratio_from_spool_tau",
+    "engine_patch_blocker",
     "export_engine_patch",
     "export_f16_variant",
     "export_jsbsim_xml",
@@ -2304,6 +2305,58 @@ def locate_stock_engine_xml() -> tuple[str, Path]:
     return name, path
 
 
+def engine_patch_blocker(
+    parsed: AircraftDefinition, *, count: int | None = None
+) -> str | None:
+    """Motor itki yaması bu tanımla uygulanabilir mi? Uygulanamazsa Türkçe neden.
+
+    Bant kurallarının **tek kaynağı** (``ENGINE_THRUST_SCALE_BAND`` toplam itki
+    ölçeği ``total_thrust_scale(count, max_thrust_n)`` üzerinden,
+    ``ENGINE_SPOOL_TAU_BAND_S``, ``ENGINE_SFC_SCALE_BAND``, yalnız turbofan):
+    ``_engine_patch_values`` bant dışında ``ValueError`` fırlatır;
+    ``aircraft_xml.export_jsbsim_aircraft`` aynı engeli görünce yamayı atlar,
+    stok motoru kopyalar ve nedeni rapora yazar (sessiz kırpma yok).
+    ``flight.py`` motor yaması ön kontrolü de bu kuralı kullanır.
+
+    Args:
+        parsed: Doğrulanmış sözleşme tanımı.
+        count: Opsiyonel motor sayısı override'ı (``None`` →
+            ``parsed.engine.count``).
+
+    Returns:
+        Uygulanamazsa Türkçe engel nedeni; uygulanabilirse ``None``.
+    """
+    engine = parsed.engine
+    if engine.type != "turbofan":
+        return (
+            f"engine_patch yalnızca turbofan motoru destekler; engine.type="
+            f"{engine.type!r}"
+        )
+    count_eff = engine.count if count is None else count
+    try:
+        scale = total_thrust_scale(count_eff, engine.max_thrust_n)
+    except ValueError as exc:
+        return str(exc)
+    scale_low, scale_high = ENGINE_THRUST_SCALE_BAND
+    if not scale_low - 1e-12 <= scale <= scale_high + 1e-12:
+        return (
+            f"thrust_scale bant dışı: {scale:.6g} (toplam={count_eff}×"
+            f"{engine.max_thrust_n} N; bant [{scale_low}, {scale_high}]; "
+            f"Gen 0 ankajı {_GEN0_MAX_THRUST_N:g} N)"
+        )
+    tau = engine.spool_tau_s
+    if tau is not None:
+        tau_low, tau_high = ENGINE_SPOOL_TAU_BAND_S
+        if not tau_low <= tau <= tau_high:
+            return f"engine.spool_tau_s bant dışı: {tau} sn (bant [{tau_low}, {tau_high}])"
+    sfc = engine.sfc_scale
+    if sfc is not None:
+        sfc_low, sfc_high = ENGINE_SFC_SCALE_BAND
+        if not sfc_low <= sfc <= sfc_high:
+            return f"engine.sfc_scale bant dışı: {sfc} (bant [{sfc_low}, {sfc_high}])"
+    return None
+
+
 def _engine_patch_values(
     parsed: AircraftDefinition, *, count: int | None = None
 ) -> tuple[float, float | None, float]:
@@ -2314,7 +2367,8 @@ def _engine_patch_values(
     max_thrust_n) = count × max_thrust_n / 129000`` üzerinden bant denetlenir
     (W10-PHYS: ``example()`` 2×76000 N → 1.178 bant içi); dönen
     ``thrust_scale`` bu **toplam** ölçektir. Motor dosyasına yazılan motor-başı
-    ölçek ``thrust_scale / count``'tur.
+    ölçek ``thrust_scale / count``'tur. Bant kuralları
+    ``engine_patch_blocker`` ile tek kaynaktan gelir.
 
     Returns:
         ``(thrust_scale, spool_tau_s | None, sfc_scale)`` — ``thrust_scale``
@@ -2326,34 +2380,13 @@ def _engine_patch_values(
         ValueError: ``engine.type`` turbofan değilse, ``count`` geçersizse ya
             da bir kol bant dışındaysa (Türkçe mesaj).
     """
-    if parsed.engine.type != "turbofan":
-        raise ValueError(
-            f"engine_patch yalnızca turbofan motoru destekler; engine.type="
-            f"{parsed.engine.type!r}"
-        )
+    blocker = engine_patch_blocker(parsed, count=count)
+    if blocker is not None:
+        raise ValueError(blocker)
     count_eff = parsed.engine.count if count is None else count
     scale = total_thrust_scale(count_eff, parsed.engine.max_thrust_n)
-    scale_low, scale_high = ENGINE_THRUST_SCALE_BAND
-    if not scale_low - 1e-12 <= scale <= scale_high + 1e-12:
-        raise ValueError(
-            f"thrust_scale bant dışı: {scale:.6g} (toplam={count_eff}×"
-            f"{parsed.engine.max_thrust_n} N; bant [{scale_low}, {scale_high}]; "
-            f"Gen 0 ankajı {_GEN0_MAX_THRUST_N:g} N)"
-        )
     tau = parsed.engine.spool_tau_s
-    if tau is not None:
-        tau_low, tau_high = ENGINE_SPOOL_TAU_BAND_S
-        if not tau_low <= tau <= tau_high:
-            raise ValueError(
-                f"engine.spool_tau_s bant dışı: {tau} sn (bant [{tau_low}, {tau_high}])"
-            )
     sfc = parsed.engine.sfc_scale
-    if sfc is not None:
-        sfc_low, sfc_high = ENGINE_SFC_SCALE_BAND
-        if not sfc_low <= sfc <= sfc_high:
-            raise ValueError(
-                f"engine.sfc_scale bant dışı: {sfc} (bant [{sfc_low}, {sfc_high}])"
-            )
     return scale, tau, 1.0 if sfc is None else sfc
 
 
@@ -3436,6 +3469,29 @@ def _verify_engine_patch(out_dir_path: Path, info: dict[str, Any]) -> None:
                 f"engine_patch doğrulaması: {tag} motor-başı ölçekle uyuşmuyor "
                 f"(gerçek={actual[tag]}, beklenen={expected} = stok {stock[tag]} × {ratio})"
             )
+    expected_scale = total_thrust_scale(count, max_thrust_n)
+    if abs(thrust_scale - expected_scale) > 1e-9:
+        raise ValueError(
+            "engine_patch doğrulaması: thrust_scale = count × max_thrust_n / 129000 "
+            f"değil ({thrust_scale} != {expected_scale})"
+        )
+    spool_tau = info.get("spool_tau_s")
+    bypass_expected = (
+        stock["bypassratio"]
+        if spool_tau is None
+        else bypass_ratio_from_spool_tau(float(spool_tau))
+    )
+    if "bypass_ratio" in info and abs(float(info["bypass_ratio"]) - bypass_expected) > 1e-6:
+        raise ValueError(
+            "engine_patch doğrulaması: bypass_ratio spool_tau_s/stok ile uyuşmuyor "
+            f"(manifest={info['bypass_ratio']}, beklenen={bypass_expected})"
+        )
+    bypass_tol = max(1e-6, abs(bypass_expected) * 1e-6)
+    if abs(actual["bypassratio"] - bypass_expected) > bypass_tol:
+        raise ValueError(
+            "engine_patch doğrulaması: bypassratio motor dosyası değeri uyuşmuyor "
+            f"(gerçek={actual['bypassratio']}, beklenen={bypass_expected})"
+        )
 
 
 def _verify_inertia(aircraft_root: ET.Element, info: dict[str, Any]) -> None:

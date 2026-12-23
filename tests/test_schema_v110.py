@@ -135,10 +135,15 @@ def _assert_invalid(validator: Draft202012Validator, instance: Any, label: str) 
     assert errors, f"{label} örneği reddedilmeliydi ama şemaya uyuyor."
 
 
-def test_version_is_1_1_0(validator: Draft202012Validator) -> None:
-    """Şema sürümü koordinatör onaylı 1.1.0'a yükseltilmiş olmalıdır."""
+def test_version_is_1_2_0(validator: Draft202012Validator) -> None:
+    """W12 D1: şema sürümü 1.2.0 (failure.engine_scope opsiyonel eklendi).
+
+    Eski pin ``test_version_is_1_1_0`` (x-version == "1.1.0") idi; 1.2.0
+    geriye-uyumlu minor sürümdür (v1.1.0 alanları ve v1.0.0 örnekleri aynen
+    geçerli) — bkz. ``tests/test_schema_scenario_v120.py``.
+    """
     schema_version: object = validator.schema.get("x-version")
-    assert schema_version == "1.1.0", f"beklenen x-version 1.1.0, bulunan: {schema_version}"
+    assert schema_version == "1.2.0", f"beklenen x-version 1.2.0, bulunan: {schema_version}"
 
 
 # ---------------------------------------------------------------------------

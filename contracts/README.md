@@ -12,8 +12,8 @@ sürüm/geriye-uyum makine denetimi `tests/test_contract_compat.py`;
 `aircraft_def` 1.1.0 için `tests/test_schema_aircraft_v110.py`;
 `aircraft_def` 1.2.0 (genom v2) için `tests/test_schema_aircraft_v120.py`;
 `autopilot_def` 1.1.0 için `tests/test_schema_autopilot_v110.py`;
-`scenario` için `tests/test_schema_v110.py`; `flight_summary` için
-`tests/test_schema_v120.py`).
+`scenario` için `tests/test_schema_v110.py` ve `tests/test_schema_scenario_v120.py`;
+`flight_summary` için `tests/test_schema_v120.py`).
 
 ## Sözleşme Listesi
 
@@ -86,6 +86,37 @@ Notlar:
   yeni alanlar `None` iken v1.0.0 örneğiyle bayt-bayt aynı kalır.
 
 ## Sürüm Geçmişi
+
+### `scenario` 1.1.0 → 1.2.0 (geriye-uyumlu; 2026-12-23, W12 D1)
+
+W12 D1 onarım dalgasında (S1 — iki motorlu uçuş) yapılan **minor** sürüm
+artışı. Tek değişiklik **additive** ve **opsiyoneldir**; `required` listeleri
+(kök ve `failure` bloğu), mevcut alan/enum anlamları ve
+`contracts/examples/*` altındaki donmuş v1.0.0 örnekleri değişmedi.
+`contracts/versions.json` içinde `scenario` →
+`{"current": "1.2.0", "min_accepted": "1.0.0"}` olarak güncellendi (diğer
+kökler değişmedi).
+
+**Yeni opsiyonel alan — `failure.engine_scope`:**
+
+- `type: string`, `enum: ["single", "all"]`, `default: "single"`.
+- `"single"` (varsayılan): motor arızasında **tek motor kaybı** — çok motorlu
+  uçakta (`engine.count > 1`) yalnız `engine[0]` spool-down ile kalıntıya
+  söner, diğer motor(lar) komut edilen gazda kalır; tek motorlu uçakta
+  (`count = 1`) toplam kayıpla birebir aynıdır.
+- `"all"`: eski **toplam itki kaybı** davranışı — tüm motorlar söner.
+- Alan yoksa tüketici `"single"` kabul eder (v1.0.0/v1.1.0 üretimleri
+  değişmeden geçerlidir). Yalnız `failure.type = "engine"` için anlamlıdır.
+- Üretici (`scenarios/` A3) alanı varsayılan olarak yazmaz; tüketici
+  (`runner_jsbsim/flight.py::_engine_failure_scope`) opsiyonel okur ve
+  geçersiz değeri Türkçe `ValueError` ile reddeder. `Failure` veri modeli
+  (`scenarios/models.py`) bu dalgada değiştirilmedi.
+- Kanıt testleri: `tests/test_schema_scenario_v120.py` (şema şekli, geçerli/
+  geçersiz değerler, v1.0.0 örneği + 3 gerçek v1.0.0 kaydı + v1.1.0 tabanı +
+  `gen_mission_scenarios` çıktısı), `tests/test_contract_compat.py`
+  (`test_scenario_v120_is_additive_and_optional`, `required` büyümemesi,
+  `x-version` ↔ `versions.json`), `tests/test_w12_d1_multimotor.py`
+  (`_engine_failure_scope` / `engine_scope` stub davranışı).
 
 ### `aircraft_def` 1.1.0 → 1.2.0 (geriye-uyumlu; 2026-12-23, W11)
 

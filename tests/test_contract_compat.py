@@ -15,6 +15,9 @@ sürümlerini taşır. Bu modül README'deki sürüm kuralını makine denetimin
   (``topology``, ``control_surfaces``, ``morphing``, ``mass_balance``) opsiyoneldir,
   v1.2.0 örneği güncel şemadan geçer ve ``AircraftDefinition`` turu kayıpsızdır;
   v1.1.0 örneği 1.2.0 şemasında geçerli kalır.
+* ``scenario`` 1.2.0 (W12 D1) additive kalır: ``failure.engine_scope``
+  opsiyonel enum ``["single", "all"]`` (varsayılan ``"single"``); ``required``
+  kümeleri büyümedi, donmuş v1.0.0 örneği ve v1.1.0 örneği geçerli.
 
 Kanıt testleri: ``tests/test_contracts.py`` (şema-örnek eşleşmesi),
 ``tests/test_schema_aircraft_v110.py`` (v1.1.0 pinleri),
@@ -336,6 +339,27 @@ def test_aircraft_def_v110_sample_still_valid_under_v120() -> None:
         f"{'/'.join(map(str, err.path)) or '<root>'}: {err.message}" for err in errors
     ]
     assert not errors, "v1.1.0 örneği 1.2.0 şemasına uymuyor:\n" + "\n".join(problem_lines)
+
+
+def test_scenario_v120_is_additive_and_optional() -> None:
+    """scenario 1.2.0 (W12 D1) additive: failure.engine_scope opsiyonel, required büyümedi."""
+    versions: dict[str, dict[str, str]] = _load_json(VERSIONS_PATH)
+    assert versions["scenario"] == {"current": "1.2.0", "min_accepted": "1.0.0"}
+    schema: dict[str, Any] = _load_json(_schema_path("scenario"))
+    assert schema.get("x-version") == "1.2.0"
+    root = _node_at(schema, "")
+    assert root is not None
+    assert set(root.get("required", [])) == FROZEN_REQUIRED_V100["scenario"][""]
+    failure = _node_at(schema, "properties/failure")
+    assert failure is not None
+    assert set(failure.get("required", [])) == FROZEN_REQUIRED_V100["scenario"][
+        "properties/failure"
+    ]
+    spec = failure["properties"]["engine_scope"]
+    assert spec["type"] == "string"
+    assert spec["enum"] == ["single", "all"]
+    assert spec["default"] == "single"
+    assert "engine_scope" not in failure.get("required", [])
 
 
 def test_examples_directory_is_exactly_the_contract_set() -> None:

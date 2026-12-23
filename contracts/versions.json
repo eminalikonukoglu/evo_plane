@@ -28,7 +28,7 @@
     "min_accepted": "1.0.0"
   },
   "scenario": {
-    "current": "1.1.0",
+    "current": "1.2.0",
     "min_accepted": "1.0.0"
   },
   "snapshot_manifest": {

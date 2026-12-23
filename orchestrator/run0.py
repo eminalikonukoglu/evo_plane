@@ -103,7 +103,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from airframe.definition import AircraftDefinition
+from airframe.definition import AircraftDefinition, default_aircraft_definition
 from airframe.evolve import GRADIENT_WING_TARGETS, ApplyResult, apply_actions
 from airframe.limit_box import DEFAULT_LIMIT_BOX
 from airframe.optimizer import ApplyOptimizedResult, apply_optimized, optimize_wing
@@ -292,7 +292,7 @@ def _generation_mesh(
     from airframe.mesh_export import export_aircraft_mesh  # lazy import
 
     if aircraft_def is None:
-        aircraft_def = AircraftDefinition.example().to_dict()
+        aircraft_def = default_aircraft_definition().to_dict()
     aircraft_id = str(aircraft_def.get("aircraft_id", plan.aircraft_id))
     export = export_aircraft_mesh(
         aircraft_def,
@@ -546,7 +546,7 @@ def run_generation(
         effective_aircraft_def = (
             dict(aircraft_def)
             if aircraft_def is not None
-            else AircraftDefinition.example().to_dict()
+            else default_aircraft_definition().to_dict()
         )
         aircraft_def_path = run_dir / AIRCRAFT_DEF_FILENAME
         _write_json(aircraft_def_path, effective_aircraft_def)
@@ -929,8 +929,12 @@ def _load_source_aircraft_def(
     """
     path = source_run_dir.parent / AIRCRAFT_DEF_FILENAME
     if not path.is_file():
-        return AircraftDefinition.example(), {
-            "source": "default: AircraftDefinition.example() (kaynak run dizininde aircraft_def.json yok — geriye uyum)",
+        return default_aircraft_definition(), {
+            "source": (
+                "default: default_aircraft_definition() (W12 D1 KAPI 1 fallback: "
+                "example() + geçici engine.count=1; kaynak run dizininde "
+                "aircraft_def.json yok — geriye uyum)"
+            ),
             "path": "",
         }
     payload = _load_json_object(path)
