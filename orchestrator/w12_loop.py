@@ -26,29 +26,61 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
    küçük gen jitter'ı (``JITTER_SIGMA`` = 0.03) ile BİR kez yeniden önerilir;
    hâlâ çakışıyorsa ``duplicate_fingerprint`` ile elenir (uçmaz; farklı gövde
    sayısını korur).
-2. **Sentez** — kalan her adaya ``synthesize_autopilot(cand_def,
-   DEFAULT_AUTOPILOT_DEF, seed=synth_seed)``; ``synth_seed = 1000 + ((g·40 + j·3)
-   mod 300)`` → A2 ayar havuzu ``1000 + (seed mod 1000)`` daima **1000–1299**
-   bandında (değerlendirme tohumu 1500+g ve onay tohumları 5000+ ile çakışmaz).
-   Varsayılan iş parçacığı: ``ProcessPoolExecutor``; işçi sayısı
-   ``resolve_synth_workers()`` = ``W12_SYNTH_WORKERS`` / ``EVO_WORKERS`` /
-   ``min(8, max(1, cpu−4))`` (RAM güvenliği için **≤ 8**). ``synth_workers=1``
-   ya da ``synthesize_fn`` verilirse süreç havuzu açılmaz (seri, test dostu).
-   ``not ok`` → ``synth_failed``.
-3. **Finalistler (4)** — sentezi ``ok`` adaylar ``objective.selected`` (parça
-   havuzu: descent+flare; küçük iyi) + ``margins.ok`` + ``ok`` şartıyla sıralanır,
-   ilk ``FINALISTS`` (4) finalist; kalanlar ``not_in_top4``. (Synthesis'ın kendi
-   segment skorları parça testidir; ekstra segment koşusu yok.)
-4. **Değerlendirme uçuşları** — ``eval_seed = 1500 + g`` (1000–1999 bandı);
-   ``gen_mission_scenarios(count, eval_seed)`` bir kez üretilir (CRN) ve şampiyon
-   + her finalist aynı havuzda ``run0.run_generation(..., use_twin_commands=True,
-   write_telemetry=False, write_snapshot=False, screen=False, workers=workers)``
-   ile slim koşulur (varsayılan ``count=20`` → 5×20 = 100 uçuş). Şampiyon = o an
-   mevcut (aircraft_def, autopilot_def); ilk nesil ``default_aircraft_definition()``
-   + ``DEFAULT_AUTOPILOT_DEF``. Her finalist için ``evaluate_promotion(cand_rows,
+2. **Sentez — ORTAK havuz (nesil içi karşılaştırılabilir objective)** — kalan
+   her adaya ``synthesize_autopilot(cand_def, DEFAULT_AUTOPILOT_DEF,
+   seed=synth_seed)``; **``synth_seed = W12_SYNTH_SEED_BASE + g = 1000 + g``**
+   (nesil içinde TÜM adaylar için AYNI tohum; A2 ayar havuzu
+   ``1000 + (seed mod 1000)`` = ``1000 + g`` → 1000–1066,
+   ``W12_MAX_GENERATIONS = 67`` ile 1299 bandı içinde; değerlendirme tohumu
+   1500+g ve onay tohumları 5000+ ile çakışmaz). **Gerekçe (KAPI 3 düzeltmesi):**
+   eski aday başına ``(g·40 + j·3) mod 300`` tohumu her adaya FARKLI ayar
+   senaryosu veriyordu — kolay havuzda düşük ``objective`` alan aday finalist
+   oluyordu; ortak havuzda objective'ler kıyaslanabilir. Varsayılan iş parçacığı:
+   ``ProcessPoolExecutor``; işçi sayısı ``resolve_synth_workers()`` =
+   ``W12_SYNTH_WORKERS`` / ``EVO_WORKERS`` / ``min(8, max(1, cpu−4))`` (RAM
+   güvenliği için **≤ 8**). ``synth_workers=1`` ya da ``synthesize_fn`` verilirse
+   süreç havuzu açılmaz (seri, test dostu). ``not ok`` → ``synth_failed``.
+3. **Uçuş ön elemesi (pre-screen) — finalist seçimi tam görev kanıtıyla** —
+   sentezi ``ok`` TÜM adaylar (≤ 16) için aynı değerlendirme havuzunun ilk
+   ``PRESCREEN_SCENARIOS`` (4) senaryosu (``gen_mission_scenarios(count,
+   eval_seed)[:4]``; ``eval_seed = 1500 + g``) tam görev slim uçuşlarıyla
+   koşulur (``use_twin_commands=True``, telemetri/snapshot yok). Varsayılan
+   ``_prescreen_candidates``: havuz öncesi her aday için
+   ``prepare_aircraft_variant`` seri çağrılır (varyantlar sentezden zaten
+   önbellekte), sonra tek ``multiprocessing.Pool(workers)`` ile ``(aday,
+   senaryo)`` görevleri üst düzey ``_prescreen_worker`` → ``runner_jsbsim.
+   runner.worker_entry([scenario], "", autopilot_def, use_twin_commands=True,
+   aircraft_def=...)``. Worker istisnası o uçuşu düşürür (``full`` sayılmaz) ve
+   ``errors``'a YAZILMAZ (aday eleme kanıtıdır; ``prescreen.error`` / eksik
+   satır olarak görünür). Test enjeksiyonu: ``prescreen_fn(configs, scenarios,
+   *, workers) -> {candidate_id: [row, ...]}`` (``configs`` öğesi
+   ``{candidate_id, aircraft_def, autopilot_def}``); verilirse gerçek havuz
+   açılmaz. Aday kaydı: ``prescreen = {flights, full, partial, failure,
+   crash_count, hard_landing_count, full_rate, scenario_ids,
+   scenarios_expected, error}``; ``full_rate = full / scenarios_expected``
+   (eksik/boş satır full sayılmaz). Bütçe: ``flight_budget_breakdown
+   ["prescreen"]`` = ``n_ok × 4`` (gerçek koşulan satır sayısı
+   ``flights_total``'a girer).
+4. **Finalistler (4) — yeni sıra** — sentezi ``ok`` adaylar arasında
+   ``(prescreen_crash_or_hard_landing_count asc, prescreen_full desc,
+   synthesis objective_selected asc, aday index asc)``; prescreen'de satırı
+   olmayan/hatalı aday **EN SONA**. İlk ``FINALISTS`` (4) finalist; kalanlar
+   ``not_in_top4``. Sentez-ok aday sayısı ≤ 4 ise hepsi finalist (prescreen yine
+   koşulur, raporlanır). **Gerekçe (KAPI 3 düzeltmesi):** segment objective'i
+   tam görev güvenliğini öngörmüyor (ör. en düşük objective'li aday 20
+   senaryoda 3 full + 13 no_touchdown_float); önce tam görevde kaza/sert iniş
+   yapmayanlar, sonra en çok full verenler, sonra segment objective'i gelir.
+5. **Değerlendirme uçuşları** — ``eval_seed = 1500 + g`` (1000–1999 bandı);
+   ``gen_mission_scenarios(count, eval_seed)`` bir kez üretilir (CRN; ilk 4
+   senaryosu ön elemede kullanılır) ve şampiyon + her finalist aynı havuzda
+   ``run0.run_generation(..., use_twin_commands=True, write_telemetry=False,
+   write_snapshot=False, screen=False, workers=workers)`` ile slim koşulur
+   (varsayılan ``count=20`` → 5×20 = 100 uçuş). Şampiyon = o an mevcut
+   (aircraft_def, autopilot_def); ilk nesil ``default_aircraft_definition()`` +
+   ``DEFAULT_AUTOPILOT_DEF``. Her finalist için ``evaluate_promotion(cand_rows,
    champ_rows, candidate_meta={"empty_kg": ..., "score_version": "w12-v1"},
    incumbent_meta=...)``; 20 çiftte güvenlik vetoları burada oluşur.
-5. **Umut veriyor + onay** — umut veren aday: ``safety.ok`` ve ``veto_reasons``
+6. **Umut veriyor + onay** — umut veren aday: ``safety.ok`` ve ``veto_reasons``
    boş VE (``fuel_delta_kg_per_nm < 0`` ya da ``pareto.candidate_dominates``).
    Umut verenlerin en iyisi (en düşük ``fuel_delta_kg_per_nm``; beraberlikte en
    düşük ``empty_kg``; sonra aday sırası) onaya gider:
@@ -63,7 +95,7 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
      ``held`` sayılır).
    ``promoted`` → şampiyon güncellenir; ``held`` → şampiyon kalır. Umut vermeyen
    ya da seçilmeyen finalistler ``held`` (gerekçe kayıtta). Onay yoksa 0 ek uçuş.
-6. **Katkı ayrıştırması** — nesilin en iyi finalisti (onaya giden ya da en iyi
+7. **Katkı ayrıştırması** — nesilin en iyi finalisti (onaya giden ya da en iyi
    sıralı) için aynı ``eval_seed`` havuzunda iki ek koşum: (a) aday gövde +
    ``DEFAULT_AUTOPILOT_DEF`` (``airframe_only``), (b) şampiyon gövde (terfi
    öncesi) + aday otopilot (``autopilot_only``); ayrıca ``combined`` (finalistin
@@ -72,19 +104,27 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
    ``td_speed_error_abs_median_kt``, ``safety_ok``/``vetoes``, ``max_g_land_p90``.
    2×``count`` ek uçuş (varsayılan 40). Diğer finalistlerde ``attribution``
    yalnız ``combined`` + ``None``.
-7. **CMA-ES güncellemesi** — yalnız kendi 8 örneklemi (λ=8) üzerinden, uygunluk
+8. **CMA-ES güncellemesi** — yalnız kendi 8 örneklemi (λ=8) üzerinden, uygunluk
    değeri küçük iyi (aşağıdaki sabitler); arşiv/çeşitlilik adayları enjeksiyondur
    (CMA dağılımını güncellemez), her adayın ``fitness`` değeri kayda yazılır.
-8. **Arşiv** — şampiyon değişince eski şampiyon + bu neslin güvenliği geçen iyi
+9. **Arşiv** — şampiyon değişince eski şampiyon + bu neslin güvenliği geçen iyi
    finalistleri arşive eklenir (``aircraft_fingerprint`` ile tekilleştirme; en
    iyi ``ARCHIVE_MAX``). Arşiv kaydı: ``{genes, x, aircraft_def, autopilot_def,
    gen, eval_full_rate, fuel_per_nm_kg, empty_kg, promoted, fingerprint, score}``.
-9. **Sabit aksiyon tablosu yön vermez** — w12 döngüsü eski ``evolve_generation``
-   aksiyon/morf/gradyan/keşif mekanizmasını KULLANMAZ; raporda ``actions_info``
-   ve ``actions_coverage`` yalnız bilgi olarak durur.
-10. **Aile nişleri** — rapor/state ``niches: {"conventional": {champion, archive,
+10. **Sabit aksiyon tablosu yön vermez** — w12 döngüsü eski ``evolve_generation``
+    aksiyon/morf/gradyan/keşif mekanizmasını KULLANMAZ; raporda ``actions_info``
+    ve ``actions_coverage`` yalnız bilgi olarak durur.
+11. **Aile nişleri** — rapor/state ``niches: {"conventional": {champion, archive,
     generations}}``; D3'te yalnız ``layout="conventional"`` kabul edilir (başka
     layout açık ``ValueError``; genişletme noktası hazır).
+
+Uçuş bütçesi (nesil başına; varsayılan ``count=20``)
+-----------------------------------------------------
+``base`` 5×20 = 100 (şampiyon + 4 finalist) + ``attribution`` 2×20 = 40 +
+``prescreen`` ``n_ok × 4`` (sentez-ok aday sayısı ≤ 16 → ≤ 64) + ``confirm``
+0 / 500 / 1000 (250 → 500 çift). ``flight_budget_breakdown`` dört kalemi taşır
+(``base, attribution, confirm, prescreen``); eski (prescreen'siz) state'lerde
+``prescreen`` 0 okunur.
 
 Uygunluk (fitness) sabitleri (küçük iyi)
 ----------------------------------------
@@ -115,9 +155,10 @@ Determinizm, durum ve resume
   ``safety_pass_rate``, ``distinct_airframes_flown``, ``flights_total``,
   ``flight_budget``, ``elapsed_s``, ``stopped_reason``, ``generations``, ...).
 * ``<root>/w12_events.jsonl``: ``gen_started``, ``candidate_screened``,
-  ``candidates_synthesized``, ``finalists_flown``, ``confirm_started``,
-  ``confirm_done``, ``promotion``/``held``, ``gen_completed``, ``stopped`` —
-  her kayıtta ``score_version`` + ``strategy="w12"``.
+  ``candidates_synthesized``, ``candidates_prescreened``, ``finalists_flown``,
+  ``confirm_started``, ``confirm_done``, ``promotion``/``held``,
+  ``gen_completed``, ``stopped`` — her kayıtta ``score_version`` +
+  ``strategy="w12"``.
 * ``resume=True``: state yoksa/bozuksa açık hata; state parametreleri çağrı
   argümanlarına üstündür; terminal durumda (``completed`` / ``base_failed``)
   yeni iş yapmaz raporu döner; ``time_budget`` taze bütçeyle sürer. Kesinti +
@@ -176,6 +217,8 @@ __all__ = [
     "FINALISTS",
     "JITTER_SIGMA",
     "MAX_STEP",
+    "PRESCREEN_SCENARIOS",
+    "PRESCREEN_TASK_TIMEOUT_S",
     "STOP_BASE_FAILED",
     "STOP_COMPLETED",
     "STOP_TIME_BUDGET",
@@ -268,10 +311,19 @@ STAGE_DUPLICATE: str = "duplicate_fingerprint"
 W12_SYNTH_SEED_BASE: int = 1000
 W12_SYNTH_SEED_MIN: int = 1000
 W12_SYNTH_SEED_MAX: int = 1299
-W12_SYNTH_SEED_MOD: int = 300
-W12_SYNTH_SEED_GEN_STRIDE: int = 40
-W12_SYNTH_SEED_CAND_STRIDE: int = 3
-#: Sentez tohumu: ``1000 + ((g·40 + j·3) mod 300)`` → A2 ayar havuzu 1000–1299.
+#: ORTAK sentez tohumu: ``1000 + g`` (nesil içinde TÜM adaylar aynı ayar havuzu
+#: ``1000 + (seed mod 1000) = 1000 + g``; ``W12_MAX_GENERATIONS=67`` → 1000–1066,
+#: 1000–1299 bandı içinde). Eski aday başına ``(g·40 + j·3) mod 300`` formülü
+#: KAPI 3 düzeltmesiyle kaldırıldı: farklı havuzlar → kıyaslanamaz objective.
+
+PRESCREEN_SCENARIOS: int = 4
+#: Uçuş ön elemesi: her sentez-ok aday için değerlendirme havuzunun ilk 4
+#: senaryosu (aynı ``eval_seed = 1500 + g``) tam görev slim uçuşu; finalist
+#: sırası bu kanıta dayanır (``prescreen`` kırılımı ``n_ok × 4`` uçuş).
+
+PRESCREEN_TASK_TIMEOUT_S: float = 180.0
+#: Ön eleme havuzunda tek ``(aday, senaryo)`` görevi için bekleme sınırı (sn);
+#: aşan görev satır üretmez (full sayılmaz), havuz kilitlenmez.
 
 W12_SYNTH_WORKERS_ENV: str = "W12_SYNTH_WORKERS"
 W12_SYNTH_WORKERS_MAX: int = 8
@@ -408,13 +460,24 @@ def confirm_seed2_for(generation: int) -> int:
     return confirm_seed_for(generation) + W12_CONFIRM_SEED_SECOND_OFFSET
 
 
-def synth_seed_for(generation: int, index: int) -> int:
-    """Aday sentez tohumu: ``1000 + ((g·40 + j·3) mod 300)`` → 1000–1299."""
-    offset = (
-        int(generation) * W12_SYNTH_SEED_GEN_STRIDE
-        + int(index) * W12_SYNTH_SEED_CAND_STRIDE
-    ) % W12_SYNTH_SEED_MOD
-    return int(W12_SYNTH_SEED_BASE + offset)
+def synth_seed_for(generation: int, index: int = 0) -> int:
+    """Ortak sentez tohumu: ``1000 + g`` (nesil içinde aday indeksinden BAĞIMSIZ).
+
+    Tüm adaylar aynı ayar havuzuyla sentezlenir (A2 havuz tohumu
+    ``1000 + (seed mod 1000) = 1000 + g``) → ``objective.selected`` değerleri
+    nesil içinde kıyaslanabilir (KAPI 3 düzeltmesi). ``index`` eski çağrı
+    imzasıyla uyum için korunmuştur, sonucu değiştirmez.
+
+    Raises:
+        ValueError: Tohum 1000–1299 bandı dışına çıkarsa (g > 299).
+    """
+    del index
+    seed = int(W12_SYNTH_SEED_BASE + int(generation))
+    if not W12_SYNTH_SEED_MIN <= seed <= W12_SYNTH_SEED_MAX:
+        raise ValueError(
+            f"sentez tohumu {seed} 1000–1299 bandı dışında (nesil {generation})"
+        )
+    return seed
 
 
 def encode_genes(genes: Mapping[str, Any]) -> list[float]:
@@ -1037,31 +1100,246 @@ def _synthesize_entries(
 # ------------------------------------------------------------- finalist / karar
 
 
-def _screening_sort_key(candidate: Mapping[str, Any]) -> tuple[float, int, int]:
-    """Parça testi sıralaması: ``objective.selected`` küçük iyi, sonra ``margins.ok``."""
+# --------------------------------------------------------------- uçuş ön elemesi
+
+
+def _row_is_crash(row: Mapping[str, Any]) -> bool:
+    """Ön eleme satırı kaza mı (``crash`` reason ya da ``crash_cause`` dolu)?"""
+    reasons = row.get("failure_reasons")
+    reason_list = (
+        [str(item) for item in reasons] if isinstance(reasons, (list, tuple)) else []
+    )
+    return "crash" in reason_list or bool(row.get("crash_cause"))
+
+
+def _row_is_hard_landing(row: Mapping[str, Any]) -> bool:
+    """Ön eleme satırı sert iniş mi (``hard_landing`` reason)?"""
+    reasons = row.get("failure_reasons")
+    reason_list = (
+        [str(item) for item in reasons] if isinstance(reasons, (list, tuple)) else []
+    )
+    return "hard_landing" in reason_list
+
+
+def _prescreen_record(
+    rows: Sequence[Mapping[str, Any]] | None, *, expected_scenarios: int
+) -> dict[str, Any]:
+    """Bir adayın ön eleme satırlarını özetler (``full_rate`` beklenen senaryo paydalı).
+
+    ``flights`` = dönen satır sayısı; ``full/partial/failure`` tüm satırlar
+    üzerinden (``infra_failure`` dahil satırlar full/partial değildir → failure);
+    ``crash_count``/``hard_landing_count`` W10 tanımıyla; ``full_rate =
+    full / expected_scenarios`` (boş/eksik satır full sayılmaz); ``error``
+    satır sayısı beklenenden azsa ``"eksik_satir: x/y"``.
+    """
+    raw_rows = [row for row in (rows or []) if isinstance(row, Mapping)]
+    full = 0
+    partial = 0
+    crash_count = 0
+    hard_landing_count = 0
+    present_ids: list[str] = []
+    for row in raw_rows:
+        scenario_id = row.get("scenario_id")
+        if scenario_id is not None and str(scenario_id) not in present_ids:
+            present_ids.append(str(scenario_id))
+        if row.get("infra_failure"):
+            continue
+        outcome = row.get("outcome")
+        if outcome == "full_success":
+            full += 1
+        elif outcome == "partial_success":
+            partial += 1
+        if _row_is_crash(row):
+            crash_count += 1
+        if _row_is_hard_landing(row):
+            hard_landing_count += 1
+    flights = len(raw_rows)
+    expected = max(1, int(expected_scenarios))
+    failure = max(0, flights - full - partial)
+    return {
+        "flights": int(flights),
+        "full": int(full),
+        "partial": int(partial),
+        "failure": int(failure),
+        "crash_count": int(crash_count),
+        "hard_landing_count": int(hard_landing_count),
+        "full_rate": float(min(1.0, float(full) / float(expected))),
+        "scenario_ids": present_ids,
+        "scenarios_expected": int(expected),
+        "error": None if flights >= expected else f"eksik_satir: {flights}/{expected}",
+    }
+
+
+def _prescreen_worker(
+    task: tuple[Any, ...],
+) -> tuple[str, str, dict[str, Any] | None, str | None]:
+    """``multiprocessing.Pool`` işçisi: ``(aday, senaryo)`` tam görev slim uçuşu.
+
+    Üst düzey (picklable) görev: ``(candidate_id, scenario, autopilot_def,
+    aircraft_def, cruise_speedup)`` → ``(candidate_id, scenario_id, row|None,
+    error|None)``. ``runner_jsbsim.runner.worker_entry`` doğrudan çağrılır
+    (``use_twin_commands=True``, telemetri yok). İstisna satır üretmez ve
+    ``errors``'a yazılmaz (aday eleme kanıtıdır).
+    """
+    candidate_id, scenario, autopilot_def, aircraft_def, cruise_speedup = task
+    scenario_id = str(scenario.get("scenario_id"))
+    try:
+        from runner_jsbsim.runner import worker_entry
+
+        summaries = worker_entry(
+            [copy.deepcopy(dict(scenario))],
+            "",
+            copy.deepcopy(dict(autopilot_def)),
+            telemetry_dir=None,
+            use_twin_commands=True,
+            cruise_speedup=float(cruise_speedup),
+            cancel_dir=None,
+            aircraft_def=copy.deepcopy(dict(aircraft_def)),
+        )
+    except Exception as exc:  # noqa: BLE001 — aday eleme kanıtı; errors'a yazılmaz
+        return str(candidate_id), scenario_id, None, f"{type(exc).__name__}: {exc}"
+    row = summaries[0] if summaries and isinstance(summaries[0], dict) else None
+    error = None if row is not None else "uçuş satırı üretilmedi"
+    return str(candidate_id), scenario_id, row, error
+
+
+def _prepare_variant_safe(flight_module: Any, aircraft_def: Mapping[str, Any]) -> bool:
+    """Aday varyantını önbelleğe ısıtır (seri); hata ``False`` döner.
+
+    Varyant üretimi başarısız olursa işçi de satır üretmez; bu bir aday eleme
+    kanıtıdır (altyapı hatası sayılmaz, ``errors``'a yazılmaz).
+    """
+    try:
+        flight_module.prepare_aircraft_variant(copy.deepcopy(dict(aircraft_def)))
+    except Exception:  # noqa: BLE001 — varyant hatası işçide satır üretmez
+        return False
+    return True
+
+
+def _prescreen_candidates(
+    configs: Sequence[Mapping[str, Any]],
+    scenarios: Sequence[Mapping[str, Any]],
+    *,
+    workers: int | None = None,
+    cruise_speedup: float = 1.0,
+) -> dict[str, list[dict[str, Any]]]:
+    """Gerçek uçuş ön elemesi: ``(aday, senaryo)`` görevleri tek ``Pool`` ile koşar.
+
+    Havuz öncesi her aday için ``prepare_aircraft_variant`` seri çağrılır
+    (varyantlar sentezden önbellekte; ~0,06 s/aday). İşçi sayısı
+    ``min(max(1, workers | resolve_workers()), görev sayısı)``; ``workers=1``
+    seri çalışır (süreç havuzu açılmaz). Sonuçlar aday ve senaryo sırasıyla
+    toplanır (tamamlanma sırası sonucu etkilemez); düşen görev satır üretmez.
+    """
+    scenario_list = [dict(item) for item in scenarios]
+    result: dict[str, list[dict[str, Any]]] = {
+        str(config["candidate_id"]): [] for config in configs
+    }
+    if not configs or not scenario_list:
+        return result
+    flight_module: Any = None
+    try:
+        from runner_jsbsim import flight as flight_module
+    except Exception:  # noqa: BLE001 — runner_jsbsim yoksa işçiler de satır üretmez
+        flight_module = None
+    if flight_module is not None:
+        for config in configs:
+            _prepare_variant_safe(flight_module, config["aircraft_def"])
+    tasks: list[tuple[Any, ...]] = [
+        (
+            str(config["candidate_id"]),
+            dict(scenario),
+            copy.deepcopy(dict(config["autopilot_def"])),
+            copy.deepcopy(dict(config["aircraft_def"])),
+            float(cruise_speedup),
+        )
+        for config in configs
+        for scenario in scenario_list
+    ]
+    worker_count = max(
+        1, min(int(workers) if workers else resolve_workers(), len(tasks))
+    )
+    collected: dict[tuple[str, str], dict[str, Any]] = {}
+    if worker_count == 1:
+        for task in tasks:
+            candidate_id, scenario_id, row, _error = _prescreen_worker(task)
+            if isinstance(row, dict):
+                collected[(candidate_id, scenario_id)] = row
+    else:
+        import multiprocessing
+
+        pool = multiprocessing.Pool(processes=worker_count)
+        try:
+            asyncs = [pool.apply_async(_prescreen_worker, (task,)) for task in tasks]
+            for task, async_result in zip(tasks, asyncs, strict=True):
+                candidate_id = str(task[0])
+                scenario_id = str(task[1].get("scenario_id"))
+                try:
+                    _cid, _sid, row, _error = async_result.get(
+                        timeout=PRESCREEN_TASK_TIMEOUT_S
+                    )
+                except Exception:  # noqa: BLE001 — düşen görev satır üretmez
+                    row = None
+                if isinstance(row, dict):
+                    collected[(candidate_id, scenario_id)] = row
+        finally:
+            pool.terminate()
+            pool.join()
+    for config in configs:
+        candidate_id = str(config["candidate_id"])
+        result[candidate_id] = [
+            collected[(candidate_id, str(scenario.get("scenario_id")))]
+            for scenario in scenario_list
+            if (candidate_id, str(scenario.get("scenario_id"))) in collected
+        ]
+    return result
+
+
+def _prescreen_sort_key(candidate: Mapping[str, Any]) -> tuple[int, int, int, float, int]:
+    """Finalist sırası (KAPI 3 düzeltmesi): önce tam görev kanıtı, sonra segment objective.
+
+    Sıra: (1) prescreen'de satırı olanlar önce — satırsız/hatalı aday **en
+    sona**; (2) ``crash_count + hard_landing_count`` artan (tam görevde kaza/sert
+    iniş yapmayanlar önce); (3) ``full`` azalan (4/4 → 3/4 → ...); (4)
+    ``synthesis.objective_selected`` artan (küçük iyi; ortak ayar havuzu →
+    kıyaslanabilir); (5) aday indeksi artan.
+    """
+    prescreen = (
+        candidate.get("prescreen")
+        if isinstance(candidate.get("prescreen"), Mapping)
+        else {}
+    )
+    flights = int(prescreen.get("flights", 0) or 0)
+    no_rows = 0 if flights > 0 else 1
+    crash_or_hard = int(prescreen.get("crash_count", 0) or 0) + int(
+        prescreen.get("hard_landing_count", 0) or 0
+    )
+    full = int(prescreen.get("full", 0) or 0)
     synthesis = candidate.get("synthesis") or {}
     objective = _finite(synthesis.get("objective_selected"))
     if objective is None:
         objective = _finite(synthesis.get("objective_stage1"))
     if objective is None:
         objective = math.inf
-    margins_ok = 0 if (synthesis.get("margins") or {}).get("ok") else 1
-    return (float(objective), margins_ok, int(candidate["index"]))
+    return (no_rows, crash_or_hard, -full, float(objective), int(candidate["index"]))
 
 
 def _select_finalists(candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Sentezi ``ok`` adaylardan parça testi sıralamasıyla ilk 4 finalist.
+    """Sentezi ``ok`` adaylardan ilk 4 finalist (yeni sıra: ön eleme + objective).
 
-    Döndürülen öğeler ``candidates`` içindeki AYNI sözlük nesneleridir (kopya
-    değil): uçuş/onay/atıf alanları (``stage="flown"``, ``screening``, ...)
-    böylece nesil kaydındaki aday listesine de yansır.
+    Sıra ``_prescreen_sort_key``: satırı olanlar → kaza+sert iniş az → full çok
+    → ortak havuz objective küçük → aday indeksi. Döndürülen öğeler
+    ``candidates`` içindeki AYNI sözlük nesneleridir (kopya değil): uçuş/onay/
+    atıf alanları (``stage="flown"``, ``screening``, ...) böylece nesil
+    kaydındaki aday listesine de yansır. Sentez-ok aday sayısı ≤ 4 ise hepsi
+    döner (prescreen yine koşulur, raporlanır).
     """
     synthesized = [
         candidate
         for candidate in candidates
         if candidate.get("stage") == "synthesized"
     ]
-    synthesized.sort(key=_screening_sort_key)
+    synthesized.sort(key=_prescreen_sort_key)
     return synthesized[:FINALISTS]
 
 
@@ -1186,6 +1464,7 @@ class _W12Loop:
         screen_fn: Callable[..., dict] | None,
         synthesize_fn: Callable[..., dict] | None,
         run_fn: Callable[..., dict] | None,
+        prescreen_fn: Callable[..., dict[str, list[dict[str, Any]]]] | None = None,
         resume: bool,
     ) -> None:
         self.root = Path(root)
@@ -1204,9 +1483,11 @@ class _W12Loop:
         self._screen_fn_arg = screen_fn
         self.synthesize_fn = synthesize_fn
         self._run_fn_arg = run_fn
+        self._prescreen_fn_arg = prescreen_fn
         self._propose_fn: Callable[..., dict] | None = None
         self._screen_fn: Callable[..., dict] | None = None
         self._run_fn: Callable[..., dict] | None = None
+        self._prescreen_fn: Callable[..., dict[str, list[dict[str, Any]]]] | None = None
         self.resumed = bool(resume)
         self.already_finished = False
         self._call_t0 = time.perf_counter()
@@ -1223,6 +1504,7 @@ class _W12Loop:
             "base": 0,
             "attribution": 0,
             "confirm": 0,
+            "prescreen": 0,
         }
         self.seen_aircraft_fps: list[str] = []
         self.distinct_airframes_flown: list[str] = []
@@ -1413,10 +1695,12 @@ class _W12Loop:
         self.flight_budget = int(payload["flight_budget"])
         breakdown = payload.get("flight_budget_breakdown")
         if isinstance(breakdown, dict):
+            # ``prescreen`` D3 KAPI 3 düzeltmesiyle eklendi; eski state'lerde yok → 0.
             self.budget_breakdown = {
                 "base": int(breakdown.get("base", 0)),
                 "attribution": int(breakdown.get("attribution", 0)),
                 "confirm": int(breakdown.get("confirm", 0)),
+                "prescreen": int(breakdown.get("prescreen", 0)),
             }
         for key in ("seen_aircraft_fps", "distinct_airframes_flown"):
             value = payload.get(key, [])
@@ -2042,6 +2326,7 @@ class _W12Loop:
             "propose_s": 0.0,
             "screen_s": 0.0,
             "synth_s": 0.0,
+            "prescreen_s": 0.0,
             "eval_s": 0.0,
             "attribution_s": 0.0,
             "confirm_s": 0.0,
@@ -2320,7 +2605,110 @@ class _W12Loop:
             },
         )
 
-        # ---- 3) parça testleriyle 4 finalist ---------------------------------
+        # ---- 3) uçuş ön elemesi (tam görev; finalist sırası bu kanıta dayanır) -
+        from scenarios.mission import gen_mission_scenarios
+
+        eval_scenarios = gen_mission_scenarios(int(self.count), int(eval_seed))
+        prescreen_scenarios = [dict(item) for item in eval_scenarios[:PRESCREEN_SCENARIOS]]
+        synthesized_cands = [
+            candidate for candidate in candidates if candidate["stage"] == "synthesized"
+        ]
+        prescreen_full_total = 0
+        prescreen_flights_total = 0
+        if synthesized_cands and prescreen_scenarios:
+            self.flight_budget += len(synthesized_cands) * len(prescreen_scenarios)
+            self.budget_breakdown["prescreen"] += len(synthesized_cands) * len(
+                prescreen_scenarios
+            )
+            prescreen_configs = [
+                {
+                    "candidate_id": candidate["candidate_id"],
+                    "aircraft_def": candidate["aircraft_def"],
+                    "autopilot_def": candidate["autopilot_def"],
+                }
+                for candidate in synthesized_cands
+            ]
+            if self._prescreen_fn is None:
+                if self._prescreen_fn_arg is not None:
+                    self._prescreen_fn = self._prescreen_fn_arg
+                else:
+
+                    def _default_prescreen(
+                        configs: Sequence[Mapping[str, Any]],
+                        scenarios: Sequence[Mapping[str, Any]],
+                        *,
+                        workers: int | None = None,
+                    ) -> dict[str, list[dict[str, Any]]]:
+                        return _prescreen_candidates(
+                            configs,
+                            scenarios,
+                            workers=workers,
+                            cruise_speedup=float(self.cruise_speedup),
+                        )
+
+                    self._prescreen_fn = _default_prescreen
+            t_phase = time.perf_counter()
+            try:
+                raw_prescreen = self._prescreen_fn(
+                    prescreen_configs, prescreen_scenarios, workers=self.workers
+                )
+            except Exception as exc:  # noqa: BLE001 — havuz düzeyi hata: kanıt yok, döngü sürer
+                raw_prescreen = {}
+                self.errors.append(
+                    {
+                        "generation": int(generation),
+                        "stage": "prescreen",
+                        "config": "-",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+            timings["prescreen_s"] += time.perf_counter() - t_phase
+            for candidate in synthesized_cands:
+                rows = (
+                    raw_prescreen.get(candidate["candidate_id"])
+                    if isinstance(raw_prescreen, Mapping)
+                    else None
+                )
+                rows_list = (
+                    [row for row in rows if isinstance(row, Mapping)]
+                    if isinstance(rows, list)
+                    else []
+                )
+                self.flights_total += len(rows_list)
+                candidate["prescreen"] = _prescreen_record(
+                    rows_list, expected_scenarios=len(prescreen_scenarios)
+                )
+                prescreen_full_total += int(candidate["prescreen"]["full"])
+                prescreen_flights_total += int(candidate["prescreen"]["flights"])
+        else:
+            for candidate in synthesized_cands:
+                candidate["prescreen"] = _prescreen_record(
+                    [], expected_scenarios=max(1, len(prescreen_scenarios))
+                )
+        self._emit(
+            "candidates_prescreened",
+            {
+                "generation": f"{generation:03d}",
+                "n": str(len(synthesized_cands)),
+                "scenarios": str(len(prescreen_scenarios)),
+                "flights": str(prescreen_flights_total),
+                "full": str(prescreen_full_total),
+                "budget": str(len(synthesized_cands) * len(prescreen_scenarios)),
+                "wall_s": f"{timings['prescreen_s']:.2f}",
+            },
+        )
+        prescreen_record = {
+            "candidates": len(synthesized_cands),
+            "scenarios": len(prescreen_scenarios),
+            "scenario_ids": [str(item.get("scenario_id")) for item in prescreen_scenarios],
+            "flights": int(prescreen_flights_total),
+            "full": int(prescreen_full_total),
+            "budget": int(
+                self.budget_breakdown["prescreen"] - breakdown_start.get("prescreen", 0)
+            ),
+        }
+
+        # ---- 4) finalistler (4): önce ön eleme kanıtı, sonra segment objective -
         finalist_cands = _select_finalists(candidates)
         finalist_ids = {candidate["candidate_id"] for candidate in finalist_cands}
         for candidate in candidates:
@@ -2330,10 +2718,7 @@ class _W12Loop:
                 else:
                     candidate["stage"] = STAGE_NOT_FINALIST
 
-        # ---- 4) değerlendirme uçuşları (aynı eval_seed havuzu; CRN) -----------
-        from scenarios.mission import gen_mission_scenarios
-
-        eval_scenarios = gen_mission_scenarios(int(self.count), int(eval_seed))
+        # ---- 5) değerlendirme uçuşları (aynı eval_seed havuzu; CRN) -----------
         t_phase = time.perf_counter()
         champ_run = self._run_config(
             stage="eval_champion",
@@ -2386,6 +2771,7 @@ class _W12Loop:
                 },
                 "candidates": [_candidate_record(item) for item in candidates],
                 "counts": _generation_counts(candidates, finalist_cands, synth_ok, synth_failed),
+                "prescreen": prescreen_record,
                 "finalist_ids": [],
                 "promising": [],
                 "selected_candidate_id": None,
@@ -2740,6 +3126,7 @@ class _W12Loop:
             },
             "candidates": [_candidate_record(item) for item in candidates],
             "counts": _generation_counts(candidates, finalist_cands, synth_ok, synth_failed),
+            "prescreen": prescreen_record,
             "finalist_ids": [item["candidate_id"] for item in finalist_cands],
             "promising": [item["candidate_id"] for item in promising],
             "selected_candidate_id": (
@@ -2910,6 +3297,7 @@ def _candidate_record(candidate: Mapping[str, Any]) -> dict[str, Any]:
         "propose": candidate.get("propose"),
         "screen": candidate.get("screen"),
         "synthesis": candidate.get("synthesis"),
+        "prescreen": candidate.get("prescreen"),
         "is_finalist": bool(candidate.get("is_finalist", False)),
         "flown": candidate.get("stage") == STAGE_FLOWN,
         "eval_flights": candidate.get("eval_flights"),
@@ -2944,6 +3332,9 @@ def _generation_counts(
         "screen_failed": stage_counts.get(STAGE_SCREEN_FAILED, 0),
         "synthesized_ok": int(synth_ok),
         "synth_failed": int(synth_failed),
+        "prescreened": sum(
+            1 for item in candidates if isinstance(item.get("prescreen"), Mapping)
+        ),
         "not_in_top4": stage_counts.get(STAGE_NOT_FINALIST, 0),
         "finalists": len(finalist_cands),
         "flown": sum(1 for item in finalist_cands if item["stage"] == STAGE_FLOWN),
@@ -3012,6 +3403,7 @@ def run_w12_generations(
     screen_fn: Callable[..., dict] | None = None,
     synthesize_fn: Callable[..., dict] | None = None,
     run_fn: Callable[..., dict] | None = None,
+    prescreen_fn: Callable[..., dict[str, list[dict[str, Any]]]] | None = None,
 ) -> dict[str, Any]:
     """W12 evrim döngüsünü yürütür ve KAPI 3 raporunu döndürür (``w12-v1``).
 
@@ -3039,6 +3431,14 @@ def run_w12_generations(
         propose_fn / screen_fn / synthesize_fn / run_fn: Test enjeksiyonu için
             isteğe bağlı fonksiyonlar (``None`` → gerçek A3/A2/run0 fonksiyonları;
             ``synthesize_fn`` verilirse süreç havuzu açılmaz, seri çağrılır).
+        prescreen_fn: Uçuş ön elemesi enjeksiyonu:
+            ``prescreen_fn(configs, scenarios, *, workers) -> {candidate_id:
+            [row, ...]}`` (``configs``: ``[{candidate_id, aircraft_def,
+            autopilot_def}]``; ``scenarios``: değerlendirme havuzunun ilk
+            ``PRESCREEN_SCENARIOS`` = 4 senaryosu). Verilirse gerçek
+            ``multiprocessing.Pool`` + JSBSim uçuşları açılmaz. Varsayılan
+            ``_prescreen_candidates`` (``worker_entry`` ile tam görev slim
+            uçuşları; işçi sayısı = ``workers``).
 
     Returns:
         Rapor sözlüğü (``w12_report.json`` ile aynı): ``strategy="w12"``,
@@ -3071,6 +3471,7 @@ def run_w12_generations(
                 screen_fn=screen_fn,
                 synthesize_fn=synthesize_fn,
                 run_fn=run_fn,
+                prescreen_fn=prescreen_fn,
                 resume=True,
             )
         except FileNotFoundError:
@@ -3124,6 +3525,7 @@ def run_w12_generations(
         screen_fn=screen_fn,
         synthesize_fn=synthesize_fn,
         run_fn=run_fn,
+        prescreen_fn=prescreen_fn,
         resume=False,
     )
     loop._save_state()

@@ -1064,11 +1064,15 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
         print(f"Nesil başına uçuş: {count} senaryo/config × 5 config (4 finalist + şampiyon)")
         print(
             "Aday akışı       : 16 aday = 8 CMA-ES + 4 arşiv/elit + 4 çeşitlilik → "
-            "screen → sentez → parça testiyle 4 finalist"
+            "screen → sentez (ortak havuz) → uçuş ön elemesi (ilk 4 senaryo) → 4 finalist"
         )
         print(
-            f"Sentez tohumları : {W12_SYNTH_SEED_BASE} + ((g·40 + j·3) mod 300) → "
-            f"ayar havuzu {W12_SYNTH_SEED_MIN}–{W12_SYNTH_SEED_MAX}"
+            f"Sentez tohumları : {W12_SYNTH_SEED_BASE} + g (nesil içi TÜM adaylar aynı "
+            f"ayar havuzu) → {W12_SYNTH_SEED_MIN}–{W12_SYNTH_SEED_MAX} bandı"
+        )
+        print(
+            "Ön eleme         : finalist sırası = (kaza+sert iniş az, 4/4 full, "
+            "ortak-havuz objective, aday sırası); bütçe n_ok×4 ≤ 64 uçuş/nesil"
         )
         print(f"Değerlendirme    : eval_seed = 1500+g ({eval_seeds}{' …' if n > 6 else ''})")
         print(
@@ -1084,7 +1088,8 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
             "(sentez havuzu en fazla 8; W12_SYNTH_WORKERS/EVO_WORKERS)"
         )
         print(
-            "Uçuş bütçesi     : nesil başına 100 (5×20) + atıf 40 + onay 0/500/1000"
+            "Uçuş bütçesi     : nesil başına 100 (5×20) + atıf 40 + ön eleme ≤ 64 "
+            "(n_ok×4) + onay 0/500/1000"
         )
         if early_stop_flag:
             print("Not              : w12'de plateau erken duruşu yok; --no-early-stop yok sayılır")
@@ -1201,6 +1206,7 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
         f"Uçuş / bütçe     : {report.get('flights_total')} / {report.get('flight_budget')} "
         f"(taban {report.get('flight_budget_breakdown', {}).get('base', 0)}, "
         f"atıf {report.get('flight_budget_breakdown', {}).get('attribution', 0)}, "
+        f"ön eleme {report.get('flight_budget_breakdown', {}).get('prescreen', 0)}, "
         f"onay {report.get('flight_budget_breakdown', {}).get('confirm', 0)})"
     )
     print(f"Durma nedeni     : {reason}")

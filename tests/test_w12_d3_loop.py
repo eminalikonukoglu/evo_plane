@@ -4,14 +4,16 @@ Sahte ``propose_airframe`` / ``screen_definition`` / ``synthesize_autopilot`` /
 ``run_generation`` enjeksiyonlarıyla (gerçek aerosandbox/JSBSim/sentez yok;
 tamamı hızlıdır) sınananlar:
 
-* aday akışı/sıra (16 = 8 CMA + 4 arşiv/elit + 4 LHS; tohum bantları; finalist
-  seçimi; ``run_fn`` çağrı sözleşmesi — CRN ortak senaryolar, slim bayraklar),
+* aday akışı/sıra (16 = 8 CMA + 4 arşiv/elit + 4 LHS; tohum bantları; ortak
+  sentez tohumu ``1000 + g``; uçuş ön elemesi ``prescreen_fn`` — ilk 4 senaryo,
+  yeni finalist sırası; ``run_fn`` çağrı sözleşmesi — CRN ortak senaryolar, slim
+  bayraklar),
 * eleme yolları (``propose_failed`` / ``screen_failed`` / ``duplicate_fingerprint``
   + jitter / ``synth_failed`` / ``flight_error``; istisna → ``errors`` kaydı;
   gen 0 şampiyon uçuşu → ``stopped_reason="base_failed"``),
 * seçim/onay (20 çiftte ``evaluate_promotion``; umut veren tanımı; en iyi seçim;
   250 → 500 kademesi; 250'de doğrudan promoted / held; ``held`` → şampiyon sabit;
-  uçuş bütçesi 100/40/0-500-1000),
+  uçuş bütçesi 100/40/ön eleme ≤64/0-500-1000),
 * katkı ayrıştırması (en iyi finalistte 4 blok; diğerlerinde yalnız combined),
 * arşiv / CMA-ES güncellemesi / ``W12CmaEs`` sözleşmesi,
 * determinizm, resume (kesintisizle aynı; terminal resume iş yapmaz; eksik/bozuk/
@@ -29,6 +31,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import random
 from pathlib import Path
@@ -138,6 +141,75 @@ def fake_synthesize(aircraft_def: dict, base_autopilot: dict, *, seed: int = 0) 
         "objective": {"weights": {}, "stage1": objective, "stage2": None, "selected": objective},
         "elapsed_s": 0.0,
     }
+
+
+PRESCREEN_SKIP = "skip"
+
+
+def _prescreen_row(scenario: dict, **overrides: Any) -> dict:
+    """Tek ön eleme satırı (varsayılan: tam başarı)."""
+    row: dict[str, Any] = {
+        "scenario_id": str(scenario["scenario_id"]),
+        "outcome": "full_success",
+        "failure_reasons": [],
+    }
+    row.update(overrides)
+    row["scenario_id"] = str(scenario["scenario_id"])
+    return row
+
+
+def make_fake_prescreen(rules: Any = None, *, calls: list[dict[str, Any]] | None = None):
+    """Sahte uçuş ön elemesi (gerçek JSBSim havuzu AÇILMAZ).
+
+    ``rules(config, scenario, index)`` → satır alanları sözlüğü (varsayılan
+    ``{"outcome": "full_success", "failure_reasons": []}`` üzerine eklenir; ör.
+    ``{"outcome": "failure", "failure_reasons": ["crash"]}``), ``PRESCREEN_SKIP``
+    (o aday × senaryo için satır üretilmez → eksik satır) ya da ``None`` /
+    ``{}`` (varsayılan tam başarı). ``rules=None`` → tüm aday × senaryolar
+    ``full_success``. ``calls`` verilirse her çağrının sözleşmesi kaydedilir.
+    """
+
+    def fake_prescreen(
+        configs: Any, scenarios: Any, *, workers: int | None = None
+    ) -> dict[str, list[dict]]:
+        config_list = list(configs)
+        scenario_list = list(scenarios)
+        if calls is not None:
+            calls.append(
+                {
+                    "candidate_ids": [str(c["candidate_id"]) for c in config_list],
+                    "config_keys": [set(c.keys()) for c in config_list],
+                    "aircraft_defs": [
+                        copy.deepcopy(dict(c["aircraft_def"])) for c in config_list
+                    ],
+                    "autopilot_names": [
+                        str((c.get("autopilot_def") or {}).get("name"))
+                        for c in config_list
+                    ],
+                    "scenarios": [str(s["scenario_id"]) for s in scenario_list],
+                    "scenario_seeds": [s.get("seed") for s in scenario_list],
+                    "workers": workers,
+                }
+            )
+        result: dict[str, list[dict]] = {}
+        for config in config_list:
+            rows: list[dict] = []
+            for index, scenario in enumerate(scenario_list):
+                spec = rules(config, scenario, index) if rules is not None else None
+                if spec == PRESCREEN_SKIP:
+                    continue
+                row = _prescreen_row(scenario)
+                if isinstance(spec, dict):
+                    row.update(spec)
+                    row["scenario_id"] = str(scenario["scenario_id"])
+                rows.append(row)
+            result[str(config["candidate_id"])] = rows
+        return result
+
+    return fake_prescreen
+
+
+fake_prescreen = make_fake_prescreen()
 
 
 def _rows_for(
@@ -258,6 +330,9 @@ def run_fake(root: Path, **kwargs: Any) -> tuple[dict[str, Any], list[dict[str, 
         screen_fn=kwargs.pop("screen_fn", fake_screen),
         synthesize_fn=kwargs.pop("synthesize_fn", fake_synthesize),
         run_fn=fake_run,
+        # Varsayılan sahte ön eleme ŞART: verilmezse döngü gerçek JSBSim
+        # havuzunu (_prescreen_candidates → worker_entry) açar.
+        prescreen_fn=kwargs.pop("prescreen_fn", fake_prescreen),
         workers=kwargs.pop("workers", 2),
         synth_workers=kwargs.pop("synth_workers", 1),
         **kwargs,
@@ -328,25 +403,35 @@ def test_constants_seed_bands_and_helpers() -> None:
     assert w12_loop.MAX_STEP == 0.10
     assert w12_loop.W12_SYNTH_SEED_BASE == 1000
     assert w12_loop.W12_SYNTH_SEED_MIN == 1000 and w12_loop.W12_SYNTH_SEED_MAX == 1299
+    assert w12_loop.PRESCREEN_SCENARIOS == 4
+    assert w12_loop.PRESCREEN_TASK_TIMEOUT_S == 180.0
     assert w12_loop.W12_EVAL_SEED_BASE == 1500
     assert w12_loop.W12_CONFIRM_SEED_BASE == 5000
     assert len(w12_loop.W12_GENE_KEYS) == 10 == CMA_DIM
-    # Değerli tohum bantları: sentez 1000–1299 tekil; eval 1500+g; onay 5000+15g (+7).
+    # Değerli tohum bantları: ORTAK sentez tohumu 1000+g (KAPI 3 düzeltmesi: nesil
+    # içi TÜM adaylar aynı ayar havuzu → 16 aday aynı tohum); eval 1500+g; onay
+    # 5000+15g (+7).
     for generation in range(w12_loop.W12_MAX_GENERATIONS):
         assert 1000 <= w12_loop.eval_seed_for(generation) <= 1999
         seeds = [w12_loop.synth_seed_for(generation, j) for j in range(16)]
-        assert len(set(seeds)) == 16
+        assert seeds == [1000 + generation] * 16
+        assert len(set(seeds)) == 1
         assert all(1000 <= seed <= 1299 for seed in seeds)
         assert 5000 <= w12_loop.confirm_seed_for(generation) <= 5999
         assert 5000 <= w12_loop.confirm_seed2_for(generation) <= 5999
         assert w12_loop.confirm_seed2_for(generation) == w12_loop.confirm_seed_for(generation) + 7
     with pytest.raises(ValueError, match="onay tohumu bandı"):
         w12_loop.confirm_seed_for(67)
-    # Tohum formülü: 1000 + ((g·40 + j·3) mod 300).
+    # Ortak sentez tohumu: 1000 + g; aday indeksi (j) sonucu DEĞİŞTİRMEZ.
     assert w12_loop.synth_seed_for(0, 0) == 1000
-    assert w12_loop.synth_seed_for(0, 1) == 1003
-    assert w12_loop.synth_seed_for(1, 0) == 1040
-    assert w12_loop.synth_seed_for(8, 0) == 1000 + (320 % 300)
+    assert w12_loop.synth_seed_for(0, 1) == 1000
+    assert w12_loop.synth_seed_for(0, 15) == 1000
+    assert w12_loop.synth_seed_for(1, 0) == 1001
+    assert w12_loop.synth_seed_for(5, 9) == 1005 == w12_loop.synth_seed_for(5)
+    assert w12_loop.synth_seed_for(66, 15) == 1066
+    assert all(w12_loop.synth_seed_for(g, 3) == 1000 + g for g in range(67))
+    with pytest.raises(ValueError, match="sentez tohumu"):
+        w12_loop.synth_seed_for(300, 0)
     assert w12_loop.eval_seed_for(0) == 1500 and w12_loop.eval_seed_for(5) == 1505
     assert w12_loop.confirm_seed_for(0) == 5000 and w12_loop.confirm_seed_for(1) == 5015
     # derive_seed deterministik ve süreç bağımsız (sha256); farklı girdi → farklı tohum.
@@ -418,10 +503,15 @@ def test_two_generation_flow_report_state_events(tmp_path: Path) -> None:
     assert len(set(report["distinct_airframe_fingerprints"])) == 9
     assert report["safety_finalists"] == {"total": 8, "passed": 8}
     assert report["safety_pass_rate"] == pytest.approx(1.0)
-    assert report["flights_total"] == 1780
-    assert report["flight_budget"] == 1780
-    assert report["flight_budget_breakdown"] == {"base": 200, "attribution": 80, "confirm": 1500}
+    # Bütçe (KAPI 3 düzeltmesi: ön eleme dâhil): taban 200 + atıf 80 + onay 1500 +
+    # ön eleme 120 (gen0 14×4=56, gen1 16×4=64) = 1900.
+    assert report["flights_total"] == 1900
+    assert report["flight_budget"] == 1900
+    assert report["flight_budget_breakdown"] == {
+        "base": 200, "attribution": 80, "confirm": 1500, "prescreen": 120,
+    }
     assert report["flights_total"] == sum(gen["flights"] for gen in report["generations"])
+    assert report["flight_budget"] == sum(report["flight_budget_breakdown"].values())
     assert report["flight_budget"] >= report["flights_total"]
     assert "sabit aksiyon tablosu" in report["actions_info"]
     assert report["actions_coverage"]["used_for_direction"] is False
@@ -454,20 +544,60 @@ def test_two_generation_flow_report_state_events(tmp_path: Path) -> None:
         assert counts["archive"] == 4 and counts["diversity"] == 4
         assert counts["synthesized_ok"] + counts["synth_failed"] + counts["propose_failed"] \
             + counts["screen_failed"] + counts["duplicate_fingerprint"] == 16
+        assert counts["prescreened"] == counts["synthesized_ok"]
         assert counts["finalists"] <= 4 and counts["finalists"] >= 1
         assert counts["not_in_top4"] == counts["synthesized_ok"] - counts["finalists"]
         assert len(record["candidates"]) == 16
         candidates = record["candidates"]
         assert [c["candidate_id"] for c in candidates] == [f"g{generation:03d}-c{i:02d}" for i in range(16)]
         assert [c["source"] for c in candidates] == ["cma"] * 8 + ["archive"] * 4 + ["diversity"] * 4
+        # ORTAK sentez tohumu (KAPI 3 düzeltmesi): nesil içi TÜM adaylar 1000+g.
         seeds = [c["synth_seed"] for c in candidates]
-        assert len(set(seeds)) == 16 and all(1000 <= seed <= 1299 for seed in seeds)
-        assert seeds == [w12_loop.synth_seed_for(generation, j) for j in range(16)]
+        assert seeds == [1000 + generation] * 16
+        assert all(
+            c["synthesis"] is None or c["synthesis"]["seed"] == 1000 + generation
+            for c in candidates
+        )
         finalist_ids = record["finalist_ids"]
-        finalists = [c for c in candidates if c["candidate_id"] in finalist_ids]
+        by_id = {c["candidate_id"]: c for c in candidates}
+        finalists = [by_id[cid] for cid in finalist_ids]  # finalist sırasıyla (sıra kuralı)
         assert len(finalists) == counts["finalists"] == 4
         assert all(c["is_finalist"] and c["flown"] and c["stage"] == "flown" for c in finalists)
         assert all(c["screening"] is not None and c["eval_rows_summary"] is not None for c in finalists)
+        # Ön eleme: sentez-ok her aday ilişkili 4 senaryoda full; finalist sırası
+        # _prescreen_sort_key (all-full → objective_selected asc, index asc).
+        prescreened = [c for c in candidates if c["prescreen"] is not None]
+        assert [c["candidate_id"] for c in prescreened] == [
+            c["candidate_id"] for c in candidates
+            if c["synthesis"] is not None and c["synthesis"]["ok"]
+        ]
+        expected_order = sorted(prescreened, key=w12_loop._prescreen_sort_key)
+        assert finalist_ids == [c["candidate_id"] for c in expected_order[:4]]
+        ps_ids = [f"m{1500 + generation}-{i:06d}" for i in range(4)]
+        for c in candidates:
+            ps = c["prescreen"]
+            if c["synthesis"] is not None and c["synthesis"]["ok"]:
+                assert set(ps) == {
+                    "flights", "full", "partial", "failure", "crash_count",
+                    "hard_landing_count", "full_rate", "scenario_ids",
+                    "scenarios_expected", "error",
+                }
+                assert ps == {
+                    "flights": 4, "full": 4, "partial": 0, "failure": 0, "crash_count": 0,
+                    "hard_landing_count": 0, "full_rate": 1.0, "scenario_ids": ps_ids,
+                    "scenarios_expected": 4, "error": None,
+                }
+            else:
+                assert ps is None  # sentez-ok olmayan aday ön elemeye girmez
+        assert record["prescreen"] == {
+            "candidates": counts["synthesized_ok"],
+            "scenarios": 4,
+            "scenario_ids": ps_ids,
+            "flights": counts["synthesized_ok"] * 4,
+            "full": counts["synthesized_ok"] * 4,
+            "budget": counts["synthesized_ok"] * 4,
+        }
+        assert record["timings"]["prescreen_s"] >= 0.0
         for c in candidates:
             if c["candidate_id"] not in finalist_ids and c["stage"] == "not_in_top4":
                 assert finalists[0]["synthesis"]["objective_selected"] <= c["synthesis"]["objective_selected"] + 1e-9
@@ -491,11 +621,23 @@ def test_two_generation_flow_report_state_events(tmp_path: Path) -> None:
         assert len(record["cma_after"]["mean"]) == 10
         assert record["cma_after"]["update"] is not None
         assert record["score_version"] == "w12-v1" and record["strategy"] == "w12"
-        # Bütçe: taban 100, atıf 40; onay gen0'da 250→promoted (500), gen1'de 250→500→held (1000).
+        # Bütçe: taban 100, atıf 40, ön eleme n_ok×4; onay gen0'da 250→promoted (500),
+        # gen1'de 250→500→held (1000).
     gen0, gen1 = report["generations"]
-    assert gen0["flight_budget_breakdown"] == {"base": 100, "attribution": 40, "confirm": 500}
-    assert gen1["flight_budget_breakdown"] == {"base": 100, "attribution": 40, "confirm": 1000}
-    assert gen0["flights"] == 640 and gen1["flights"] == 1140
+    # Gen0'da 14 sentez-ok (2 ekran reddi: g000-c08, g000-c11 — sweep > 43,5) → ön eleme 56;
+    # gen1'de 16 sentez-ok → ön eleme 64.
+    assert gen0["counts"]["synthesized_ok"] == 14 and gen0["counts"]["screen_failed"] == 2
+    assert gen1["counts"]["synthesized_ok"] == 16 and gen1["counts"]["screen_failed"] == 0
+    assert gen0["flight_budget_breakdown"] == {
+        "base": 100, "attribution": 40, "confirm": 500, "prescreen": 56,
+    }
+    assert gen1["flight_budget_breakdown"] == {
+        "base": 100, "attribution": 40, "confirm": 1000, "prescreen": 64,
+    }
+    assert gen0["flights"] == 696 and gen1["flights"] == 1204
+    assert gen0["flight_budget"] == 696 and gen1["flight_budget"] == 1204
+    assert gen0["flights"] == sum(gen0["flight_budget_breakdown"].values())
+    assert gen1["flights"] == sum(gen1["flight_budget_breakdown"].values())
     assert gen0["promoted"] is True and gen1["promoted"] is False
     assert gen0["confirmation"]["decision"] == "promoted"
     assert [pool["stage"] for pool in gen0["confirmation"]["pools"]] == ["confirm250"]
@@ -535,16 +677,31 @@ def test_two_generation_flow_report_state_events(tmp_path: Path) -> None:
     events = _events(report)
     names = [event["event"] for event in events]
     for expected in (
-        "gen_started", "candidate_screened", "candidates_synthesized", "finalists_flown",
-        "confirm_started", "confirm_done", "promotion", "held", "gen_completed", "stopped",
+        "gen_started", "candidate_screened", "candidates_synthesized", "candidates_prescreened",
+        "finalists_flown", "confirm_started", "confirm_done", "promotion", "held",
+        "gen_completed", "stopped",
     ):
         assert expected in names, expected
     assert names.count("gen_started") == 2 and names.count("gen_completed") == 2
+    assert names.count("candidates_prescreened") == 2
     assert names.count("promotion") == 1 and names.count("held") == 1
     assert names.count("confirm_started") == 3 and names.count("confirm_done") == 3
     assert names.index("gen_started") < names.index("gen_completed")
+    assert names.index("candidates_synthesized") < names.index("candidates_prescreened")
+    assert names.index("candidates_prescreened") < names.index("finalists_flown")
     assert all(event.get("score_version") == "w12-v1" and event.get("strategy") == "w12" for event in events)
     assert events[-1]["event"] == "stopped"
+    for generation, gen_record in enumerate((gen0, gen1)):
+        event = next(
+            e for e in events
+            if e["event"] == "candidates_prescreened" and e["generation"] == f"{generation:03d}"
+        )
+        assert event["n"] == str(gen_record["prescreen"]["candidates"])
+        assert event["scenarios"] == "4"
+        assert event["flights"] == str(gen_record["prescreen"]["flights"])
+        assert event["full"] == str(gen_record["prescreen"]["full"])
+        assert event["budget"] == str(gen_record["prescreen"]["budget"])
+        assert float(event["wall_s"]) >= 0.0
 
 
 def test_run_fn_call_contract_crn_finalist_order_and_synth_seeds(tmp_path: Path) -> None:
@@ -585,9 +742,17 @@ def test_run_fn_call_contract_crn_finalist_order_and_synth_seeds(tmp_path: Path)
     champion_call = next(c for c in eval_calls if _call_kind(c) == "eval_champion")
     assert champion_call["aircraft_id"] == "jet_f16class_g000"
     assert champion_call["autopilot_name"] == "gen0-baseline"
-    # Finalist sırası: sentez objective.selected küçük iyi; finalist_ids bu sırayla.
+    # Finalist sırası: all-full ön elemede _prescreen_sort_key → (full eşit, objective
+    # küçük iyi, index); finalist_ids bu sırayla.
     by_id = {c["candidate_id"]: c for c in gen["candidates"]}
     finalists = [by_id[cid] for cid in gen["finalist_ids"]]
+    prescreened = [c for c in gen["candidates"] if c["prescreen"] is not None]
+    assert [c["candidate_id"] for c in prescreened] == [
+        c["candidate_id"] for c in gen["candidates"] if c["stage"] != "screen_failed"
+    ]
+    assert gen["finalist_ids"] == [
+        c["candidate_id"] for c in sorted(prescreened, key=w12_loop._prescreen_sort_key)[:4]
+    ]
     objectives = [c["synthesis"]["objective_selected"] for c in finalists]
     assert objectives == sorted(objectives)
     non_finalists = [
@@ -612,14 +777,499 @@ def test_run_fn_call_contract_crn_finalist_order_and_synth_seeds(tmp_path: Path)
     assert autopilot_call["aircraft_id"] == "jet_f16class_g000"
     assert autopilot_call["autopilot_name"] == best_call["autopilot_name"]
     assert autopilot_call["autopilot_def"] == best_call["autopilot_def"]
-    # Sentez çağrıları: elemeden geçen her aday için bir kez, tekil tohumlar 1000–1299.
+    # Sentez çağrıları: ekrandan geçen her aday için bir kez, ORTAK tohum 1000
+    # (gen 0; nesil içi tüm adaylar aynı ayar havuzu — KAPI 3 düzeltmesi).
     screened_indices = [
         c["index"] for c in gen["candidates"] if c["stage"] != "screen_failed"
     ]
-    expected_seeds = sorted(w12_loop.synth_seed_for(0, idx) for idx in screened_indices)
-    assert sorted(synth_seeds) == expected_seeds
-    assert len(synth_seeds) == len(set(synth_seeds))
-    assert all(1000 <= seed <= 1299 for seed in synth_seeds)
+    assert len(screened_indices) == gen["counts"]["synthesized_ok"] == 14
+    assert synth_seeds == [1000] * len(screened_indices)
+    assert all(w12_loop.synth_seed_for(0, idx) == 1000 for idx in screened_indices)
+    assert all(c["synth_seed"] == 1000 for c in gen["candidates"])
+    assert [c["autopilot_name"] for c in finalist_calls] == ["w12-fake-1000"] * len(finalist_calls)
+
+
+# ------------------------------------------- 1b) uçuş ön elemesi (KAPI 3 düzeltmesi)
+
+
+def test_prescreen_fn_call_contract_and_event(tmp_path: Path) -> None:
+    """``prescreen_fn(configs, scenarios, *, workers)`` sözleşmesi + olay + ortak tohum."""
+    ps_calls: list[dict[str, Any]] = []
+    report, run_calls = run_fake(
+        tmp_path / "ps_contract", n_generations=1, count=20, base_seed=43, max_minutes=0.0,
+        mode="bad", workers=3, synth_workers=1,
+        prescreen_fn=make_fake_prescreen(calls=ps_calls),
+    )
+    gen = report["generations"][0]
+    counts = gen["counts"]
+    assert len(ps_calls) == 1
+    call = ps_calls[0]
+    # Senaryolar: değerlendirme havuzunun İLK 4 senaryosu (eval_seed=1500 → m1500-000000..3).
+    assert call["scenarios"] == [f"m1500-{i:06d}" for i in range(4)]
+    assert call["scenario_seeds"][0] == 1500
+    assert call["workers"] == 3
+    assert all(keys == {"candidate_id", "aircraft_def", "autopilot_def"} for keys in call["config_keys"])
+    synthesized_ids = [
+        c["candidate_id"] for c in gen["candidates"]
+        if c["synthesis"] is not None and c["synthesis"]["ok"]
+    ]
+    assert call["candidate_ids"] == synthesized_ids == [
+        c["candidate_id"] for c in gen["candidates"] if c["prescreen"] is not None
+    ]
+    assert len(call["candidate_ids"]) == counts["synthesized_ok"] == counts["prescreened"] == 14
+    assert len(call["aircraft_defs"]) == 14
+    assert all(isinstance(item, dict) and item for item in call["aircraft_defs"])
+    # Ortak sentez tohumu: ön elemedeki tüm adayların otopilotu 1000 tohumuyla sentezlendi.
+    assert call["autopilot_names"] == ["w12-fake-1000"] * 14
+    assert all(c["synth_seed"] == 1000 for c in gen["candidates"])
+    # Ön eleme, değerlendirme uçuşlarından ÖNCE ve run_fn çağrısı üretmeden (5 eval + 2 atıf).
+    assert len(run_calls) == 7
+    events = _events(report)
+    ps_events = [e for e in events if e["event"] == "candidates_prescreened"]
+    assert len(ps_events) == 1
+    event = ps_events[0]
+    assert event["generation"] == "000" and event["n"] == "14" and event["scenarios"] == "4"
+    assert event["flights"] == "56" and event["full"] == "56" and event["budget"] == "56"
+    assert float(event["wall_s"]) >= 0.0
+    assert event["score_version"] == "w12-v1" and event["strategy"] == "w12"
+    names = [e["event"] for e in events]
+    assert (
+        names.index("candidates_synthesized")
+        < names.index("candidates_prescreened")
+        < names.index("finalists_flown")
+    )
+
+
+def test_prescreen_record_and_sort_key_helpers() -> None:
+    """``_prescreen_record`` sayaçları + ``_prescreen_sort_key`` / ``_select_finalists`` sırası."""
+    scenarios = [{"scenario_id": f"m1500-{i:06d}"} for i in range(4)]
+    scenario_ids = [s["scenario_id"] for s in scenarios]
+    full_rows = [_prescreen_row(s) for s in scenarios]
+    assert w12_loop._prescreen_record(full_rows, expected_scenarios=4) == {
+        "flights": 4, "full": 4, "partial": 0, "failure": 0, "crash_count": 0,
+        "hard_landing_count": 0, "full_rate": 1.0, "scenario_ids": scenario_ids,
+        "scenarios_expected": 4, "error": None,
+    }
+    # Karışık (5 satır): full; kaza (reason); kaza (crash_cause); partial; infra_failure
+    # (full/partial değil → failure sayılır).
+    mixed_scenarios = [{"scenario_id": f"m1500-{i:06d}"} for i in range(5)]
+    mixed = [
+        _prescreen_row(mixed_scenarios[0]),
+        _prescreen_row(mixed_scenarios[1], outcome="failure", failure_reasons=["crash"]),
+        _prescreen_row(mixed_scenarios[2], outcome="failure", crash_cause="terrain"),
+        _prescreen_row(mixed_scenarios[3], outcome="partial_success", failure_reasons=["no_touchdown_float"]),
+        _prescreen_row(mixed_scenarios[4], outcome="full_success", infra_failure=True),
+    ]
+    rec = w12_loop._prescreen_record(mixed, expected_scenarios=5)
+    assert rec["flights"] == 5 and rec["full"] == 1 and rec["partial"] == 1
+    assert rec["failure"] == 3  # 2 failure + infra_failure (full/partial değil)
+    assert rec["crash_count"] == 2 and rec["hard_landing_count"] == 0
+    assert rec["full_rate"] == pytest.approx(0.2)  # 1 full / 5 beklenen senaryo
+    assert rec["scenario_ids"] == [s["scenario_id"] for s in mixed_scenarios]
+    assert rec["scenarios_expected"] == 5 and rec["error"] is None
+    # Eksik satır: error "eksik_satir: x/y", full_rate beklenen senaryo paydalı.
+    short = w12_loop._prescreen_record(full_rows[:2], expected_scenarios=4)
+    assert short["flights"] == 2 and short["full"] == 2 and short["error"] == "eksik_satir: 2/4"
+    assert short["full_rate"] == pytest.approx(0.5)
+    assert short["scenario_ids"] == scenario_ids[:2]
+    none = w12_loop._prescreen_record([], expected_scenarios=4)
+    assert none["flights"] == 0 and none["full_rate"] == 0.0
+    assert none["error"] == "eksik_satir: 0/4" and none["scenario_ids"] == []
+    hard = w12_loop._prescreen_record(
+        [_prescreen_row(scenarios[0], outcome="failure", failure_reasons=["hard_landing"])],
+        expected_scenarios=4,
+    )
+    assert hard["hard_landing_count"] == 1 and hard["crash_count"] == 0
+    assert hard["failure"] == 1 and hard["full"] == 0 and hard["partial"] == 0
+    assert w12_loop._prescreen_record(["satır-değil", None], expected_scenarios=4)["flights"] == 0
+
+    def cand(
+        cid: str, index: int, *, flights: int = 4, crash: int = 0, hard: int = 0,
+        full: int = 4, objective: float | None = 100.0, stage: str = "synthesized",
+        stage1: float | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "candidate_id": cid, "index": index, "stage": stage,
+            "synthesis": {"objective_selected": objective, "objective_stage1": stage1},
+            "prescreen": {
+                "flights": flights, "crash_count": crash, "hard_landing_count": hard,
+                "full": full,
+            },
+        }
+
+    no_rows = cand("a", 0, flights=0, full=0, objective=1.0)
+    crash_full = cand("b", 1, crash=1, full=4, objective=2.0)
+    hard_full = cand("c", 2, hard=1, full=4, objective=3.0)
+    partial_nocrash = cand("d", 3, full=3, objective=4.0)
+    plain_worse = cand("e", 4, full=4, objective=50.0)
+    plain_best = cand("f", 5, full=4, objective=10.0)
+    plain_tie = cand("g", 6, full=4, objective=10.0)
+    ordered = sorted(
+        [no_rows, crash_full, hard_full, partial_nocrash, plain_worse, plain_best, plain_tie],
+        key=w12_loop._prescreen_sort_key,
+    )
+    # 4/4 full + 0 kaza/sert iniş (objective asc, index asc) → 3/4 full 0 kaza →
+    # 4/4 full kazalı/sert inişli (kaza+sert iniş asc, objective asc) → satırsız en sonda.
+    assert [c["candidate_id"] for c in ordered] == ["f", "g", "e", "d", "b", "c", "a"]
+    # objective_selected yoksa objective_stage1 yedeği, o da yoksa +inf.
+    assert w12_loop._prescreen_sort_key(
+        cand("h", 7, objective=None, stage1=5.0)
+    )[3] == pytest.approx(5.0)
+    assert w12_loop._prescreen_sort_key(
+        cand("i", 8, objective=None, stage1=None)
+    )[3] == math.inf
+    assert w12_loop._prescreen_sort_key(
+        {**cand("j", 9), "prescreen": None}
+    ) == (1, 0, 0, 100.0, 9)
+
+    # _select_finalists: sentez-ok olmayanlar seçilmez; ilk 4; AYNI sözlük nesneleri döner.
+    excluded = cand("x", 10, stage="screen_failed")
+    pool = [excluded, plain_worse, plain_tie, plain_best, partial_nocrash, crash_full, no_rows]
+    picked = w12_loop._select_finalists(pool)
+    assert [c["candidate_id"] for c in picked] == ["f", "g", "e", "d"]
+    assert len(picked) == w12_loop.FINALISTS == 4
+    assert all(any(p is item for item in pool) for p in picked)
+    # ≤4 sentez-ok → hepsi (kural sırasıyla) döner.
+    few = w12_loop._select_finalists([excluded, crash_full, no_rows, plain_best])
+    assert [c["candidate_id"] for c in few] == ["f", "b", "a"]
+    assert w12_loop._select_finalists([excluded]) == []
+    # Boş girdiyle gerçek havuz açılmaz (JSBSim import edilmeden erken dönüş).
+    assert w12_loop._prescreen_candidates([], [{"scenario_id": "m1500-000000"}], workers=1) == {}
+
+
+def test_prescreen_finalist_order_end_to_end(tmp_path: Path) -> None:
+    """Ön eleme kanıtı finalist sırasını belirler: kaza/sert iniş → full → objective → index."""
+    probe, _ = run_fake(
+        tmp_path / "probe", n_generations=1, count=20, base_seed=43, max_minutes=0.0,
+        mode="bad", workers=1, synth_workers=1,
+    )
+    probe_gen = probe["generations"][0]
+    synth_ok = [
+        c for c in probe_gen["candidates"]
+        if c["synthesis"] is not None and c["synthesis"]["ok"]
+    ]
+    assert len(synth_ok) == probe_gen["counts"]["synthesized_ok"] == 14
+    ranked = sorted(
+        synth_ok, key=lambda c: (c["synthesis"]["objective_selected"], c["index"])
+    )
+    best_crash_id = ranked[0]["candidate_id"]  # en iyi objective → prescreen'de kaza
+    best_hard_id = ranked[1]["candidate_id"]  # 2. en iyi objective → sert iniş
+    third_id = ranked[2]["candidate_id"]  # 3. en iyi objective → 3/4 full (partial)
+    top_plain = [c["candidate_id"] for c in ranked[3:7]]  # 4/4 full + 0 kaza/sert iniş
+    missing_id = ranked[7]["candidate_id"]  # hiç satır yok → en sonda
+    infra_id = ranked[8]["candidate_id"]  # infra_failure satırı full sayılmaz
+
+    def rules(config: dict[str, Any], _scenario: dict[str, Any], index: int) -> Any:
+        cid = str(config["candidate_id"])
+        if cid == best_crash_id and index == 0:
+            return {"outcome": "failure", "failure_reasons": ["crash"]}
+        if cid == best_hard_id and index == 0:
+            return {"outcome": "failure", "failure_reasons": ["hard_landing"]}
+        if cid == third_id and index == 2:
+            return {"outcome": "partial_success", "failure_reasons": ["no_touchdown_float"]}
+        if cid == missing_id:
+            return PRESCREEN_SKIP
+        if cid == infra_id and index == 0:
+            return {"outcome": "full_success", "failure_reasons": [], "infra_failure": True}
+        return None
+
+    report, _ = run_fake(
+        tmp_path / "order", n_generations=1, count=20, base_seed=43, max_minutes=0.0,
+        mode="bad", workers=1, synth_workers=1,
+        prescreen_fn=make_fake_prescreen(rules),
+    )
+    gen = report["generations"][0]
+    by_id = {c["candidate_id"]: c for c in gen["candidates"]}
+    # En iyi objective'li 2 aday (kaza / sert iniş) ve 3/4 full aday finalist DIŞI;
+    # 4/4 full + 0 kaza/sert iniş 4 aday objective sırasıyla finalist olur.
+    assert gen["finalist_ids"] == top_plain
+    for cid in top_plain:
+        assert by_id[cid]["is_finalist"] and by_id[cid]["stage"] == "flown"
+        assert by_id[cid]["prescreen"]["full"] == 4
+        assert by_id[cid]["prescreen"]["crash_count"] == 0
+        assert by_id[cid]["prescreen"]["hard_landing_count"] == 0
+    crash_cand = by_id[best_crash_id]
+    assert crash_cand["stage"] == "not_in_top4" and not crash_cand["is_finalist"]
+    assert crash_cand["prescreen"]["flights"] == 4 and crash_cand["prescreen"]["full"] == 3
+    assert crash_cand["prescreen"]["failure"] == 1 and crash_cand["prescreen"]["partial"] == 0
+    assert crash_cand["prescreen"]["crash_count"] == 1
+    assert crash_cand["prescreen"]["hard_landing_count"] == 0
+    assert crash_cand["prescreen"]["full_rate"] == pytest.approx(0.75)
+    assert crash_cand["prescreen"]["error"] is None
+    hard_cand = by_id[best_hard_id]
+    assert hard_cand["stage"] == "not_in_top4"
+    assert hard_cand["prescreen"]["crash_count"] == 0
+    assert hard_cand["prescreen"]["hard_landing_count"] == 1
+    assert hard_cand["prescreen"]["full"] == 3 and hard_cand["prescreen"]["failure"] == 1
+    third = by_id[third_id]
+    assert third["stage"] == "not_in_top4"
+    assert third["prescreen"]["full"] == 3 and third["prescreen"]["partial"] == 1
+    assert third["prescreen"]["failure"] == 0 and third["prescreen"]["crash_count"] == 0
+    assert third["prescreen"]["full_rate"] == pytest.approx(0.75)
+    # Boş satırlı aday en sonda: flights 0, full_rate 0, error "eksik_satir: 0/4".
+    miss = by_id[missing_id]["prescreen"]
+    assert by_id[missing_id]["stage"] == "not_in_top4"
+    assert miss == {
+        "flights": 0, "full": 0, "partial": 0, "failure": 0, "crash_count": 0,
+        "hard_landing_count": 0, "full_rate": 0.0, "scenario_ids": [],
+        "scenarios_expected": 4, "error": "eksik_satir: 0/4",
+    }
+    # infra_failure satırı full sayılmaz: 4 satır, 3 full, 1 failure, full_rate 0,75.
+    inf = by_id[infra_id]["prescreen"]
+    assert inf["flights"] == 4 and inf["full"] == 3 and inf["failure"] == 1
+    assert inf["partial"] == 0 and inf["crash_count"] == 0
+    assert inf["full_rate"] == pytest.approx(0.75) and inf["error"] is None
+    # Sıra kuralı sırasıyla: 4/4 full 0 kaza < 3/4 full 0 kaza < kazalı 4/4 < satırsız.
+    key = w12_loop._prescreen_sort_key
+    assert key(by_id[top_plain[0]]) < key(by_id[third_id])
+    assert key(by_id[third_id]) < key(by_id[best_hard_id])
+    assert key(by_id[best_hard_id]) < key(by_id[missing_id])
+    assert [c["candidate_id"] for c in sorted(
+        [c for c in gen["candidates"] if c["prescreen"] is not None], key=key
+    )[:4]] == top_plain
+    # Bütçe 14×4=56; gerçek satır 56 − 4 (eksik aday) = 52; full = 52 − 2 (kaza/sert) − 1
+    # (partial) − 1 (infra satırı) = 48. Onay yok (bad): uçuş 100 + 40 + 52 = 192.
+    assert gen["prescreen"]["candidates"] == 14 and gen["prescreen"]["budget"] == 56
+    assert gen["prescreen"]["flights"] == 52 and gen["prescreen"]["full"] == 48
+    assert gen["flight_budget_breakdown"] == {
+        "base": 100, "attribution": 40, "confirm": 0, "prescreen": 56,
+    }
+    assert gen["flights"] == 192 and gen["flight_budget"] == 196
+    assert report["flights_total"] == 192 and report["flight_budget"] == 196
+    assert report["flight_budget"] == sum(report["flight_budget_breakdown"].values())
+
+
+def test_prescreen_few_synthesized_all_finalists(tmp_path: Path) -> None:
+    """≤4 sentez-ok → hepsi finalist (yine prescreen koşulur, sıra kuralı uygulanır)."""
+    state = {"calls": 0}
+
+    def limited_synth(aircraft_def: dict, base_autopilot: dict, *, seed: int = 0) -> dict:
+        state["calls"] += 1
+        if state["calls"] > 3:
+            return {
+                "ok": False, "autopilot_def": None, "method": "structured",
+                "margins": {"ok": False}, "trim_points": [], "reasons": ["sinirli sentez"],
+                "objective": {"selected": None, "stage1": None}, "elapsed_s": 0.0,
+            }
+        result = fake_synthesize(aircraft_def, base_autopilot, seed=seed)
+        if result["ok"]:
+            return result
+        # İlk 3 aday her zaman sentez-ok (camber sınırına takılsa bile).
+        ws = float(aircraft_def["geometry"]["wingspan_m"])
+        objective = 100.0 + abs(ws - 11.2) * 10.0
+        return {
+            "ok": True,
+            "autopilot_def": {
+                "name": f"w12-fake-{seed}", "generation": 1,
+                "gains": {"fw_pitch_vs_kp": 1.0}, "fake_seed": seed,
+            },
+            "method": "structured",
+            "margins": {"ok": True, "worst_gain_margin_db": 100.0, "worst_phase_margin_deg": 80.0},
+            "trim_points": [], "reasons": [],
+            "objective": {"weights": {}, "stage1": objective, "stage2": None, "selected": objective},
+            "elapsed_s": 0.0,
+        }
+
+    order: list[str] = []
+
+    def rules(config: dict[str, Any], _scenario: dict[str, Any], index: int) -> Any:
+        cid = str(config["candidate_id"])
+        if cid not in order:
+            order.append(cid)
+        if order.index(cid) == 1 and index == 0:
+            return {"outcome": "failure", "failure_reasons": ["crash"]}
+        return None
+
+    ps_calls: list[dict[str, Any]] = []
+    report, _ = run_fake(
+        tmp_path / "few", n_generations=1, count=8, base_seed=43, max_minutes=0.0,
+        mode="bad", workers=1, synth_workers=1, synthesize_fn=limited_synth,
+        prescreen_fn=make_fake_prescreen(rules, calls=ps_calls),
+    )
+    gen = report["generations"][0]
+    counts = gen["counts"]
+    assert counts["synthesized_ok"] == 3
+    assert counts["synth_failed"] == counts["sampled"] - counts["screen_failed"] - 3
+    assert state["calls"] == counts["synthesized_ok"] + counts["synth_failed"]
+    assert counts["prescreened"] == 3
+    assert counts["finalists"] == 3 and counts["not_in_top4"] == 0
+    # Prescreen yine koşuldu: 3 aday × 4 senaryo; hepsi finalist.
+    assert len(ps_calls) == 1 and len(ps_calls[0]["candidate_ids"]) == 3
+    assert ps_calls[0]["scenarios"] == [f"m1500-{i:06d}" for i in range(4)]
+    crashed_id = ps_calls[0]["candidate_ids"][1]  # 2. sentez-ok aday (kaza kuralı)
+    prescreened = [c for c in gen["candidates"] if c["prescreen"] is not None]
+    assert sorted(c["candidate_id"] for c in prescreened) == sorted(ps_calls[0]["candidate_ids"])
+    assert gen["finalist_ids"] == [
+        c["candidate_id"] for c in sorted(prescreened, key=w12_loop._prescreen_sort_key)
+    ]
+    assert sorted(gen["finalist_ids"]) == sorted(ps_calls[0]["candidate_ids"])
+    # 4/4 full + 0 kaza/sert iniş adaylar önce; 3/4 kazalı aday (objective'den bağımsız) en sonda.
+    assert gen["finalist_ids"][-1] == crashed_id
+    assert all(c["stage"] == "flown" and c["is_finalist"] for c in prescreened)
+    assert gen["prescreen"] == {
+        "candidates": 3, "scenarios": 4,
+        "scenario_ids": [f"m1500-{i:06d}" for i in range(4)],
+        "flights": 12, "full": 11, "budget": 12,
+    }
+    # Bütçe: taban 40 (5×8) + atıf 16 + ön eleme 12 + onay 0 = 68. Uçuş: 4 değerlendirme
+    # çağrısı (şampiyon + 3 finalist = 32) + atıf 16 + ön eleme 12 = 60; taban bütçesi
+    # 5×count olduğundan (4 finalist varsayımı) 8 uçuşluk fark bütçede kalır.
+    assert gen["flight_budget_breakdown"] == {
+        "base": 40, "attribution": 16, "confirm": 0, "prescreen": 12,
+    }
+    assert gen["flight_budget"] == 68 and gen["flights"] == 60
+    assert gen["flight_budget"] == sum(gen["flight_budget_breakdown"].values())
+    assert report["flights_total"] == 60 and report["flight_budget"] == 68
+    assert report["flight_budget"] == sum(report["flight_budget_breakdown"].values())
+
+
+def test_budget_and_flights_consistency_with_missing_prescreen_rows(tmp_path: Path) -> None:
+    """Eksik ön eleme satırları: bütçe n_ok×4, uçuş gerçek satır; toplamlar tutarlı."""
+    def rules(config: dict[str, Any], _scenario: dict[str, Any], index: int) -> Any:
+        index_num = int(str(config["candidate_id"]).rsplit("-c", 1)[1])
+        if index_num % 5 == 0:
+            return PRESCREEN_SKIP  # c00/c05/c10/c15: hiç satır yok
+        if index_num % 5 == 1 and index == 3:
+            return PRESCREEN_SKIP  # c01/c06/c11: son senaryo eksik (3/4)
+        return None
+
+    report, _ = run_fake(
+        tmp_path / "missing", n_generations=2, count=8, base_seed=43, max_minutes=0.0,
+        mode="bad", workers=1, synth_workers=1, prescreen_fn=make_fake_prescreen(rules),
+    )
+    assert report["flights_total"] == sum(gen["flights"] for gen in report["generations"])
+    assert report["flight_budget"] == sum(report["flight_budget_breakdown"].values())
+    assert report["flight_budget"] > report["flights_total"]  # eksik satırlar bütçede, uçuşta değil
+    gap = 0
+    for gen in report["generations"]:
+        synth = [c for c in gen["candidates"] if c["prescreen"] is not None]
+        assert gen["counts"]["prescreened"] == gen["counts"]["synthesized_ok"] == len(synth)
+        actual_rows = sum(c["prescreen"]["flights"] for c in synth)
+        actual_full = sum(c["prescreen"]["full"] for c in synth)
+        assert gen["prescreen"]["candidates"] == len(synth)
+        assert gen["prescreen"]["flights"] == actual_rows
+        assert gen["prescreen"]["full"] == actual_full
+        assert gen["prescreen"]["budget"] == len(synth) * 4
+        assert gen["flight_budget_breakdown"]["prescreen"] == len(synth) * 4
+        breakdown = gen["flight_budget_breakdown"]
+        assert gen["flight_budget"] == sum(breakdown.values())
+        assert gen["flights"] == (
+            breakdown["base"] + breakdown["attribution"] + breakdown["confirm"] + actual_rows
+        )
+        assert gen["flights"] <= gen["flight_budget"]
+        gap += breakdown["prescreen"] - actual_rows
+        zero_rows = 0
+        partial_rows = 0
+        for c in synth:
+            ps = c["prescreen"]
+            assert ps["scenarios_expected"] == 4
+            assert len(ps["scenario_ids"]) == ps["flights"]
+            assert ps["full"] + ps["partial"] <= ps["flights"]
+            assert ps["failure"] == ps["flights"] - ps["full"] - ps["partial"]
+            assert ps["full_rate"] == pytest.approx(ps["full"] / 4.0)
+            if ps["flights"] < 4:
+                assert ps["error"] == f"eksik_satir: {ps['flights']}/4"
+            else:
+                assert ps["error"] is None
+            zero_rows += int(ps["flights"] == 0)
+            partial_rows += int(0 < ps["flights"] < 4)
+        assert zero_rows >= 1 and partial_rows >= 1
+        events = [e for e in _events(report) if e["event"] == "candidates_prescreened"]
+        ev = next(e for e in events if e["generation"] == f"{gen['generation']:03d}")
+        assert ev["flights"] == str(actual_rows) and ev["budget"] == str(len(synth) * 4)
+        assert ev["full"] == str(actual_full)
+    assert report["flight_budget"] - report["flights_total"] == gap
+    assert gap == sum(
+        gen["prescreen"]["budget"] - gen["prescreen"]["flights"] for gen in report["generations"]
+    )
+
+
+def test_resume_old_state_without_prescreen_breakdown_loads_zero(tmp_path: Path) -> None:
+    """Eski (prescreen'siz) state: breakdown'da prescreen 0 yüklenir; gen 1 ön elemesi eklenir."""
+    root = tmp_path / "old_state"
+    first, _ = run_fake(
+        root, n_generations=1, count=20, base_seed=43, max_minutes=0.0,
+        mode="good", workers=1, synth_workers=1,
+    )
+    assert first["flight_budget_breakdown"] == {
+        "base": 100, "attribution": 40, "confirm": 500, "prescreen": 56,
+    }
+    state_path = root / "w12_state.json"
+    state = _read_json(state_path)
+    # Eski state taklidi: üst düzey breakdown'da prescreen anahtarı YOK.
+    state["flight_budget_breakdown"].pop("prescreen")
+    assert "prescreen" not in state["flight_budget_breakdown"]
+    state["params"]["n_generations"] = 2
+    state["next_generation"] = 1
+    state["stopped_reason"] = ""
+    state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+    resumed, calls = run_fake(root, resume=True, mode="good", workers=1, synth_workers=1)
+    assert resumed["resumed"] is True
+    assert resumed["completed"] == 2 and resumed["stopped_reason"] == "completed"
+    gen0, gen1 = resumed["generations"]
+    # Eski nesil kaydı korunur; gen 1'in ön elemesi 16×4 = 64 olarak eklenir.
+    assert gen0["flight_budget_breakdown"]["prescreen"] == 56
+    assert gen1["flight_budget_breakdown"] == {
+        "base": 100, "attribution": 40, "confirm": 1000, "prescreen": 64,
+    }
+    # Eski state'te prescreen 0 yüklendi → toplam breakdown'da 56 (gen0) YOK, 64 (gen1) var.
+    expected_breakdown = {"base": 200, "attribution": 80, "confirm": 1500, "prescreen": 64}
+    assert resumed["flight_budget_breakdown"] == expected_breakdown
+    # flight_budget state'ten 696 olarak okunur + gen 1 bütçesi 1204 = 1900; breakdown
+    # toplamı 1844 (fark 56 = eski state'in raporlayamadığı gen0 ön elemesi).
+    assert resumed["flight_budget"] == 1900
+    assert sum(expected_breakdown.values()) == 1844
+    assert resumed["flight_budget"] - sum(expected_breakdown.values()) == 56
+    assert resumed["flights_total"] == gen0["flights"] + gen1["flights"] == 696 + 1204
+    state_after = _read_json(state_path)
+    assert state_after["flight_budget_breakdown"] == expected_breakdown
+    assert state_after["flight_budget"] == 1900
+    # Resume yalnız gen 1'i koştu (eval_seed=1501); gen1'de 16 aday sentez-ok.
+    eval_seeds = [c["seed"] for c in calls if _call_kind(c) in ("eval_champion", "eval_finalist")]
+    assert eval_seeds and set(eval_seeds) == {1501}
+    assert gen1["counts"]["synthesized_ok"] == 16
+    assert [c["synth_seed"] for c in gen1["candidates"]] == [1001] * 16
+
+
+def test_common_synth_seed_per_generation(tmp_path: Path) -> None:
+    """Ortak sentez tohumu: gen 0'da tüm adaylar 1000, gen 1'de 1001 (aynı ayar havuzu)."""
+    synth_calls: list[int] = []
+
+    def recording_synth(aircraft_def: dict, base_autopilot: dict, *, seed: int = 0) -> dict:
+        synth_calls.append(int(seed))
+        return fake_synthesize(aircraft_def, base_autopilot, seed=seed)
+
+    report, run_calls = run_fake(
+        tmp_path / "common_seed", n_generations=2, count=20, base_seed=43, max_minutes=0.0,
+        mode="good", workers=1, synth_workers=1, synthesize_fn=recording_synth,
+    )
+    gen0, gen1 = report["generations"]
+    n0, n1 = gen0["counts"]["synthesized_ok"], gen1["counts"]["synthesized_ok"]
+    assert (n0, n1) == (14, 16)
+    assert synth_calls[:n0] == [1000] * n0
+    assert synth_calls[n0:n0 + n1] == [1001] * n1
+    assert len(synth_calls) == n0 + n1
+    for gen, expected in ((gen0, 1000), (gen1, 1001)):
+        assert [c["synth_seed"] for c in gen["candidates"]] == [expected] * 16
+        assert all(
+            c["synthesis"] is not None and c["synthesis"]["seed"] == expected
+            for c in gen["candidates"]
+            if c["synthesis"] is not None
+        )
+        flown = [c for c in gen["candidates"] if c["stage"] == "flown"]
+        assert flown and all(c["synthesis"]["seed"] == expected for c in flown)
+    # Finalist değerlendirme çağrıları aynı otopilot adını (ortak tohum) taşır.
+    names_g0 = {
+        c["autopilot_name"] for c in run_calls
+        if _call_kind(c) == "eval_finalist" and "gen_000" in c["out_root"]
+    }
+    names_g1 = {
+        c["autopilot_name"] for c in run_calls
+        if _call_kind(c) == "eval_finalist" and "gen_001" in c["out_root"]
+    }
+    assert names_g0 == {"w12-fake-1000"}
+    assert names_g1 == {"w12-fake-1001"}
 
 
 # ------------------------------------------------------------------ 2) eleme yolları
@@ -701,23 +1351,42 @@ def test_screen_failure_eliminates_candidate_without_error(tmp_path: Path) -> No
             return {"ok": False, "reasons": ["ekran: supurme sinirda"], "summary": "fail"}
         return {"ok": True, "reasons": [], "summary": "ok"}
 
+    ps_calls: list[dict[str, Any]] = []
     report, _ = run_fake(
         tmp_path / "screen_fail", n_generations=1, count=8, base_seed=43, max_minutes=0.0,
         mode="bad", screen_fn=screen_strict, synthesize_fn=recording_synth,
-        workers=1, synth_workers=1,
+        prescreen_fn=make_fake_prescreen(calls=ps_calls), workers=1, synth_workers=1,
     )
     gen = report["generations"][0]
     counts = gen["counts"]
-    assert counts["screen_failed"] >= 1
+    assert counts["screen_failed"] == 8 and counts["synthesized_ok"] == 8
     assert counts["synthesized_ok"] + counts["screen_failed"] == 16
     assert report["errors"] == []
     failed = [c for c in gen["candidates"] if c["stage"] == "screen_failed"]
     assert failed and all(c["screen"]["ok"] is False for c in failed)
     assert all("supurme sinirda" in c["screen"]["reasons"][0] for c in failed)
     assert all(c.get("synthesis") is None for c in failed)  # sentez çağrılmadı
-    failed_indices = {c["index"] for c in failed}
-    assert all(w12_loop.synth_seed_for(0, idx) not in synth_calls for idx in failed_indices)
-    assert len(synth_calls) == counts["synthesized_ok"]
+    assert all(c["prescreen"] is None and c["synth_seed"] == 1000 for c in failed)
+    # Ortak sentez tohumu: ekrandan geçen her aday 1000 ile sentezlenir; ekran reddi
+    # sentez çağırmaz (çağrı sayısı = sentez-ok = 8, hepsi tohum 1000).
+    assert synth_calls == [1000] * counts["synthesized_ok"]
+    assert len(synth_calls) == counts["synthesized_ok"] == 8
+    # Ön eleme yalnız sentez-ok adaylara uygulanır; ekran reddi ön elemede YOK.
+    assert counts["prescreened"] == counts["synthesized_ok"] == 8
+    assert len(ps_calls) == 1
+    failed_ids = {c["candidate_id"] for c in failed}
+    assert ps_calls[0]["candidate_ids"] == [
+        c["candidate_id"] for c in gen["candidates"] if c["stage"] != "screen_failed"
+    ]
+    assert set(ps_calls[0]["candidate_ids"]).isdisjoint(failed_ids)
+    assert all(c["prescreen"] is not None for c in gen["candidates"] if c["candidate_id"] not in failed_ids)
+    # Bütçe: taban 40 (5×8) + atıf 16 (2×8) + ön eleme 32 (8×4) + onay 0 = 88.
+    assert gen["prescreen"]["candidates"] == 8 and gen["prescreen"]["budget"] == 32
+    assert gen["prescreen"]["flights"] == 32 and gen["prescreen"]["full"] == 32
+    assert report["flight_budget_breakdown"] == {
+        "base": 40, "attribution": 16, "confirm": 0, "prescreen": 32,
+    }
+    assert report["flights_total"] == report["flight_budget"] == 88
 
 
 def test_elimination_synth_failed_and_flight_error_are_recorded(tmp_path: Path) -> None:
@@ -748,6 +1417,13 @@ def test_elimination_synth_failed_and_flight_error_are_recorded(tmp_path: Path) 
     assert failed[0]["synthesis"]["error"] is None
     assert "marj gecmedi" in failed[0]["synthesis"]["reasons"]
     assert failed[0]["flown"] is False
+    # Sentez reddi ön elemeye girmez: prescreen alanı None, sayaç sentez-ok ile eşit.
+    assert failed[0]["prescreen"] is None and failed[0]["synth_seed"] == 1000
+    assert counts["prescreened"] == counts["synthesized_ok"] == 13
+    assert gen["prescreen"]["candidates"] == 13 and gen["prescreen"]["budget"] == 52
+    assert gen["flight_budget_breakdown"]["prescreen"] == 52
+    # count=8, bad mod (onay yok): 40 + 16 + 52 = 108.
+    assert gen["flights"] == 108 and report["flight_budget"] == 108
 
     # Finalist uçuşu istisnası → errors kaydı + stage=flight_error; nesil devam eder.
     state_fail = {"done": False}
@@ -797,6 +1473,24 @@ def test_gen0_champion_flight_failure_stops_with_base_failed(tmp_path: Path) -> 
     assert gen["status"] == "error" and gen["base_failed"] is True
     assert gen["champion_flight"]["ok"] is False and "sahte run patladi" in gen["champion_flight"]["error"]
     assert gen["promoted"] is False and gen["confirmation"] is None and gen["attribution"] is None
+    # Ön eleme şampiyon uçuşundan ÖNCE koşuldu: base_failed kaydında da prescreen bloğu,
+    # aday prescreen alanları ve ön eleme bütçesi (14 sentez-ok × 4 = 56; 16 adaydan
+    # 2'si ekran reddi) vardır.
+    assert gen["prescreen"] == {
+        "candidates": 14, "scenarios": 4,
+        "scenario_ids": [f"m1500-{i:06d}" for i in range(4)],
+        "flights": 56, "full": 56, "budget": 56,
+    }
+    assert gen["counts"]["prescreened"] == gen["counts"]["synthesized_ok"] == 14
+    assert sum(1 for c in gen["candidates"] if c["prescreen"] is not None) == 14
+    assert all(c["prescreen"] is None for c in gen["candidates"] if c["synthesis"] is None)
+    assert gen["flight_budget_breakdown"] == {
+        "base": 40, "attribution": 0, "confirm": 0, "prescreen": 56,
+    }
+    assert gen["flights"] == 56 and gen["flight_budget"] == 96
+    assert report["flight_budget_breakdown"] == {
+        "base": 40, "attribution": 0, "confirm": 0, "prescreen": 56,
+    }
     assert report["champion"]["generation"] == 0 and report["champion"]["origin"] == "base"
     assert [h["event"] for h in report["champion_history"]] == ["initial"]
     # Şampiyon uçuşu patladıktan sonra başka uçuş çağrısı yapılmadı (finalist/atıf/onay yok).
@@ -843,9 +1537,17 @@ def test_confirmation_ladder_250_to_500_seeds_budget_and_archive(tmp_path: Path)
     assert report["champion"]["candidate_id"] == gen["selected_candidate_id"]
     assert report["champion"]["confirm"]["decision"] == "promoted"
     assert [h["event"] for h in report["champion_history"]] == ["initial", "promoted"]
-    assert report["flight_budget"] == 1140
-    assert report["flights_total"] == 1140
-    assert report["flight_budget_breakdown"] == {"base": 100, "attribution": 40, "confirm": 1000}
+    # Bütçe: taban 100 + atıf 40 + ön eleme 56 (14 sentez-ok × 4) + onay 1000 = 1196.
+    assert report["flight_budget"] == 1196
+    assert report["flights_total"] == 1196
+    assert report["flight_budget_breakdown"] == {
+        "base": 100, "attribution": 40, "confirm": 1000, "prescreen": 56,
+    }
+    assert gen["flight_budget_breakdown"] == {
+        "base": 100, "attribution": 40, "confirm": 1000, "prescreen": 56,
+    }
+    assert gen["flights"] == 1196
+    assert gen["prescreen"]["flights"] == 56 and gen["prescreen"]["candidates"] == 14
     # Onay çağrıları: 250 aday + 250 şampiyon × 2 havuz; n_flights VERİLMEDİ → n_pairs=250/500.
     confirm_calls = [c for c in calls if _call_kind(c).startswith("confirm_")]
     assert len(confirm_calls) == 4
@@ -938,8 +1640,15 @@ def test_confirmation_direct_promoted_at_250(tmp_path: Path) -> None:
     assert pool["stage"] == "confirm250" and pool["seed"] == 5000
     assert pool["result"]["decision"] == "promoted" and pool["result"]["n_pairs"] == 250
     assert confirmation["flights"] == 500
-    assert gen["flight_budget"] == 640
-    assert gen["flight_budget_breakdown"] == {"base": 100, "attribution": 40, "confirm": 500}
+    assert gen["flight_budget"] == 696
+    assert gen["flights"] == 696
+    assert gen["flight_budget_breakdown"] == {
+        "base": 100, "attribution": 40, "confirm": 500, "prescreen": 56,
+    }
+    assert report["flight_budget"] == 696 and report["flights_total"] == 696
+    assert report["flight_budget_breakdown"] == {
+        "base": 100, "attribution": 40, "confirm": 500, "prescreen": 56,
+    }
     assert gen["promoted"] is True
     confirm_calls = [c for c in calls if _call_kind(c).startswith("confirm_")]
     assert len(confirm_calls) == 2  # ikinci havuz yok
@@ -966,8 +1675,14 @@ def test_confirmation_direct_held_at_250_keeps_champion(tmp_path: Path) -> None:
     assert confirmation["decision"] == "held" and confirmation["raw_decision"] == "held"
     assert confirmation["flights"] == 500
     assert gen["promoted"] is False
-    assert gen["flight_budget"] == 640
-    assert gen["flight_budget_breakdown"] == {"base": 100, "attribution": 40, "confirm": 500}
+    assert gen["flight_budget"] == 696
+    assert gen["flights"] == 696
+    assert gen["flight_budget_breakdown"] == {
+        "base": 100, "attribution": 40, "confirm": 500, "prescreen": 56,
+    }
+    assert report["flight_budget"] == 696 and report["flight_budget_breakdown"] == {
+        "base": 100, "attribution": 40, "confirm": 500, "prescreen": 56,
+    }
     assert report["champion"]["generation"] == 0 and report["champion"]["origin"] == "base"
     assert report["champion"]["promoted"] is False
     assert [h["event"] for h in report["champion_history"]] == ["initial", "held"]
@@ -987,8 +1702,13 @@ def test_no_promising_candidate_no_confirmation_and_champion_unchanged(tmp_path:
     assert gen["promising"] == [] and gen["selected_candidate_id"] is None
     assert gen["promoted"] is False
     assert report["champion"]["generation"] == 0 and report["champion"]["origin"] == "base"
-    assert report["flight_budget"] == 140
-    assert report["flight_budget_breakdown"] == {"base": 100, "attribution": 40, "confirm": 0}
+    # Bütçe: taban 100 + atıf 40 + ön eleme 56 + onay 0 = 196.
+    assert report["flight_budget"] == 196
+    assert report["flights_total"] == 196
+    assert report["flight_budget_breakdown"] == {
+        "base": 100, "attribution": 40, "confirm": 0, "prescreen": 56,
+    }
+    assert gen["flights"] == 196 and gen["flight_budget"] == 196
     assert not any(_call_kind(c).startswith("confirm_") for c in calls)
     events = _events(report)
     held = [e for e in events if e["event"] == "held"]
@@ -1094,9 +1814,13 @@ def test_attribution_blocks_and_other_finalists_only_combined(tmp_path: Path) ->
     )
     assert best_id == expected_best["candidate_id"]
     # Atıf çağrıları (2) + 5 değerlendirme çağrısı = 7; atıf bütçesi 40 uçuş.
+    # Ön eleme ayrı bütçe kalemi (14×4=56 satır, fake prescreen run_fn çağırmaz).
     assert len(calls) == 7
-    assert gen["flight_budget_breakdown"]["attribution"] == 40
-    assert gen["flights"] == 140
+    assert gen["flight_budget_breakdown"] == {
+        "base": 100, "attribution": 40, "confirm": 0, "prescreen": 56,
+    }
+    assert gen["flights"] == 196
+    assert gen["prescreen"]["flights"] == 56 and gen["prescreen"]["full"] == 56
     # Atıf hata yolu: airframe_only koşumu patlarsa blok None + errors kaydı, nesil devam eder.
     def fail_attr(call: dict[str, Any]) -> bool:
         return _call_kind(call) == "attribution_airframe_only"
@@ -1421,7 +2145,8 @@ def test_parameter_validation_errors(tmp_path: Path) -> None:
     fake_run, _ = make_fake_run("good")
     base_kwargs = {
         "out_root": tmp_path / "invalid", "propose_fn": fake_propose, "screen_fn": fake_screen,
-        "synthesize_fn": fake_synthesize, "run_fn": fake_run, "workers": 1, "synth_workers": 1,
+        "synthesize_fn": fake_synthesize, "run_fn": fake_run, "prescreen_fn": fake_prescreen,
+        "workers": 1, "synth_workers": 1,
     }
     cases: list[tuple[str, dict[str, Any]]] = [
         ("layout", {"n_generations": 1, "count": 4, "layout": "flying_wing"}),
@@ -1516,7 +2241,7 @@ def _fake_w12_report(root: Path, **overrides: Any) -> dict[str, Any]:
         "distinct_airframes_flown": 3,
         "flights_total": 140,
         "flight_budget": 140,
-        "flight_budget_breakdown": {"base": 100, "attribution": 40, "confirm": 0},
+        "flight_budget_breakdown": {"base": 100, "attribution": 40, "confirm": 0, "prescreen": 0},
         "elapsed_s": 1.25,
         "champion": {
             "generation": 0, "origin": "base", "candidate_id": None,
@@ -1555,8 +2280,21 @@ def test_cli_w12_dry_run_and_rejections(
     assert "gen_000:5000+7" in out and "gen_001:5015+7" in out
     assert "Süre bütçesi     : 30 dk" in out
     assert "Süre bütçesi     : sınırsız" not in out
-    assert "Sentez tohumları : 1000 + ((g·40 + j·3) mod 300)" in out
-    assert "Uçuş bütçesi     : nesil başına 100 (5×20) + atıf 40 + onay 0/500/1000" in out
+    assert "Sentez tohumları : 1000 + g (nesil içi TÜM adaylar aynı ayar havuzu)" in out
+    assert "1000–1299 bandı" in out
+    assert "((g·40" not in out  # eski aday-başına tohum formülü kalktı
+    assert (
+        "Aday akışı       : 16 aday = 8 CMA-ES + 4 arşiv/elit + 4 çeşitlilik → screen → "
+        "sentez (ortak havuz) → uçuş ön elemesi (ilk 4 senaryo) → 4 finalist"
+    ) in out
+    assert (
+        "Ön eleme         : finalist sırası = (kaza+sert iniş az, 4/4 full, "
+        "ortak-havuz objective, aday sırası); bütçe n_ok×4 ≤ 64 uçuş/nesil"
+    ) in out
+    assert (
+        "Uçuş bütçesi     : nesil başına 100 (5×20) + atıf 40 + ön eleme ≤ 64 (n_ok×4) "
+        "+ onay 0/500/1000"
+    ) in out
     assert "python -m orchestrator.cli run-gens --strategy w12 --n 2 --count 20 --seed 43" in out
     assert not (root / "w12_state.json").exists()
     assert not (root / "run_state.json").exists()
@@ -1681,7 +2419,7 @@ def test_cli_w12_runs_fake_loop_and_legacy_routes_to_multigen(
     assert "gen_000: held" in captured.out
     assert "Güvenlik geçen   : %50.0 (1/2)" in captured.out
     assert "Uçan farklı gövde: 3" in captured.out
-    assert "Uçuş / bütçe     : 140 / 140 (taban 100, atıf 40, onay 0)" in captured.out
+    assert "Uçuş / bütçe     : 140 / 140 (taban 100, atıf 40, ön eleme 0, onay 0)" in captured.out
     assert "Durma nedeni     : completed" in captured.out
 
     # 3) base_failed → çıkış 2.

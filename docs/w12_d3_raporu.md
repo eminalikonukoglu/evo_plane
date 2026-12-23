@@ -5,7 +5,7 @@ Plan: [w12_duzeltme_plani_5_ajan.md](w12_duzeltme_plani_5_ajan.md) §3–§5 D3 
 Önceki raporlar: [w12_d2_raporu.md](w12_d2_raporu.md) · [w12_d1_raporu.md](w12_d1_raporu.md)
 
 > **Durum:** D3 kod birleştirmesi (A4) + seçim kalibrasyonu tamam; A5 pin güncellemeleri,
-> sahte-fonksiyonlu döngü testleri (`tests/test_w12_d3_loop.py`, 27 test), doküman ve tam paket
+> sahte-fonksiyonlu döngü testleri (`tests/test_w12_d3_loop.py`, 34 test), doküman ve tam paket
 > doğrulaması yapıldı. **Gerçek 5 nesillik KAPI 3 koşusu koordinatörce başlatılacak** (komut §5);
 > KAPI 3 tablosu ölçümden sonra doldurulacak notuyla bırakıldı. Gerçek 1 nesillik duman
 > (`artifacts/w12_d3_smoke`, kalibrasyon öncesi) ve kalibrasyon sonrası yeniden değerlendirme
@@ -150,7 +150,8 @@ Gerçek 1 nesillik duman koşusu (aşağıda §2) iki kuralın kalibre edilmemi�
   testi), `test_w12_d2_selection.py` (kalibrasyon pinleri + yeni koşullu tavan testleri),
   `test_multigen.py` / `test_w10_morph.py` (düşük çekirdekli CI'da da işçi pinleri için
   `EVO_WORKERS`).
-- **Yeni `tests/test_w12_d3_loop.py`** (27 test, sahte fonksiyonlarla hızlı ~39 s): akış/sıra,
+- **Yeni `tests/test_w12_d3_loop.py`** (KAPI 3 düzeltmesiyle **34 test** — D3 ilk teslimde 27;
+  sahte fonksiyonlarla ~1 dk; §5 "Düzeltme" ve aşağıdaki not): akış/sıra,
   `run_fn` çağrı sözleşmesi (CRN, slim bayraklar, işçi), eleme yolları (propose/screen/synth/
   duplicate + jitter/flight_error/base_failed), onay kademesi (250→500, 250'de doğrudan
   promoted/held, no_promising, `evaluate_promotion` çağrı sözleşmesi: 20/20/20/20 + 250 + 500
@@ -250,8 +251,9 @@ Diğer eski testler değişmeden yeşil (tam paket §4).
   `test_evolve_generation.py`, `test_w11_integration.py`, `test_selection_w9.py`,
   `test_baseline_gate.py`, `test_contract_compat.py` → **404 passed, 1 deselected (slow D2
   sentez testi), 163,09 s**.
-- **Yeni test dosyası:** `tests/test_w12_d3_loop.py` → **27 passed** (~39 s; sahte
-  fonksiyonlar; gerçek sim/sentez yok). Gerçek 1-nesil duman için opsiyonel `@slow @sim` test
+- **Yeni test dosyası:** `tests/test_w12_d3_loop.py` → **34 passed** (KAPI 3 düzeltmesi
+  sonrası; ilk teslimde 27 passed; sahte fonksiyonlar, `prescreen_fn=fake_prescreen`; gerçek
+  sim/sentez yok). Gerçek 1-nesil duman için opsiyonel `@slow @sim` test
   eklenmedi (koordinatör gerçek KAPI 3 koşusunu ayrıca yapacak; §5).
 - **Tam paket:** `.venv\Scripts\python -m pytest -q -o addopts=""` (sim + slow dâhil) →
   **2032 passed in 421,48 s (7 dk 01 sn)**, 0 kırık, 0 atlama (D2: 2003 passed; +29 test:
@@ -278,7 +280,107 @@ Süre beklentisi: duman 1 nesil ~8 dk (onaysız); 5 nesil onaysız ~40 dk, onay 
 her onay +500/1000 uçuş ekler (paralel 22+ işçi; sentez 8 işçi ≤ 8). `--workers` verilmezse
 `EVO_WORKERS` ya da `max(1, çekirdek−4)`; sentez havuzu `W12_SYNTH_WORKERS` (≤ 8).
 
-**KAPI 3 tablosu — ölçüm koordinatör koşusundan sonra eklenecek:**
+**Koşu notu (ilk deneme — altyapı bulgusu, 2026-12-23 21:20–21:42):** İlk `seed 43` koşusu
+gen_000 onay havuzunda (`confirm250`, 250+250 uçuş) **100 aday / 50 şampiyon `infra_failure`**
+üretti; `n_pairs=150`'ye düşen onay, bozuk alt küme üzerinden `hard_landing_artisi` +
+`inis_g_ihlali` vetosuyla `held` oldu. Kök neden: `runner_jsbsim/runner.py::plan_batches`
+senaryoları `DEFAULT_WORKERS=5` dilime bölüyordu (`Tier1Runner.run` `self.workers`'ı
+kullanmıyordu) → 250 senaryo = 5 dilim × 50 uçuş = ~210 sn/görev > `Tier1Runner.timeout_s=120`
+watchdog → görevler düşürüldü. Düzeltme (A1, commit `e77f5c3`): `plan_batches(scenarios, *,
+workers=DEFAULT_WORKERS)` + `Tier1Runner.run` `workers=self.workers` geçirir (parametresiz
+çağrı bayt-eşit; `test_runner_cancel` 2 pin güncellendi). Bu aynı zamanda D3 madde 4'ün ("işçi
+sınırını 5'ten çekirdek−4'e çıkar") gerçekten etkili olması için gerekliydi: 20 senaryo + 24 işçi
+artık 20 görev (1 uçuş/görev), 250 senaryo 24 dilim (~11 uçuş/görev, ~46 sn < 120 sn).
+İlk deneme `artifacts/w12_gate3_infra_deneme`'ye taşındı; koşu düzeltilmiş bölmeyle yeniden
+başlatıldı.
+
+### İlk gerçek 5 nesillik koşu (`artifacts/w12_gate3_fail_safety`) — KAPI 3 KALDI (güvenlik %35)
+
+Düzeltilmiş işçi bölmesiyle yapılan ilk gerçek `seed 43` koşusu **0 altyapı hatasıyla** tamamlandı
+ama **güvenlik geçen finalist oranı 7/20 = %35 < %50** satırında kaldı. Koşu kökü:
+`artifacts/w12_gate3_fail_safety/` (`w12_report.json`, `w12_state.json`, `w12_events.jsonl`).
+
+| Ölçüt | Şart | Ölçüm | Durum |
+|---|---|---|---|
+| Nesil tamamlama / altyapı | 5 nesil, `errors == []`, `stopped_reason="completed"` | `completed=5`, `failed=0`, `errors=[]`, `stopped_reason="completed"` | **GEÇTİ** |
+| Güvenlik geçen finalist oranı | ≥ %50 | **7/20 = %35** (`safety_finalists {total: 20, passed: 7}`, `safety_pass_rate 0.35`; nesil başına 1/4, 1/4, 1/4, 3/4, 1/4) | **KALDI** |
+| Uçan farklı gövde | ≥ 10 | 21 | **GEÇTİ** |
+| Uçuş bütçesi | `flights_total ≤ flight_budget`; taban ~100/nesil + onay 500 | `flights_total = flight_budget = 3200`; `flight_budget_breakdown {base: 500, attribution: 200, confirm: 2500}` (5 × 640 uçuş/nesil = 100 taban + 40 atıf + 500 onay; onay 500'e çıkmadı) | **GEÇTİ** (aşılmadı) |
+
+- **Süre:** 2908,7 sn ≈ 48,5 dk (nesil başına ~9,7 dk: sentez ~260–277 sn, onay ~185–195 sn,
+  değerlendirme ~49–53 sn, öneri ~43–54 sn, atıf ~20 sn).
+- **Terfi (1 adet):** gen_004 **`g004-c09`** (origin=candidate, boş kütle **6315,1 kg**;
+  20 senaryoda 20/20 full, yakıt 3,20693 kg/nm, td medyanı 3,18 kt, G p90 1,8432; onay 250 çift:
+  Δ = −0,02969 kg/nm, rel **−%0,87**, GA %95 [−0,03383, −0,02529], 199 yakıt çifti, veto yok →
+  `promoted`). Şampiyon geçmişi: initial → held (g000-c03) → held (g001-c08) → held (g002-c08)
+  → held (g003-c08) → **promoted (g004-c09)**.
+- **20 finalist değerlendirmesi:** 287 full / 63 partial / 50 failure (400 uçuş; %71,8 full).
+  Başarısızlık nedenleri: **`no_touchdown_float` 54**, **`hard_landing` 33**, **`crash` 17**,
+  `goaround_abort` 9. Güvenlik vetosu alan **13/20** finalist; veto dağılımı (aynı adayda birden
+  çok veto olabilir): **`hard_landing_artisi` 12, `temas_hizi_hatasi` 11, `crash_artisi` 9,
+  `inis_g_ihlali` 6** (`hiz_takibi_yetersiz` 0).
+- **20 senaryoluk değerlendirmede güvenliği geçen 7 finalistin 4'ü 250 çiftlik onay havuzunda
+  güvenlik vetosuyla `held` oldu** (yakıt GA'ları tamamen negatif olmasına rağmen):
+
+| Nesil | Aday | Onay 250 çift: yakıt rel / GA %95 | Onay vetosu | Rapordan neden |
+|---|---|---|---|---|
+| 0 | g000-c03 | −%1,78 / [−0,0628, −0,0589] | `hard_landing_artisi`, `inis_g_ihlali` | aday 5 > şampiyon 0 sert iniş; aday p90 3,914 G > 3,0 G |
+| 1 | g001-c08 | −%3,56 / [−0,1221, −0,1176] | `hard_landing_artisi`, `inis_g_ihlali` | aday 16 > şampiyon 3 sert iniş; aday p90 4,577 G |
+| 2 | g002-c08 | −%2,10 / [−0,0741, −0,0686] | `crash_artisi`, `hard_landing_artisi`, `inis_g_ihlali` | aday 1 > şampiyon 0 kaza; aday 2 > şampiyon 1 sert iniş |
+| 3 | g003-c08 | −%2,70 / [−0,0935, −0,0888] | `hard_landing_artisi`, `inis_g_ihlali` | aday 22 > şampiyon 0 sert iniş; aday p90 5,274 G |
+| 4 | g004-c09 | −%0,87 / [−0,0338, −0,0253] | — (`safety.ok=True`) | güvenlik ok → **promoted** |
+
+**Kök neden (A4 analizi; `docs/w12_duzeltme_plani_5_ajan.md` ruhuna uygun dürüst teşhis):**
+
+1. **Farklı ayar havuzlarıyla kıyaslanamayan `objective_selected`:** Eski döngü her adayı ayrı
+   tohumla sentezliyordu (`1000 + ((g·40 + j·3) mod 300)`; ör. gen_000 finalistleri 1003, 1009,
+   1027, 1045). Finalist seçimi yalnız segment objective'ine bakıyordu; farklı ayar havuzlarından
+   gelen objective değerleri kıyaslanabilir değildi. Kanıt: gen_000'de en iyi objective'li
+   `g000-c01` (obj 155,48; seed 1003) tam görevde **%15 full** ile kaza/sert iniş/temas vetosu
+   aldı; `g000-c03` (obj 176,89) %100 full başarı gösterdi. gen_004'te finalistlerin **en kötü**
+   objective'lisi `g004-c09` (obj 190,18) tek güvenlik-geçen aday olarak terfi etti; en iyi
+   objective'li `g004-c08` (obj 151,03) `temas_hizi_hatasi` vetosu aldı.
+2. **Segment → tam görev genellemesi:** Sentez objective'i segment/kısa çalışmaya dayanıyor; tam
+   görev uçuşu (20 senaryo) bunu temsil etmiyordu → 20 finalistin 13'ü vetolu, değerlendirme
+   uçuşlarının %28,2'si full dışı; kaza/sert iniş ve `no_touchdown_float` finalist seçiminde hiç
+   görünmüyordu. 20 senaryoda güvenliği geçen 4 adayın 250 çiftlik onay havuzunda güvenlik
+   vetosu alması da aynı genelleme açığının kanıtı.
+
+**Düzeltme (A4, commit'siz working tree: `orchestrator/w12_loop.py` + `orchestrator/cli.py`):**
+
+- **Ortak sentez tohumu:** `synth_seed_for(g, j) = 1000 + g` (j'den bağımsız; nesil içi 16 aday
+  da aynı ayar havuzu → objective aynı havuzda kıyaslanabilir; gen başına tek tohum, 1000–1066).
+- **Uçuş ön elemesi (prescreen):** sentez-ok **TÜM** adaylar değerlendirme havuzunun ilk 4
+  senaryosunda (`gen_mission_scenarios(count, eval_seed)[:4]`) paralel slim tam görev uçuşuyla
+  koşulur: varsayılan `_prescreen_candidates` → `multiprocessing.Pool(resolve_workers())` +
+  `runner_jsbsim.runner.worker_entry`; test enjeksiyonu `prescreen_fn(configs, scenarios, *,
+  workers)`; `PRESCREEN_SCENARIOS=4`, `PRESCREEN_TASK_TIMEOUT_S=180.0`. Aday kaydı:
+  `prescreen{flights, full, partial, failure, crash_count, hard_landing_count, full_rate,
+  scenario_ids, scenarios_expected, error}` (eksik/bozuk satır full sayılmaz; ön eleme hatası
+  `errors`'a yazılmaz — aday eleme kanıtı). Bütçe: `flight_budget_breakdown` →
+  `{base, attribution, confirm, prescreen}` (`prescreen = n_ok×4 ≤ 64/nesil`); `flights_total` /
+  `flight_budget` prescreen'i içerir; `timings["prescreen_s"]`, `counts["prescreened"]`, nesil
+  kaydı `prescreen{candidates, scenarios, scenario_ids, flights, full, budget}`, olay
+  `candidates_prescreened`. Eski state (`flight_budget_breakdown`'da `prescreen` yok) resume'da
+  0 ile yüklenir; `run_w12_generations(..., prescreen_fn=None)`.
+- **Yeni finalist sırası:** `_prescreen_sort_key = (satır var mı, crash+hard_landing asc, full
+  desc, objective_selected asc, index asc)` → ilk 4 (sentez-ok ≤ 4 ise hepsi; prescreen yine
+  koşulur).
+- **CLI dry-run/summary:** `Sentez tohumları : 1000 + g (nesil içi TÜM adaylar aynı ayar
+  havuzu)`; `Uçuş bütçesi : nesil başına 100 (5×20) + atıf 40 + ön eleme ≤ 64 (n_ok×4) + onay
+  0/500/1000`; yeni `Ön eleme` satırı; koşum özeti `Uçuş / bütçe` satırına `ön eleme` eklendi.
+- **A5 testleri:** `tests/test_w12_d3_loop.py` harness'ı `prescreen_fn=fake_prescreen` geçirir
+  (gerçek JSBSim havuzu açılmaz); güncel pinler + 7 yeni test (prescreen çağrı sözleşmesi +
+  `candidates_prescreened` olayı, `_prescreen_record` / `_prescreen_sort_key` /
+  `_select_finalists`, uçtan uca finalist sırası, ≤4 sentez-ok, eksik satırda bütçe/uçuş
+  tutarlılığı, eski state resume'da `prescreen=0`, ortak sentez tohumu 1000/1001) → **34 test**.
+
+**Yeniden koşu (prescreen + ortak tohum ile) — sonuçlar koordinatörce eklenecek:** Koşu
+`artifacts/w12_gate3` altında 22:36'da başlatıldı (~50 dk). Sonuçlar gelince aşağıdaki KAPI 3
+tablosu `w12_report.json` alanlarıyla doldurulacak (yeni bütçe kalemi `prescreen` dâhil:
+nesil başına 100 + 40 + n_ok×4 [16 sentez-ok ise 64] + onay 0/500/1000).
+
+**KAPI 3 tablosu — yeniden koşu (`artifacts/w12_gate3`, prescreen + ortak tohum) ölçümü koordinatörce eklenecek:**
 
 | Ölçüt | Şart | Ölçüm | Durum |
 |---|---|---|---|
@@ -286,7 +388,7 @@ her onay +500/1000 uçuş ekler (paralel 22+ işçi; sentez 8 işçi ≤ 8). `--
 | Güvenlik geçen aday oranı | ≥ %50 (güvenlik şartlarını geçen finalist oranı) | *koordinatör koşusu sonrası* (`safety_pass_rate`, `safety_finalists{passed,total}`) | ÖLÇÜLECEK |
 | Uçan farklı gövde | ≥ 10 | *koordinatör koşusu sonrası* (`distinct_airframes_flown`; duman 1 nesilde 5) | ÖLÇÜLECEK |
 | Uçuş bütçesi | nesil başına ~100 tam uçuş + onay varsa 500 ek; `flights_total ≤ flight_budget` | *koordinatör koşusu sonrası* (`flights_total`, `flight_budget`, `flight_budget_breakdown{base,attribution,confirm}`) | ÖLÇÜLECEK |
-| Determinizm / resume / sürüm | Aynı tohum iki koşu aynı; `--resume` sürdürür; `score_version="w12-v1"` her kayıtta; legacy `w10-v1` | Sahte fonksiyonlu testler: `tests/test_w12_d3_loop.py` 27/27 (determinizm, resume, `time_budget`+resume, sürüm engeli); gerçek duman resume kopyası A4 scratch'te (2 sn, yeni uçuş yok) | **GEÇTİ** (birim/sahte) — gerçek 5 nesil koşuya bağlı |
+| Determinizm / resume / sürüm | Aynı tohum iki koşu aynı; `--resume` sürdürür; `score_version="w12-v1"` her kayıtta; legacy `w10-v1` | Sahte fonksiyonlu testler: `tests/test_w12_d3_loop.py` 34/34 (determinizm, resume, `time_budget`+resume, sürüm engeli, ön eleme + ortak tohum); gerçek duman resume kopyası A4 scratch'te (2 sn, yeni uçuş yok) | **GEÇTİ** (birim/sahte) — gerçek 5 nesil koşuya bağlı |
 
 ## 6. Açık işler / dürüst notlar
 
@@ -295,7 +397,11 @@ her onay +500/1000 uçuş ekler (paralel 22+ işçi; sentez 8 işçi ≤ 8). `--
    sonrası aynı duman satırlarının yeniden değerlendirmesi c03'ün güvenlik geçtiğini ve
    onayın tetiklendiğini gösteriyor (0/4 → 1/4). Bu nedenle gerçek 1 neslin kalibrasyon sonrası
    yeniden koşusu (onay havuzu 500 uçuş dahil) koordinatörün 5 nesillik koşusunda ilk kez
-   gerçek uçuşlarla sınanacak.
+   gerçek uçuşlarla sınanacak. **Güncelleme:** İlk gerçek 5 nesillik koşu
+   (`artifacts/w12_gate3_fail_safety`) 0 altyapı hatasıyla bitti ancak güvenlik 7/20 = %35 < %50
+   ile KAPI 3 KALDI; kök neden ve düzeltme (ortak sentez tohumu `1000+g` + uçuş ön elemesi + yeni
+   finalist sırası) §5'te "İlk gerçek 5 nesillik koşu" ve "Düzeltme" bölümlerinde. Yeniden koşu
+   `artifacts/w12_gate3` altında sürüyor; sonuçları §5'teki tabloya koordinatör işleyecek.
 2. **`speed_track_rms_kt` ölçeği:** Gerçek A1 özetlerinde hız takibi medyanı ~98–117 kt
    (şampiyon 107,6 kt; `alt_track_rms_ft` ~7482 ft). Mutlak 25 kt tavanı bu nedenle koşullu
    yapıldı; göreli +%10 kuralı yeterince seçici (c03 101,97 vs 107,61 → geçer; 130 vs 107,6 →
@@ -309,7 +415,7 @@ her onay +500/1000 uçuş ekler (paralel 22+ işçi; sentez 8 işçi ≤ 8). `--
 5. **`WORKERS_CEILING=5`:** yalnız tarihsel sabit (test_run0 sabit pinini korumak için duruyor);
    işçi sayısı artık `resolve_workers()` (EVO_WORKERS / `max(1, cpu−4)`), sentez havuzu ≤ 8.
 6. **Opsiyonel `@slow @sim` gerçek 1-nesil koşu testi eklenmedi** (tam paketi ~8 dk
-   uzatırdı); gerçek koşu KAPI 3 komutuyla yapılacak. Sahte-fonksiyonlu 27 test akışın tüm
+   uzatırdı); gerçek koşu KAPI 3 komutuyla yapılacak. Sahte-fonksiyonlu 34 test akışın tüm
    dallarını kapsıyor.
 7. **D2 seçim testleri:** `test_w12_d2_selection.py` kalibrasyona göre güncellendi (göreli G
    artık veto değil; koşullu hız tavanı); D2 raporundaki "D2 ölçümü" geçmiş kayıt olarak
