@@ -139,17 +139,37 @@ def chunked(seq: Sequence[T], size: int) -> Iterator[Sequence[T]]:
         yield seq[start : start + size]
 
 
-def plan_batches(scenarios: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+def plan_batches(
+    scenarios: list[dict[str, Any]], *, workers: int = DEFAULT_WORKERS
+) -> list[list[dict[str, Any]]]:
     """Senaryo havuzunu işçi başına dengeli dilimlere böler.
 
-    ``chunked`` ile havuz, ``DEFAULT_WORKERS`` işçiye (plan.md §2 karar 24:
-    5 çekirdek → 5 süreç) eşit yaklaşan dilimler hâlinde paylaştırılır;
-    bölünemeyen artış son dilimi kısaltır. Boş havuz boş liste döndürür.
-    Faz 1'de ``Tier1Runner.run`` bu dilimleri ``Pool``'a dağıtır.
+    ``chunked`` ile havuz ``workers`` işçiye eşit yaklaşan dilimler hâlinde
+    paylaştırılır; bölünemeyen artış son dilimi kısaltır. Boş havuz boş liste
+    döndürür. Varsayılan ``workers=DEFAULT_WORKERS`` (5; plan.md §2 karar 24)
+    parametresiz çağrılarda eski 5 dilim sonucunu birebir korur (geriye uyum:
+    ``engine.worker`` çağrıları).
+
+    W12 D3 düzeltmesi: ``Tier1Runner.run`` artık ``workers=self.workers``
+    geçirir (ör. ``resolve_workers()`` = çekirdek − 4). Önceki kod bölmeyi
+    daima 5 dilime sabitlediğinden 20 senaryo + 24 işçi pratikte 5 işçi gibi
+    (5 görev × 4 uçuş) çalışıyordu. ``size = max(1, ceil(n / workers))``
+    olduğundan ``workers > len(scenarios)`` batch sayısını senaryo sayısına
+    kapatır (boş dilim üretilmez: 20 senaryo, 24 işçi → 20 × 1).
+
+    Args:
+        scenarios: Senaryo sözlükleri.
+        workers: İşçi sayısı (keyword-only, varsayılan 5); 1'den küçükse
+            ``ValueError``.
+
+    Returns:
+        Girdi sırasını koruyan dilim listesi (her dilim ``chunked`` dilimi).
     """
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError(f"workers en az 1 tam sayı olmalı: {workers!r}")
     if not scenarios:
         return []
-    size = -(-len(scenarios) // DEFAULT_WORKERS)  # yukarı yuvarlanmış bölüm
+    size = max(1, -(-len(scenarios) // workers))  # yukarı yuvarlanmış bölüm
     return [list(batch) for batch in chunked(scenarios, size)]
 
 
@@ -380,8 +400,11 @@ class Tier1Runner:
 
         Ana hatlar:
 
-        1. Havuz ``plan_batches`` ile işçi sayısına göre dengeli dilimlere
-           bölünür; tek işçi / tek porsiyon durumu dışında her dilim
+        1. Havuz ``plan_batches(list(scenarios), workers=self.workers)`` ile
+           ``self.workers`` işçi sayısına göre dengeli dilimlere
+           bölünür (W12 D3: önceden daima ``DEFAULT_WORKERS=5`` dilim
+           kullanılıyordu; ``self.workers`` bölmeye girmiyordu); tek işçi /
+           tek porsiyon durumu dışında her dilim
            ``multiprocessing.Pool`` ile işçi sürece gider (giriş noktası
            top-level ``worker_entry``'dir; pickle edilebilirlik için modül
            seviyesindedir).
@@ -431,7 +454,10 @@ class Tier1Runner:
         """
         if not scenarios:
             return []
-        batches = plan_batches(list(scenarios))
+        # W12 D3: işçi sayısı havuz bölmesine girer (önceki sabit 5 dilim
+        # self.workers=24'ü etkisiz bırakıyordu); varsayılan workers=5 ile
+        # dilimler eski plan_batches(list(scenarios)) ile birebir aynıdır.
+        batches = plan_batches(list(scenarios), workers=self.workers)
         tasks = [
             (index, list(chunk))
             for index, batch in enumerate(batches)

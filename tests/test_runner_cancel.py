@@ -237,7 +237,8 @@ def test_tier1_runner_pool_path_passes_cancel_dir_and_aircraft_def_args(
     runner = Tier1Runner(workers=2, batch_size=512, timeout_s=1.0)
     summaries = runner.run(scenarios, "f16.xml", {"name": "ap"}, cancel_dir=cancel_dir)
     assert [s["scenario_id"] for s in summaries] == [f"pool{i}" for i in (0, 1, 2, 3, 5)]
-    assert len(fake_pool.calls) == 3  # plan_batches(6) → 3 dilim × 2 senaryo
+    # W12 D3: plan_batches artık self.workers'ı kullanır → 6 senaryo / 2 işçi = 2 dilim × 3.
+    assert len(fake_pool.calls) == 2
     for func, args in fake_pool.calls:
         assert func is worker_entry
         assert len(args) == 8
@@ -274,5 +275,6 @@ def test_tier1_runner_forwards_aircraft_def_sequential_and_pool(
         [_scenario(f"ad{i}") for i in range(6)], "", {"name": "ap"},
         aircraft_def=aircraft_def,
     )
-    assert len(fake_pool.calls) == 3
+    # W12 D3: 2 işçi → 2 dilim × 3 senaryo (plan_batches(workers=2)).
+    assert len(fake_pool.calls) == 2
     assert all(args[7] == aircraft_def for _func, args in fake_pool.calls)
