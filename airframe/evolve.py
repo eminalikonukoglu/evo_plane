@@ -213,6 +213,18 @@ ACTION_TARGET_MAP: dict[str, TargetSpec] = {
             "orantılı tek kol geometry.control_surface_scale (0.6-1.6)."
         ),
     ),
+    # --- W10 keşif hedefi: kanat süpürme açısı (A7 tablosunda henüz yok) ----
+    "wing.sweep": TargetSpec(
+        target_param="wing.sweep",
+        owner="a2-airframe",
+        field_path="geometry.sweep_deg",
+        step_fraction=0.04,
+        note=(
+            "Kanat süpürme açısı ±%4/nesil (limit kutusu 0-45°); keşif "
+            "havuzundan gelebilir (A7 ACTION_TABLE'ında henüz satır yok); "
+            "XML'de sweep_deg / mesh planform süpürmesiyle izlenir."
+        ),
+    ),
     # --- Faz 2+ bekleyen A2/A1 hedefleri ------------------------------------
     "payload.margin_kg": TargetSpec(
         target_param="payload.margin_kg",
@@ -338,6 +350,42 @@ ACTION_TARGET_MAP: dict[str, TargetSpec] = {
         ),
     ),
 }
+
+# --- W10: A7 tablosuna eklenen kalan 19 otopilot kazancı (A5 sahipliği) ------
+# A7 (W10) ``ACTION_TABLE``'ına kalan 19 PX4 kazancını ekledi; bu hedefler
+# gövde alanı DEĞİLDİR (autopilot_def kazanç ağacı, A5
+# ``px4_twin.evolve.GAIN_TARGET_MAP``). Harita bütünlüğü
+# (``_validate_map``: tablo hedefleri ⊆ ``ACTION_TARGET_MAP``) ve
+# ``coverage_table`` burada foreign kayıt bekler; gövde aksiyonu uygulamaz.
+_W10_AUTOPILOT_GAIN_TARGETS: tuple[str, ...] = (
+    "heading_pid.ki",
+    "pitch_alt_pid.kp",
+    "pitch_att_pid.ki",
+    "pitch_att_pid.kp",
+    "pitch_rate_pid.kp",
+    "roll_att_pid.ki",
+    "roll_att_pid.kp",
+    "speedbrake_pid.kp",
+    "steer.kcross",
+    "steer.kcross_ki",
+    "steer_pid.kd",
+    "steer_pid.ki",
+    "steer_pid.kp",
+    "throttle_pid.ki",
+    "xtk_pid.kd",
+    "xtk_pid.ki",
+    "xtk_pid.kp",
+    "yaw_head_pid.kp",
+    "yaw_pid.ki",
+)
+for _gain_target in _W10_AUTOPILOT_GAIN_TARGETS:
+    ACTION_TARGET_MAP[_gain_target] = TargetSpec(
+        target_param=_gain_target,
+        owner="a5-autopilot",
+        field_path=None,
+        step_fraction=0.0,
+        note="PX4 ikiz kazanç ağacı (autopilot_def) — A5 sahipliği (W10 kalan kazançlar).",
+    )
 
 # --- İtki kapısı hedefleri (ENGINE_TARGET_MAP) ------------------------------
 #

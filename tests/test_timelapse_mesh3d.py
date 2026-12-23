@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 
 from timelapse import build as timelapse_build
-from timelapse.build import _demo_mesh
+from timelapse.build import _demo_flight_rows, _demo_mesh, _demo_metrics
 from timelapse.mesh3d import (
     MAT_ACCENT,
     MAT_FIN,
@@ -505,3 +505,267 @@ def test_build_keeps_placeholder_badge_and_skips_surface_for_stub(tmp_path: Path
     data = _evo_data(target.read_text(encoding="utf-8"))
     assert data[0]["mesh_placeholder"] is True
     assert "surf" not in data[0]
+
+
+# ------------------------------------- W10 ölçek: --compact / surf_ref + EVO_SURFS
+
+
+def _json_script(html: str, sid: str) -> Any:
+    match = re.search(
+        rf'<script id="{sid}" type="application/json">(.*?)</script>',
+        html,
+        re.DOTALL,
+    )
+    assert match is not None, sid
+    return json.loads(match.group(1))
+
+
+def test_compact_flag_dedupes_surfaces_into_evo_surfs_and_refs(
+    tmp_path: Path,
+) -> None:
+    """--compact: surf_ref + küçük EVO_SURFS sözlüğü; aynı yüzey tek kez gömülür."""
+    mesh_a = _make_mesh(0, taper=0.9, twist_deg=-1.2, camber=0.0, morph=True)
+    mesh_a2 = _make_mesh(1, taper=0.9, twist_deg=-1.2, camber=0.0, morph=True)
+    mesh_b = _make_mesh(2, taper=0.8, twist_deg=-2.4, camber=0.01, morph=True)
+    # gen 0 ve gen 1 farklı mesh JSON'u (generation/aircraft_id) ama AYNI yüzey.
+    assert mesh_a != mesh_a2
+    runs = [
+        _write_run(tmp_path / "gen0_run", 0, mesh_a),
+        _write_run(tmp_path / "gen1_run", 1, mesh_a2),
+        _write_run(tmp_path / "gen2_run", 2, mesh_b),
+    ]
+    out_compact = tmp_path / "compact"
+    target, _payloads = timelapse_build.PlayerBuilder().build_from_runs(
+        runs, out_compact, compact=True
+    )
+    html = target.read_text(encoding="utf-8")
+    data = _evo_data(html)
+    surfs = _json_script(html, "evo-surfs")
+    assert len(data) == 3
+    assert set(surfs) == {"s0", "s1"}  # 3 nesil, 2 benzersiz yüzey
+    for entry, mesh in zip(data, (mesh_a, mesh_a2, mesh_b), strict=True):
+        assert "surf" not in entry  # satır içi yüzey yok
+        assert "surf_ref" in entry
+        assert entry["mesh"] == mesh  # tam nesilde mesh aynen korunur
+        assert surfs[entry["surf_ref"]] == derive_surface(mesh)
+        assert set(surfs[entry["surf_ref"]]) == {"v", "q", "t"}
+    assert data[0]["surf_ref"] == data[1]["surf_ref"] == "s0"
+    assert data[2]["surf_ref"] == "s1"
+    # JS çözümü: g.surf || EVO_SURFS[g.surf_ref]
+    for needle in (
+        'id="evo-surfs"',
+        "var EVO_SURFS = {};",
+        "function surfOf(g)",
+        "g.surf || EVO_SURFS[g.surf_ref]",
+        "var surf = surfOf(g);",
+        "CHAMP.surf || EVO_SURFS[CHAMP.surf_ref]",
+    ):
+        assert needle in html, needle
+
+    # --compact KAPALI: eski satır içi biçim ve pinler aynen korunur.
+    out_inline = tmp_path / "inline"
+    target2, _ = timelapse_build.PlayerBuilder().build_from_runs(
+        runs, out_inline, compact=False
+    )
+    html2 = target2.read_text(encoding="utf-8")
+    data2 = _evo_data(html2)
+    for entry, mesh in zip(data2, (mesh_a, mesh_a2, mesh_b), strict=True):
+        assert "surf_ref" not in entry
+        assert entry["mesh"] == mesh
+        assert set(entry["surf"]) == {"v", "q", "t"}
+        assert entry["surf"] == derive_surface(mesh)
+    assert _json_script(html2, "evo-surfs") == {}
+    assert _json_script(html2, "evo-flights") == {}
+    assert target.stat().st_size < target2.stat().st_size  # tekilleştirme küçültür
+
+
+def test_compact_dedupes_demo_flight_curves_into_evo_flights(tmp_path: Path) -> None:
+    """--compact: 30 nesilde 3 demo eğri EVO_FLIGHTS'ta bir kez, flight_ref ile."""
+    mesh = _demo_mesh(0)
+    payloads: list[dict[str, Any]] = []
+    for gen in range(5):
+        metrics = dict(_demo_metrics(gen % 3))
+        metrics["generation"] = gen
+        payloads.append(
+            {
+                "generation": gen,
+                "metrics": metrics,
+                "mesh": mesh,
+                "flight_rows": _demo_flight_rows(min(gen, 2)),
+                "mmd": "flowchart LR\n  A --> B\n",
+                "mode": "real",
+                "real": None,
+                "mesh_placeholder": False,
+                "graph_placeholder": False,
+            }
+        )
+    builder = timelapse_build.PlayerBuilder()
+    target = builder._render_and_write(
+        payloads, tmp_path / "compact", "test", compact=True
+    )
+    html = target.read_text(encoding="utf-8")
+    data = _evo_data(html)
+    flights = _json_script(html, "evo-flights")
+    assert set(flights) == {"f0", "f1", "f2"}
+    assert flights["f0"] == _demo_flight_rows(0)
+    assert flights["f1"] == _demo_flight_rows(1)
+    assert flights["f2"] == _demo_flight_rows(2)
+    refs = [entry["flight_ref"] for entry in data]
+    assert refs == ["f0", "f1", "f2", "f2", "f2"]  # gen 2-4 aynı eğriyi paylaşır
+    assert all("flight" not in entry for entry in data)
+    for needle in (
+        'id="evo-flights"',
+        "var EVO_FLIGHTS = {};",
+        "function flightOf(g)",
+        "var shared = EVO_FLIGHTS[g.flight_ref];",
+        "flightOf(g).forEach",
+        "var ref = flightOf(GEN[idx]);",
+    ):
+        assert needle in html, needle
+
+    # --compact KAPALI: demo eğri her nesilde satır içi (eski davranış).
+    target2 = builder._render_and_write(
+        payloads, tmp_path / "inline", "test", compact=False
+    )
+    html2 = target2.read_text(encoding="utf-8")
+    data2 = _evo_data(html2)
+    assert all("flight_ref" not in entry for entry in data2)
+    assert data2[4]["flight"] == _demo_flight_rows(2)
+    assert _json_script(html2, "evo-flights") == {}
+
+
+def test_auto_compact_activates_above_sixty_generations(tmp_path: Path) -> None:
+    """60 nesilde satır içi, 61 nesilde otomatik compact (surf_ref + EVO_SURFS)."""
+    assert timelapse_build._AUTO_COMPACT_GENS == 60
+    payloads: list[dict[str, Any]] = []
+    for gen in range(61):
+        metrics = dict(_demo_metrics(gen % 3))
+        metrics["generation"] = gen
+        payloads.append(
+            {
+                "generation": gen,
+                "metrics": metrics,
+                "mesh": _demo_mesh(gen % 3),
+                "flight_rows": _demo_flight_rows(gen % 3),
+                "mmd": "flowchart LR\n  RC --> MUX\n",
+                "mode": "real",
+                "real": None,
+                "mesh_placeholder": False,
+                "graph_placeholder": False,
+            }
+        )
+    builder = timelapse_build.PlayerBuilder()
+    html60 = builder._render_and_write(
+        payloads[:60], tmp_path / "p60", "test"
+    ).read_text(encoding="utf-8")
+    html61 = builder._render_and_write(
+        payloads, tmp_path / "p61", "test"
+    ).read_text(encoding="utf-8")
+    data60 = _evo_data(html60)
+    data61 = _evo_data(html61)
+    assert all("surf" in entry and "surf_ref" not in entry for entry in data60)
+    assert all("flight" in entry and "flight_ref" not in entry for entry in data60)
+    assert _json_script(html60, "evo-surfs") == {}
+    assert all("surf_ref" in entry and "surf" not in entry for entry in data61)
+    assert all("flight_ref" in entry and "flight" not in entry for entry in data61)
+    surfs61 = _json_script(html61, "evo-surfs")
+    flights61 = _json_script(html61, "evo-flights")
+    assert len(surfs61) == 3  # _demo_mesh 0/1/2 → 3 benzersiz yüzey
+    assert len(flights61) == 3
+    assert all(entry["surf_ref"] in surfs61 for entry in data61)
+    assert all(entry["flight_ref"] in flights61 for entry in data61)
+
+
+def _real_series(n_points: int) -> dict[str, Any]:
+    points = [
+        [round(i * 0.5, 2), round(300.0 * (1.0 - i / (n_points - 1)), 1), round(i * 0.01, 2)]
+        for i in range(n_points)
+    ]
+    return {
+        "schema": {"t": "t_s", "alt": "alt_ft", "alt_unit": "ft", "cross": "cross_m"},
+        "points": points,
+        "meta": {
+            "raw_rows": n_points,
+            "sample_rate_hz": 2.0,
+            "fields": "t_s, alt_ft, cross_m",
+            "stride": 1,
+        },
+    }
+
+
+def test_max_full_gens_keeps_anchors_full_and_thins_the_rest(tmp_path: Path) -> None:
+    """--max-full-gens: şampiyon/promoted/ilk/son + her k. nesil tam, diğerleri hafif."""
+    meshes = [
+        _make_mesh(0, taper=0.9, twist_deg=-1.2, camber=0.0, morph=True),
+        _make_mesh(1, taper=0.8, twist_deg=-2.4, camber=0.01, morph=True),
+    ]
+    payloads: list[dict[str, Any]] = []
+    for gen in range(10):
+        metrics = {
+            "generation": gen,
+            # gen 4 en iyi skor → tahmini şampiyon; ayrıca promoted işaretli.
+            "full_success_rate": 0.95 if gen == 4 else 0.8,
+            "partial_success_rate": 0.1,
+            "crash_rate": 0.02,
+            "max_g_p99": 3.0,
+            "tailstrike_rate": 0.0,
+        }
+        selection: dict[str, Any] = {"score": 0.5 + 0.01 * gen}
+        if gen == 4:
+            selection["promotion"] = "promoted"
+        payloads.append(
+            {
+                "generation": gen,
+                "metrics": metrics,
+                "mesh": meshes[gen % 2],
+                "flight_rows": _demo_flight_rows(gen % 3),
+                "mmd": "flowchart LR\n  RC --> MUX\n",
+                "mode": "real",
+                "real": _real_series(200),
+                "mesh_placeholder": False,
+                "graph_placeholder": False,
+                "selection": selection,
+            }
+        )
+    builder = timelapse_build.PlayerBuilder()
+    target = builder._render_and_write(
+        payloads, tmp_path / "light", "test", compact=True, max_full_gens=3
+    )
+    html = target.read_text(encoding="utf-8")
+    data = _evo_data(html)
+    surfs = _json_script(html, "evo-surfs")
+    flights = _json_script(html, "evo-flights")
+    assert len(surfs) == 2 and len(flights) == 3
+    # n=10, K=3 → k=ceil(10/3)=4 → {0,4,8} + çapalar {0,9,şampiyon 4, promoted 4}
+    full_gens = {0, 4, 8, 9}
+    light_gens = set(range(10)) - full_gens
+    for entry in data:
+        gen = entry["generation"]
+        assert "surf" not in entry and entry["surf_ref"] in surfs
+        assert "flight" not in entry and entry["flight_ref"] in flights
+        assert surfs[entry["surf_ref"]] == derive_surface(meshes[gen % 2])
+        real = entry["real"]
+        if gen in light_gens:
+            assert set(entry["mesh"]) <= {"points", "edges", "meta", "morph_genes"}
+            assert "generation" not in entry["mesh"]  # hafif özet
+            # 200 nokta → k=ceil(200/48)=5 → 40 + son = 41 nokta
+            assert len(real["points"]) == 41
+            assert real["points"][0] == payloads[gen]["real"]["points"][0]
+            assert real["points"][-1] == payloads[gen]["real"]["points"][-1]
+            assert real["meta"]["light"] is True
+            assert real["meta"]["stride"] == 5
+            assert real["meta"]["raw_rows"] == 200
+        else:
+            assert entry["mesh"] == meshes[gen % 2]  # tam mesh aynen
+            assert real["points"] == payloads[gen]["real"]["points"]
+            assert "light" not in real["meta"]
+    champ = _json_script(html, "evo-champion")
+    assert champ is not None and champ["generation"] == 4
+    assert "surf" not in champ and "mesh" not in champ  # nesil girdisinde var
+    assert 'data-champion-gen="4"' in html
+
+    # Aynı içerik compact+max-full olmadan daha büyük olmalı (boyut kazancı).
+    target_full = builder._render_and_write(
+        payloads, tmp_path / "full", "test", compact=False
+    )
+    assert target.stat().st_size < target_full.stat().st_size

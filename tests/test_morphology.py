@@ -88,8 +88,10 @@ def test_morph_genes_validation_and_airfoil_name() -> None:
         MorphGenes(tip_twist_deg=-20.0)
     with pytest.raises(ValueError):
         MorphGenes(thickness=0.01)
-    assert AIRFOIL_BOUNDS["m"] == (0.0, 0.06)
-    assert PLANFORM_BOUNDS["taper"] == (0.35, 1.0)
+    # W10: geniş güven kutuları (m 0–0.08, p 0.20–0.60, t 0.06–0.16;
+    # taper 0.30–1.0, burulma −6…+2°).
+    assert AIRFOIL_BOUNDS == {"m": (0.0, 0.08), "p": (0.20, 0.60), "t": (0.06, 0.16)}
+    assert PLANFORM_BOUNDS == {"taper": (0.30, 1.0), "tip_twist_deg": (-6.0, 2.0)}
 
 
 def test_layout_scales_wing_not_fuselage_and_tail_volume() -> None:

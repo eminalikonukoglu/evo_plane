@@ -35,6 +35,7 @@ from timelapse.build import (
     _demo_metrics,
     _estimate_composite_score,
 )
+from timelapse.mesh3d import derive_surface
 
 # ------------------------------------------------------------------ yardımcılar
 
@@ -758,13 +759,117 @@ def test_panels_and_champion_survive_missing_sidecars(tmp_path: Path) -> None:
 
 
 def test_estimate_composite_score_matches_selection_formula() -> None:
-    """Tahmini skor formülü: tam ×1.0 + yarı ×0.5 + G ×0.2 (robust öncelikli)."""
+    """Tahmini skor W10 formülü: (tam×1.0 + yarı×0.25 + G×0.20 + TS×0.10) / 1.55.
+
+    G cezası yalnız g > 3,0 için (3,0 altında ödül yok); TS −min(1, 10·rate);
+    G anahtarı önceliği max_g_land_p90 → max_g_robust → max_g_p99 → max_g_peak.
+    """
     metrics = {"full_success_rate": 0.9, "partial_success_rate": 0.1,
-               "max_g_p99": 3.0, "max_g_robust": 2.0, "tailstrike_rate": 0.0}
-    expected = (1.0 * 0.9 + 0.5 * 0.1 + 0.2 * 0.5) / 1.7
+               "max_g_p99": 3.6, "max_g_robust": 2.0, "tailstrike_rate": 0.0}
+    expected = (1.0 * 0.9 + 0.25 * 0.1) / 1.55  # her iki G ≤ 3,0 → ceza 0
     assert _estimate_composite_score(metrics) == pytest.approx(expected)
+    # Öncelikli G (land_p90): 3,5 → bileşen −0,5 → −0,10/1,55.
+    with_land = dict(metrics, max_g_land_p90=3.5)
+    assert _estimate_composite_score(with_land) == pytest.approx(
+        (0.9 + 0.025 - 0.20 * 0.5) / 1.55
+    )
+    # g ≥ 4,0 → bileşen −1,0 → −0,20/1,55.
+    hard_g = dict(metrics, max_g_land_p90=4.2)
+    assert _estimate_composite_score(hard_g) == pytest.approx((0.9 + 0.025 - 0.20) / 1.55)
+    # 3,0 altında ödül yok: g=1,0 ile g=3,0 aynı skor.
+    assert _estimate_composite_score(
+        dict(metrics, max_g_robust=1.0, max_g_p99=1.0)
+    ) == pytest.approx(expected)
     assert _estimate_composite_score({}) is None
     assert _estimate_composite_score({"full_success_rate": "x"}) is None
-    # Tailstrike cezası yalnız > 0 iken eklenir.
-    penal = dict(metrics, tailstrike_rate=0.5)
+    # Tailstrike 1/20 → TS −0,5 → −0,05/1,55 (doğrusal; 2/20 → −0,10/1,55).
+    penal = dict(metrics, tailstrike_rate=0.05)
+    assert _estimate_composite_score(penal) == pytest.approx((0.9 + 0.025 - 0.05) / 1.55)
     assert _estimate_composite_score(penal) < _estimate_composite_score(metrics)
+
+
+# ---------------------------------------- W10 ölçek: --compact + şampiyon kartı
+
+
+def _evo_script(html: str, sid: str) -> Any:
+    match = re.search(
+        rf'<script id="{sid}" type="application/json">(.*?)</script>',
+        html,
+        re.DOTALL,
+    )
+    assert match is not None, sid
+    return json.loads(match.group(1))
+
+
+def test_compact_partial_champion_embeds_surf_ref_in_evo_surfs(
+    tmp_path: Path,
+) -> None:
+    """--compact + kısmi kökler: şampiyon yüzeyi EVO_SURFS'ta, kart surf_ref taşır."""
+    run0, _run1, run2 = _make_chain(tmp_path, with_report=True)
+    target, payloads = PlayerBuilder().build_from_runs(
+        [run0, run2], tmp_path / "out", compact=True
+    )
+    # collect_from_runs payload'ı değişmez: şampiyon sözlüğünde satır içi surf durur.
+    assert "surf" in payloads[0]["champion"]
+    html = target.read_text(encoding="utf-8")
+    champ = _champion_data(html)
+    assert champ is not None and champ["generation"] == 1
+    assert "surf" not in champ and "mesh" not in champ
+    assert "surf_ref" in champ
+    surfs = _evo_script(html, "evo-surfs")
+    assert champ["surf_ref"] in surfs
+    assert surfs[champ["surf_ref"]] == derive_surface(_demo_mesh(1))
+    assert "CHAMP.surf || EVO_SURFS[CHAMP.surf_ref]" in html
+    assert 'data-champion-gen="1"' in html
+    assert [entry["generation"] for entry in _evo_data(html)] == [0, 2]
+
+
+def test_compact_chain_keeps_champion_section_speed_and_panels(
+    tmp_path: Path,
+) -> None:
+    """--compact tam zincirde şampiyon (surf_ref), hız seçici ve 8 panel tam."""
+    run0, run1, run2 = _make_chain(tmp_path, with_report=True)
+    target, _ = PlayerBuilder().build_from_runs(
+        [run0, run1, run2], tmp_path / "out", compact=True
+    )
+    html = target.read_text(encoding="utf-8")
+    data = _evo_data(html)
+    surfs = _evo_script(html, "evo-surfs")
+    assert len(surfs) == 3  # _demo_mesh(0/1/2) → 3 benzersiz yüzey
+    for entry, gen in zip(data, (0, 1, 2), strict=True):
+        assert "surf" not in entry
+        assert entry["surf_ref"] in surfs
+        assert surfs[entry["surf_ref"]] == derive_surface(_demo_mesh(gen))
+        assert entry["mesh"] == _demo_mesh(gen)
+    champ = _champion_data(html)
+    assert champ is not None and champ["generation"] == 1
+    # Şampiyon nesli listede: kart surf/mesh tekrarı taşımaz (GEN[1] surf_ref'i).
+    assert "surf" not in champ and "mesh" not in champ and "surf_ref" not in champ
+    for needle in (
+        "🏆 ŞAMPİYON",
+        "Gen 1 — Şampiyon",
+        'data-champion-gen="1"',
+        'id="champion-canvas"',
+        'id="speed-select"',
+        'id="speed-box"',
+        "EVO_SURFS",
+        "function surfOf(g)",
+    ):
+        assert needle in html, needle
+    assert html.count('<section class="panel" id="panel-') == 8
+    assert html.index("</footer>") < html.index('id="champion"')
+
+
+def test_compact_off_keeps_champion_pins_inline(tmp_path: Path) -> None:
+    """--compact KAPALI: kısmi şampiyonda satır içi surf/mesh pinleri korunur."""
+    run0, _run1, run2 = _make_chain(tmp_path, with_report=True)
+    target, _ = PlayerBuilder().build_from_runs(
+        [run0, run2], tmp_path / "out", compact=False
+    )
+    html = target.read_text(encoding="utf-8")
+    champ = _champion_data(html)
+    assert champ is not None and "surf" in champ and "mesh" in champ
+    assert "surf_ref" not in champ
+    data = _evo_data(html)
+    assert all("surf" in entry and "surf_ref" not in entry for entry in data)
+    assert _evo_script(html, "evo-surfs") == {}

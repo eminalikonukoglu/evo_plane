@@ -33,24 +33,25 @@ devrededir (varsayılan; düşüşte küçük-adım yolu raporlanır). ``--dry-r
 bu turun önizlemesini basar.
 
 ``run-gens`` (Faz 3) çok-nesilli otomatik koşu sürücüsüdür — gece koşusunun
-kalbi (plan.md §8): gen_000 taban koşumu → döngüde evrim turu → şampiyon
-seçim kararı (A5: bileşik skor, ``promoted``/``held``; W9-B3: aday ve
-şampiyon aynı havuzda/CRN eşleştirilir, sağlam G üst-2 ortalaması kullanılır,
-tekrar tanımlar eşleştirilmiş uçuş yapmadan ``held`` + ``duplicate_of``
-kaydedilir) → defter + plateau denetimi (şampiyon zinciri üzerinden); plateau
-(3 turda şampiyon skorunda <%0.05 pp net iyileşme) veya süre bütçesinde erken
-durur, tekil nesil hatalarında zinciri şampiyon paketten sürdürür.
-``--no-paired`` eşleştirilmiş değerlendirmeyi kapatır (varsayılan açık).
-``--dry-run`` koşulacak zincirin planını (eşleştirme durumu + skor formülü
-dâhil) basar. Her çağrı gen_000'dan başlar; kökte önceki koşum
-(``gen_state.json`` ya da ``artifacts/gen0_run``) varsa üzerine yazma uyarısı
-basılır — kaldığı yerden sürdürme (``--resume``) multigen durum saklamadığı
-için ertelendi (G13).
+kalbi (plan.md §8; W10): gen_000 taban koşumu (ya da ``--init-from`` ile
+sıcak başlangıç) → döngüde evrim turu → şampiyon seçim kararı (W10: paired
+SE + güvenlik vetoları + gri bölgede 2 onay havuzu + PROMOTE sonrası
+out-of-sample audit) → artımlı defter + plateau denetimi (şampiyon zinciri
+üzerinden); plateau veya süre bütçesinde erken durur, tekil nesil hatalarında
+zinciri şampiyon paketten sürdürür. ``--no-paired`` eşleştirilmiş
+değerlendirmeyi kapatır; ``--max-minutes 0`` sınırsız; ``--resume``
+``run_state.json``'dan ``next_generation`` itibarıyla devam eder;
+``--cruise-speedup`` SEYIR sıkıştırma çarpanıdır. ``--dry-run`` koşulacak
+zincirin planını (W10 karar kuralları, uyarılar, tahmini süre dâhil) basar.
+``status --root`` ``gen_state.json`` yanında ``run_state.json`` /
+``epoch_times.json`` varsa zincir özetini (tamamlanan/planlanan, ortalama
+süre, son skorlar, şampiyon, kalan süre) basar.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -225,7 +226,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=30.0,
         help=(
             "Toplam duvar süresi bütçesi, dakika (varsayılan: 30; yumuşak "
-            "sınır — nesil ortasında kesilmez)."
+            "sınır — nesil ortasında kesilmez; 0 veya negatif = sınırsız)."
         ),
     )
     gens_cmd.add_argument(
@@ -263,6 +264,33 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     gens_cmd.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "<root>/run_state.json'dan kaldığı yerden sürdürür (next_generation); "
+            "state yoksa/bozuksa açık hata; tamamlanmış paketlerin snapshot sha'sı "
+            "doğrulanır, bozuk/eksik nesil baştan koşulur. State parametreleri "
+            "(--n/--count/--seed/bütçe) bu çağrıda geçerlidir."
+        ),
+    )
+    gens_cmd.add_argument(
+        "--init-from",
+        default=None,
+        help=(
+            "Şampiyon snapshot dizini (ör. .../artifacts/gen0_run/gen_000): gen_000 "
+            "taban koşusu atlanır, şampiyon bu tanımdır, ilk evrim gen_001."
+        ),
+    )
+    gens_cmd.add_argument(
+        "--cruise-speedup",
+        type=float,
+        default=1.0,
+        help=(
+            "SEYIR fazı sim-süre sıkıştırma çarpanı (varsayılan: 1.0; ör. 4.0) — "
+            "run_generation/evolve_generation çağrılarına geçirilir."
+        ),
+    )
+    gens_cmd.add_argument(
         "--root",
         default=".",
         help="Çıktı kökü; artifacts/genN_run/ ve olay günlüğü bunun altına yazılır.",
@@ -275,27 +303,162 @@ def _display(value: str) -> str:
     return value if value else "-"
 
 
-def _print_status(root: Path) -> int:
-    """``gen_state.json`` varsa özetini yazdırır; yoksa sessiz durum yazar.
+RUN_STATE_FILENAME = "run_state.json"
+EPOCH_TIMES_FILENAME = "epoch_times.json"
+#: Çok-nesilli zincirin kalıcı durum / süre dosyaları (``status`` özeti).
+
+
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    """JSON nesnesi okur; dosya yoksa/bozuksa ``None`` döner (status güvenliği)."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _print_chain_status(root: Path) -> bool:
+    """``run_state.json`` / ``epoch_times.json`` varsa zincir özetini basar.
+
+    Özet: tamamlanan/planlanan nesil, ortalama epok süresi, son skorlar,
+    şampiyon, kalan süre tahmini (ETA) ve süre bütçesi. Hiçbir zincir izi
+    yoksa hiçbir şey basmaz ve ``False`` döner.
 
     Args:
-        root: ``gen_state.json`` dosyasının arandığı kök dizin.
+        root: Zincir kökü (``run_state.json`` / ``epoch_times.json`` aranır).
+
+    Returns:
+        Zincir özeti basıldıysa ``True``.
+    """
+    state_path = root / RUN_STATE_FILENAME
+    times_path = root / EPOCH_TIMES_FILENAME
+    state = _read_json_dict(state_path) if state_path.is_file() else None
+    times = _read_json_dict(times_path) if times_path.is_file() else None
+    if state is None and times is None:
+        return False
+    if state is not None:
+        print(f"Zincir durumu      : {state_path}")
+    elif times is not None:
+        print(f"Zincir durumu      : {times_path}")
+
+    generations = state.get("generations") if isinstance(state, dict) else None
+    records = [item for item in generations if isinstance(item, dict)] if isinstance(
+        generations, list
+    ) else []
+    epochs = (
+        times.get("epochs")
+        if isinstance(times, dict) and isinstance(times.get("epochs"), list)
+        else (state.get("epoch_times", []) if isinstance(state, dict) else [])
+    )
+    epoch_rows = [item for item in epochs if isinstance(item, dict)]
+    n_planned = None
+    if isinstance(state, dict) and isinstance(state.get("n_planned"), int):
+        n_planned = int(state["n_planned"])
+    elif isinstance(times, dict) and isinstance(times.get("n_planned"), int):
+        n_planned = int(times["n_planned"])
+    completed = (
+        sum(1 for item in records if item.get("status") == "ok")
+        if records
+        else len(epoch_rows)
+    )
+    if n_planned is not None:
+        print(f"Tamamlanan/planlanan: {completed} / {n_planned}")
+    else:
+        print(f"Tamamlanan nesil  : {completed}")
+    walls = [
+        float(item["wall_s"])
+        for item in epoch_rows
+        if isinstance(item.get("wall_s"), (int, float))
+        and not isinstance(item.get("wall_s"), bool)
+    ]
+    avg_s = sum(walls) / len(walls) if walls else 0.0
+    print(f"Ortalama süre     : {avg_s:.1f} sn/nesil ({len(walls)} epok)")
+    ok_records = [item for item in records if item.get("status") == "ok"]
+    score_records = [
+        item for item in ok_records if isinstance(item.get("score"), (int, float))
+    ]
+    if score_records:
+        tail = score_records[-5:]
+        print(
+            "Son skorlar       : "
+            + " · ".join(
+                f"gen_{int(item.get('generation', 0)):03d}={float(item['score']):.4f}"
+                for item in tail
+            )
+        )
+    if isinstance(state, dict):
+        champ_gen = state.get("champion_generation")
+        champ_score = state.get("champion_score")
+        if isinstance(champ_gen, int) and champ_gen >= 0 and isinstance(
+            champ_score, (int, float)
+        ):
+            print(
+                f"Şampiyon          : gen_{champ_gen:03d} "
+                f"(skor {float(champ_score):.4f})"
+            )
+        else:
+            print("Şampiyon          : yok")
+        next_generation = state.get("next_generation")
+        remaining = (
+            max(0, int(n_planned) - int(next_generation))
+            if n_planned is not None and isinstance(next_generation, int)
+            else None
+        )
+        if remaining is not None:
+            eta_s = avg_s * remaining
+            print(
+                f"Kalan süre (tah.) : {eta_s:.1f} sn (~{eta_s / 60.0:.1f} dk, "
+                f"{remaining} nesil kaldı)"
+            )
+        max_minutes = state.get("max_minutes")
+        if isinstance(max_minutes, (int, float)) and not isinstance(max_minutes, bool):
+            if float(max_minutes) <= 0:
+                print("Süre bütçesi      : sınırsız")
+            else:
+                spent_s = sum(walls)
+                remaining_budget = max(0.0, float(max_minutes) * 60.0 - spent_s)
+                print(
+                    f"Süre bütçesi      : {float(max_minutes):g} dk "
+                    f"(kalan ~{remaining_budget / 60.0:.1f} dk)"
+                )
+        stopped = str(state.get("stopped_reason") or "")
+        if stopped:
+            print(
+                f"Zincir durumu     : {stopped} "
+                f"({_STOP_REASON_LABELS.get(stopped, stopped)})"
+            )
+        elif isinstance(state.get("next_generation"), int):
+            print("Zincir durumu     : devam ediyor / kesintiye uğramış (--resume)")
+    return True
+
+
+def _print_status(root: Path) -> int:
+    """``gen_state.json`` ve/veya zincir durumu varsa özetini yazdırır.
+
+    ``gen_state.json`` yoksa ama ``run_state.json`` / ``epoch_times.json``
+    varsa "Henüz koşum yok" yerine çok-nesilli zincir özeti basılır.
+
+    Args:
+        root: Durum dosyalarının arandığı kök dizin.
 
     Returns:
         Süreç çıkış kodu (her zaman ``EXIT_OK``).
     """
     state_path = root / STATE_FILENAME
-    if not state_path.is_file():
+    printed_state = False
+    if state_path.is_file():
+        state = GenState.load(state_path)
+        print(f"Durum dosyası      : {state_path}")
+        print(f"Nesil              : {state.generation}")
+        print(f"Faz                : {state.phase}")
+        print(f"Şampiyon uçak      : {_display(state.champion_aircraft_id)}")
+        print(f"Şampiyon otopilot  : {_display(state.champion_autopilot)}")
+        print(f"Başlangıç (UTC)    : {_display(state.started_utc)}")
+        print(f"Son güncelleme(UTC): {_display(state.updated_utc)}")
+        printed_state = True
+    printed_chain = _print_chain_status(root)
+    if not printed_state and not printed_chain:
         print("Henüz koşum yok (Gen 0 bekleniyor)")
-        return EXIT_OK
-    state = GenState.load(state_path)
-    print(f"Durum dosyası      : {state_path}")
-    print(f"Nesil              : {state.generation}")
-    print(f"Faz                : {state.phase}")
-    print(f"Şampiyon uçak      : {_display(state.champion_aircraft_id)}")
-    print(f"Şampiyon otopilot  : {_display(state.champion_autopilot)}")
-    print(f"Başlangıç (UTC)    : {_display(state.started_utc)}")
-    print(f"Son güncelleme(UTC): {_display(state.updated_utc)}")
     return EXIT_OK
 
 
@@ -596,6 +759,20 @@ def _chain_row(record: dict[str, Any]) -> str:
         duplicate_of = promotion.get("duplicate_of")
         if duplicate_of is not None:  # W9-B3 tekrar tespiti
             line += f"  [tekrar: gen_{int(duplicate_of):03d}]"
+        duplicate_airframe_of = promotion.get("duplicate_airframe_of")
+        if duplicate_airframe_of is not None:  # W10 gövde tekrarı
+            line += f"  [gövde tekrarı: gen_{int(duplicate_airframe_of):03d}]"
+        veto_reasons = promotion.get("veto_reasons")
+        if isinstance(veto_reasons, list) and veto_reasons:  # W10 güvenlik vetosu
+            line += "  [veto: " + ", ".join(str(reason) for reason in veto_reasons) + "]"
+        if promotion.get("gray"):  # W10 gri bölge (onay belirsiz → HOLD)
+            line += "  [gri bölge]"
+        confirm_pools = promotion.get("confirm_pools")
+        if isinstance(confirm_pools, int) and confirm_pools > 0:  # W10 onay havuzları
+            line += f"  [onay: {confirm_pools} havuz]"
+    audit_score = record.get("audit_score")
+    if isinstance(audit_score, (int, float)):  # W10 out-of-sample audit
+        line += f"  [audit={float(audit_score):.4f}]"
     if record.get("mode") == "evolve":
         line += (
             f"  (aksiyon: {record['actions_applied']} uygulandı /"
@@ -625,29 +802,52 @@ _PROMOTION_LABELS: dict[str, str] = {
 #: ``promotion.decision`` değerlerinin Türkçe açıklamaları (CLI çıktısı).
 
 
+DEFAULT_EPOCH_ESTIMATE_S = 120.0
+#: Tahmini süre hesabında (epoch_times.json yokken) varsayılan epok süresi.
+
+
+def _estimate_chain_seconds(root: Path, n_generations: int) -> tuple[float, float]:
+    """Zincir tahmini süresini (ort. epok, toplam) döndürür.
+
+    Geçmiş ``epoch_times.json`` varsa ölçülmüş ortalama epok süresi kullanılır;
+    yoksa ``DEFAULT_EPOCH_ESTIMATE_S`` varsayımı (varsayım açıkça sabittir —
+    yalnız uyarı/ETA içindir, karar değildir).
+
+    Args:
+        root: Çıktı kökü (``epoch_times.json`` aranır).
+        n_generations: Planlanan nesil sayısı.
+
+    Returns:
+        ``(ortalama_epok_sn, tahmini_toplam_sn)``.
+    """
+    times = _read_json_dict(root / EPOCH_TIMES_FILENAME)
+    average = DEFAULT_EPOCH_ESTIMATE_S
+    if times is not None and isinstance(times.get("epochs"), list):
+        walls = [
+            float(item["wall_s"])
+            for item in times["epochs"]
+            if isinstance(item, dict)
+            and isinstance(item.get("wall_s"), (int, float))
+            and not isinstance(item.get("wall_s"), bool)
+            and float(item["wall_s"]) > 0
+        ]
+        if walls:
+            average = sum(walls) / len(walls)
+    return average, average * max(0, int(n_generations))
+
+
 def _run_gens_command(args: argparse.Namespace) -> int:
     """``run-gens`` alt komutunu yürütür: çok-nesilli otomatik koşu sürücüsü.
 
-    ``--dry-run``: koşulacak zincirin planını (nesil tohumları, plateau
-    kuralı, süre bütçesi) basar; koşmaz, dosya yazmaz, olay kaydetmez.
-    Gerçek modda ``orchestrator.multigen.run_generations`` çağrılır: gen_000
-    taban koşumu, ardından her nesilde evrim turu + şampiyon seçim kararı
-    (A5 kuralı) + defter + plateau kararı (şampiyon zinciri üzerinden);
-    plateau kararında A7 boost merdiveni devreye girer ve yalnız tavan
-    adımdan (×4) sonra da durgunluk sürerse — ya da süre bütçesi dolarsa —
-    erken duruş olur; tekil nesil hatalarında zincir şampiyon paketten
-    sürdürülür. Çıkış kodu: taban nesil patlarsa 2 (zincir kurulamaz), aksi
-    halde 0 — nesil hataları raporda listelenir; sürücü görevini yine de
-    tamamlamıştır.
-
-    Kökte önceki bir koşumun izi (``gen_state.json`` ya da
-    ``artifacts/gen0_run``) varsa, her çağrının gen_000'dan başlayıp mevcut
-    paketlerin üzerine yazacağına dair Türkçe bir uyarı stderr'e basılır;
-    ``--resume`` ertelendi (``orchestrator.multigen`` durum saklamıyor).
+    ``--dry-run``: planı (tohumlar, bütçe, eşleştirme, W10 karar kuralları,
+    init-from/cruise-speedup, uyarılar, tahmini süre) basar; koşmaz, dosya
+    yazmaz. Gerçek modda ``orchestrator.multigen.run_generations`` çağrılır;
+    ``--resume``/``--init-from``/``--cruise-speedup`` aynen geçirilir.
+    ``--max-minutes <= 0`` sınırsızdır. ``n > 50`` + erken duruş açıkken ve
+    tahmini süre bütçeyi aşarken uyarı stderr'e basılır.
 
     Args:
-        args: Çözümlenmiş CLI argümanları (``--n``, ``--count``, ``--seed``,
-            ``--max-minutes``, ``--dry-run``, ``--root``).
+        args: Çözümlenmiş CLI argümanları.
 
     Returns:
         Süreç çıkış kodu (başarı 0, taban nesil hatası/argüman hatası 2).
@@ -665,10 +865,18 @@ def _run_gens_command(args: argparse.Namespace) -> int:
     early_stop = not bool(getattr(args, "no_early_stop", False))
     base_use_twin = not bool(getattr(args, "base_fallback", False))
     paired = not bool(getattr(args, "no_paired", False))
+    resume = bool(getattr(args, "resume", False))
+    init_from = getattr(args, "init_from", None)
+    cruise_speedup = float(getattr(args, "cruise_speedup", 1.0))
+    unlimited = max_minutes <= 0
+    estimate_avg, estimate_total = _estimate_chain_seconds(root, n)
+    early_stop_warning = (
+        n > 50 and early_stop
+    )
+    budget_warning = (not unlimited) and estimate_total > max_minutes * 60.0
 
     if args.dry_run:
         from metrics.engine import PLATEAU_THRESHOLD_PCT, PLATEAU_WINDOW
-        from orchestrator.selection import ROBUST_G_TOP_N
 
         seeds = ", ".join(f"gen_{gen:03d}:{base_seed + gen}" for gen in range(n))
         print("Çok-nesilli koşum planı (koşmaz, dosya yazmaz, olay kaydetmez)")
@@ -678,7 +886,12 @@ def _run_gens_command(args: argparse.Namespace) -> int:
             f"Tohumlar         : {seeds} (taban {base_seed}; nesil g → seed+g; "
             "eşleştirilmiş şampiyon aynı tohumu kullanır)"
         )
-        print(f"Süre bütçesi     : {max_minutes:g} dk (yumuşak; nesil ortasında kesilmez)")
+        if unlimited:
+            print("Süre bütçesi     : sınırsız (--max-minutes 0)")
+        else:
+            print(
+                f"Süre bütçesi     : {max_minutes:g} dk (yumuşak; nesil ortasında kesilmez)"
+            )
         print(
             f"Twin modu        : gen_000 {'twin-real' if base_use_twin else 'fallback'} · "
             f"evrilmiş nesiller twin-real · erken duruş {'açık' if early_stop else 'kapalı'}"
@@ -687,45 +900,105 @@ def _run_gens_command(args: argparse.Namespace) -> int:
             "Eşleştirilmiş değ.: "
             + (
                 "açık — her evrim turunda şampiyon adayla AYNI havuzda "
-                "(aynı seed/count, twin-real) <root>/incumbent_eval altında "
-                "yeniden koşulur (CRN)"
+                "(aynı seed/count, twin-real, slim: telemetri/snapshot yok) "
+                "<root>/incumbent_eval altında yeniden koşulur (CRN)"
                 if paired
                 else "kapalı (--no-paired) — şampiyonun kendi son ölçümüyle kıyaslanır"
             )
         )
         print(
-            "Süre kaydı       : her nesil sonunda <root>/epoch_times.json güncellenir "
-            "(epochs[].wall_s); zincir sonunda <root>/run_generations_report.json"
+            f"SEYIR hız çarpanı: ×{cruise_speedup:g} "
+            "(run_generation/evolve_generation çağrılarına geçirilir)"
+        )
+        if init_from:
+            print(
+                f"Sıcak başlangıç  : {init_from} — gen_000 taban koşusu atlanır, "
+                "şampiyon bu snapshot tanımıdır, ilk evrim gen_001"
+            )
+        if resume:
+            state_file = root / RUN_STATE_FILENAME
+            state_note = (
+                str(state_file)
+                if state_file.is_file()
+                else f"{state_file} (YOK — --resume hata verir)"
+            )
+            print(
+                f"Sürdürme         : --resume açık ({state_note}); state parametreleri "
+                "geçerlidir, next_generation'dan devam edilir"
+            )
+        print(
+            "Süre kaydı       : her nesil sonunda <root>/epoch_times.json, "
+            "<root>/progress.json ve <root>/run_generations_report.json artımlı; "
+            "<root>/run_state.json (atomik) resume içindir"
         )
         print(
             f"Plateau kuralı   : son {PLATEAU_WINDOW} turda şampiyon bileşik "
             f"skoru net iyileşme < %{PLATEAU_THRESHOLD_PCT:g} → A7 boost "
-            f"merdiveni (×2/×3/×4); ×4 tavanında da durgunsa dur "
-            f"(plan.md §2 karar 17)"
+            "merdiveni (×2/×3/×4); ×4 tavanında da durgunsa dur "
+            "(plan.md §2 karar 17)"
         )
         print(
-            "Şampiyon kuralı  : bileşik skor (tam ×1.0 + yarı ×0.5 + G ters "
-            f"×0.2 [sağlam G: üst-{ROBUST_G_TOP_N} ort., yoksa p99] + tailstrike "
-            "cezası ×0.2 yalnız oran > 0 iken); aday şampiyonu %0.01 pp aşarsa "
-            "yükselir (eşleştirilmiş skorlar), aşamazsa şampiyon tanımından "
-            "tekrar türetilir (plan A5 maddesi)"
+            "Şampiyon kuralı  : bileşik skor (tam ×1.0 + yarı ×0.25 + G cezası ×0.20 "
+            "[yalnız G>3; iniş p90: 2. en yüksek max_g_land] + tailstrike ×0.10) "
+            "/ 1.55 sabit payda; aday farkı margin > z·SE (z=1.645) ise yükselir"
+        )
+        print(
+            "Gri bölge onayı  : 0 < margin ≤ z·SE → 2 ek bağımsız onay havuzu "
+            "(seed+1000, seed+2000; birleşik fark/SE) — hâlâ belirsizse HOLD"
+        )
+        print(
+            "Güvenlik vetoları: hard_landing artışı, crash artışı, iniş G p90 > 3.0, "
+            "tam başarı düşüşü → HOLD; PROMOTE sonrası sabit havuzda audit_score"
         )
         print(
             "Tekrar tespiti   : aynı şampiyona karşı aynı aday tanımı (kanonik "
-            "sha256) yeniden eşleştirilmiş uçuş yapmadan held kaydedilir"
+            "sha256) ya da aynı gövde (aircraft_fp) yeniden eşleştirilmiş uçuş "
+            "yapmadan held kaydedilir"
         )
+        print(
+            f"Tahmini süre     : {estimate_total:.0f} sn (~{estimate_total / 60.0:.1f} dk; "
+            f"{estimate_avg:.0f} sn/nesil)"
+        )
+        if early_stop_warning:
+            print(
+                f"Uyarı            : n={n} > 50 ve erken duruş açık — erken duruş "
+                "plateau'da kesebilir; --no-early-stop önerilir"
+            )
+        if budget_warning:
+            print(
+                f"Uyarı            : tahmini süre ~{estimate_total / 60.0:.1f} dk, "
+                f"--max-minutes {max_minutes:g} dk bütçesini aşıyor; zincir süre "
+                "bütçesiyle erken kesilebilir (sınırsız için --max-minutes 0)"
+            )
         print(
             f"Koşmak için      : python -m orchestrator.cli run-gens "
             f"--n {n} --count {count} --seed {base_seed}"
         )
         return EXIT_OK
 
-    if (root / STATE_FILENAME).is_file() or (root / "artifacts" / "gen0_run").exists():
+    if early_stop_warning:
+        print(
+            f"Uyarı: n={n} > 50 ve erken duruş açık — erken duruş plateau'da "
+            "kesebilir; --no-early-stop önerilir.",
+            file=sys.stderr,
+        )
+    if budget_warning:
+        print(
+            f"Uyarı: tahmini süre ~{estimate_total / 60.0:.1f} dk, --max-minutes "
+            f"{max_minutes:g} dk bütçesini aşıyor; zincir süre bütçesiyle erken "
+            "kesilebilir (sınırsız için --max-minutes 0).",
+            file=sys.stderr,
+        )
+
+    if not resume and not init_from and (
+        (root / STATE_FILENAME).is_file() or (root / "artifacts" / "gen0_run").exists()
+    ):
         print(
             "Uyarı: bu kökte önceki bir koşum var (gen_state.json ya da "
             "artifacts/gen0_run); run-gens her çağrıda gen_000'dan başlar ve mevcut "
-            "genN_run paketlerinin üzerine yazar. --resume ertelendi (multigen durum "
-            "saklamıyor, state gerektiriyor). Yeni zincir için ayrı bir --root kullanın.",
+            "genN_run paketlerinin üzerine yazar. Kaldığı yerden sürmek için "
+            "--resume kullanın (run_state.json gerekir); yeni zincir için ayrı bir "
+            "--root kullanın.",
             file=sys.stderr,
         )
 
@@ -739,6 +1012,9 @@ def _run_gens_command(args: argparse.Namespace) -> int:
             early_stop=early_stop,
             base_use_twin=base_use_twin,
             paired=paired,
+            resume=resume,
+            init_from=init_from,
+            cruise_speedup=cruise_speedup,
         )
     except Exception as exc:  # noqa: BLE001 — Türkçe hata + çıkış 2 (olay yazıldı)
         print(f"Hata: {exc}")
@@ -750,6 +1026,11 @@ def _run_gens_command(args: argparse.Namespace) -> int:
         f"Plan / sonuç     : {report['n_planned']} nesil → "
         f"{report['completed']} tamam, {report['failed']} hata"
     )
+    if report.get("init_from"):
+        print(f"Başlangıç paketi : {report['init_from']} (gen_000 atlandı)")
+    speedup = report.get("cruise_speedup")
+    if isinstance(speedup, (int, float)) and float(speedup) != 1.0:
+        print(f"SEYIR hız çarpanı: ×{float(speedup):g}")
     if "paired" in report:
         print(
             "Eşleştirilmiş değ.: "
@@ -779,7 +1060,8 @@ def _run_gens_command(args: argparse.Namespace) -> int:
     print(f"Plateau kararı   : {verdict['status']} — {verdict['note']}")
     reason = str(report["stopped_reason"])
     print(f"Durma nedeni     : {reason} ({_STOP_REASON_LABELS.get(reason, '-')})")
-    print(f"Toplam süre      : {report['wall_s']:.2f} sn (bütçe: {max_minutes:g} dk)")
+    budget_text = "sınırsız" if unlimited else f"{max_minutes:g} dk"
+    print(f"Toplam süre      : {report['wall_s']:.2f} sn (bütçe: {budget_text})")
     epochs = report.get("epoch_times") or []
     if epochs:
         print(
@@ -790,6 +1072,8 @@ def _run_gens_command(args: argparse.Namespace) -> int:
             )
         )
         print(f"Süre kaydı       : {report.get('epoch_times_path', '-')}")
+    if report.get("state_path"):
+        print(f"Durum dosyası    : {report['state_path']}")
     print(f"Rapor dosyası    : {report.get('report_path', '-')}")
     print(f"Olay günlüğü     : {report['events_path']}")
     return EXIT_ERROR if reason == STOP_BASE_FAILED else EXIT_OK

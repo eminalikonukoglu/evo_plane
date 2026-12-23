@@ -14,9 +14,10 @@ Sahiplik: A2 (plan.md §14.1); yazma hakkı yalnızca ``airframe/`` klasöründe
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .limit_box import LimitBox
@@ -25,6 +26,25 @@ __all__ = ["AircraftDefinition", "Engine", "Geometry", "Mass"]
 
 _ENGINE_TYPES: tuple[str, ...] = ("turbofan", "turbojet", "piston")
 # Şema enum'u ile birebir: aircraft_def.schema.json → engine.type.
+
+#: aircraft_def v1.1.0 opsiyonel üst düzey blokları (``AircraftDefinition``
+#: alanı olarak taşınır; ``None`` iken ``to_dict`` çıktısına yazılmaz).
+_OPTIONAL_BLOCKS: tuple[str, ...] = ("planform", "tails", "propulsion", "fuselage")
+
+#: ``from_dict`` tarafından tipli alana/opsiyonel bloğa çözülen kök anahtarlar.
+#: Bunların dışındaki kök anahtarlar ``extra`` taşıyıcısında kayıpsız korunur.
+_KNOWN_ROOT_KEYS: frozenset[str] = frozenset(
+    {
+        "aircraft_id",
+        "generation",
+        "geometry",
+        "mass",
+        "engine",
+        "base_model",
+        "morph_genes",
+        *_OPTIONAL_BLOCKS,
+    }
+)
 
 
 def _normalize_morph_genes(raw: Any) -> dict[str, float]:
@@ -88,11 +108,19 @@ class Geometry:
     control_surface_scale: float | None = None
 
     def __post_init__(self) -> None:
-        """Şemanın pozitiflik koşullarını (exclusiveMinimum: 0) doğrular."""
-        for name in ("wingspan_m", "wing_area_m2", "tail_volume_ratio", "gear_height_m"):
+        """Şema koşullarını doğrular: pozitif alanlar (> 0) ve ``tail_volume_ratio`` ≥ 0.
+
+        ``tail_volume_ratio`` v1.1.0 şemasında ``minimum: 0`` olduğundan 0
+        (kuyruksuz / tailless konfigürasyon) geçerlidir; negatif reddedilir.
+        """
+        for name in ("wingspan_m", "wing_area_m2", "gear_height_m"):
             value = float(getattr(self, name))
             if value <= 0.0:
                 raise ValueError(f"geometry.{name} pozitif olmalı: {value}")
+        if float(self.tail_volume_ratio) < 0.0:
+            raise ValueError(
+                f"geometry.tail_volume_ratio negatif olamaz (>= 0): {self.tail_volume_ratio}"
+            )
         if self.cg_fraction is not None and not 0.0 <= self.cg_fraction <= 1.0:
             raise ValueError(
                 "geometry.cg_fraction MAC üzerinde [0, 1] aralığında olmalı: "
@@ -135,11 +163,10 @@ class Engine:
     A3 arıza üreticisi, motor arızası senaryolarını bu yapıyla eşleştirir
     (plan.md §2 karar 4).
 
-    ``spool_tau_s`` ve ``sfc_scale`` **sözleşme alanı DEĞİLDİR** (donmuş
-    ``aircraft_def.schema.json`` v1.0.0'a eklenmez — plan.md §14.3): A2'nin
-    itki kapısı için içsel evrim kollarıdır ve ``base_model`` gibi davranır —
-    ``to_dict`` çıktısına dahil edilmez, ``from_dict`` varsa okur. ``None``
-    değer "Gen 0 baseline" demektir:
+    ``spool_tau_s`` ve ``sfc_scale``, ``aircraft_def.schema.json`` v1.1.0'da
+    opsiyonel motor alanlarıdır: set edilmişlerse ``to_dict`` çıktısında motor
+    bloğuna yazılır, ``None`` iken yazılmaz (v1.0.0 örnek çıktısı bayt-eşit
+    kalır). ``from_dict`` varsa okur. ``None`` değer "Gen 0 baseline" demektir:
 
     * ``spool_tau_s``: N2 spool zaman ölçeği (sn; ``None`` = stok F100
       ``bypassratio=0.4`` davranışı). ``xml_export.spool_tau_from_bypass_ratio``
@@ -175,24 +202,31 @@ class Engine:
 class AircraftDefinition:
     """Parametrik gövde tanımı (A2 → A4/A6 sözleşme kaydı).
 
-    Alanlar ``aircraft_def.schema.json`` v1.0.0 ile birebir eşleşir;
-    ``base_model`` ve ``engine.spool_tau_s`` / ``engine.sfc_scale`` sözleşmede
-    tanımlı olmayan A2 içi bilgidir (geometrinin hangi JSBSim baz modelinden
-    yeniden-parametreleştirildiği ve motorun evrim kolları, plan.md §4)
-    ve ``to_dict`` çıktısına dahil edilmez.
+    Zorunlu alanlar (``aircraft_id``, ``generation``, ``geometry``, ``mass``,
+    ``engine``) ``aircraft_def.schema.json`` ile birebir eşleşir. ``base_model``
+    A2 içi bilgidir (geometrinin hangi JSBSim baz modelinden
+    yeniden-parametreleştirildiği) ve ``to_dict`` çıktısına dahil edilmez.
+    ``engine.spool_tau_s`` / ``engine.sfc_scale`` opsiyonel motor alanlarıdır:
+    ``None`` değilken ``to_dict`` çıktısında motor bloğuna yazılır.
 
     ``morph_genes`` (opsiyonel, ``None`` = eski davranış): W5 morfoloji genleri
     (``camber``, ``camber_pos``, ``thickness``, ``taper``, ``tip_twist_deg``;
-    sınırlar ``airframe.morphology.MorphGenes`` kurallarıdır). Şema
-    ``additionalProperties`` kısıtı taşımadığı için ek alan şemayı kırmadan
-    geçer; yalnız ``None`` değilken ``to_dict`` çıktısına yazılır — böylece
-    mevcut varsayılan tanım/örnek/çıktılar bayt-bayt aynı kalır. Verilen
-    anahtarlar ``MorphGenes`` varsayılanlarıyla kanonik 5-gen sözlüğüne
-    tamamlanır (kopya; dış sözlük mutasyonu tanımı etkilemez).
+    sınırlar ``airframe.morphology.MorphGenes`` kurallarıdır). Yalnız ``None``
+    değilken ``to_dict`` çıktısına yazılır — böylece mevcut varsayılan
+    tanım/örnek/çıktılar bayt-bayt aynı kalır. Verilen anahtarlar
+    ``MorphGenes`` varsayılanlarıyla kanonik 5-gen sözlüğüne tamamlanır (kopya;
+    dış sözlük mutasyonu tanımı etkilemez).
+
+    v1.1.0 opsiyonel blokları ``planform``, ``tails``, ``propulsion``,
+    ``fuselage`` ayrı alanlarda taşınır; ``None`` iken ``to_dict`` çıktısına
+    yazılmaz. Tanınmayan diğer kök anahtarlar ``extra`` sözlüğünde korunur ve
+    ``to_dict`` çıktısına geri yazılır (``from_dict(d.to_dict()) == d``
+    kayıpsız tur; bloklar ``dict`` değilse ``ValueError``).
 
     Raises:
-        ValueError: Alanlar şema koşullarını (pozitiflik, enum, empty ≤ MTOW)
-            ya da ``morph_genes`` kurallarını ihlal ederse.
+        ValueError: Alanlar şema koşullarını (pozitiflik, enum, empty ≤ MTOW),
+            ``morph_genes`` kurallarını ya da opsiyonel blok/``extra``
+            taşıyıcılarını ihlal ederse.
     """
 
     aircraft_id: str
@@ -202,15 +236,42 @@ class AircraftDefinition:
     engine: Engine
     base_model: str = ""
     morph_genes: dict[str, float] | None = None
+    planform: dict[str, Any] | None = None
+    tails: dict[str, Any] | None = None
+    propulsion: dict[str, Any] | None = None
+    fuselage: dict[str, Any] | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        """Kimlik alanlarını ve opsiyonel morfoloji genlerini doğrular."""
+        """Kimlik alanlarını, opsiyonel morfoloji genlerini ve ek blokları doğrular."""
         if not self.aircraft_id:
             raise ValueError("aircraft_id boş olamaz (şema minLength: 1)")
         if self.generation < 0:
             raise ValueError(f"generation 0 veya daha büyük olmalı: {self.generation}")
         if self.morph_genes is not None:
             self.morph_genes = _normalize_morph_genes(self.morph_genes)
+        for name in _OPTIONAL_BLOCKS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not isinstance(value, dict):
+                raise ValueError(  # noqa: TRY004 — sözleşme: geçersiz blok → ValueError
+                    f"{name} sözlük ya da None olmalı; gelen: {type(value).__name__}"
+                )
+            setattr(self, name, copy.deepcopy(value))
+        if self.extra is None:
+            self.extra = {}
+        if not isinstance(self.extra, dict):
+            raise ValueError(  # noqa: TRY004 — sözleşme: geçersiz extra → ValueError
+                f"extra sözlük olmalı; gelen: {type(self.extra).__name__}"
+            )
+        reserved = sorted(str(key) for key in self.extra if key in _KNOWN_ROOT_KEYS)
+        if reserved:
+            raise ValueError(
+                f"extra ayrılmış sözleşme anahtarı içeriyor: {reserved}; "
+                f"ayrılmış anahtarlar: {sorted(_KNOWN_ROOT_KEYS)}"
+            )
+        self.extra = copy.deepcopy(self.extra)
 
     @classmethod
     def example(cls) -> AircraftDefinition:
@@ -237,13 +298,26 @@ class AircraftDefinition:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        """Sözleşme alan adlarıyla birebir sözlük döndürür.
+        """Sözleşme alan adlarıyla birebir sözlük döndürür (kayıpsız tur).
 
         ``None`` alanlar dışlanır (jsonschema opsiyonel alan uyumu);
         ``base_model`` sözleşme alanı olmadığı için çıktıda yer almaz.
         ``morph_genes`` yalnız ``None`` değilken (kanonik 5-gen kopyası olarak)
-        yazılır — ``None`` iken çıktı önceki sürümle bayt-bayt aynıdır.
+        yazılır. ``engine.spool_tau_s`` / ``engine.sfc_scale`` yalnız set
+        edilmişlerse motor bloğuna yazılır. v1.1.0 opsiyonel blokları
+        (``planform``, ``tails``, ``propulsion``, ``fuselage``) ve ``extra``
+        taşıyıcısındaki tanınmayan kök anahtarlar yalnız doluysa yazılır —
+        hiçbiri yokken çıktı v1.0.0 örneğiyle bayt-bayt aynıdır.
         """
+        engine_payload: dict[str, Any] = {
+            "type": self.engine.type,
+            "count": self.engine.count,
+            "max_thrust_n": self.engine.max_thrust_n,
+        }
+        if self.engine.spool_tau_s is not None:
+            engine_payload["spool_tau_s"] = self.engine.spool_tau_s
+        if self.engine.sfc_scale is not None:
+            engine_payload["sfc_scale"] = self.engine.sfc_scale
         payload: dict[str, Any] = {
             "aircraft_id": self.aircraft_id,
             "generation": self.generation,
@@ -258,14 +332,16 @@ class AircraftDefinition:
                 "empty_kg": self.mass.empty_kg,
                 "mtow_kg": self.mass.mtow_kg,
             },
-            "engine": {
-                "type": self.engine.type,
-                "count": self.engine.count,
-                "max_thrust_n": self.engine.max_thrust_n,
-            },
+            "engine": engine_payload,
         }
         if self.morph_genes is not None:
             payload["morph_genes"] = dict(self.morph_genes)
+        for name in _OPTIONAL_BLOCKS:
+            value = getattr(self, name)
+            if value is not None:
+                payload[name] = copy.deepcopy(value)
+        for key, value in self.extra.items():
+            payload[key] = copy.deepcopy(value)
         return payload
 
     def __getitem__(self, key: str) -> Any:
@@ -291,8 +367,8 @@ class AircraftDefinition:
         Raises:
             KeyError: Zorunlu bir alan eksikse; mesaj alan adını ve şemayı
                 gösteren Türkçe bir açıklamadır.
-            ValueError: Diğer alanlar ya da opsiyonel ``morph_genes``
-                doğrulaması başarısızsa (Türkçe mesaj).
+            ValueError: Diğer alanlar, opsiyonel ``morph_genes`` ya da
+                opsiyonel blok/``extra`` doğrulaması başarısızsa (Türkçe mesaj).
         """
         try:
             geometry_data = data["geometry"]
@@ -303,6 +379,9 @@ class AircraftDefinition:
                 f"aircraft_def sözlüğünde zorunlu alan eksik: {exc.args[0]!r} "
                 "(bkz. contracts/schemas/aircraft_def.schema.json)"
             ) from exc
+        extra = {
+            key: value for key, value in data.items() if key not in _KNOWN_ROOT_KEYS
+        }
         return cls(
             aircraft_id=cls._required(data, "aircraft_id"),
             generation=cls._required(data, "generation"),
@@ -323,8 +402,8 @@ class AircraftDefinition:
                 type=cls._required(engine_data, "type"),
                 count=cls._required(engine_data, "count"),
                 max_thrust_n=cls._required(engine_data, "max_thrust_n"),
-                # A2 içi itki kapısı kolları: sözleşme sözlüğünde varsa okunur,
-                # yoksa None (= Gen 0 baseline) kalır (base_model kalıbı).
+                # Opsiyonel itki kapısı kolları (v1.1.0 motor alanları): sözlükte
+                # varsa okunur, yoksa None (= Gen 0 baseline) kalır.
                 spool_tau_s=engine_data.get("spool_tau_s"),
                 sfc_scale=engine_data.get("sfc_scale"),
             ),
@@ -332,6 +411,13 @@ class AircraftDefinition:
             # Opsiyonel W5 morfoloji genleri: yoksa None (eski davranış);
             # varsa __post_init__ MorphGenes kurallarıyla doğrular/kanonikleştirir.
             morph_genes=data.get("morph_genes"),
+            # v1.1.0 opsiyonel blokları: None iken çıktıya yazılmaz.
+            planform=data.get("planform"),
+            tails=data.get("tails"),
+            propulsion=data.get("propulsion"),
+            fuselage=data.get("fuselage"),
+            # Tanınmayan diğer kök anahtarlar kayıpsız tur için extra'da korunur.
+            extra=extra,
         )
 
     @staticmethod

@@ -190,6 +190,56 @@ def test_gen_mission_scenarios_zero_and_negative_counts() -> None:
         gen_mission_scenarios(-1, seed=42)
 
 
+def test_gen_mission_scenarios_mass_is_clamped_into_declared_band() -> None:
+    """W10: mass_kg [empty+min_fuel, empty+tank] ≈ [7761, 12276] kg bandında."""
+    from runner_jsbsim.flight import DRY_LBS, MIN_FUEL_LBS, TANK_EXT_LBS, TANK_INT_LBS
+    from scenarios.mission import LB_TO_KG, SCENARIO_EMPTY_KG, _scenario_mass_bounds_kg
+
+    min_kg, max_kg = _scenario_mass_bounds_kg()
+    assert min_kg == pytest.approx(6400.0 + MIN_FUEL_LBS * LB_TO_KG)
+    assert max_kg == pytest.approx(6400.0 + (TANK_INT_LBS + TANK_EXT_LBS) * LB_TO_KG)
+    assert min_kg == pytest.approx(7760.78, abs=0.05)
+    assert max_kg == pytest.approx(12275.84, abs=0.05)
+    assert SCENARIO_EMPTY_KG == 6400.0
+    assert DRY_LBS > 0.0  # flight.py yalnızca güvenlik ağı (stok f16 tabanı)
+
+    records = gen_mission_scenarios(40, seed=43)
+    masses = [record["mass_kg"] for record in records]
+    assert min(masses) >= min_kg - 1e-9
+    assert max(masses) <= max_kg + 1e-9
+    # Eski havuzun uçları: 6400 kg → bant altı (~7761), 13296/14388 → üst (~12276).
+    assert any(abs(m - min_kg) < 1e-6 for m in masses)
+    assert any(abs(m - max_kg) < 1e-6 for m in masses)
+    assert not any(abs(m - 6400.0) < 1e-6 for m in masses)
+    for record in records:
+        mass = record["mass_kg"]
+        payload = record.get("payload")
+        if mass > 12000.0 + 1e-9:
+            assert payload == {"margin_kg": round(mass - 12000.0, 3)}
+        else:
+            assert payload is None
+
+
+def test_gen_mission_scenarios_mass_clamp_leaves_wind_cg_failure_unchanged() -> None:
+    """Kütle kırpımı yalnız mass_kg/payload'ı değiştirir; rüzgâr/arıza/CG aynı kalır."""
+    from scenarios.generator import ScenarioGenerator
+    from scenarios.mission import _scenario_mass_bounds_kg
+
+    min_kg, max_kg = _scenario_mass_bounds_kg()
+    records = gen_mission_scenarios(12, seed=43)
+    raw_pool = ScenarioGenerator(seed=43).build_pool(12, small_ok=True)
+    assert len(records) == len(raw_pool)
+    for record, raw in zip(records, raw_pool):
+        raw_dict = raw.to_dict()
+        assert record["wind"] == raw_dict["wind"]
+        assert record["failure"] == raw_dict["failure"]
+        assert record["cg_offset_m"] == raw_dict["cg_offset_m"]
+        assert record["seed"] == raw_dict["seed"]
+        assert record["phases"] == raw_dict["phases"]
+        expected_mass = min(max(float(raw_dict["mass_kg"]), min_kg), max_kg)
+        assert record["mass_kg"] == pytest.approx(expected_mass)
+
+
 def test_inject_phase_writes_profile_without_mutating_input() -> None:
     """``inject_phase`` yalnızca ``profile`` alanını yazmalı; girdi değişmemeli."""
 
@@ -468,9 +518,12 @@ def test_apply_profile_actions_applies_recommended_profile_approach_speed() -> N
     assert record.requested_kt == pytest.approx(175.5)
     assert record.after_kt == pytest.approx(175.5)
     assert record.bound is None
-    # Diğer (A5 kazanç) aksiyonu hâlâ sahiplik gerekçesiyle skipped.
-    assert [skip.target_param for skip in result.skipped] == ["throttle_pid.kp"]
-    assert "otopilot kazancı A5" in result.skipped[0].reason
+    # Diğer (A5 kazanç) aksiyonları hâlâ sahiplik gerekçesiyle skipped.
+    # (A7 eylem tablosu büyüdükçe skipped listesi genişler; yalnız A5
+    # kazanç/yapı hedefleri ve gerekçeleri aranır — kırılgan tam liste yok.)
+    skipped_targets = [skip.target_param for skip in result.skipped]
+    assert "throttle_pid.kp" in skipped_targets
+    assert all("otopilot kazancı A5" in skip.reason for skip in result.skipped)
     approach = next(phase for phase in result.profile if phase.name == "YAKLASMA")
     assert approach.speed_kt == pytest.approx(175.5)
 

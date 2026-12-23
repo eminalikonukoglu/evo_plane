@@ -127,7 +127,10 @@ out (index.html)  ← tarayıcıda aç; sunucu/derleme gerekmez
 Gömme biçimi: metrikler + tel kafes + uçuş satırları
 `<script id="evo-data" type="application/json">` bloğuna; her neslin Mermaid
 metni ayrı `data-mmd` özniteliklerine gider (HTML kaçışlı, `&#10;` ile
-satır korunumlu).
+satır korunumlu). `--compact` (60+ nesilde otomatik) ile tekilleştirilmiş
+yüzeyler `#evo-surfs`, demo uçuş eğrileri `#evo-flights` JSON bloklarına
+gider; kapalıyken bu iki blok `{}` olur ve eski satır içi biçim korunur
+(aşağıda "500 nesil ölçekleme" bölümü).
 
 ## Snapshot paketi beklentisi (plan.md §8)
 
@@ -265,6 +268,13 @@ gösterir; harici CDN/kütüphane yoktur (offline tek HTML, vanilla JS + Canvas 
   "t": [[mat,i,j,k]...]}` olarak eklenir (iskelet sayısal değilse/eksikse alan
   eklenmez). Malzeme kimlikleri `mesh3d.MATERIAL_NAMES` sırasıyla: gövde,
   kanat, yatay stabilize, dikey stabilize, kokpit camı, nozzle, vurgu.
+  **`--compact` istisnası:** aynı içerikli yüzeyler `#evo-surfs` sözlüğünde
+  tek kez (`s0`, `s1`, …) tutulur, nesil girdisi `surf` yerine `surf_ref`
+  taşır; JS `surfOf(g)` = `g.surf || EVO_SURFS[g.surf_ref]` ile çözer ve
+  şampiyon tuvali `CHAMP.surf || EVO_SURFS[CHAMP.surf_ref]` yedeğini kullanır.
+  `--no-compact` (veya 60 ve altı nesilde bayraksız) eski satır içi biçimi
+  zorlar: `entry["mesh"] == mesh`, `entry["surf"] == derive_surface(mesh)`,
+  `set(surf) == {"v", "q", "t"}` pinleri aynen geçerlidir.
 * **Türetilen yüzeyler (yaklaşık):** gövde — gövde boyu `fuselage_length_m`
   (yoksa burun-kuyruk iskeleti) üzerine 19 halka × 12 dilim süper-elips kesit;
   omurga z'si iskelet noktaları `0..4`'ten interpole edilir, kuyruk ucu koyu
@@ -317,8 +327,167 @@ gösterir; harici CDN/kütüphane yoktur (offline tek HTML, vanilla JS + Canvas 
   **yaklaşık** türetilir (gövde profili F-16 referans oranlı çizim kabuğudur;
   VLM gövdeyi modellemez; stabilize/kanopi ölçüleri varsayılan oranlardır;
   kanopi tabanı açıktır). Derinlik sıralaması ressam algoritmasıdır (z-buffer
-  yoktur); `mesh3d.py` mesh JSON'unu değiştirmez. Gömme boyutu nesil başına
-  ≈ 16–19 KB'dir. Birim testler: `tests/test_timelapse_mesh3d.py`.
+  yoktur); `mesh3d.py` mesh JSON'unu değiştirmez. Gömme boyutu tam nesilde
+  ≈ 16–19 KB'dir (yüzey payı ≈ 24 KB; `--compact` 9 benzersiz yüzeyi tek kez
+  tutar, `--max-full-gens` hafif nesli ≈ 3–4 KB'a indirir). Birim testler:
+  `tests/test_timelapse_mesh3d.py`.
+
+## 500 nesil ölçekleme (W10 ölçek): `--from-chain`, akışlı okuma, `--compact`
+
+500 epokluk zincirde iki darboğaz vardı: (1) `--from-run`'ı 30 kez yazmak
+gerekiyordu (Windows komut satırı sınırı) ve her gen için 16–17 MB'lık
+`champion_flight.jsonl` **tamamen** `json.loads` ediliyordu (~250–290 ms/nesil;
+500 gen ≈ 130–150 s); (2) gömülü veri tekrarı: 30 nesilde 9 benzersiz `surf`
+(her biri ~24 KB, 590 KB'ın çoğu kopya), demo `flight` eğrisi 3 benzersiz
+eğriden 30 kez satır içi. W10 ölçek adımları bunları kapatır.
+
+### Yeni bayraklar (yalnız `--from-chain`; `--from-run` davranışı AYNEN kalır)
+
+| Bayrak | İşlev |
+|---|---|
+| `--from-chain CHAIN_ROOT` | Zincir kökü (ör. `artifacts/w9b_chain`): `artifacts/gen*_run` dizinleri **sayısal** sıralanır (`gen2_run` < `gen10_run`, sözlük sırası değil); `artifacts` alt dizini yoksa kök altındaki `genN_run` dizinleri denenir. `run_generations_report.json` ve `epoch_times.json` **zincir kökünden** okunur (`chain_root` ipucu ilk sırada; şampiyon, seçim/skor, süre etiketleri). `--from-run` ×N ile aynı birleştirme/render yolu (`build_from_runs`). Varsayılan çıktı `artifacts/preview_a9_real/`. Hatalı/boş zincir → çıkış kodu 2. |
+| `--step N` | Seyreltme: `gen % N == 0` olan nesiller **+ ilk + son + rapor şampiyonu** (`champion.generation`); `--step 1` (varsayılan) hepsi. Nesil numarası `genN_run` dizin adından alınır. |
+| `--compact` / `--no-compact` | Gömülü veri tekilleştirmesi (aşağıda). Bayrak verilmezse **60'tan fazla nesilde otomatik** açılır (`_AUTO_COMPACT_GENS = 60`); `--no-compact` zorla kapatır. |
+| `--max-full-gens K` | Çapa seyreltmesi: ilk, son, şampiyon ve `selection.promotion == "promoted"` nesilleri + her `k = ceil(N / K)`'ıncı nesil (indeks 0, k, 2k, …) **tam**; diğerleri **hafif**. Çapalar K'ya dâhil değildir (tam sayısı K'yı çapa kadar aşabilir). `--compact`'ı örtük açar. |
+| `--fast` | Yalnız SHA-256 bütünlük taramasını (`verify_hashes`) atlar. **Varsayılan doğrular** (bütünlük tercihi); `--fast` yalnız hız içindir ve çıktı raporunda `veri modu: … fast — SHA-256 bütünlük taraması atlandı` yazar. |
+
+`--step`, `--compact`, `--max-full-gens`, `--fast` yalnız `--from-chain` ile
+uygulanır: `--from-run` verilince bu bayraklar Türkçe uyarıyla yok sayılır
+(`--from-run` davranışı ve çıktısı değişmez). `--from-run` ile `--from-chain`
+birlikte verilemez (çıkış kodu 2).
+
+**Kaynak etiketi:** 60 ve altı koşumda `--from-chain` üst bilgisi
+`--from-run` ×N ile birebir aynıdır (`gen0_run + gen1_run + … (GERÇEK koşum —
+N nesil birleşik)`) → `--compact` kapalıyken çıktı, damga ve iki yeni boş JSON
+etiketi dışında **bayt-eşittir** (evo-data + şampiyon JSON'u bayt-aynı; 30
+nesil w9b: 1.72 MB). 60'tan fazla koşumda üst bilgiye 500 dizin yolu dizilmez:
+`CHAIN_ROOT (GERÇEK koşum — N nesil · zincir)`.
+
+### Akışlı okuma (champion_flight.jsonl) — `_stream_real_series`
+
+`collect_from_run` artık `champion_flight.jsonl`'un TAMAMINI `json.loads`
+etmez; `_read_run_flight_series` → `_stream_real_series(path)`:
+
+1. **Geçiş (sayım + sonda):** satırlar akışla okunur (belleğe tüm dosya
+   alınmaz). Yalnız boşlukları atılmış hâli `{` ile başlayıp `}` ile biten
+   satırlar aday (geçerli sözlük satırı) sayılır; ilk 50 aday şema sondası
+   için parse edilir. Sözlük olamayacak satırlar eski okuyucudaki gibi ele
+   alınır: geçerli tekil/liste JSON sessizce atlanır, bozuk JSON eski
+   uyarıyla (`UYARI: dosya:satır satırı bozuk, atlandı (...)`) basılır.
+2. **Geçiş (noktalar):** `stride = max(1, ceil(N / 600))`; yalnız
+   `0, stride, 2·stride, …` indekslerindeki adaylar + son satır parse edilir
+   (≈600 satır). Nokta kuralı eski `_extract_real_series` ile ortaktır
+   (`_series_points` / `_series_payload`): `schema`, `points`, `meta`
+   (`raw_rows`, `sample_rate_hz`, `fields`, `stride`) ve tüm yuvarlamalar
+   **birebir aynıdır** — `tests/test_timelapse_build.py` eski
+   `_read_jsonl_rows` + `_extract_real_series` ile eşitliği 3…1500 satır,
+   boş/bozuk/sözlük-dışı satırlar ve CRLF dâhil kanıtlar; ayrıca `json.loads`
+   çağrı sayacı 1500 satırda ≤ 552 parse olduğunu doğrular.
+3. **Eşdeğerlik gerekçesi:** geçerli bir JSON nesnesi satırı tanım gereği `{`
+   ile başlar, `}` ile biter; bu koşulu sağlamayan satır eski okuyucuda da
+   sözlük satırı olamazdı. Aday satırlardan biri bozuksa (ilk 50 adayda veya
+   seçilen indekste `json.loads` hatası) tüm dosya **eski yolla**
+   (`_read_jsonl_rows` + `_extract_real_series`) okunur — sonuç ve uyarılar o
+   durumda da birebirdir. (Yalnız ilk 50 adayın dışında kalıp seçilmeyen bozuk
+   bir `{...}` satırı sayımı bir fazla yapabilir; üretilen telemetride
+   görülmez, böyle bir dosyada tam okuma eski yoldur.)
+
+**Bütünlük tercihi:** varsayılan `PlayerBuilder(verify_integrity=True)`
+her paketin SHA-256'sını `verify_hashes` ile yeniden hesaplar; bozuk paket
+Türkçe uyarıyla atlanır. `--fast` (`verify_integrity=False`) **yalnız** bu
+taramayı atlar (manifest doğrulaması ve okuma kuralları aynı kalır; bozuk
+paket o zaman atlanmaz). `verify_hashes` `champion_flight.jsonl`'u bayt-birebir
+özet için tamamen okur (~26 ms / 17 MB) — 500 nesilde ~13–15 s; akışlı
+seyreltme parse maliyetini ~6–7× düşürdüğü için varsayılan (doğrulamalı) mod
+yine de eski toplu okumadan hızlıdır.
+
+**Ölçümler (w9b_chain 30 nesil, bu makine):**
+
+| İş | Süre |
+|---|---|
+| Eski toplu okuma (`_read_jsonl_rows` + `_extract_real_series`) | ~287–338 ms/nesil |
+| Akışlı seyreltme (`_stream_real_series`) | ~45 ms/nesil (≈6–7×) |
+| `verify_hashes` (varsayılan açık) | ~26 ms/nesil |
+| Eski `--from-run` ×30 uçtan uca | 14.2 s |
+| Yeni `--from-chain` (varsayılan: akışlı + doğrulamalı) | ~3.2–3.5 s (collect ~2.3–2.5 s + render ~0.9 s) |
+| Yeni `--from-chain --fast` | ~1.5–1.7 s |
+| Sentetik 500 nesil (260 KB uçuş dosyası), `--compact --max-full-gens 24` | collect 7.5 s (`--fast` 6.4 s) + render 1.2–2 s ≈ 8–9.5 s |
+
+Gerçek 17 MB'lık 500 nesil için tahmin: collect ≈ 40 s (akışlı 22.5 s +
+doğrulama 13 s; `--fast` ≈ 24 s) + render ≈ 10–15 s → **≈ 40–55 s** (eski tam
+parse + doğrulama + render ≈ 3 dk). 500 nesil ilk soğuk okumada disk/hız
+sınırına takılabilir; ölçümler sıcak önbellek değerleridir.
+
+### `--compact`: `surf_ref` + `EVO_SURFS`, `flight_ref` + `EVO_FLIGHTS`
+
+`--compact` açıkken (veya 60+ nesilde otomatik):
+
+* **Yüzeyler:** `derive_surface(mesh)` çıktısı içerik özetiyle tekilleştirilir;
+  aynı yüzey `#evo-surfs` sözlüğünde tek kez (`s0`, `s1`, …) durur, nesil
+  girdisi `surf` yerine `surf_ref` taşır. `entry["mesh"]` tam nesilde aynen
+  kalır (mesh JSON'u değişmez); `--compact` kapalıyken `entry["surf"]` satır
+  içi gömülür ve mevcut pinler (`entry["mesh"] == mesh`,
+  `set(surf) == {"v", "q", "t"}`, `surf == derive_surface(mesh)`) korunur.
+* **Demo uçuş eğrileri:** `flight_rows` içerik özetiyle tekilleştirilir; 30
+  nesilde 3 benzersiz demo eğri `#evo-flights` sözlüğünde bir kez (`f0`, `f1`,
+  `f2`) durur, nesiller `flight_ref` taşır. Kapalıyken her nesilde satır içi
+  `flight` vardır (eski davranış).
+* **JS çözümü:** `surfOf(g)` = `g.surf || EVO_SURFS[g.surf_ref]` (panel 1 3B
+  sahnesi + şampiyon tuvali), `flightOf(g)` = `g.flight` yoksa
+  `EVO_FLIGHTS[g.flight_ref]` (panel 3 gerçek/legacy çizimleri). Etiketler
+  yoksa (eski HTML) sözlükler `{}` kalır, satır içi veri kullanılır.
+* **Şampiyon:** nesli listedeyse `gen` girdisindeki `surf_ref` çözülür; kısmi
+  köklerde (şampiyon nesli verilen kökler arasında değilse) gömülen yüzey
+  `CHAMP.surf` yerine `CHAMP.surf_ref` + `EVO_SURFS` olur; 3B bilgi satırı
+  `CHAMP.definition` (genom) üzerinden türetilir.
+* **`--max-full-gens K` hafif nesli:** `surf_ref` + `flight_ref` + `metrics` +
+  seyreltik uçuş noktaları (`real.points` en fazla 48 nokta; ilk/son korunur;
+  `meta.light = true`, `meta.stride` etkin adım) + tel kafes **özeti**
+  (`mesh`: yalnız `points`/`edges`/`meta`/varsa `morph_genes`; kopya
+  `nodes`/`segments`/`provenance`/`wing` yok) + `genome`/`autopilot`/
+  `selection`/`outcomes`/`wall_s`/`actions` alanları (5–8. paneller ve panel 1
+  bilgi satırı hafif nesilde de dolu kalır; JS `meshInfoSource` genomdan
+  beslenir). Tam nesil her şeyi aynen taşır.
+
+### Boyut ölçümleri ve 500 nesil hedefi (≤ ~8 MB)
+
+| Senaryo | Boyut | Not |
+|---|---|---|
+| w9b 30 nesil, `--from-chain` (compact kapalı) | **1.72 MB** | eski `--from-run` ×30 ile evo-data/şampiyon bayt-eşit |
+| w9b 30 nesil, `--compact` | **1.02 MB** | evo-surfs 9 yüzey (0.22 MB), evo-flights 3 eğri (17 KB) |
+| w9b 30 nesil, `--compact --max-full-gens 6` | **0.64 MB** | 8 tam / 22 hafif |
+| w9b 30 nesil, `--compact --max-full-gens 24 --fast` | **0.78 MB** | 14 hafif (30'da k=5) |
+| w9b 30 nesil, `--step 5` | **0.55 MB** | 8 nesil (0,2,5,10,15,20,25,29) |
+| Sentetik 500 nesil, `--compact --max-full-gens 24` | **4.17 MB** | evo-data 2.50 MB + evo-surfs 60 yüzey 1.46 MB; 44 tam / 456 hafif |
+| Sentetik 500 nesil, `--step 5 --compact --max-full-gens 24` | **1.13 MB** | 101 nesil, 13 benzersiz yüzey |
+
+500 nesilde boyutu belirleyen üç kalem: benzersiz yüzey sayısı (× ≈24 KB),
+tam nesil sayısı (çapa + K; × ≈22 KB) ve hafif nesil (× ≈3.6 KB). W9b
+rejiminde (≈17–30 promosyon) 40–100 benzersiz yüzey beklenir → `--compact
+--max-full-gens 24` ile ≈ 3.5–5.5 MB; 8 MB hedefi tutulur. Yalnız `--compact`
+(çapa seyreltmesi yok) 500 nesilde ≈ 11–13 MB olur; yalnız `--step 5` ≈ 8–9 MB.
+Önerilen 500 komutu:
+`python -m timelapse.build --from-chain artifacts/w500_chain --compact --max-full-gens 24 --fast --out artifacts/preview_w500`.
+
+### Kullanım (yeni bayraklar)
+
+```bash
+# zincirden tek komut (30 nesil w9b) — --from-run ×30 ile eşdeğer çıktı
+python -m timelapse.build --from-chain artifacts/w9b_chain --out artifacts/preview_w9b
+
+# 500 nesil: tekilleştirme + çapa seyreltmesi (≤ ~8 MB hedefi)
+python -m timelapse.build --from-chain artifacts/w500_chain \
+  --compact --max-full-gens 24 --fast --out artifacts/preview_w500
+
+# seyreltme: her 5. nesil + şampiyon + ilk/son
+python -m timelapse.build --from-chain artifacts/w500_chain \
+  --step 5 --compact --max-full-gens 24 --out artifacts/preview_w500_step5
+
+# yalnız compact / yalnız step / --no-compact zorla kapatma
+python -m timelapse.build --from-chain artifacts/w9b_chain --compact --out artifacts/preview_w9b_compact
+python -m timelapse.build --from-chain artifacts/w9b_chain --step 5 --out artifacts/preview_w9b_step5
+python -m timelapse.build --from-chain artifacts/w500_chain --no-compact --out artifacts/preview_w500_full
+```
 
 ## Sahiplik (plan.md §14.2, §14.4)
 
@@ -356,12 +525,20 @@ Doğrulama:
 python -c "import timelapse; print(timelapse.PlayerBuilder)"
 ```
 
-API özeti: `PlayerBuilder(snapshots_root=Path("evolution_snapshots"))`;
-`collect() -> list[dict]`, `build(out_path: Path) -> Path` (payload boşsa
-`ValueError`); gerçek koşum için `collect_from_run(run_dir) -> list[dict]`
-ve `build_from_run(run_dir, out_path) -> tuple[Path, list[dict]]`; çoklu
-kök için `collect_from_runs([run_dir, ...]) -> list[dict]` ve
-`build_from_runs([run_dir, ...], out_path) -> tuple[Path, list[dict]]`.
+API özeti: `PlayerBuilder(snapshots_root=Path("evolution_snapshots"),
+verify_integrity=True)`; `collect() -> list[dict]`, `build(out_path: Path) ->
+Path` (payload boşsa `ValueError`); gerçek koşum için
+`collect_from_run(run_dir, *, chain_root=None) -> list[dict]` ve
+`build_from_run(run_dir, out_path, *, chain_root=None, compact=None,
+max_full_gens=None) -> tuple[Path, list[dict]]`; çoklu kök için
+`collect_from_runs([run_dir, ...], *, chain_root=None) -> list[dict]` ve
+`build_from_runs([run_dir, ...], out_path, *, chain_root=None, compact=None,
+max_full_gens=None) -> tuple[Path, list[dict]]`; `_render_and_write(payloads,
+out_path, source_label, *, compact=None, max_full_gens=None) -> Path`.
+W10 ölçek yardımcıları: `_discover_chain_runs(chain_root)`,
+`_thin_chain_runs(runs, step, champion_gen)`, `_stream_real_series(path) ->
+(real | None, satır sayısı)`, `_full_generation_indexes(payloads,
+max_full_gens, champion_gen)`.
 
 W10'dan itibaren `collect_from_run`/`collect_from_runs` payload'larına
 `champion` (rapor şampiyonu; rapor yoksa `estimated: True` tahmini sözlük;

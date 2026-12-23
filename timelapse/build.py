@@ -43,6 +43,20 @@ Gerçeklik rozetleri dosyadan sussuz saptanır: ``aircraft_mesh.json`` için
 ``source`` imzası + geometri eşiği (``_mesh_is_placeholder``), ``.mmd`` için
 açık imza + Mermaid bağ eşiği (``_mmd_is_placeholder``).
 
+500 nesil ölçekleme (W10 ölçek): ``--from-chain <zincir_kökü>`` zincirdeki
+``artifacts/gen*_run`` dizinlerini sayısal sıralayıp tek komutta birleştirir
+(``--from-run`` ×N yerine; rapor/süre kayıtları kökten okunur); ``--step N``
+her N. nesli (+ şampiyon/ilk/son) tutar. ``champion_flight.jsonl`` akışlı
+seyreltilir (``_stream_real_series``: yalnız seçilen ``stride`` satırları +
+şema sondası parse edilir; nokta seçimi eski yolla birebir aynıdır); ``--fast``
+SHA-256 bütünlük taramasını atlar (varsayılan doğrular). ``--compact`` (60+
+nesilde otomatik) ``surf``/``flight`` tekrarlarını ``#evo-surfs`` /
+``#evo-flights`` sözlüklerine indirger (nesiller ``surf_ref``/``flight_ref``
+taşır; JS ``g.surf || EVO_SURFS[g.surf_ref]``); ``--max-full-gens K`` çapalar
+(şampiyon/promoted/ilk/son) + her k. nesil dışındakileri hafifletir
+(500 nesilde dosya hedefi ≤ ~8 MB). ``--compact`` kapalıyken eski satır içi
+biçim ve mevcut test pinleri aynen korunur.
+
 Sahiplik: A9 (plan.md §14.2) — yazma hakkı yalnızca ``timelapse/`` klasöründe;
 ``--demo`` yalnızca gitignored ``artifacts/preview_a9/``, ``--from-run``
 varsayılanı gitignored ``artifacts/preview_a9_real/`` altına yazar.
@@ -54,6 +68,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -123,6 +138,16 @@ _RUN_DEFAULT_OUT: str = "artifacts/preview_a9_real"
 
 #: HTML'e gömülen gerçek zaman serisinin en fazla nokta sayısı (boyut bütçesi).
 _REAL_MAX_POINTS: int = 600
+
+#: Otomatik tekilleştirme eşiği (W10 ölçek): bu sayıdan FAZLA nesilde
+#: ``--compact`` verilmese bile surf/uçuş tekilleştirmesi örtük açılır.
+_AUTO_COMPACT_GENS: int = 60
+
+#: ``--max-full-gens`` hafif nesillerinde gerçek uçuş serisi nokta üst sınırı.
+_LIGHT_REAL_MAX_POINTS: int = 48
+
+#: Zincir kökündeki koşum dizini deseni: ``artifacts/gen<N>_run`` (sayısal sıralanır).
+_CHAIN_RUN_RE: re.Pattern[str] = re.compile(r"^gen(\d+)_run$")
 
 #: Zaman alanı adayları (ilk bulunan kullanılır — dosyadan tespit kuralı).
 _TIME_FIELDS: tuple[str, ...] = ("t_s", "t", "time_s", "time", "timestamp")
@@ -471,6 +496,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 %%CHAMPION_SECTION%%
 <script id="evo-data" type="application/json">%%EVO_DATA%%</script>
 <script id="evo-champion" type="application/json">%%CHAMPION_DATA%%</script>
+<script id="evo-surfs" type="application/json">%%EVO_SURFS%%</script>
+<script id="evo-flights" type="application/json">%%EVO_FLIGHTS%%</script>
 <script>
 %%APP_JS%%
 </script>
@@ -498,6 +525,31 @@ APP_JS = r"""(function () {
     var champDataEl = document.getElementById("evo-champion");
     if (champDataEl) CHAMP = JSON.parse(champDataEl.textContent || "null");
   } catch (err) { CHAMP = null; }
+  /* --compact (W10 ölçek): tekilleştirilmiş yüzeyler ve demo uçuş eğrileri.
+     Nesil girdisi gömülü "surf"/"flight" yerine "surf_ref"/"flight_ref"
+     taşır; çözüm burada yapılır (g.surf || EVO_SURFS[g.surf_ref]).
+     Etiket yoksa (eski HTML) sözlükler boş kalır, satır içi veri kullanılır. */
+  var EVO_SURFS = {};
+  try {
+    var evoSurfsEl = document.getElementById("evo-surfs");
+    if (evoSurfsEl) EVO_SURFS = JSON.parse(evoSurfsEl.textContent || "{}") || {};
+  } catch (err) { EVO_SURFS = {}; }
+  var EVO_FLIGHTS = {};
+  try {
+    var evoFlightsEl = document.getElementById("evo-flights");
+    if (evoFlightsEl) EVO_FLIGHTS = JSON.parse(evoFlightsEl.textContent || "{}") || {};
+  } catch (err) { EVO_FLIGHTS = {}; }
+  function surfOf(g) {
+    if (!g) return null;
+    var surf = g.surf || EVO_SURFS[g.surf_ref];
+    return (surf && surf.v && surf.v.length) ? surf : null;
+  }
+  function flightOf(g) {
+    if (!g) return [];
+    if (g.flight && g.flight.length) return g.flight;
+    var shared = EVO_FLIGHTS[g.flight_ref];
+    return shared || [];
+  }
   var prefersReduced = false;
   try {
     prefersReduced = !!(window.matchMedia &&
@@ -648,10 +700,28 @@ APP_JS = r"""(function () {
     } else {
       parts.push("morf geni yok (taban geometri)");
     }
-    if (num(ptsCount) && num(edgesCount)) {
+    if (num(ptsCount) && num(edgesCount) && (ptsCount > 0 || edgesCount > 0)) {
       parts.push("tel kafes " + ptsCount + " nokta/" + edgesCount + " kesim");
     }
     return parts.join(" · ");
+  }
+  /* Bilgi satırı için mesh özeti: --compact hafif nesillerde tel kafes dizileri
+     gömülmez; meta alanları neslin genom özetinden türetilir (uydurma yok). */
+  function meshInfoSource(gen, mesh) {
+    if (mesh && (mesh.meta || meshPts(mesh).length)) return mesh;
+    var gm = gen && gen.genome;
+    if (gm && typeof gm === "object") {
+      return {
+        wing_span_m: gm.wing_span_m, wing_area_m2: gm.wing_area_m2,
+        taper_ratio: gm.taper, twist_tip_deg: gm.tip_twist_deg,
+        morph_genes: {
+          camber: gm.camber, camber_pos: gm.camber_pos,
+          thickness: gm.thickness, taper: gm.taper,
+          tip_twist_deg: gm.tip_twist_deg
+        }
+      };
+    }
+    return mesh || {};
   }
   /* Eski tek-nesil SVG/canvas tel kafes yedeği (yalnız svgMode'da çizilir). */
   function drawMeshCanvas() {
@@ -857,8 +927,8 @@ APP_JS = r"""(function () {
     var minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, minZ = 1e9, maxZ = -1e9;
     var gens = [];
     (sourceGens || []).forEach(function (g) {
-      var surf = g && g.surf;
-      if (!surf || !surf.v || !surf.v.length) { gens.push(null); return; }
+      var surf = surfOf(g);
+      if (!surf) { gens.push(null); return; }
       var src = surf.v;
       var flat = new Float64Array(src.length * 3);
       var i;
@@ -1160,6 +1230,7 @@ APP_JS = r"""(function () {
     var curMesh = curGen.mesh || {};
     var curPts = meshPts(curMesh);
     var curEdges = meshEdgeList(curMesh);
+    var infoMesh = meshInfoSource(curGen, curMesh);
     var built = scene.gens[genIndex];
     var sceneBounds = scene.bounds;
     if (!sceneBounds) {
@@ -1189,7 +1260,7 @@ APP_JS = r"""(function () {
           "aircraft_mesh.json eksik veya yer tutucu");
       } else if (info) {
         info.textContent = "Gen " + curGen.generation + " · " +
-          meshInfoText(curMesh, curPts.length, curEdges.length);
+          meshInfoText(infoMesh, curPts.length, curEdges.length);
       }
       return;
     }
@@ -1262,7 +1333,7 @@ APP_JS = r"""(function () {
     drawHint(ctx, W, H, "sürükle: döndür · tekerlek: zoom · çift tık: sıfırla");
     if (info) {
       info.textContent = "Gen " + curGen.generation + " · " +
-        meshInfoText(curMesh, curPts.length, curEdges.length);
+        meshInfoText(infoMesh, curPts.length, curEdges.length);
     }
   }
 
@@ -1432,12 +1503,16 @@ APP_JS = r"""(function () {
       for (var i = 0; i < GEN.length; i += 1) {
         if (Number(GEN[i].generation) === cg) {
           var g = GEN[i];
-          if (g && g.surf && g.surf.v && g.surf.v.length) return g;
+          if (surfOf(g)) return g;
         }
       }
     }
-    if (CHAMP.surf && CHAMP.surf.v && CHAMP.surf.v.length) {
-      return { generation: cg, mesh: CHAMP.mesh || {}, surf: CHAMP.surf };
+    var champSurf = CHAMP.surf || EVO_SURFS[CHAMP.surf_ref];
+    if (champSurf && champSurf.v && champSurf.v.length) {
+      return {
+        generation: cg, mesh: CHAMP.mesh || {}, surf: champSurf,
+        genome: CHAMP.definition || null
+      };
     }
     return null;
   }
@@ -1565,7 +1640,7 @@ APP_JS = r"""(function () {
   function extents() {
     var mx = 1, my = 1;
     GEN.forEach(function (g) {
-      (g.flight || []).forEach(function (r) {
+      flightOf(g).forEach(function (r) {
         if (num(r.dist)) mx = Math.max(mx, r.dist);
         if (num(r.alt)) my = Math.max(my, r.alt);
       });
@@ -1577,7 +1652,7 @@ APP_JS = r"""(function () {
     svg.textContent = "";
     var l = FL.padL, r = FL.w - FL.padR, t = FL.padT, b = FL.h - FL.padB;
     var pw = r - l, ph = b - t;
-    var hasData = GEN.some(function (g) { return (g.flight || []).length > 0; });
+    var hasData = GEN.some(function (g) { return flightOf(g).length > 0; });
     if (note) {
       svgEl("text", { x: l, y: 12, "class": "warn-note" }, svg, note);
     }
@@ -1603,7 +1678,7 @@ APP_JS = r"""(function () {
         "class": "axis-note" }, svg, String(Math.round(f * mx)));
     });
     GEN.forEach(function (g, i) {
-      var pts = (g.flight || []).filter(function (rr) {
+      var pts = flightOf(g).filter(function (rr) {
         return num(rr.dist) && num(rr.alt);
       }).map(function (rr) {
         var x = (l + (rr.dist / mx) * pw).toFixed(1);
@@ -1664,7 +1739,7 @@ APP_JS = r"""(function () {
       "class": "axis-note" }, svg,
       "turuncu: GERÇEK · gri kesik: uydurma referans (ölçekli)");
     /* --- uydurma referans overlay (biçim karşılaştırması, ölçekli) --- */
-    var ref = GEN[idx].flight || [];
+    var ref = flightOf(GEN[idx]);
     var refOk = ref.filter(function (rr) { return num(rr.t) && num(rr.alt); });
     if (refOk.length > 1) {
       var rMax = 1;
@@ -2774,9 +2849,14 @@ class PlayerBuilder:
     Attributes:
         snapshots_root: A8 çıktısı ``gen_NNN`` paketlerinin kök dizini
             (plan.md §14.2: ``evolution_snapshots/`` — A9 salt okur).
+        verify_integrity: ``True`` (varsayılan) ise her paketin SHA-256
+            bütünlüğü ``verify_hashes`` ile yeniden hesaplanır (bozuk paket
+            Türkçe uyarıyla atlanır). ``False`` (``--fast``) yalnız bu taramayı
+            atlar; manifest doğrulaması ve okuma kuralları aynı kalır.
     """
 
     snapshots_root: Path = Path("evolution_snapshots")
+    verify_integrity: bool = True
 
     def collect(self) -> list[dict[str, Any]]:
         """Tüm ``gen_*`` paketlerini okuyup nesil payload'larına paketler.
@@ -2867,7 +2947,13 @@ class PlayerBuilder:
         return self._render_and_write(payloads, out_path, _LEGACY_SOURCE_LABEL)
 
     def build_from_run(
-        self, run_dir: Path, out_path: Path
+        self,
+        run_dir: Path,
+        out_path: Path,
+        *,
+        chain_root: Path | None = None,
+        compact: bool | None = None,
+        max_full_gens: int | None = None,
     ) -> tuple[Path, list[dict[str, Any]]]:
         """GERÇEK koşum kökünden oynatıcı üretir; rapor için payload döner.
 
@@ -2875,6 +2961,13 @@ class PlayerBuilder:
             run_dir: Koşum çıktı kökü (ör. ``artifacts/gen0_run``); altındaki
                 ``gen_NNN`` paketleri manifest üzerinden keşfedilir.
             out_path: Çıktı HTML dosyası (veya ``index.html`` yazılacak dizin).
+            chain_root: Zincir kökü ipucu (``--from-chain``); rapordaki
+                ``run_generations_report.json`` ve ``epoch_times.json`` önce
+                burada aranır.
+            compact: ``True`` surf/uçuş tekilleştirmesi (``surf_ref`` +
+                ``evo-surfs``); ``None`` → 60'tan fazla nesilde otomatik.
+            max_full_gens: Çapa seyreltmesi (tam nesil üst sınırı; diğerleri
+                hafif). Verilirse ``compact`` örtük açılır.
 
         Returns:
             ``(yazılan HTML yolu, nesil payload sözlükleri)``.
@@ -2883,16 +2976,19 @@ class PlayerBuilder:
             FileNotFoundError: ``run_dir`` dizini yoksa.
             ValueError: Geçerli hiçbir nesil payload'ı toplanamadıysa.
         """
-        payloads = self.collect_from_run(run_dir)
+        payloads = self.collect_from_run(run_dir, chain_root=chain_root)
         if not payloads:
             raise ValueError(
                 f"{run_dir} altında timelapse'e alınabilir gen_NNN paketi yok"
             )
         source = f"{run_dir} (GERÇEK koşum — orchestrator run-gen0)"
-        return self._render_and_write(payloads, out_path, source), payloads
+        rendered = self._render_and_write(
+            payloads, out_path, source, compact=compact, max_full_gens=max_full_gens
+        )
+        return rendered, payloads
 
     def collect_from_runs(
-        self, run_dirs: Sequence[Path]
+        self, run_dirs: Sequence[Path], *, chain_root: Path | None = None
     ) -> list[dict[str, Any]]:
         """Birden çok gerçek koşum kökünü BİRLEŞTİRİP payload listesi döner.
 
@@ -2904,6 +3000,8 @@ class PlayerBuilder:
 
         Args:
             run_dirs: Koşum çıktı kökleri (``--from-run`` birden çok kez).
+            chain_root: Zincir kökü ipucu (``--from-chain``); her kök için
+                rapor/süre dosyaları önce burada aranır.
 
         Returns:
             Nesil numarasına göre artan payload sözlükleri; manifesti/
@@ -2917,7 +3015,7 @@ class PlayerBuilder:
         merged: list[dict[str, Any]] = []
         seen: set[int] = set()
         for run_dir in run_dirs:
-            for payload in self.collect_from_run(run_dir):
+            for payload in self.collect_from_run(run_dir, chain_root=chain_root):
                 gen = int(payload["generation"])
                 if gen in seen:
                     print(
@@ -2955,7 +3053,13 @@ class PlayerBuilder:
         return merged
 
     def build_from_runs(
-        self, run_dirs: Sequence[Path], out_path: Path
+        self,
+        run_dirs: Sequence[Path],
+        out_path: Path,
+        *,
+        chain_root: Path | None = None,
+        compact: bool | None = None,
+        max_full_gens: int | None = None,
     ) -> tuple[Path, list[dict[str, Any]]]:
         """Birden çok gerçek koşum kökünü TEK oynatıcıda birleştirir.
 
@@ -2968,6 +3072,15 @@ class PlayerBuilder:
             run_dirs: Koşum çıktı kökleri (ör. ``artifacts/gen0_run``,
                 ``artifacts/gen1_run``, ...).
             out_path: Çıktı HTML dosyası (veya ``index.html`` yazılacak dizin).
+            chain_root: Zincir kökü ipucu (``--from-chain``).
+            compact: ``True`` surf/uçuş tekilleştirmesi (``surf_ref`` +
+                ``evo-surfs``/``evo-flights``); ``None`` → 60'tan fazla nesilde
+                otomatik; ``False`` → eski satır içi biçim. 60'tan fazla
+                koşumda ``chain_root`` verilmişse üst bilgi etiketi kök özeti
+                olur (500 dizin yolu yerine).
+            max_full_gens: Çapa seyreltmesi: şampiyon/promoted/ilk/son + her
+                k. nesil tam, diğerleri hafif (bkz. ``_full_generation_indexes``).
+                Verilirse ``compact`` örtük açılır.
 
         Returns:
             ``(yazılan HTML yolu, birleşik nesil payload sözlükleri)``.
@@ -2976,20 +3089,35 @@ class PlayerBuilder:
             FileNotFoundError: Köklerden biri dizin değilse.
             ValueError: Hiçbir kökten geçerli nesil payload'ı toplanamadıysa.
         """
-        payloads = self.collect_from_runs(run_dirs)
+        payloads = self.collect_from_runs(run_dirs, chain_root=chain_root)
         if not payloads:
             raise ValueError(
                 "Verilen koşum köklerinde timelapse'e alınabilir gen_NNN "
                 "paketi yok: " + ", ".join(str(d) for d in run_dirs)
             )
-        source = (
-            " + ".join(str(d) for d in run_dirs)
-            + f" (GERÇEK koşum — {len(payloads)} nesil birleşik)"
+        if chain_root is not None and len(run_dirs) > _AUTO_COMPACT_GENS:
+            # 60+ koşumluk zincirde (ör. 500 nesil) üst bilgiye 500 dizin yolu
+            # dizmek yerine kök özeti yazılır; küçük zincirlerde etiket
+            # --from-run ×N ile birebir aynı kalır (bayt benzer çıktı).
+            source = f"{chain_root} (GERÇEK koşum — {len(payloads)} nesil · zincir)"
+        else:
+            source = (
+                " + ".join(str(d) for d in run_dirs)
+                + f" (GERÇEK koşum — {len(payloads)} nesil birleşik)"
+            )
+        rendered = self._render_and_write(
+            payloads, out_path, source, compact=compact, max_full_gens=max_full_gens
         )
-        return self._render_and_write(payloads, out_path, source), payloads
+        return rendered, payloads
 
     def _render_and_write(
-        self, payloads: list[dict[str, Any]], out_path: Path, source_label: str
+        self,
+        payloads: list[dict[str, Any]],
+        out_path: Path,
+        source_label: str,
+        *,
+        compact: bool | None = None,
+        max_full_gens: int | None = None,
     ) -> Path:
         """Payload'ları şablona gömüp yazar (``build``/``build_from_run`` ortak).
 
@@ -2997,6 +3125,14 @@ class PlayerBuilder:
             payloads: ``collect``/``collect_from_run`` çıktısı nesil payload'ları.
             out_path: Çıktı HTML dosyası (veya ``index.html`` yazılacak dizin).
             source_label: Üst bilgiye yazılan veri kaynağı etiketi.
+            compact: ``True`` → ``surf_ref``/``EVO_SURFS`` + ``flight_ref``/
+                ``EVO_FLIGHTS`` tekilleştirmesi (``<script id="evo-surfs">``).
+                ``None`` → 60'tan fazla nesilde otomatik; ``False`` → eski
+                satır içi biçim (``entry["mesh"]``, ``entry["surf"]``,
+                ``entry["flight"]`` korunur).
+            max_full_gens: Çapa seyreltmesi (``_full_generation_indexes``):
+                çapa + her k. nesil tam, diğerleri hafif (tel kafes özeti,
+                seyreltik uçuş noktaları); verilirse ``compact`` örtük açılır.
 
         Returns:
             Yazılan HTML dosyasının gerçek yolu.
@@ -3006,23 +3142,60 @@ class PlayerBuilder:
         """
         if not payloads:
             raise ValueError("Timelapse için en az bir nesil snapshot gerekli")
+        use_compact = (
+            len(payloads) > _AUTO_COMPACT_GENS if compact is None else bool(compact)
+        )
+        if max_full_gens is not None:
+            use_compact = True
+        # 🏆 Şampiyon bölümü (sayfanın en altı): veri payload'lardaki
+        # "champion" alanından; yoksa (demo/eski çıktı) en iyi skorlu nesne
+        # "tahmini" olarak seçilir; ölçülebilir metrik yoksa bölüm hidden.
+        champion = _champion_for_render(_resolve_champion(payloads), payloads)
+        full_indexes = _full_generation_indexes(
+            payloads,
+            max_full_gens,
+            _int_or_none(champion.get("generation"))
+            if isinstance(champion, dict)
+            else None,
+        )
+        surfs: dict[str, Any] = {}
+        surf_ids: dict[str, str] = {}
+        flights: dict[str, Any] = {}
+        flight_ids: dict[str, str] = {}
         data: list[dict[str, Any]] = []
-        for p in payloads:
+        for index, p in enumerate(payloads):
+            light = full_indexes is not None and index not in full_indexes
             entry: dict[str, Any] = {
                 "generation": p["generation"],
                 "metrics": p["metrics"],
-                "mesh": p["mesh"],
-                "flight": p["flight_rows"],
-                "mode": p.get("mode", "demo"),
-                "real": p.get("real"),
-                "mesh_placeholder": bool(p.get("mesh_placeholder")),
-                "graph_placeholder": bool(p.get("graph_placeholder")),
             }
+            # Hafif nesilde tel kafesin yalnız nokta/kesim + meta özeti gömülür
+            # (kopya nodes/segments/provenance yok); tam nesilde mesh aynen.
+            entry["mesh"] = _slim_mesh(p.get("mesh")) if light else p["mesh"]
+            if use_compact:
+                # Demo uçuş eğrisi tekilleştirilir: 30 nesilde 3 benzersiz
+                # eğri EVO_FLIGHTS sözlüğünde bir kez, nesillerde flight_ref.
+                rows = p.get("flight_rows")
+                if isinstance(rows, list) and rows:
+                    entry["flight_ref"] = _shared_ref("f", rows, flights, flight_ids)
+                else:
+                    entry["flight"] = rows if isinstance(rows, list) else []
+            else:
+                entry["flight"] = p["flight_rows"]
+            entry["mode"] = p.get("mode", "demo")
+            entry["real"] = _thin_real_series(p.get("real")) if light else p.get("real")
+            entry["mesh_placeholder"] = bool(p.get("mesh_placeholder"))
+            entry["graph_placeholder"] = bool(p.get("graph_placeholder"))
             # 3B panel yüzeyi: mesh JSON'dan deterministik türetim (mesh'in
             # kendisi değişmez; iskelet sayısal değilse/eksikse alan eklenmez).
+            # --compact: aynı yüzey (içerik özeti aynı) tek kez EVO_SURFS'a
+            # girer, nesil yalnız surf_ref taşır (g.surf || EVO_SURFS[...]).
             surf = derive_surface(p.get("mesh"))
             if surf is not None:
-                entry["surf"] = surf
+                if use_compact:
+                    entry["surf_ref"] = _shared_ref("s", surf, surfs, surf_ids)
+                else:
+                    entry["surf"] = surf
             wall = p.get("wall_s")
             if (
                 isinstance(wall, (int, float))
@@ -3057,13 +3230,12 @@ class PlayerBuilder:
                 if isinstance(value, list) and value:
                     entry[list_key] = value
             data.append(entry)
+        if use_compact and isinstance(champion, dict):
+            # Şampiyon nesli listede değilse gömülen surf da tekilleştirilir
+            # (CHAMP.surf || EVO_SURFS[CHAMP.surf_ref]); mesh özeti genomdan.
+            champion = _compact_champion(champion, surfs, surf_ids)
         # "</" kaçışı: JSON'un <script> bloğunu erken kapatmasını engeller.
         data_json = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
-
-        # 🏆 Şampiyon bölümü (sayfanın en altı): veri payload'lardaki
-        # "champion" alanından; yoksa (demo/eski çıktı) en iyi skorlu nesne
-        # "tahmini" olarak seçilir; ölçülebilir metrik yoksa bölüm hidden.
-        champion = _champion_for_render(_resolve_champion(payloads), payloads)
         champion_html = _render_champion_section(champion)
         champion_data = _champion_json(champion)
 
@@ -3098,6 +3270,8 @@ class PlayerBuilder:
             .replace("%%MMD_ATTRS%%", "\n".join(attrs))
             .replace("%%CHAMPION_SECTION%%", champion_html)
             .replace("%%CHAMPION_DATA%%", champion_data)
+            .replace("%%EVO_SURFS%%", _embed_json(surfs))
+            .replace("%%EVO_FLIGHTS%%", _embed_json(flights))
             .replace("%%APP_JS%%", APP_JS.rstrip())
             .replace("%%EVO_DATA%%", data_json)
         )
@@ -3198,26 +3372,38 @@ class PlayerBuilder:
 
     # ------------------------------------------------------- gerçek koşum (--from-run)
 
-    def collect_from_run(self, run_dir: Path) -> list[dict[str, Any]]:
+    def collect_from_run(
+        self, run_dir: Path, *, chain_root: Path | None = None
+    ) -> list[dict[str, Any]]:
         """GERÇEK koşum kökündeki ``gen_NNN`` paketlerini manifestle keşfeder.
 
         Keşif ve yol çözümü A8 okuma API'siyledir (
         ``snapshots.reader.load_manifest`` + ``resolve_manifest_paths``);
-        bütünlük ``verify_hashes`` ile yeniden hesaplanır. Manifesti okunamayan,
-        bütünlüğü bozulan veya ``metrics.json``'u okunamayan paket **Türkçe
-        uyarıyla tamamen atlanır** (uydurma veriyle doldurulmaz).
+        ``verify_integrity`` açıkken (varsayılan) bütünlük ``verify_hashes`` ile
+        yeniden hesaplanır. Manifesti okunamayan, bütünlüğü bozulan veya
+        ``metrics.json``'u okunamayan paket **Türkçe uyarıyla tamamen atlanır**
+        (uydurma veriyle doldurulmaz). ``--fast`` (``verify_integrity=False``)
+        yalnız SHA-256 taramasını atlar; bozuk paket o zaman atlanmaz.
+
+        ``champion_flight.jsonl`` artık TAMAMI ``json.loads`` edilmez: akışlı
+        seyreltme (``_stream_real_series``) satırları sayar, yalnız seçilen
+        ``stride`` satırları + şema sondası ilk 50 satırı parse eder; nokta
+        seçimi eski yolla (``_read_jsonl_rows`` + ``_extract_real_series``)
+        birebir aynıdır.
 
         Payload alanları ``collect()`` ile ortaktır; gerçek koşuma özgü olanlar::
 
             "mode": "real"
             "real": {"schema": {...}, "points": [[t, alt, cross]...],
                      "meta": {...}} | None
-            "flight": list[dict]     # uydurma referans (overlay karşılaştırma)
+            "flight_rows": list[dict]  # uydurma referans (overlay karşılaştırma)
             "mesh_placeholder": bool
             "graph_placeholder": bool
 
         Args:
             run_dir: Koşum çıktı kökü (ör. ``artifacts/gen0_run``).
+            chain_root: Zincir kökü ipucu (``--from-chain``); ``epoch_times.json``
+                ve ``run_generations_report.json`` önce burada aranır.
 
         Returns:
             Dizin adına göre artan sırada nesil payload sözlükleri.
@@ -3232,7 +3418,7 @@ class PlayerBuilder:
         payloads: list[dict[str, Any]] = []
         # Zincir kökü raporu (şampiyon + seçim/skor) ve koşum kökü yan
         # dosyaları (otopilot tanımı + evrim farkı) bu kök için bir kez okunur.
-        chain_report, chain_root = _find_run_report(run_dir)
+        chain_report, report_root = _find_run_report(run_dir, chain_root)
         report_entries = _report_generations(chain_report)
         autopilot = _summarize_autopilot(run_dir)
         diff = _summarize_diff_file(run_dir / _DIFF_NAME)
@@ -3246,8 +3432,11 @@ class PlayerBuilder:
         for gen_dir in gen_dirs:
             try:
                 manifest: ManifestDict = load_manifest(gen_dir)
-                report = verify_hashes(gen_dir)
                 paths = resolve_manifest_paths(manifest, gen_dir)
+                if self.verify_integrity:
+                    report = verify_hashes(gen_dir)
+                else:
+                    report = None
             except (OSError, TypeError, ValueError) as exc:
                 print(
                     f"UYARI: {gen_dir.name} paketi atlandı "
@@ -3255,7 +3444,7 @@ class PlayerBuilder:
                     file=sys.stderr,
                 )
                 continue
-            if not report.valid:
+            if report is not None and not report.valid:
                 print(
                     f"UYARI: {gen_dir.name} paketi atlandı — SHA-256 bütünlüğü "
                     f"bozuk (eksik {len(report.missing)}, şüpheli "
@@ -3273,9 +3462,8 @@ class PlayerBuilder:
                 continue
             mesh, mesh_placeholder = self._read_run_mesh(gen_dir, paths)
             mmd, graph_placeholder = self._read_run_mmd(gen_dir, paths)
-            rows = self._read_run_flight(gen_dir, paths)
-            real = _extract_real_series(rows) if rows else None
-            if rows and real is None:
+            real, row_count = self._read_run_flight_series(gen_dir, paths)
+            if row_count and real is None:
                 print(
                     f"UYARI: {gen_dir.name} champion_flight satırlarında "
                     "tanınan zaman/irtifa alanı yok — gerçek seri kullanılmayacak.",
@@ -3293,7 +3481,7 @@ class PlayerBuilder:
                     "flight_rows": _demo_flight_rows(
                         min(int(manifest["generation"]), _DEMO_GENERATIONS - 1)
                     ),
-                    "flight_source": "jsonl" if rows else "yok",
+                    "flight_source": "jsonl" if row_count else "yok",
                     "mode": "real",
                     "real": real,
                     "mesh_placeholder": mesh_placeholder,
@@ -3311,7 +3499,7 @@ class PlayerBuilder:
                     "outcomes": _summarize_outcomes(run_dir, metrics),
                 }
             )
-        wall_times = _load_epoch_wall_times(run_dir)
+        wall_times = _load_epoch_wall_times(run_dir, chain_root)
         if wall_times:
             for payload in payloads:
                 wall = wall_times.get(int(payload["generation"]))
@@ -3320,7 +3508,7 @@ class PlayerBuilder:
         champion: dict[str, Any] | None = None
         if chain_report is not None:
             champion = _champion_from_report(
-                chain_report, run_dir, chain_root, payloads
+                chain_report, run_dir, report_root, payloads
             )
         if champion is None:
             champion = _estimate_champion(payloads, chain_report)
@@ -3366,14 +3554,10 @@ class PlayerBuilder:
         text = path.read_text(encoding="utf-8")
         return text, _mmd_is_placeholder(text)
 
-    def _read_run_flight(
+    def _resolve_flight_path(
         self, gen_dir: Path, paths: dict[str, Path]
-    ) -> list[dict[str, Any]]:
-        """Gerçek ``champion_flight.jsonl`` satırlarını okur (yoksa boş liste).
-
-        ``.parquet`` yalnız-stdlib kuralı gereği okunamaz; uyarıyla boş liste
-        döner ve panelde uydurma referans notu gösterilir.
-        """
+    ) -> Path | None:
+        """Okunabilir ``champion_flight.jsonl`` yolunu çözer; yoksa uyarır."""
         path = paths.get("champion_flight")
         if path is None:
             print(
@@ -3381,38 +3565,71 @@ class PlayerBuilder:
                 "yok — gerçek seri yerine uydurma referans gösterilecek.",
                 file=sys.stderr,
             )
-            return []
+            return None
         if not path.is_file():
             print(
                 f"UYARI: {gen_dir.name} champion_flight dosyası diskte yok — "
                 "gerçek seri yerine uydurma referans gösterilecek.",
                 file=sys.stderr,
             )
-            return []
+            return None
         if path.suffix.lower() == ".parquet":
             print(
                 f"UYARI: {gen_dir.name} champion_flight .parquet — satır "
                 "okuma Faz 1'de (pyarrow); uydurma referans gösterilecek.",
                 file=sys.stderr,
             )
+            return None
+        return path
+
+    def _read_run_flight(
+        self, gen_dir: Path, paths: dict[str, Path]
+    ) -> list[dict[str, Any]]:
+        """Gerçek ``champion_flight.jsonl`` satırlarının TAMAMI (eski yol).
+
+        Toplu okuma: yalnız tanılama/karşılaştırma için tutulur; üretim yolu
+        ``_read_run_flight_series`` (akışlı seyreltme) kullanır.
+        """
+        path = self._resolve_flight_path(gen_dir, paths)
+        if path is None:
             return []
         return _read_jsonl_rows(path)
+
+    def _read_run_flight_series(
+        self, gen_dir: Path, paths: dict[str, Path]
+    ) -> tuple[dict[str, Any] | None, int]:
+        """Gerçek ``champion_flight.jsonl`` → ``(gerçek seri, satır sayısı)``.
+
+        Akışlı seyreltme (``_stream_real_series``): dosyanın tamamı parse
+        edilmez, yalnız şema sondası + seçilen ``stride`` satırları parse
+        edilir. Dosya yok/parquet ise uyarı basılır, ``(None, 0)`` döner.
+        """
+        path = self._resolve_flight_path(gen_dir, paths)
+        if path is None:
+            return None, 0
+        return _stream_real_series(path)
 
 
 # --------------------------------------------------------------------- yardımcı
 
 
-def _load_epoch_wall_times(run_dir: Path) -> dict[int, float]:
+def _load_epoch_wall_times(
+    run_dir: Path, chain_hint: Path | None = None
+) -> dict[int, float]:
     """Zincir kökündeki süre kaydından ``nesil → duvar süresi (sn)`` haritası.
 
     ``run_generations`` her nesil sonunda ``<out_root>/epoch_times.json``
     (``epochs[].wall_s``) ve zincir sonunda ``<out_root>/run_generations_report.json``
     yazar. Bir koşum kökü ``<out_root>/artifacts/genN_run`` olduğundan zincir
-    kökü ``run_dir.parent.parent``'dır; geriye uyum için ``run_dir.parent`` ve
-    ``run_dir`` da denenir. Dosya yoksa/bozuksa boş harita döner (oynatıcı
-    süre olmadan normal çalışır).
+    kökü ``run_dir.parent.parent``'dır; ``--from-chain`` bu kökü
+    ``chain_hint`` olarak açıkça verir (ilk sırada denenir). Geriye uyum için
+    ``run_dir.parent`` ve ``run_dir`` de denenir. Dosya yoksa/bozuksa boş
+    harita döner (oynatıcı süre olmadan normal çalışır).
     """
-    for base in (run_dir.parent.parent, run_dir.parent, run_dir):
+    bases: list[Path] = [run_dir.parent.parent, run_dir.parent, run_dir]
+    if chain_hint is not None:
+        bases.insert(0, chain_hint)
+    for base in dict.fromkeys(bases):
         for name in ("epoch_times.json", "run_generations_report.json"):
             path = base / name
             if not path.is_file():
@@ -3490,26 +3707,25 @@ def _payload_generation(payload: Any) -> int | None:
 
 
 def _g_component(max_g: float) -> float:
-    """G değerini G Ceza ölçeğiyle [-1, 1] aralığına ters normalize eder.
+    """G ceza bileşeni (W10, ``orchestrator.selection._g_component`` kopyası).
 
-    ``orchestrator.selection._g_component`` ile aynı formül (stdlib kopyası):
-    ``g <= 1.0`` → 1.0; ``1.0 < g <= 3.0`` → 1.0'dan 0.0'a lineer; ``g > 3.0``
-    → 0.0'dan -1.0'a lineer. Yalnız rapor yokken tahmini skor içindir.
+    ``g <= 3.0`` → 0.0 (3,0 altında ödül YOK); ``3.0 < g < 4.0`` → ``−(g−3)``;
+    ``g >= 4.0`` → −1.0. Yalnız rapor yokken tahmini skor içindir.
     """
-    if max_g <= 1.0:
-        return 1.0
     if max_g <= 3.0:
-        return (3.0 - max_g) / 2.0
+        return 0.0
     return max(-1.0, -(max_g - 3.0))
 
 
 def _estimate_composite_score(metrics: Any) -> float | None:
-    """``metrics.json`` sözlüğünden bileşik skoru tahmin eder (rapor yoksa).
+    """``metrics.json`` sözlüğünden W10 bileşik skorunu tahmin eder (rapor yoksa).
 
-    Ağırlıklar ``orchestrator.selection.CompositeScore`` ile aynıdır: tam
-    başarı ×1.0 + yarı başarı ×0.5 + G (ters; ``max_g_robust`` varsa o, yoksa
-    ``max_g_p99``) ×0.2 − tailstrike cezası (yalnız > 0 iken ×0.2); ölçülebilir
-    bileşen ağırlığına normalize edilir. Hiçbir bileşen ölçülemezse ``None``.
+    ``orchestrator.selection`` W10 formülünün stdlib kopyası:
+    ``(1.0·tam + 0.25·yarı + 0.20·G_içerik + 0.10·TS_içerik) / 1.55`` (sabit
+    payda; eksik anahtar 0). G anahtarı önceliği ``max_g_land_p90`` →
+    ``max_g_robust`` → ``max_g_p99`` → ``max_g_peak``; G cezası yalnız g > 3,0
+    için; tailstrike bileşeni ``−min(1.0, 10.0·rate)``. Hiçbir başarı/G
+    bileşeni yoksa ``None``.
     """
     if not isinstance(metrics, dict):
         return None
@@ -3523,26 +3739,23 @@ def _estimate_composite_score(metrics: Any) -> float | None:
         success = rate(metrics.get("full_success_rate"))
     partial = rate(metrics.get("partial_success_rate"))
     tail = rate(metrics.get("tailstrike_rate"))
-    g_val = _finite_num(metrics.get("max_g_robust"))
-    if g_val is None:
-        g_val = _finite_num(metrics.get("max_g_p99"))
-    parts: list[float] = []
-    active = 0.0
-    if success is not None:
-        parts.append(1.0 * success)
-        active += 1.0
-    if partial is not None:
-        parts.append(0.5 * partial)
-        active += 0.5
-    if g_val is not None:
-        parts.append(0.2 * _g_component(max(0.0, g_val)))
-        active += 0.2
-    if tail is not None and tail > 0.0:
-        parts.append(0.2 * (-tail))
-        active += 0.2
-    if active <= 0.0:
+    g_val = None
+    for key in ("max_g_land_p90", "max_g_robust", "max_g_p99", "max_g_peak"):
+        g_val = _finite_num(metrics.get(key))
+        if g_val is not None:
+            break
+    if success is None and partial is None and g_val is None:
         return None
-    return min(1.0, max(0.0, sum(parts) / active))
+    pay = 0.0
+    if success is not None:
+        pay += 1.0 * success
+    if partial is not None:
+        pay += 0.25 * partial
+    if g_val is not None:
+        pay += 0.20 * _g_component(max(0.0, g_val))
+    if tail is not None and tail > 0.0:
+        pay += 0.10 * (-min(1.0, 10.0 * tail))
+    return min(1.0, max(0.0, pay / 1.55))
 
 
 def _derive_genome(
@@ -3829,14 +4042,21 @@ def _outcomes_from_metrics(metrics: Any) -> dict[str, Any] | None:
 # ----------------------------------------------------- şampiyon (rapor + yedek)
 
 
-def _find_run_report(run_dir: Path) -> tuple[dict[str, Any] | None, Path | None]:
+def _find_run_report(
+    run_dir: Path, chain_hint: Path | None = None
+) -> tuple[dict[str, Any] | None, Path | None]:
     """Zincir kökündeki ``run_generations_report.json``'u bulur (yoksa None).
 
     ``--from-run`` kökü ``<zincir>/artifacts/genN_run`` biçimindedir; zincir
-    kökü ``run_dir.parent.parent``'dır. Geriye uyum için ``run_dir.parent`` ve
-    ``run_dir`` da denenir (``_load_epoch_wall_times`` ile aynı sıra).
+    kökü ``run_dir.parent.parent``'dır. ``--from-chain`` kökü açıkça
+    ``chain_hint`` olarak verilir ve İLK sırada denenir; ardından geriye uyum
+    için ``run_dir.parent.parent``, ``run_dir.parent`` ve ``run_dir`` gelir
+    (``_load_epoch_wall_times`` ile aynı sıra).
     """
-    for base in (run_dir.parent.parent, run_dir.parent, run_dir):
+    bases: list[Path] = [run_dir.parent.parent, run_dir.parent, run_dir]
+    if chain_hint is not None:
+        bases.insert(0, chain_hint)
+    for base in dict.fromkeys(bases):
         path = base / _REPORT_NAME
         if not path.is_file():
             continue
@@ -4274,6 +4494,138 @@ def _champion_json(champion: dict[str, Any] | None) -> str:
     return json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")).replace(
         "</", "<\\/"
     )
+
+
+# ------------------------------------------ gömülü veri tekilleştirme (W10 ölçek)
+
+
+def _embed_json(value: Any) -> str:
+    """``<script type="application/json">`` gövdesi: kompakt + ``</`` kaçışlı."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).replace(
+        "</", "<\\/"
+    )
+
+
+def _shared_ref(
+    kind: str, value: Any, store: dict[str, Any], index: dict[str, str]
+) -> str:
+    """İçerik özetiyle tekilleştirilmiş referans (``s0``/``f0``...) döndürür.
+
+    Aynı içerik (ör. 30 nesilde 9 benzersiz ``surf``) sözlükte tek kez
+    tutulur; sonraki nesiller aynı ``*_ref`` dizesini paylaşır. ``kind``
+    referans önekidir (``"s"`` surf, ``"f"`` uçuş eğrisi).
+    """
+    digest = hashlib.sha256(
+        json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    ).hexdigest()
+    ref = index.get(digest)
+    if ref is None:
+        ref = f"{kind}{len(store)}"
+        index[digest] = ref
+        store[ref] = value
+    return ref
+
+
+def _compact_champion(
+    champion: dict[str, Any], surfs: dict[str, Any], surf_ids: dict[str, str]
+) -> dict[str, Any]:
+    """``--compact``: şampiyon kartındaki satır içi ``surf``/``mesh`` yerine
+    ``surf_ref`` koyar (şampiyon nesli listede yoksa gömülen yüzey EVO_SURFS'a
+    girer; 3B bilgi satırı genomdan türetilir)."""
+    out = dict(champion)
+    surf = out.pop("surf", None)
+    out.pop("mesh", None)
+    if isinstance(surf, dict):
+        out["surf_ref"] = _shared_ref("s", surf, surfs, surf_ids)
+    return out
+
+
+def _thin_real_series(
+    real: Any, max_points: int = _LIGHT_REAL_MAX_POINTS
+) -> Any:
+    """Hafif nesil girdisi için gerçek uçuş serisini seyreltir.
+
+    İlk ve son nokta korunur; ``meta.stride`` etkin adımla güncellenir ve
+    ``meta.light = True`` işaretlenir (ham ``raw_rows``/``sample_rate_hz``
+    değişmez). Nokta sayısı zaten ``max_points`` altındaysa aynen döner.
+    """
+    if not isinstance(real, dict):
+        return real
+    points = real.get("points")
+    if not isinstance(points, list) or len(points) <= max_points:
+        return real
+    step = max(1, math.ceil(len(points) / max_points))
+    thinned = points[::step]
+    if thinned and thinned[-1] is not points[-1]:
+        thinned.append(points[-1])
+    out = dict(real)
+    out["points"] = thinned
+    meta = dict(real["meta"]) if isinstance(real.get("meta"), dict) else {}
+    stride = meta.get("stride")
+    if isinstance(stride, int) and not isinstance(stride, bool) and stride > 0:
+        meta["stride"] = stride * step
+    meta["light"] = True
+    out["meta"] = meta
+    return out
+
+
+def _slim_mesh(mesh: Any) -> dict[str, Any]:
+    """Hafif nesil için tel kafes özeti: nokta/kesim + meta (kopya diziler yok).
+
+    Gerçek mesh JSON'u ``points``/``edges`` dizilerini ``nodes``/``segments``
+    altında birebir tekrarlar + ``provenance``/``wing`` taşır; hafif girdide
+    yalnız çizim için gerekli nokta/kesim + meta (ve varsa üst düzey
+    ``morph_genes``) kalır (~5 KB → ~1,4 KB).
+    """
+    if not isinstance(mesh, dict):
+        return {}
+    out: dict[str, Any] = {}
+    points = mesh.get("points") or mesh.get("nodes")
+    edges = mesh.get("edges") or mesh.get("segments")
+    if isinstance(points, list):
+        out["points"] = points
+    if isinstance(edges, list):
+        out["edges"] = edges
+    if isinstance(mesh.get("meta"), dict):
+        out["meta"] = mesh["meta"]
+    if isinstance(mesh.get("morph_genes"), dict):
+        out["morph_genes"] = mesh["morph_genes"]
+    return out
+
+
+def _full_generation_indexes(
+    payloads: Sequence[dict[str, Any]],
+    max_full_gens: int | None,
+    champion_generation: int | None,
+) -> set[int] | None:
+    """``--max-full-gens K``: tam gömülecek nesil indeksleri (None → hepsi tam).
+
+    Çapalar her zaman tamdır: ilk nesil, son nesil, şampiyon nesli ve terfi
+    edilen (``selection.promotion == "promoted"``) nesiller. Kalan bütçe
+    ``k = ceil(N / K)`` adımla eşit aralıklı dağıtılır (indeks 0, k, 2k, ...);
+    çapa dışındaki nesiller hafif gömülür (bkz. ``_render_and_write``: tel
+    kafes özeti + seyreltik uçuş noktaları + ``surf_ref``/``flight_ref``).
+    Not: çapalar K'ya dâhil değildir; tam nesil sayısı K'yı çapa kadar aşabilir.
+    """
+    n = len(payloads)
+    if max_full_gens is None or n == 0:
+        return None
+    full: set[int] = {0, n - 1}
+    for i, payload in enumerate(payloads):
+        if champion_generation is not None and (
+            _payload_generation(payload) == champion_generation
+        ):
+            full.add(i)
+        selection = payload.get("selection")
+        if isinstance(selection, dict) and (
+            str(selection.get("promotion", "")).lower() == "promoted"
+        ):
+            full.add(i)
+    step = max(1, math.ceil(n / max(1, int(max_full_gens))))
+    full.update(range(0, n, step))
+    return full
 
 
 def _fmt_tr(value: Any, digits: int = 2) -> str:
@@ -4854,6 +5206,61 @@ def _detect_series_schema(rows: list[dict[str, Any]]) -> dict[str, str | None] |
     return None
 
 
+def _series_points(
+    picked: Sequence[dict[str, Any]], schema: dict[str, str | None]
+) -> list[list[float | None]]:
+    """Seçilen satırları ``[t, alt, cross]`` noktalarına çevirir (ortak kural).
+
+    Zaman/irtifa sayısal değilse satır atlanır; yatay sapma yoksa/numaralı
+    değilse ``None`` olur. Yuvarlama: t 2 hane, alt 1 hane, cross 2 hane.
+    """
+    t_key, alt_key, cross_key = schema["t"], schema["alt"], schema["cross"]
+    points: list[list[float | None]] = []
+    for row in picked:
+        t_value = row.get(t_key)
+        alt_value = row.get(alt_key)
+        if not isinstance(t_value, (int, float)):
+            continue
+        if not isinstance(alt_value, (int, float)):
+            continue
+        cross_value = row.get(cross_key) if cross_key else None
+        points.append(
+            [
+                round(float(t_value), 2),
+                round(float(alt_value), 1),
+                round(float(cross_value), 2)
+                if isinstance(cross_value, (int, float))
+                else None,
+            ]
+        )
+    return points
+
+
+def _series_payload(
+    schema: dict[str, str | None],
+    points: list[list[float | None]],
+    raw_rows: int,
+    stride: int,
+) -> dict[str, Any] | None:
+    """Nokta listesini ``_extract_real_series`` çıktı biçimine paketler."""
+    if len(points) < 2:
+        return None
+    span = points[-1][0] - points[0][0]
+    rate = round(raw_rows / span, 1) if isinstance(span, float) and span > 0 else None
+    t_key, alt_key, cross_key = schema["t"], schema["alt"], schema["cross"]
+    fields_note = f"{t_key}, {alt_key}" + (f", {cross_key}" if cross_key else "")
+    return {
+        "schema": schema,
+        "points": points,
+        "meta": {
+            "raw_rows": raw_rows,
+            "sample_rate_hz": rate,
+            "fields": fields_note,
+            "stride": stride,
+        },
+    }
+
+
 def _extract_real_series(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Gerçek zaman serisini tespit edip HTML bütçesine göre seyreltir.
 
@@ -4881,40 +5288,124 @@ def _extract_real_series(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     picked = rows[::stride]
     if rows and picked[-1] is not rows[-1]:
         picked.append(rows[-1])
-    t_key, alt_key, cross_key = schema["t"], schema["alt"], schema["cross"]
-    points: list[list[float | None]] = []
-    for row in picked:
-        t_value = row.get(t_key)
-        alt_value = row.get(alt_key)
-        if not isinstance(t_value, (int, float)):
-            continue
-        if not isinstance(alt_value, (int, float)):
-            continue
-        cross_value = row.get(cross_key) if cross_key else None
-        points.append(
-            [
-                round(float(t_value), 2),
-                round(float(alt_value), 1),
-                round(float(cross_value), 2)
-                if isinstance(cross_value, (int, float))
-                else None,
-            ]
-        )
-    if len(points) < 2:
-        return None
-    span = points[-1][0] - points[0][0]
-    rate = round(len(rows) / span, 1) if isinstance(span, float) and span > 0 else None
-    fields_note = f"{t_key}, {alt_key}" + (f", {cross_key}" if cross_key else "")
-    return {
-        "schema": schema,
-        "points": points,
-        "meta": {
-            "raw_rows": len(rows),
-            "sample_rate_hz": rate,
-            "fields": fields_note,
-            "stride": stride,
-        },
-    }
+    points = _series_points(picked, schema)
+    return _series_payload(schema, points, len(rows), stride)
+
+
+def _legacy_real_series(path: Path) -> tuple[dict[str, Any] | None, int]:
+    """Eski tam okuma yolu: ``_read_jsonl_rows`` + ``_extract_real_series``."""
+    rows = _read_jsonl_rows(path)
+    real = _extract_real_series(rows) if rows else None
+    return real, len(rows)
+
+
+def _stream_real_series(path: Path) -> tuple[dict[str, Any] | None, int]:
+    """JSONL'i satır satır tarayıp seyreltilmiş gerçek seriyi üretir (W10 ölçek).
+
+    Eski yol (``_read_jsonl_rows`` + ``_extract_real_series``) 17 MB'lık
+    ``champion_flight.jsonl`` dosyasının TAMAMINI ``json.loads`` ediyordu
+    (~250 ms/nesil; 500 nesilde ~142 s). Burada:
+
+    1. **Geçiş (sayım + sonda):** satırlar okunur, yalnız boşlukları atılmış
+       hâli ``{`` ile başlayıp ``}`` ile biten satırlar aday (geçerli sözlük
+       satırı) sayılır; ilk 50 aday şema sondası için parse edilir. Sözlük
+       olamayacak satırlar (geçerli tekil/liste JSON ise sessizce atlanır;
+       bozuk JSON ise eski okuyucudaki uyarı birebir basılır).
+    2. **Geçiş (noktalar):** ``stride = max(1, ceil(N / 600))``; yalnız
+       ``0, stride, 2*stride, ...`` indekslerindeki adaylar + son satır parse
+       edilir (≈600 satır). Nokta kuralı ``_series_points``/``_series_payload``
+       ile ortaktır → çıktı eski yolla **birebir aynı** (``schema``, ``points``,
+       ``meta`` ve tüm yuvarlamalar dâhil).
+
+    Eşdeğerlik gerekçesi: geçerli bir JSON nesnesi satırı tanım gereği ``{``
+    ile başlar ve ``}`` ile biter; bu koşulu sağlamayan satır eski okuyucuda
+    da sözlük satırı olamazdı. Aday satırlardan biri bozuksa (ilk 50 adayda
+    veya seçilen indekste ``json.loads`` hatası) tüm dosya eski yolla okunur —
+    sonuç ve uyarılar o durumda da birebirdir. (Yalnız ilk 50 adayın dışında
+    kalıp seçilmeyen bozuk bir ``{...}`` satırı sayımı bir fazla yapabilir;
+    üretilen telemetride görülmez, böyle bir dosyada tam okuma eski yoldur.)
+
+    Args:
+        path: ``champion_flight.jsonl`` yolu (metin, UTF-8).
+
+    Returns:
+        ``(gerçek seri | None, geçerli sözlük satırı sayısı)`` — eski yoldaki
+        ``real = _extract_real_series(rows) if rows else None`` ve
+        ``len(rows)`` ile aynı.
+    """
+    probe_limit = 50
+    probe_rows: list[dict[str, Any]] = []
+    probe_index: dict[int, dict[str, Any]] = {}
+    warnings: list[str] = []
+    row_count = 0
+    with path.open("r", encoding="utf-8") as handle:
+        for lineno, raw_line in enumerate(handle, 1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            if not (stripped[0] == "{" and stripped[-1] == "}"):
+                # Sözlük adayı değil: eski okuyucu yalnız bozuk JSON'a uyarır.
+                try:
+                    json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    warnings.append(
+                        f"UYARI: {path.name}:{lineno} satırı bozuk, atlandı ({exc})."
+                    )
+                continue
+            if len(probe_rows) < probe_limit:
+                try:
+                    loaded: Any = json.loads(stripped)
+                except json.JSONDecodeError:
+                    return _legacy_real_series(path)
+                if not isinstance(loaded, dict):
+                    return _legacy_real_series(path)
+                probe_index[row_count] = loaded
+                probe_rows.append(loaded)
+            row_count += 1
+    if row_count == 0:
+        for message in warnings:
+            print(message, file=sys.stderr)
+        return None, 0
+    schema = _detect_series_schema(probe_rows)
+    if schema is None:
+        for message in warnings:
+            print(message, file=sys.stderr)
+        return None, row_count
+    stride = max(1, math.ceil(row_count / _REAL_MAX_POINTS))
+    pick_indices = list(range(0, row_count, stride))
+    if pick_indices[-1] != row_count - 1:
+        pick_indices.append(row_count - 1)
+    parsed: dict[int, dict[str, Any]] = dict(probe_index)
+    need: set[int] = set(pick_indices) - set(parsed)
+    if need:
+        with path.open("r", encoding="utf-8") as handle:
+            candidate = 0
+            for raw_line in handle:
+                stripped = raw_line.strip()
+                if not stripped or not (
+                    stripped[0] == "{" and stripped[-1] == "}"
+                ):
+                    continue
+                if candidate in need:
+                    try:
+                        loaded = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        return _legacy_real_series(path)
+                    if not isinstance(loaded, dict):
+                        return _legacy_real_series(path)
+                    parsed[candidate] = loaded
+                    need.discard(candidate)
+                    if not need:
+                        break
+                candidate += 1
+    if need:
+        # Dosya geçişler arasında değişti (satır kayboldu): güvenli yol.
+        return _legacy_real_series(path)
+    for message in warnings:
+        print(message, file=sys.stderr)
+    picked = [parsed[index] for index in pick_indices]
+    points = _series_points(picked, schema)
+    return _series_payload(schema, points, row_count, stride), row_count
 
 
 def _mesh_is_placeholder(mesh: dict[str, Any]) -> bool:
@@ -5159,6 +5650,47 @@ def _run_demo(out: Path | None) -> int:
     return 0
 
 
+def _print_run_summary(
+    target: Path,
+    payloads: Sequence[dict[str, Any]],
+    *,
+    label: str,
+    multi_note: bool,
+    extra_note: str | None = None,
+) -> None:
+    """``--from-run``/``--from-chain`` ortak rapor satırları (stdout).
+
+    Nesil başına panel durumları: tel kafes/şema yer tutucu mu, uçuş gerçek
+    satır→nokta seyreltmesi ve tespit edilen alanlar, metrik gerçek.
+    """
+    size_kb = target.stat().st_size / 1024
+    print(f"Timelapse oynatıcı ({label}) üretildi: {target.resolve()} ({size_kb:.1f} KB)")
+    for payload in payloads:
+        real = payload.get("real")
+        if real:
+            meta = real["meta"]
+            flight_note = (
+                f"GERÇEK ({meta['raw_rows']} satır → {len(real['points'])} "
+                f"nokta; alanlar: {meta['fields']})"
+            )
+        else:
+            flight_note = "gerçek dosya yok — uydurma referans"
+        mesh_note = "yer tutucu" if payload["mesh_placeholder"] else "gerçek"
+        graph_note = "yer tutucu" if payload["graph_placeholder"] else "gerçek"
+        print(
+            f"  {payload['directory']}: panel1(mesh)={mesh_note} · "
+            f"panel2(graph)={graph_note} · panel3(uçuş)={flight_note} · "
+            "panel4(metrics)=GERÇEK"
+        )
+    if multi_note:
+        print(
+            f"  panel1 çok-nesil modu: {len(payloads)} nesil · nesil seçici + "
+            "0.6 sn/nesil morf oynatma"
+        )
+    if extra_note:
+        print(extra_note)
+
+
 def _run_from_run(run_dirs: Sequence[Path], out: Path | None) -> int:
     """``--from-run``: gerçek koşum paketlerinden oynatıcı üretir ve raporlar.
 
@@ -5177,33 +5709,177 @@ def _run_from_run(run_dirs: Sequence[Path], out: Path | None) -> int:
         target, payloads = builder.build_from_run(run_dirs[0], out or default_out)
     else:
         target, payloads = builder.build_from_runs(run_dirs, out or default_out)
-    size_kb = target.stat().st_size / 1024
-    print(
-        f"Timelapse oynatıcı (GERÇEK{' · BİRLEŞİK' if not single else ''}) "
-        f"üretildi: {target.resolve()} ({size_kb:.1f} KB)"
+    _print_run_summary(
+        target,
+        payloads,
+        label=f"GERÇEK{' · BİRLEŞİK' if not single else ''}",
+        multi_note=not single,
     )
-    for payload in payloads:
-        real = payload.get("real")
-        if real:
-            meta = real["meta"]
-            flight_note = (
-                f"GERÇEK ({meta['raw_rows']} satır → {len(real['points'])} "
-                f"nokta; alanlar: {meta['fields']})"
-            )
-        else:
-            flight_note = "gerçek dosya yok — uydurma referans"
-        mesh_note = "yer tutucu" if payload["mesh_placeholder"] else "gerçek"
-        graph_note = "yer tutucu" if payload["graph_placeholder"] else "gerçek"
-        print(
-            f"  {payload['directory']}: panel1(mesh)={mesh_note} · "
-            f"panel2(graph)={graph_note} · panel3(uçuş)={flight_note} · "
-            "panel4(metrics)=GERÇEK"
+    return 0
+
+
+# ------------------------------------------------- zincir kökü (--from-chain)
+
+
+def _chain_report(chain_root: Path) -> dict[str, Any] | None:
+    """Zincir kökündeki ``run_generations_report.json`` (yoksa/bozuksa None)."""
+    data = _safe_json(chain_root / _REPORT_NAME)
+    return data if isinstance(data, dict) else None
+
+
+def _chain_champion_generation(chain_root: Path) -> int | None:
+    """Zincir raporundaki şampiyon nesli (``champion.generation``; yoksa None)."""
+    report = _chain_report(chain_root)
+    if report is None:
+        return None
+    champion = report.get("champion")
+    if not isinstance(champion, dict):
+        return None
+    return _int_or_none(champion.get("generation"))
+
+
+def _discover_chain_runs(chain_root: Path) -> list[Path]:
+    """``<zincir_kökü>/artifacts/genN_run`` dizinlerini SAYISAL sıralar.
+
+    ``gen2_run``, ``gen10_run``'dan önce gelir (sözlük sırası değil sayı
+    sırası). ``artifacts`` alt dizini yoksa (kolaylık) doğrudan kök altı
+    denenir. Desene uymayan dizinler (ör. ``incumbent_eval``) alınmaz.
+
+    Raises:
+        FileNotFoundError: ``chain_root`` dizini yoksa.
+    """
+    if not chain_root.is_dir():
+        raise FileNotFoundError(
+            f"Zincir kök dizini bulunamadı: {chain_root.resolve()}"
         )
-    if not single:
+    artifacts = chain_root / "artifacts"
+    base = artifacts if artifacts.is_dir() else chain_root
+    found: list[tuple[int, str, Path]] = []
+    for entry in base.iterdir():
+        if not entry.is_dir():
+            continue
+        match = _CHAIN_RUN_RE.match(entry.name)
+        if match is None:
+            continue
+        found.append((int(match.group(1)), entry.name, entry))
+    found.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in found]
+
+
+def _thin_chain_runs(
+    runs: Sequence[Path], step: int, champion_gen: int | None
+) -> list[Path]:
+    """``--step N``: her N. nesil + ilk + son + şampiyon nesli kalır.
+
+    Nesil numarası dizin adındaki sayıdır (``genN_run`` → N); ``gen % N == 0``
+    olanlar, ilk ve son koşum ile rapor şampiyonu her zaman seçilir.
+    ``step <= 1`` tüm koşumları döndürür.
+    """
+    ordered = list(runs)
+    if step <= 1 or not ordered:
+        return ordered
+    last_index = len(ordered) - 1
+    selected: list[Path] = []
+    for index, run in enumerate(ordered):
+        match = _CHAIN_RUN_RE.match(run.name)
+        gen = int(match.group(1)) if match else _dir_number(run)
+        if (
+            index == 0
+            or index == last_index
+            or gen % step == 0
+            or (champion_gen is not None and gen == champion_gen)
+        ):
+            selected.append(run)
+    return selected
+
+
+def _run_from_chain(
+    chain_root: Path,
+    out: Path | None,
+    *,
+    step: int = 1,
+    compact: bool | None = None,
+    max_full_gens: int | None = None,
+    fast: bool = False,
+) -> int:
+    """``--from-chain``: zincir kökünden (``artifacts/genN_run``) oynatıcı üretir.
+
+    500 nesle kadar tek komut (Windows komut satırı sınırı yok): koşum
+    dizinleri sayısal sıralanır, ``--step N`` ile seyreltilir (her N. nesil +
+    ilk/son + rapor şampiyonu), ``run_generations_report.json`` /
+    ``epoch_times.json`` zincir kökünden okunur (``chain_root`` ipucu).
+    ``--from-run`` ×N ile aynı birleştirme/render yolu (``build_from_runs``)
+    kullanılır; bayraklar kapalıyken çıktı ``--from-run`` ×N ile eşdeğerdir.
+    ``--fast`` yalnız SHA-256 bütünlük taramasını atlar (varsayılan doğrular).
+
+    Returns:
+        Süreç çıkış kodu: 0 başarı, 2 kullanım/eksik zincir hatası.
+    """
+    if step < 1:
+        print(f"HATA: --step en az 1 olmalı (verilen: {step}).", file=sys.stderr)
+        return 2
+    if max_full_gens is not None and max_full_gens < 1:
         print(
-            f"  panel1 çok-nesil modu: {len(payloads)} nesil · nesil seçici + "
-            "0.6 sn/nesil morf oynatma"
+            "HATA: --max-full-gens en az 1 olmalı "
+            f"(verilen: {max_full_gens}).",
+            file=sys.stderr,
         )
+        return 2
+    try:
+        runs = _discover_chain_runs(chain_root)
+    except FileNotFoundError as exc:
+        print(f"HATA: {exc}", file=sys.stderr)
+        return 2
+    if not runs:
+        print(
+            f"HATA: {chain_root} altında artifacts/gen*_run dizini yok.",
+            file=sys.stderr,
+        )
+        return 2
+    champion_gen = _chain_champion_generation(chain_root)
+    selected = _thin_chain_runs(runs, step, champion_gen)
+    builder = PlayerBuilder(verify_integrity=not fast)
+    try:
+        target, payloads = builder.build_from_runs(
+            selected,
+            out or Path(_RUN_DEFAULT_OUT),
+            chain_root=chain_root,
+            compact=compact,
+            max_full_gens=max_full_gens,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"HATA: {exc}", file=sys.stderr)
+        return 2
+    if step > 1:
+        champ_note = (
+            f"şampiyon Gen {champion_gen} dâhil"
+            if champion_gen is not None
+            else "rapor şampiyonu yok"
+        )
+        print(
+            f"  --step {step}: {len(runs)} koşumdan {len(selected)} nesil "
+            f"seçildi ({champ_note})."
+        )
+    use_compact = (
+        len(payloads) > _AUTO_COMPACT_GENS if compact is None else bool(compact)
+    )
+    if max_full_gens is not None:
+        use_compact = True
+    mode_bits: list[str] = []
+    if use_compact:
+        mode_bits.append("compact")
+    if max_full_gens is not None:
+        mode_bits.append(f"max-full-gens={max_full_gens}")
+    if fast:
+        mode_bits.append("fast — SHA-256 bütünlük taraması atlandı")
+    extra = ("  veri modu: " + " · ".join(mode_bits)) if mode_bits else None
+    _print_run_summary(
+        target,
+        payloads,
+        label="GERÇEK · BİRLEŞİK · ZİNCİR",
+        multi_note=len(payloads) > 1,
+        extra_note=extra,
+    )
     return 0
 
 
@@ -5243,6 +5919,62 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--from-chain",
+        dest="from_chain",
+        type=Path,
+        default=None,
+        metavar="CHAIN_ROOT",
+        help=(
+            "Zincir kökü (ör. artifacts/w9b_chain): artifacts/gen*_run "
+            "dizinleri SAYISAL sıralanır, run_generations_report.json ve "
+            "epoch_times.json kökten okunur. --from-run ×N ile aynı çıktıyı "
+            "tek komutla üretir (500 nesilde Windows komut satırı sınırına "
+            "takılmaz). Varsayılan çıktı: artifacts/preview_a9_real/"
+        ),
+    )
+    parser.add_argument(
+        "--step",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Yalnız --from-chain: seyreltme — her N. nesil + ilk + son + "
+            "rapor şampiyonu alınır (varsayılan 1 = hepsi)."
+        ),
+    )
+    parser.add_argument(
+        "--compact",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Yalnız --from-chain: gömülü veriyi tekilleştir — surf_ref + "
+            "küçük EVO_SURFS sözlüğü, demo uçuş eğrileri EVO_FLIGHTS + "
+            "flight_ref. Verilmezse 60'tan fazla nesilde otomatik açılır; "
+            "--no-compact kapatır."
+        ),
+    )
+    parser.add_argument(
+        "--max-full-gens",
+        dest="max_full_gens",
+        type=int,
+        default=None,
+        metavar="K",
+        help=(
+            "Yalnız --from-chain: çapa seyreltmesi — şampiyon/promoted/ilk/son "
+            "+ her k. nesil tam, diğerleri hafif (tel kafes özeti + seyreltik "
+            "uçuş noktaları). 500 nesilde ≤ ~8 MB hedefi için ör. 24; "
+            "--compact'ı örtük açar."
+        ),
+    )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help=(
+            "Yalnız --from-chain: paket SHA-256 bütünlük taramasını "
+            "(verify_hashes) atla — 500 nesilde hız; varsayılan doğrular."
+        ),
+    )
+    parser.add_argument(
         "--demo",
         action="store_true",
         help="artifacts/preview_a9 altına 3 uydurma nesil yazıp oynatıcı üretir.",
@@ -5250,8 +5982,35 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.demo:
         return _run_demo(args.out)
+    if args.from_run is not None and args.from_chain is not None:
+        print(
+            "HATA: --from-run ile --from-chain birlikte verilemez.",
+            file=sys.stderr,
+        )
+        return 2
     if args.from_run is not None:
+        # --from-run davranışı AYNEN (test_cli stub'ı iki konumsal argüman bekler).
+        if (
+            args.step is not None
+            or args.compact is not None
+            or args.max_full_gens is not None
+            or args.fast
+        ):
+            print(
+                "UYARI: --step/--compact/--max-full-gens/--fast yalnız "
+                "--from-chain ile uygulanır; --from-run davranışı değişmedi.",
+                file=sys.stderr,
+            )
         return _run_from_run(list(args.from_run), args.out)
+    if args.from_chain is not None:
+        return _run_from_chain(
+            args.from_chain,
+            args.out,
+            step=args.step if args.step is not None else 1,
+            compact=args.compact,
+            max_full_gens=args.max_full_gens,
+            fast=args.fast,
+        )
     builder = PlayerBuilder()
     out = args.out if args.out is not None else Path("timelapse/index.html")
     print(f"Timelapse oynatıcı üretildi: {builder.build(out).resolve()}")

@@ -30,8 +30,10 @@ class LimitBox:
     ``aircraft_def.schema.json`` içindeki ``geometry`` alan adlarıyla birebir
     eşleşir. Sınırlar rasyonel jet ölçeği için cömert tutulmuştur:
 
-    - ``wingspan_m`` 8–14 m ve ``wing_area_m2`` 20–40 m²: F-16 sınıfı (≈10 m /
-      ≈28 m²) etrafında her iki yöne evrim payı bırakan aralık.
+    - ``wingspan_m`` 8–20 m ve ``wing_area_m2`` 20–40 m²: F-16 sınıfı (≈10 m /
+      ≈28 m²) etrafında her iki yöne evrim payı bırakan aralık (W10: span üst
+      sınırı 14→20 m — gradyan 14 m duvarına yapışmaz; span-bending kütle
+      terimi ``airframe.optimizer`` içinde optimumu iç bölgede dengeler).
     - ``sweep_deg`` 0–45°: düz kanattan deri süpürmeye kadar.
     - ``tail_volume_ratio`` 0.5–1.2: kuyruk hacim oranı; rudder doyumu ve
       pitch kontrol sorunlarına karşı kuyruk büyütme payı.
@@ -40,7 +42,7 @@ class LimitBox:
     - ``control_surface_scale`` 0.6–1.6: kontrol yüzeyi boyut ölçeği.
     """
 
-    wingspan_m: tuple[float, float] = (8.0, 14.0)
+    wingspan_m: tuple[float, float] = (8.0, 20.0)
     wing_area_m2: tuple[float, float] = (20.0, 40.0)
     sweep_deg: tuple[float, float] = (0.0, 45.0)
     tail_volume_ratio: tuple[float, float] = (0.5, 1.2)

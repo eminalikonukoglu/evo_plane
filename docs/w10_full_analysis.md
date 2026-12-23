@@ -10,6 +10,19 @@ projeyi her hâliyle analiz etsinler; eksik ve hatalar ne; fütüristik uçaklar
 ortaya çıkabilmeli; şu an ufak kalıyor, ileride 500 epoch koşacağız; AeroSandbox araçlarını daha fazla kullanalım;
 HTML 4 sütun × 2 satır = 8 kutu olsun, en sonda şampiyon yazsın, oynatma hızı seçeneği olsun."**
 
+> **Uygulama durumu (2026-12-23, v0.18.0):** §5'in **P0+P1 maddeleri (W10)** 8 ajanlı dalgayla uygulandı ve
+> kapatıldı — madde madde ne yapıldığı, ölçümler, test sayıları ve **ertelenenler** için
+> [`docs/w10_implementation_report.md`](w10_implementation_report.md) ve `plan.md` §21. Kısa özet: yeni
+> skor/karar (G >3,0 cezası, partial 0,25, `max_g_land_p90`, SE/McNemar, 4 veto, gri bölge onayı, `audit_score`),
+> 25 kazançlı otopilot genomu + 22 hedefli tohumlu keşif, iki yönlü morf + span-bending (b 20 m), uçuş ölçümü
+> (`max_g_land`, `crash_cause`, `infra_failure` retry + oran dışı), profil bağlama, atalet tensörü + 25 tablo aero
+> scaling + `control_surface_scale`/`tail_volume_ratio`, sözleşme v1.1.0, `--resume`/`--init-from`/slim paired/
+> log/progress/`status --root`, timelapse `--from-chain`/`--step`/`--compact`/`--fast`. **Ertelenen (W11/W12):**
+> tam uçak AeroBuildup (`ControlSurface`, `Fuselage`, stability derivatives) + gerçek `export_jsbsim_xml`, FCS
+> mixer, kütle/atalet bütçesi, genom v2, `screen_definition`, uçan kanat/V-tail/canard/Kulfan; çok motorlu uçuş
+> (`count>1` için `fcs/throttle-cmd-norm[i]`), TVC, morfing, BWB, Tier-2. Analizdeki bulgular tarihsel kayıt
+> olarak aynen korunmuştur (v0.17.0 / W9b verisi).
+
 ---
 
 ## 1. Yönetici özeti (tek sayfa)

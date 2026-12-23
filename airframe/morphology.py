@@ -285,9 +285,9 @@ MORPH_GENE_KEYS: tuple[str, ...] = (
 #: Kanonik morfoloji gen anahtarları (``MorphGenes`` alanları; sıra sabit).
 
 MORPH_STEP_METHOD: str = (
-    "morph_step/1 — koordinat inişi: airfoil NeuralFoil L/D (camber, thickness, "
-    "camber_pos) + planform VLM trim CDi + μ·bend_index (taper, tip_twist_deg); "
-    "deterministik tohum sabit (rastgelelik yok)"
+    "morph_step/2 — iki yönlü kademeli koordinat inişi: airfoil NeuralFoil L/D "
+    "(camber±, thickness±, camber_pos±) + planform VLM trim CDi + μ·bend_index "
+    "(taper±, tip_twist±, çapraz ±); deterministik tohum sabit (rastgelelik yok)"
 )
 
 MORPH_PROPOSALS: frozenset[str] = frozenset({"auto", "planform", "airfoil"})
@@ -325,17 +325,19 @@ def genes_to_plain(genes: MorphGenes) -> dict[str, float]:
     return {key: float(getattr(genes, key)) for key in MORPH_GENE_KEYS}
 
 AIRFOIL_BOUNDS: dict[str, tuple[float, float]] = {
-    "m": (0.0, 0.06),
-    "p": (0.25, 0.55),
-    "t": (0.08, 0.14),
+    "m": (0.0, 0.08),
+    "p": (0.20, 0.60),
+    "t": (0.06, 0.16),
 }
-#: Airfoil optimizasyonu güven kutusu: (m, p, t) alt/üst sınırları.
+#: Airfoil optimizasyonu güven kutusu: (m, p, t) alt/üst sınırları (W10: geniş
+#: kutular — m 0–0.08, p 0.20–0.60, t 0.06–0.16; ``MorphGenes`` sınırları içinde).
 
 PLANFORM_BOUNDS: dict[str, tuple[float, float]] = {
-    "taper": (0.35, 1.0),
-    "tip_twist_deg": (-3.5, 0.0),
+    "taper": (0.30, 1.0),
+    "tip_twist_deg": (-6.0, 2.0),
 }
-#: Planform optimizasyonu güven kutusu: taper ve uç burulma sınırları.
+#: Planform optimizasyonu güven kutusu: taper ve uç burulma sınırları (W10:
+#: taper 0.30–1.0, burulma −6…+2°; ``MorphGenes`` sınırları içinde).
 
 PLANFORM_ROUND_STEP: dict[str, float] = {"taper": 0.10, "tip_twist_deg": 1.2}
 #: Tur başına güven yarıçapı: her nesil taper'i en çok ±0.10, burulmayı ±1.2°
@@ -1790,25 +1792,30 @@ def _fallback_morph_nudge(genes: MorphGenes) -> MorphGenes:
 def morph_step(
     definition: AircraftDefinition,
     *,
-    budget: int = 6,
+    budget: int = 10,
     proposal: str = "auto",
 ) -> tuple[AircraftDefinition, dict[str, Any]]:
     """Tek nesil morfoloji adımı: küçük, deterministik, güvenli koordinat inişi.
 
     ``definition.morph_genes`` varsa oradan, yoksa ``MorphGenes()`` tabanından
     (NACA 0012, dikdörtgen, burulma yok) başlar. İki gerçek objektifle
-    (mevcut W5 yardımcıları) bir tur atar:
+    (mevcut W5 yardımcıları) bir tur atar; W10'dan itibaren adaylar **iki
+    yönlüdür** (tek yönlü sabit adım terkedildi):
 
-    * **Airfoil (NeuralFoil L/D, hedef CL):** adaylar sırayla camber +0.01,
-      kalınlık −0.01, kamber varsa camber_pos −0.05; en iyi L/D kazanır
-      (``airfoil_eval``; güven kutusu ``AIRFOIL_BOUNDS``).
-    * **Planform (VLM trim CDi + μ·bend_index):** adaylar sırayla taper −0.10,
-      uç burulma −1.2°, ikisi birlikte; en iyi J kazanır (``_wing_cdi_trim`` +
-      ``bend_index``; kutu ``PLANFORM_BOUNDS``).
+    * **Airfoil (NeuralFoil L/D, hedef CL):** aday sırası camber +0.01,
+      camber −0.01, kalınlık −0.01, kalınlık +0.01, kamber varsa
+      camber_pos −0.05 ve +0.05; en iyi L/D kazanır (``airfoil_eval``; güven
+      kutusu ``AIRFOIL_BOUNDS`` = m 0–0.08, p 0.20–0.60, t 0.06–0.16).
+    * **Planform (VLM trim CDi + μ·bend_index):** aday sırası taper −0.10,
+      taper +0.10, uç burulma −1.2°, +1.2°, ikisi birlikte
+      (taper−, burulma−) ve (taper+, burulma+); en iyi J kazanır
+      (``_wing_cdi_trim`` + ``bend_index``; kutu ``PLANFORM_BOUNDS`` = taper
+      0.30–1.0, burulma −6…+2°).
 
-    ``budget`` toplam aday değerlendirme tavanıdır (varsayılan 6: 3 airfoil +
-    3 planform; taban ölçümleri sayılmaz). Aday yoksa/iyileşme yoksa bile
-    sıfır adım atılmaz: en iyi farklı aday ya da deterministik yedek nudge
+    ``budget`` toplam aday değerlendirme tavanıdır (varsayılan 10: ``auto``
+    için 4 airfoil + 6 planform denemesi; tek tür öneride tüm bütçe o türe
+    gider; taban ölçümleri sayılmaz). Aday yoksa/iyileşme yoksa bile sıfır
+    adım atılmaz: en iyi farklı aday ya da deterministik yedek nudge
     uygulanır. Tüm değerler ``MorphGenes`` sınırları içinde kalır; rastgelelik
     yoktur (aynı girdi → aynı yeni tanım ve aynı rapor; yalnız ``wall_s``
     ölçülen süredir).
@@ -1853,9 +1860,19 @@ def morph_step(
     genes_before = BASE_GENES if raw_genes is None else MorphGenes(**raw_genes)
     geometry = definition.geometry
 
-    # --- Aday bütçesi dağılımı: 6 → 3 airfoil + 3 planform -------------------
-    airfoil_trials = min(3, max(1, (budget + 1) // 2))
-    planform_trials = min(3, max(0, budget - airfoil_trials))
+    # --- Aday bütçesi dağılımı (W10: iki yönlü adaylar) ----------------------
+    # Tek tür önerisinde (planform/airfoil) tüm bütçe o listeye gider; "auto"da
+    # planform önceliklidir (kombinasyon adayı dahil en az 4 deneme): bütçe 10
+    # → 4 airfoil + 6 planform, bütçe 6 → 2 airfoil + 4 planform.
+    if proposal == "planform":
+        airfoil_trials = 0
+        planform_trials = min(6, budget)
+    elif proposal == "airfoil":
+        airfoil_trials = min(6, budget)
+        planform_trials = 0
+    else:
+        planform_trials = min(6, max(1, (budget * 2) // 3))
+        airfoil_trials = min(6, max(0, budget - planform_trials))
 
     # --- 1) Airfoil: NeuralFoil L/D -----------------------------------------
     af_before = airfoil_eval(genes_before, cl_target=CL_TARGET)
@@ -1868,27 +1885,37 @@ def morph_step(
         lo_m, hi_m = AIRFOIL_BOUNDS["m"]
         lo_p, hi_p = AIRFOIL_BOUNDS["p"]
         lo_t, hi_t = AIRFOIL_BOUNDS["t"]
-        camber_next = round(_clip(genes_before.camber + 0.01, lo_m, hi_m), 4)
-        cand = (
-            _safe_genes(genes_before, camber=camber_next)
-            if genes_before.camber < hi_m
-            else None
-        )
-        if cand is not None:
-            af_candidates.append(cand)
-        thickness_next = round(_clip(genes_before.thickness - 0.01, lo_t, hi_t), 4)
-        cand = (
-            _safe_genes(genes_before, thickness=thickness_next)
-            if genes_before.thickness > lo_t
-            else None
-        )
-        if cand is not None:
-            af_candidates.append(cand)
-        if genes_before.camber > 0.0005 and genes_before.camber_pos > lo_p:
-            pos_next = round(_clip(genes_before.camber_pos - 0.05, lo_p, hi_p), 4)
-            cand = _safe_genes(genes_before, camber_pos=pos_next)
+        if genes_before.camber < hi_m:
+            camber_next = round(_clip(genes_before.camber + 0.01, lo_m, hi_m), 4)
+            cand = _safe_genes(genes_before, camber=camber_next)
             if cand is not None:
                 af_candidates.append(cand)
+        if genes_before.camber > lo_m:
+            camber_next = round(_clip(genes_before.camber - 0.01, lo_m, hi_m), 4)
+            cand = _safe_genes(genes_before, camber=camber_next)
+            if cand is not None:
+                af_candidates.append(cand)
+        if genes_before.thickness > lo_t:
+            thickness_next = round(_clip(genes_before.thickness - 0.01, lo_t, hi_t), 4)
+            cand = _safe_genes(genes_before, thickness=thickness_next)
+            if cand is not None:
+                af_candidates.append(cand)
+        if genes_before.thickness < hi_t:
+            thickness_next = round(_clip(genes_before.thickness + 0.01, lo_t, hi_t), 4)
+            cand = _safe_genes(genes_before, thickness=thickness_next)
+            if cand is not None:
+                af_candidates.append(cand)
+        if genes_before.camber > 0.0005:
+            if genes_before.camber_pos > lo_p:
+                pos_next = round(_clip(genes_before.camber_pos - 0.05, lo_p, hi_p), 4)
+                cand = _safe_genes(genes_before, camber_pos=pos_next)
+                if cand is not None:
+                    af_candidates.append(cand)
+            if genes_before.camber_pos < hi_p:
+                pos_next = round(_clip(genes_before.camber_pos + 0.05, lo_p, hi_p), 4)
+                cand = _safe_genes(genes_before, camber_pos=pos_next)
+                if cand is not None:
+                    af_candidates.append(cand)
         for cand in af_candidates[:airfoil_trials]:
             evaluation = airfoil_eval(cand, cl_target=CL_TARGET)
             af_evals += 1
@@ -1925,8 +1952,10 @@ def morph_step(
         lo_tw, hi_tw = PLANFORM_BOUNDS["tip_twist_deg"]
         dt = PLANFORM_ROUND_STEP["taper"]
         dw = PLANFORM_ROUND_STEP["tip_twist_deg"]
-        taper_next = round(_clip(pl_base.taper - dt, lo_tp, hi_tp), 4)
-        twist_next = round(_clip(pl_base.tip_twist_deg - dw, lo_tw, hi_tw), 4)
+        taper_down = round(_clip(pl_base.taper - dt, lo_tp, hi_tp), 4)
+        taper_up = round(_clip(pl_base.taper + dt, lo_tp, hi_tp), 4)
+        twist_down = round(_clip(pl_base.tip_twist_deg - dw, lo_tw, hi_tw), 4)
+        twist_up = round(_clip(pl_base.tip_twist_deg + dw, lo_tw, hi_tw), 4)
         pf_candidates: list[tuple[float, MorphGenes]] = []
         seen: list[tuple[float, float]] = [(pl_base.taper, pl_base.tip_twist_deg)]
 
@@ -1940,11 +1969,17 @@ def morph_step(
                 pf_candidates.append((taper, cand_pf))
 
         if pl_base.taper > lo_tp:
-            add_candidate(taper_next, pl_base.tip_twist_deg)
+            add_candidate(taper_down, pl_base.tip_twist_deg)
+        if pl_base.taper < hi_tp:
+            add_candidate(taper_up, pl_base.tip_twist_deg)
         if pl_base.tip_twist_deg > lo_tw:
-            add_candidate(pl_base.taper, twist_next)
-        if pl_base.taper > lo_tp and pl_base.tip_twist_deg > lo_tw:
-            add_candidate(taper_next, twist_next)
+            add_candidate(pl_base.taper, twist_down)
+        if pl_base.tip_twist_deg < hi_tw:
+            add_candidate(pl_base.taper, twist_up)
+        if pl_base.taper > lo_tp or pl_base.tip_twist_deg > lo_tw:
+            add_candidate(taper_down, twist_down)
+        if pl_base.taper < hi_tp or pl_base.tip_twist_deg < hi_tw:
+            add_candidate(taper_up, twist_up)
         for taper_c, cand_pf in pf_candidates[:planform_trials]:
             cand_j, cand_cdi = objective(cand_pf.taper, cand_pf.tip_twist_deg)
             pf_evals += 1

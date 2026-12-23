@@ -4,13 +4,15 @@ Kanıtlar:
 
 * ``GAIN_TARGET_MAP``'teki her kazanç hedefinin anahtarı ``DEFAULT_GAINS``'te
   vardır VE ``px4_twin/controller.py`` içinde ``_gain("<anahtar>")`` ile
-  gerçekten okunur (uydurma/ölü anahtar yok): ``yaw_pid.kp`` →
-  ``fw_yaw_rate_kp``, ``fw.approach_speed_kt`` → ``fw_approach_speed_kt``,
-  ``flare_pid.kp`` → ``fw_pitch_vs_kp`` dâhil 6 kazanç canlıdır.
+  gerçekten okunur (uydurma/ölü anahtar yok): W10'da eşli 25 kazanç
+  hedefinin tamamı (6 W9 + 19 W10; iki toplamsal dâhil) canlıdır.
 * Yapı hedefleri (``flare.trigger_altitude_m`` vb.) için controller'da sayısal
-  anahtar yoktur — uydurulmaz, blok adı olarak kalır.
-* ``apply_gain_actions`` her canlı kazanç hedefini gerçekten günceller;
-  ``coverage_table`` bunları ``apply`` + canlı okuma notuyla raporlar.
+  anahtar yoktur — uydurulmaz, blok adı olarak kalır; ``flare.speed_law_block``
+  W10'da tablodan çıktı ama eski tanımlar için haritada durur.
+* ``apply_gain_actions`` her canlı kazanç hedefini gerçekten günceller
+  (toplamsal iki kazanç 0'dan açılır, ``fw.approach_speed_kt`` 140 kt tabanına
+  kırpılır); ``coverage_table`` bunları ``apply`` + canlı okuma notuyla
+  raporlar.
 * ``wing.structural_margin`` aksiyonu ``apply_actions``'ta doğrudan alan
   yazmaz ama ``evolve_generation`` gradyan bacağını
   (``optimize_wing(impose_structural=True)`` → ``apply_optimized``) tetikler;
@@ -45,14 +47,34 @@ TELEMETRY_HEADER: str = (
     "theta_rad,phi_rad,psi_rad,nz,cross_m\n"
 )
 
-#: W9-B2 canlı kazanç eşlemesi (controller._gain tarafından okunan gerçek anahtarlar).
+#: W10 canlı kazanç eşlemesi: 25 hedef = task listesindeki tüm çekirdek
+#: DEFAULT_GAINS anahtarları (6 W9 + 19 W10; controller._gain okur).
 _EXPECTED_LIVE_GAINS: dict[str, str] = {
     "roll_pid.kp": "fw_roll_rate_kp",
     "heading_pid.kp": "fw_roll_head_kp",
+    "heading_pid.ki": "fw_roll_head_ki",
     "yaw_pid.kp": "fw_yaw_rate_kp",
+    "yaw_pid.ki": "fw_yaw_rate_ki",
     "throttle_pid.kp": "fw_throttle_kp",
+    "throttle_pid.ki": "fw_throttle_ki",
     "flare_pid.kp": "fw_pitch_vs_kp",
     "fw.approach_speed_kt": "fw_approach_speed_kt",
+    "pitch_alt_pid.kp": "fw_pitch_alt_kp",
+    "pitch_att_pid.kp": "fw_pitch_att_kp",
+    "pitch_att_pid.ki": "fw_pitch_att_ki",
+    "pitch_rate_pid.kp": "fw_pitch_rate_kp",
+    "roll_att_pid.kp": "fw_roll_att_kp",
+    "roll_att_pid.ki": "fw_roll_att_ki",
+    "xtk_pid.kp": "fw_roll_xtk_kp",
+    "xtk_pid.ki": "fw_roll_xtk_ki",
+    "xtk_pid.kd": "fw_roll_xtk_kd",
+    "yaw_head_pid.kp": "fw_yaw_head_kp",
+    "steer_pid.kp": "steer_kp",
+    "steer_pid.kd": "steer_kd",
+    "steer_pid.ki": "steer_ki",
+    "steer.kcross": "steer_kcross",
+    "steer.kcross_ki": "steer_kcross_ki",
+    "speedbrake_pid.kp": "speedbrake_kp",
 }
 
 
@@ -86,15 +108,16 @@ def _base_autopilot() -> dict:
 
 
 def test_gain_target_map_matches_expected_live_mapping() -> None:
-    """6 kazanç hedefi beklenen gerçek DEFAULT_GAINS anahtarlarına bağlı."""
+    """25 kazanç hedefi (W10) beklenen gerçek DEFAULT_GAINS anahtarlarına bağlı."""
     mapped = {
         target: spec.gain_key
         for target, spec in GAIN_TARGET_MAP.items()
         if spec.gain_key is not None
     }
+    assert len(_EXPECTED_LIVE_GAINS) == 25
     assert mapped == _EXPECTED_LIVE_GAINS
-    for key in mapped.values():
-        assert key in DEFAULT_GAINS
+    assert set(mapped.values()) <= set(DEFAULT_GAINS)
+    assert len(set(mapped.values())) == 25  # her anahtar tek hedefe bağlı
 
 
 def test_every_mapped_gain_key_is_read_by_controller_gain() -> None:
@@ -103,7 +126,29 @@ def test_every_mapped_gain_key_is_read_by_controller_gain() -> None:
     used = set(re.findall(r'_gain\(\s*"([^"]+)"\s*\)', source))
     mapped = set(_EXPECTED_LIVE_GAINS.values())
     assert mapped <= used, f"controller'da okunmayan eşli kazançlar: {sorted(mapped - used)}"
-    # Sesli kanıt: W8'de hiç denenmeyen üç hedef artık canlı okuma zincirinde.
+    # Sesli kanıt: W10'da eklenen 19 kazanç artık canlı okuma zincirinde.
+    for key in (
+        "fw_pitch_alt_kp",
+        "fw_pitch_att_kp",
+        "fw_pitch_att_ki",
+        "fw_pitch_rate_kp",
+        "fw_roll_att_kp",
+        "fw_roll_att_ki",
+        "fw_roll_head_ki",
+        "fw_roll_xtk_kp",
+        "fw_roll_xtk_ki",
+        "fw_roll_xtk_kd",
+        "fw_yaw_head_kp",
+        "fw_yaw_rate_ki",
+        "fw_throttle_ki",
+        "steer_kp",
+        "steer_kd",
+        "steer_ki",
+        "steer_kcross",
+        "steer_kcross_ki",
+        "speedbrake_kp",
+    ):
+        assert key in used, key
     assert "fw_yaw_rate_kp" in used
     assert "fw_approach_speed_kt" in used
     assert "fw_pitch_vs_kp" in used
@@ -125,9 +170,15 @@ def test_structural_targets_have_no_invented_controller_gain_key() -> None:
 
 
 def test_apply_gain_actions_updates_every_live_target() -> None:
-    """Altı canlı hedefin tamamı apply_gain_actions ile gerçekten güncellenir."""
+    """25 canlı hedefin tamamı apply_gain_actions ile gerçekten güncellenir.
+
+    Çarpımsal 24 hedef ±%10·ağırlık·step_scale ile, toplamsal iki hedef
+    0.02·ağırlık·step_scale mutlak adımla; ``fw.approach_speed_kt`` DECREASE
+    aşırı adımı 140 kt güvenlik tabanına kırpılır (``clamped=True``).
+    """
     for target, gain_key in _EXPECTED_LIVE_GAINS.items():
         base = _base_autopilot()
+        spec = GAIN_TARGET_MAP[target]
         before = float(base["gains"].get(gain_key, DEFAULT_GAINS[gain_key]))
         if target == "fw.approach_speed_kt":
             action = _action(target, direction=Direction.DECREASE, weight=0.9)
@@ -136,25 +187,49 @@ def test_apply_gain_actions_updates_every_live_target() -> None:
         result = apply_gain_actions(base, [action], step_scale=2.0)
         (gain,) = result.applied_gains
         assert gain.gain_key == gain_key
-        assert gain.signed_step == pytest.approx(
-            (1.0 if action.direction is Direction.INCREASE else -1.0) * 0.9 * 0.10 * 2.0
-        )
-        assert gain.after == pytest.approx(before * (1.0 + gain.signed_step))
+        sign = 1.0 if action.direction is Direction.INCREASE else -1.0
+        if spec.mode == "additive":
+            assert gain.signed_step == pytest.approx(sign * 0.9 * 0.02 * 2.0)
+            assert gain.after == pytest.approx(before + gain.signed_step)
+            assert gain.clamped is False
+        else:
+            assert gain.signed_step == pytest.approx(sign * 0.9 * 0.10 * 2.0)
+            raw = before * (1.0 + gain.signed_step)
+            if spec.min_value is not None and raw < spec.min_value:
+                assert gain.clamped is True
+                assert gain.requested_after == pytest.approx(raw)
+                assert gain.after == pytest.approx(spec.min_value)
+                assert "kırpıldı" in gain.note
+            else:
+                assert gain.clamped is False
+                assert gain.after == pytest.approx(raw)
         assert result.definition["gains"][gain_key] == pytest.approx(gain.after)
+    # fw.approach_speed_kt: 150 kt × (1 − 0.18) = 123 kt → 140 kt tabanına kırpıldı.
+    approach = GAIN_TARGET_MAP["fw.approach_speed_kt"]
+    assert approach.mode == "multiplicative"
+    assert approach.min_value == pytest.approx(140.0)
 
 
 def test_coverage_table_reports_all_live_gain_rows() -> None:
-    """coverage_table: 15 apply (12 kazanç canlı + 3 blok) / 13 foreign."""
+    """coverage_table: 57 satır = 44 apply (42 kazanç canlı + 2 blok) / 13 foreign."""
     rows = coverage_table()
-    assert len(rows) == 28
-    assert Counter(row["status"] for row in rows) == {"apply": 15, "foreign": 13}
+    assert len(rows) == 57
+    assert Counter(row["status"] for row in rows) == {"apply": 44, "foreign": 13}
     apply_rows = [row for row in rows if row["status"] == "apply"]
     gain_rows = [row for row in apply_rows if "gains." in str(row["detail"])]
-    assert len(gain_rows) == 12
+    assert len(gain_rows) == 42
     assert all("canlı" in str(row["detail"]) for row in gain_rows)
     targets = {row["target_param"] for row in gain_rows}
-    assert set(_EXPECTED_LIVE_GAINS) <= targets
+    assert len(targets) == 25
+    assert set(_EXPECTED_LIVE_GAINS) == targets
     assert {"yaw_pid.kp", "fw.approach_speed_kt", "flare_pid.kp"} <= targets
+    additive_rows = [
+        row for row in gain_rows if "toplamsal" in str(row["detail"])
+    ]
+    assert {row["target_param"] for row in additive_rows} == {
+        "pitch_att_pid.ki",
+        "yaw_pid.ki",
+    }
 
 
 # ------------------------------------------- wing.structural_margin gradyan yolu

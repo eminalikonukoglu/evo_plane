@@ -145,6 +145,11 @@ def evaluate(
     ``wind_limit_kt`` bu aşamada hesaplanamadığı için anahtar hiç konmaz
     (opsiyonel şema alanı). Sonuç, ``contracts/schemas/metrics.schema.json``
     alan adlarıyla birebir sözlüktür.
+
+    W10: ``infra_failure: True`` taşıyan uçuşlar (izole edilmiş istisna /
+    watchdog düşmesi — ölçüm gelmemiştir) oranların, G dağılımının ve RCA'nın
+    paydasından **çıkarılır**; başarısızlık olarak sayılmazlar. Geçerli hiç
+    uçuş kalmazsa ``ValueError`` fırlatılır (nesil 0% başarı diye yazılmaz).
     """
     if not summaries:
         raise ValueError("Değerlendirilecek uçuş özeti yok")
@@ -153,10 +158,15 @@ def evaluate(
     for summary in summaries:
         if not isinstance(summary, dict):
             raise TypeError(f"uçuş özeti sözlük olmalı: {summary!r}")
+    valid = [summary for summary in summaries if not summary.get("infra_failure")]
+    if not valid:
+        raise ValueError(
+            "Değerlendirilebilecek geçerli uçuş yok: tüm özetler infra_failure"
+        )
     unknown = sorted(
         {
             str(summary.get("outcome"))
-            for summary in summaries
+            for summary in valid
             if summary.get("outcome") not in OUTCOMES
         }
     )
@@ -169,7 +179,7 @@ def evaluate(
     crashes = 0
     tailstrikes = 0
     g_values: list[float] = []
-    for summary in summaries:
+    for summary in valid:
         outcome = summary.get("outcome")
         reasons = _as_reasons(summary)
         if outcome == "full_success":
@@ -184,7 +194,7 @@ def evaluate(
         if max_g is not None:
             g_values.append(max_g)
 
-    total = len(summaries)
+    total = len(valid)
     plateau = detect_plateau(history) if history is not None else _neutral_plateau()
     return {
         "generation": generation,
@@ -194,7 +204,7 @@ def evaluate(
         "max_g_p99": _percentile(g_values, 0.99),
         "plateau": plateau,
         "tailstrike_rate": tailstrikes / total,
-        "rca": classify_root_cause(summaries, scenarios),
+        "rca": classify_root_cause(valid, scenarios),
     }
 
 

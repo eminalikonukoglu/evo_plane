@@ -6,8 +6,9 @@ Kapsam:
    stok f16'yı 758,9 sn'de temas ettirirken varyant tanımı 8 sn geciktiriyordu
    (W9 tabanı %30 full). ``_landing_grace_active`` koşulları + sabitler.
 2. **Keşif rotasyonu (``metrics.strategy.exploration_actions``)** — slot
-   tabanlı, deterministik; havuzdaki hedeflerin controller/airframe
-   tarafında GERÇEK karşılığı olduğu doğrulanır; 36 slotta periyot.
+   tabanlı, deterministik; W10'da 22 hedefli tohumlu (splitmix64) tur
+   rotasyonu: havuzdaki hedeflerin controller/airframe tarafında GERÇEK
+   karşılığı olduğu doğrulanır; eski 36-slot periyodu kırılmıştır.
 3. **Morf öneri döngüsü (``airframe.morphology``)** — ``proposal`` (auto /
    planform / airfoil) ve ``morph_proposal_for_round``; varsayılan ``auto``
    eski davranış birebir.
@@ -123,47 +124,67 @@ def test_landing_grace_active_truth_table() -> None:
 
 
 def test_exploration_rotation_slots_are_deterministic() -> None:
+    """W10: 22 hedefli tohumlu tur rotasyonu; aynı slot → aynı aksiyon."""
     assert exploration_actions(-1) == ()
-    targets = [
-        exploration_actions(slot)[0].target_param for slot in range(len(EXPLORATION_POOL))
-    ]
-    assert targets == [
-        "yaw_pid.kp",
-        "roll_pid.kp",
-        "heading_pid.kp",
-        "flare_pid.kp",
-        "wing.area",
-        "landing_gear.height",
-    ]
+    assert len(EXPLORATION_POOL) == 22
     first = exploration_actions(0)[0]
-    assert first.direction is Direction.INCREASE
-    assert first.weight == pytest.approx(EXPLORATION_WEIGHTS[0])
+    second = exploration_actions(1)[0]
+    assert (first.target_param, first.direction, first.weight) == (
+        "yaw_pid.kp",
+        Direction.INCREASE,
+        pytest.approx(EXPLORATION_WEIGHTS[0]),
+    )
+    assert (second.target_param, second.direction, second.weight) == (
+        "roll_pid.kp",
+        Direction.DECREASE,
+        pytest.approx(EXPLORATION_WEIGHTS[0]),
+    )
     assert first.source_cause == EXPLORATION_CAUSE
     assert first.action_type is ActionType.AUTOPILOT_GAIN
-    # Planform hedefi gövde aksiyonu türünde.
-    wing = exploration_actions(4)[0]
-    assert wing.action_type is ActionType.AIRFRAME_GEOMETRY
-    # Ziyaret döngüsü: 2. ziyaret DECREASE + 0.55; 3. ziyaret INCREASE + 0.75.
-    second = exploration_actions(6)[0]
-    assert second.target_param == "yaw_pid.kp"
-    assert second.direction is Direction.DECREASE
-    assert second.weight == pytest.approx(EXPLORATION_WEIGHTS[1])
-    third = exploration_actions(12)[0]
-    assert third.direction is Direction.INCREASE
-    assert third.weight == pytest.approx(EXPLORATION_WEIGHTS[2])
-    # 36 slot sonra aynı (hedef, yön, ağırlık) → periyot 36 > 29 evrim turu.
-    again = exploration_actions(36)[0]
-    assert (again.target_param, again.direction, again.weight) == (
-        first.target_param,
-        first.direction,
-        first.weight,
+    assert exploration_actions(0) == exploration_actions(0)
+    assert exploration_actions(1) == exploration_actions(1)
+    # Tur içi karışık sıra: ilk turda (0..21) her hedef tam bir kez görülür.
+    first_epoch = [exploration_actions(slot)[0].target_param for slot in range(22)]
+    assert sorted(first_epoch) == sorted(entry[1] for entry in EXPLORATION_POOL)
+    assert len(set(first_epoch)) == 22
+    # Slot 5 → wing.area (gövde aksiyonu türü), slot 13 → heading_pid.ki.
+    wing = exploration_actions(5)[0]
+    assert (wing.target_param, wing.direction, wing.weight) == (
+        "wing.area",
+        Direction.INCREASE,
+        pytest.approx(EXPLORATION_WEIGHTS[2]),
     )
-    assert len({exploration_actions(slot)[0].target_param for slot in range(29)}) == 6
+    assert wing.action_type is ActionType.AIRFRAME_GEOMETRY
+    assert exploration_actions(13)[0].target_param == "heading_pid.ki"
+    # İlk 60 slot: 22/22 farklı hedef, 58/60 farklı (hedef, yön, ağırlık).
+    sixty = [exploration_actions(slot)[0] for slot in range(60)]
+    assert len({a.target_param for a in sixty}) == 22
+    triples = {(a.target_param, a.direction, a.weight) for a in sixty}
+    assert len(triples) >= 58
+    # Eski 36-slot sabit periyodu KIRILDI: slot 0 ≠ slot 36 (yön değişir),
+    # 0..23 ile 36..59 çiftlerinin hiçbiri aynı (hedef, yön, ağırlık) değil.
+    again = exploration_actions(36)[0]
+    assert again.target_param == "yaw_pid.kp"
+    assert again.direction is Direction.DECREASE
+    assert again.weight == pytest.approx(EXPLORATION_WEIGHTS[0])
+    assert again != first
+    assert all(
+        exploration_actions(slot)[0] != exploration_actions(slot + 36)[0]
+        for slot in range(24)
+    )
+    # 36 slotluk pencerede 36 farklı (hedef, yön, ağırlık) üçlüsü.
+    window = [
+        (a.target_param, a.direction, a.weight)
+        for a in (exploration_actions(slot)[0] for slot in range(36))
+    ]
+    assert len(set(window)) == 36
 
 
 def test_exploration_skips_existing_targets_and_respects_type() -> None:
     action = exploration_actions(0, ["yaw_pid.kp"])[0]
-    assert action.target_param == "roll_pid.kp"
+    assert action.target_param == "roll_pid.kp"  # tur sırasında sonraki boş hedef
+    both = exploration_actions(0, ["yaw_pid.kp", "roll_pid.kp"])[0]
+    assert both.target_param == "pitch_alt_pid.kp"
     every = [entry[1] for entry in EXPLORATION_POOL]
     assert exploration_actions(0, every) == ()
     with pytest.raises(TypeError):
@@ -174,14 +195,27 @@ def test_exploration_skips_existing_targets_and_respects_type() -> None:
 
 def test_exploration_pool_targets_have_live_runtime_counterparts() -> None:
     """Havuzdaki her hedef controller._gain / airframe apply tablosunda gerçek."""
+    gain_targets: set[str] = set()
+    body_targets: set[str] = set()
     for action_type, target, rationale in EXPLORATION_POOL:
         assert rationale
         if action_type is ActionType.AUTOPILOT_GAIN:
             spec = GAIN_TARGET_MAP[target]
             assert spec.gain_key in DEFAULT_GAINS, target
             assert target not in {"fw.approach_speed_kt"}  # RCA'nın zaten önerdiği
+            gain_targets.add(target)
         else:
             assert target in ACTION_TARGET_MAP, target
+            body_targets.add(target)
+    assert len(gain_targets) == 18
+    assert len(body_targets) == 4
+    assert {"pitch_att_pid.kp", "pitch_att_pid.ki", "xtk_pid.kp"} <= gain_targets
+    assert body_targets == {
+        "wing.area",
+        "landing_gear.height",
+        "tail.volume_ratio",
+        "rudder.area",
+    }
     assert "wing.area" in ACTION_TARGET_MAP
     assert ACTION_TARGET_MAP["landing_gear.height"].field_path == "geometry.gear_height_m"
 
@@ -399,7 +433,7 @@ def _run_evolve(
 def test_evolve_generation_exploration_slot_applies_live_gain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Slot 0 → yaw_pid.kp (fw_yaw_rate_kp) INCREASE w=0.35; adım %3,5."""
+    """Slot 0 → yaw_pid.kp (fw_yaw_rate_kp) INCREASE w=0.35; adım %3,5 (W10 tuzu)."""
     summary, autopilot = _run_evolve(tmp_path, monkeypatch, exploration_round=0)
     exploration = summary["strategy"]["exploration"]
     assert [item["target_param"] for item in exploration] == ["yaw_pid.kp"]
@@ -432,15 +466,20 @@ def test_evolve_generation_negative_slot_adds_no_exploration(
     summary, autopilot = _run_evolve(tmp_path, monkeypatch, exploration_round=-1)
     assert summary["strategy"]["exploration"] == []
     assert "fw_yaw_rate_kp" not in summary.get("gains_delta", {})
-    assert "fw_yaw_rate_kp" not in autopilot["gains"]
+    # DEFAULT_AUTOPILOT_DEF artık DEFAULT_GAINS'ten türediği için anahtar
+    # sözleşmede olabilir; keşif dokunmadıysa değer varsayılanda kalır.
+    assert float(
+        autopilot["gains"].get("fw_yaw_rate_kp", DEFAULT_GAINS["fw_yaw_rate_kp"])
+    ) == pytest.approx(DEFAULT_GAINS["fw_yaw_rate_kp"])
 
 
 def test_evolve_generation_exploration_wing_area_step_reaches_aircraft(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Slot 4 → wing.area: apply_actions ±%2×w×step; optimize_wing stub'ı yoksa
-    gradyan bacağı raporlanır ama tur düşmez, gövde alanı değişir."""
-    summary, _ = _run_evolve(tmp_path, monkeypatch, exploration_round=4)
+    """Slot 5 → wing.area (INCREASE, w=0.75): apply_actions ±%2×w×step;
+    optimize_wing stub'ı yoksa gradyan bacağı raporlanır ama tur düşmez,
+    gövde alanı değişir."""
+    summary, _ = _run_evolve(tmp_path, monkeypatch, exploration_round=5)
     targets = [item["target_param"] for item in summary["strategy"]["exploration"]]
     assert targets == ["wing.area"]
     aircraft = _read_json(Path(summary["run_dir"]) / "aircraft_def.json")

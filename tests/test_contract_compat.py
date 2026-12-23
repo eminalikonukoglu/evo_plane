@@ -1,0 +1,306 @@
+"""Sözleşme sürüm ve geriye-uyum makine denetimleri (A10 QA & Entegrasyon).
+
+``contracts/versions.json`` her kök şema için ``current`` ve ``min_accepted``
+sürümlerini taşır. Bu modül README'deki sürüm kuralını makine denetimine çevirir:
+
+* her şemanın ``x-version`` değeri ``versions.json`` içindeki ``current`` ile
+  eşleşir ve SemVer (``MAJOR.MINOR.PATCH``) biçimindedir,
+* donmuş v1.0.0 ``required`` kümelerine karşı hiçbir blokta yeni zorunlu alan
+  eklenmemiştir (``required`` büyümemiştir),
+* ``contracts/examples/`` altındaki donmuş örneklerin tamamı güncel şemalarda
+  geçerlidir ve örnek kümesi 9 sözleşmeyle birebirdir,
+* ``batch_row`` şeması kapalı (``additionalProperties: false``) ve 18 kolonun
+  tamamı zorunlu kalır.
+
+Kanıt testleri: ``tests/test_contracts.py`` (şema-örnek eşleşmesi),
+``tests/test_schema_aircraft_v110.py`` ve ``tests/test_schema_autopilot_v110.py``
+(v1.1.0 alanları ve geriye-uyum).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+from jsonschema import Draft202012Validator
+
+REPO_ROOT: Path = Path(__file__).resolve().parents[1]
+CONTRACTS_DIR: Path = REPO_ROOT / "contracts"
+SCHEMA_DIR: Path = CONTRACTS_DIR / "schemas"
+EXAMPLE_DIR: Path = CONTRACTS_DIR / "examples"
+VERSIONS_PATH: Path = CONTRACTS_DIR / "versions.json"
+
+#: 9 donmuş sözleşme kökü (7 çekirdek + 2 W6.3 yardımcı biçimi).
+EXPECTED_STEMS: frozenset[str] = frozenset(
+    {
+        "aircraft_def",
+        "autopilot_def",
+        "batch_row",
+        "flight_result",
+        "flight_summary",
+        "metrics",
+        "queue_job",
+        "scenario",
+        "snapshot_manifest",
+    }
+)
+
+#: SemVer 2.0.0 çekirdek biçimi (öndeki sıfır yasak).
+SEMVER_RE: re.Pattern[str] = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+
+#: Donmuş v1.0.0 şemalarının required kümeleri (yol → alanlar).
+#: Yol ``""`` kök nesnedir; ``properties/<ad>`` iç içe alt nesnedir. v1.1.0+
+#: sürümlerinde eklenen yeni bloklar (ör. flight_summary.touchdown,
+#: scenario.payload/phases) v1.0.0'da yoktu; bu yüzden burada listelenmez.
+FROZEN_REQUIRED_V100: dict[str, dict[str, frozenset[str]]] = {
+    "aircraft_def": {
+        "": frozenset({"aircraft_id", "generation", "geometry", "mass", "engine"}),
+        "properties/geometry": frozenset(
+            {"wingspan_m", "wing_area_m2", "sweep_deg", "tail_volume_ratio", "gear_height_m"}
+        ),
+        "properties/mass": frozenset({"empty_kg", "mtow_kg"}),
+        "properties/engine": frozenset({"type", "count", "max_thrust_n"}),
+    },
+    "autopilot_def": {
+        "": frozenset({"name", "generation", "family", "source"}),
+        "properties/structure": frozenset({"blocks"}),
+    },
+    "batch_row": {
+        "": frozenset(
+            {
+                "scenario_id",
+                "label",
+                "notes",
+                "probability",
+                "seed",
+                "profile",
+                "wind_speed_kt",
+                "wind_direction_deg",
+                "wind_gust_kt",
+                "wind_shear_enabled",
+                "wind_shear_top_alt_m",
+                "mass_kg",
+                "cg_offset_m",
+                "failure_type",
+                "failure_onset_phase",
+                "failure_severity",
+                "payload_margin_kg",
+                "phases_json",
+            }
+        ),
+    },
+    "flight_result": {
+        "": frozenset(
+            {"scenario_id", "tier", "aircraft_id", "autopilot", "telemetry_ref", "sample_rate_hz"}
+        ),
+    },
+    "flight_summary": {
+        "": frozenset({"scenario_id", "tier", "outcome", "max_g"}),
+    },
+    "metrics": {
+        "": frozenset(
+            {
+                "generation",
+                "full_success_rate",
+                "partial_success_rate",
+                "crash_rate",
+                "max_g_p99",
+                "plateau",
+            }
+        ),
+        "properties/plateau": frozenset(
+            {"detected", "window_generations", "improvement_pct"}
+        ),
+        "properties/rca": frozenset({"physical", "control"}),
+    },
+    "queue_job": {
+        "": frozenset(
+            {
+                "id",
+                "batch_id",
+                "scenario_id",
+                "label",
+                "notes",
+                "probability",
+                "priority",
+                "status",
+                "attempts",
+                "max_attempts",
+                "worker_id",
+                "reused",
+                "outcome",
+                "max_g",
+                "failure_reasons",
+                "wall_s",
+                "error",
+                "created_at",
+                "started_at",
+                "finished_at",
+                "updated_at",
+                "scenario_brief",
+                "cancel_requested",
+                "infra_failure",
+            }
+        ),
+        "properties/scenario_brief": frozenset(
+            {
+                "wind_speed_kt",
+                "wind_direction_deg",
+                "mass_kg",
+                "cg_offset_m",
+                "failure_type",
+                "failure_onset_phase",
+                "failure_severity",
+                "profile",
+                "seed",
+            }
+        ),
+    },
+    "scenario": {
+        "": frozenset(
+            {"scenario_id", "seed", "profile", "wind", "mass_kg", "cg_offset_m", "failure"}
+        ),
+        "properties/wind": frozenset({"speed_kt", "direction_deg", "gust_kt", "shear"}),
+        "properties/wind/properties/shear": frozenset({"enabled", "top_alt_m"}),
+        "properties/failure": frozenset({"type", "onset_phase", "severity"}),
+    },
+    "snapshot_manifest": {
+        "": frozenset({"generation", "files", "sha256", "created_utc"}),
+        "properties/files": frozenset(
+            {"aircraft_mesh", "autopilot_graph", "champion_flight", "metrics"}
+        ),
+    },
+}
+
+
+def _load_json(path: Path) -> Any:
+    """Verilen JSON dosyasını UTF-8 olarak okuyup çözümlenmiş değer döndürür."""
+    with path.open("r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _schema_path(stem: str) -> Path:
+    return SCHEMA_DIR / f"{stem}.schema.json"
+
+
+def _example_path(stem: str) -> Path:
+    return EXAMPLE_DIR / f"{stem}.example.json"
+
+
+def _node_at(schema: dict[str, Any], path: str) -> dict[str, Any] | None:
+    """Şema içinde ``properties/...`` yolunu izler; yoksa ``None`` döndürür."""
+    node: Any = schema
+    if not path:
+        return node if isinstance(node, dict) else None
+    for part in path.split("/"):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node if isinstance(node, dict) else None
+
+
+def _semver(value: object) -> tuple[int, int, int]:
+    """SemVer dizgesini ``(major, minor, patch)`` üçlüsüne çevirir; geçersizse hata."""
+    assert isinstance(value, str) and SEMVER_RE.fullmatch(value), f"geçersiz SemVer: {value!r}"
+    major, minor, patch = value.split(".")
+    return int(major), int(minor), int(patch)
+
+
+def test_versions_json_structure_and_complete_coverage() -> None:
+    """versions.json tam olarak 9 kökü içerir; her giriş yalnız current/min_accepted taşır."""
+    versions: object = _load_json(VERSIONS_PATH)
+    assert isinstance(versions, dict), "versions.json kök nesne olmalı."
+    assert set(versions) == EXPECTED_STEMS, (
+        f"versions.json kökleri 9 sözleşmeyle birebir olmalı. Bulunan: {sorted(versions)}, "
+        f"Beklenen: {sorted(EXPECTED_STEMS)}"
+    )
+    schema_stems = {path.name[: -len(".schema.json")] for path in SCHEMA_DIR.glob("*.schema.json")}
+    assert schema_stems == EXPECTED_STEMS
+    for stem, entry in versions.items():
+        assert isinstance(entry, dict), f"{stem}: giriş nesne olmalı"
+        assert set(entry) == {"current", "min_accepted"}, (
+            f"{stem}: versions.json girişi yalnız current/min_accepted taşır; bulunan: {sorted(entry)}"
+        )
+        assert isinstance(entry["current"], str) and isinstance(entry["min_accepted"], str)
+
+
+def test_versions_json_values_are_semver_and_ordered() -> None:
+    """Her sürüm SemVer'dir; current, min_accepted'tan küçük değildir."""
+    versions: dict[str, dict[str, str]] = _load_json(VERSIONS_PATH)
+    for stem, entry in versions.items():
+        current = _semver(entry["current"])
+        minimum = _semver(entry["min_accepted"])
+        assert current >= minimum, (
+            f"{stem}: current {entry['current']} < min_accepted {entry['min_accepted']}"
+        )
+
+
+@pytest.mark.parametrize("stem", sorted(EXPECTED_STEMS))
+def test_schema_x_version_matches_versions_json(stem: str) -> None:
+    """Şemanın x-version değeri versions.json current değeriyle aynı ve SemVer olmalıdır."""
+    versions: dict[str, dict[str, str]] = _load_json(VERSIONS_PATH)
+    schema: dict[str, Any] = _load_json(_schema_path(stem))
+    x_version: object = schema.get("x-version")
+    _semver(x_version)
+    assert x_version == versions[stem]["current"], (
+        f"{stem}: x-version {x_version!r} != versions.json current {versions[stem]['current']!r}"
+    )
+
+
+@pytest.mark.parametrize("stem", sorted(EXPECTED_STEMS))
+def test_required_sets_do_not_grow_since_v100(stem: str) -> None:
+    """Donmuş v1.0.0 required kümelerine karşı hiçbir blokta yeni zorunlu alan yoktur."""
+    schema: dict[str, Any] = _load_json(_schema_path(stem))
+    frozen_paths: dict[str, frozenset[str]] = FROZEN_REQUIRED_V100[stem]
+    for path, frozen_required in frozen_paths.items():
+        node = _node_at(schema, path)
+        assert node is not None, f"{stem}: v1.0.0'da var olan blok şemada kaybolmuş: {path or '<root>'}"
+        current_required = set(node.get("required", []))
+        added = sorted(current_required - frozen_required)
+        assert not added, (
+            f"{stem} [{path or '<root>'}]: v1.0.0'a göre required büyümüş; eklenen: {added}"
+        )
+
+
+def test_examples_directory_is_exactly_the_contract_set() -> None:
+    """contracts/examples/ yalnız 9 donmuş kök örneği içerir (yeni örnekler tests/data/ altında)."""
+    example_stems = {
+        path.name[: -len(".example.json")] for path in EXAMPLE_DIR.glob("*.example.json")
+    }
+    assert example_stems == EXPECTED_STEMS, (
+        f"Örnek kökleri beklenen 9 sözleşmeyle birebir olmalı. Bulunan: {sorted(example_stems)}"
+    )
+
+
+@pytest.mark.parametrize("stem", sorted(EXPECTED_STEMS))
+def test_frozen_examples_validate_against_current_schemas(stem: str) -> None:
+    """Donmuş contracts/examples/* örneği güncel şemada geçerli olmalıdır."""
+    schema: dict[str, Any] = _load_json(_schema_path(stem))
+    example: dict[str, Any] = _load_json(_example_path(stem))
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+    errors = sorted(validator.iter_errors(example), key=lambda err: list(err.path))
+    problem_lines = [
+        f"{'/'.join(map(str, err.path)) or '<root>'}: {err.message}" for err in errors
+    ]
+    assert not errors, (
+        f"donmuş {stem} örneği güncel ({schema.get('x-version')}) şemaya uymuyor:\n"
+        + "\n".join(problem_lines)
+    )
+
+
+def test_batch_row_stays_closed_and_required() -> None:
+    """batch_row additionalProperties:false ve 18 kolonluk required kümesini korur."""
+    schema: dict[str, Any] = _load_json(_schema_path("batch_row"))
+    frozen_required = FROZEN_REQUIRED_V100["batch_row"][""]
+    assert schema.get("additionalProperties") is False, (
+        "batch_row kapalı (additionalProperties: false) kalmalıdır"
+    )
+    assert frozenset(schema.get("required", [])) == frozen_required
+    assert len(frozen_required) == 18
+    assert set(schema.get("properties", {})) == set(frozen_required)
+    for column, spec in schema["properties"].items():
+        assert spec.get("type") == "string", f"batch_row.{column} hücresi string olmalı"

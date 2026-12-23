@@ -6,88 +6,62 @@ gerilettiğinde (daha düşük başarı, daha yüksek G) gerileme sonraki turlar
 tabanı olmaya DEVAM EDİYORDU — zincirde geri dönme mekânı ve şampiyon kavramı
 yoktu. Bu modül zincire şampiyon (champion) kuralını ekler:
 
-* ``CompositeScore`` — dört ölçümü tek bir 0..1 bileşik skorda birleştiren
-  donmuş veri sınıfı; ağırlıklar plan.md §2 karar 16'ya (``%99 görev
-  başarısı + max G ≤ 3.0``) hizalıdır ve aşağıda gerekçeleriyle listelenir.
+* ``CompositeScore`` — dört ölçümü (tam başarı, yarı başarı, G, tailstrike)
+  tek bir 0..1 bileşik skorda birleştiren donmuş veri sınıfı.
 * ``score`` — ölçüm sözlüğünü bileşik skora indirger (mono yukarı: daha
-  yüksek görev başarısı → daha yüksek skor; daha yüksek G/tailstrike →
-  daha düşük skor).
-* ``decide_promotion`` — aday/şampiyon skorlarını kıyaslar; aday skoru,
-  şampiyon skorunu küçük bir tie-breaker eşiğinden (``%0.01`` pp =
-  0.0001 skor birimi) FAZLA geçiyorsa ``PROMOTE``, aksi halde ``HOLD``
-  döner. HOLD'da şampiyon tanımı zincirde KALIR: çok-nesilli sürücü
-  (``orchestrator.multigen``) sonraki evrim turunu şampiyon tanımından
-  TEKRAR türetir (tekrar-sarma; son tanımdan değil).
-* ``robust_max_g`` — W8 analizindeki ``max_g_p99 == max`` kusuruna karşı
-  sağlam G göstergesi: havuzdaki ``max_g`` değerlerinin **üst-2 ortalaması**
-  (``ROBUST_G_TOP_N = 2``). n=20'de ``ceil(0.99·(n−1)) = 19`` sıralı dizinin
-  maksimumunu verir; tek bir uç uçuş (ör. sensor_noise/hard-landing) tüm G
-  bileşenini belirler. Üst-2 ortalaması o tek uçuşu seyreltir, iki kötü uçuş
-  yine de cezayı taşır; n=1'de değerin kendisine eşitlenir. Ölçüm sözlüğünde
-  ``max_g_robust`` anahtarı varsa ``composite_score`` onu kullanır; yoksa
-  eski çağıranlarla geriye uyum için ``max_g_p99``'a düşer.
+  yüksek görev başarısı → daha yüksek skor; daha yüksek G/tailstrike → daha
+  düşük skor).
+* ``classify_promotion`` / ``decide_promotion`` — aday/şampiyon skorlarını
+  kıyaslar; güvenlik vetosu, anlamlılık eşiği (``z·SE``) ve gri bölge onayıyla
+  ``promoted`` / ``held`` / ``gray`` kararı üretir. ``PromotionDecision``
+  şampiyon değişimini ``PROMOTE`` / ``HOLD`` üzerinden taşır.
+* ``second_highest`` — geçerli (≥ 0, sonlu) G değerlerinin 2. en büyüğü
+  (``max_g_land_p90`` gibi p90-benzeri göstergeler için). ``robust_max_g``
+  geriye uyum için üst-2 ortalaması olarak kalır.
+* ``paired_outcome_stats`` — eşleştirilmiş uçuş özetlerinden ``b``/``c``,
+  uçuş-başı skor farkı (``delta_flight_score``), standart hata (``se``) ve tek
+  yönlü kesin McNemar ``p_value`` üretir.
 
-W9-B3 skor dengesi (W8 bulguları — ``docs/w8_evolution_analysis.md`` §6.5):
+W10 skor dengesi (``docs/w10_full_analysis.md`` §5 + A4 bulguları):
 
-1. ``success_rate`` — birincil ölçüt, ağırlık 1.0: karar 16'nın "%99 görev
-   başarısı" hedefinin doğrudan taşıyıcısı; diğer bileşenler ikincildir.
-2. ``partial_success_rate`` — ağırlık 0.5: go-around güvenli kaçıştır ama
-   nihai hedef gerçek iniş olduğu için tam başarının yarısı değerdir
-   (plan.md §6 go-around politikası).
-3. G — ters normalize, ağırlık **0.2** (W9: 0.3 → 0.2): karar 16'nın
-   "max G ≤ 3.0" kısıtı; G Ceza ölçeği aşağıda. W8'de gen_003 (%100 tam
-   başarı, p99 3.586) G cezası yüzünden %90 / 3.205 tabanını geçemiyordu;
-   0.2 ağırlıkla başarı kazancı G gürültüsüne yenilmez, ağır G (≥ 4.0)
-   cezası ise hâlâ belirleyicidir.
-4. ``tailstrike_rate`` — **yalnız ceza** (aktif ağırlık 0.2, yalnız
-   ``tailstrike_rate > 0`` iken): W8'de 30 neslin tamamında tailstrike 0
-   olduğundan eski ``0.2·(1 − rate)`` bileşeni her skora sabit +0.1 ekliyor,
-   hiçbir adayı ayırt etmiyordu. Artık oran 0 iken bileşen skora ve aktif
-   ağırlığa GİRMEZ; oran > 0 iken ``−0.2·tailstrike_rate`` katkısı ve 0.2
-   aktif ağırlığı ile gerçek bir cezadır.
+Eski formül G'yi 3.0 altında ödüllendiriyor, partial'a 0.5 ağırlık veriyor,
+tailstrike 0 iken paydadan çıkarıyordu (sabit katkı), tek uç uçuş G'yi
+doyuruyor ve ``PROMOTION_MARGIN=0.0001`` havuz gürültüsünün (~0.05) yanında
+~1/300 kalıyordu; güvenlik vetosu ve gri bölge yoktu. Yeni formül:
 
-Bileşik skor formülü (ölçülebilir bileşenler üzerinden):
+    G_içerik  = 0                    (g ≤ G_TARGET = 3.0; ödül YOK)
+              = −(g − 3.0)           (3.0 < g < 4.0; doğrusal ceza)
+              = −1.0                 (g ≥ G_HARD = 4.0; doygun)
+    TS_içerik = -min(1.0, 10.0·rate) (tailstrike 0 → 0; 1/20 → -0.5, 2/20 → -1.0 doygun)
+    pay       = 1.0·başarı + 0.25·yarı + 0.20·G_içerik + 0.10·TS_içerik
+    payda     = WEIGHT_SUM = 1.55    (SABİT; eksik anahtar 0 sayılır)
+    skor      = kırp(pay / 1.55, 0, 1)
 
-    G_içerik = G_TARGET'ta 0, G_IDEAL'de +1, G_HARD'da −1 (aşağıdaki eğri)
-    pay = 1.0·başarı + 0.5·yarı + 0.2·G_içerik − (tailstrike > 0 ise)
-          0.2·tailstrike_rate
-    payda = 1.0 + 0.5 + 0.2 + (tailstrike > 0 ise) 0.2
-            (ölçülemeyen bileşenler paydadan düşer)
-    skor = kırp(pay / payda, 0, 1)
+Örnekler (tailstrike 0):
 
-Örnek hesaplar (W8 sayılarıyla, tailstrike 0 → payda 1.7):
+* %100 tam, G ≤ 3.0 → 1.00/1.55 = 0.6452
+* %100 tam, G = 4.0 → 0.80/1.55 = 0.5161
+* %60 tam + %40 yarım, G = 1.0 → 0.70/1.55 = 0.4516
+* %100 tam, G = 3.25 → 0.95/1.55 = 0.6129 >
+  %90 + %10 yarım, G = 3.05 → 0.915/1.55 = 0.5903
+* %100 tam, G = 4.0 → 0.80/1.55 = 0.5161 <
+  %90 + %10 yarım, G = 3.05 → 0.915/1.55 = 0.5903
 
-* Taban %90 / p99 3.205: ``(0.90 + 0.2·(−0.205)) / 1.7 = 0.5053``.
-* Aday %100 / p99 3.586: ``(1.00 + 0.2·(−0.586)) / 1.7 = 0.5193`` →
-  tabanı geçer (+0.0140; eski formülde 0.5121 < 0.5443 kalıyordu).
-* Ağır G %100 / p99 4.0: ``(1.00 + 0.2·(−1.0)) / 1.7 = 0.4706`` →
-  %90 / 3.205 tabanına açık farkla kaybeder (−0.0347).
-* %100 / %10 tailstrike: ``(1.0 + 0.18 − 0.02) / 1.9 = 0.6105``;
-  aynı aday tailstrike 0 iken ``1.18 / 1.7 = 0.6941`` (sabit katkı yok).
+G anahtarı önceliği (``composite_score``; ilk dolu/ölçülebilir kazanır):
+``max_g_land_p90`` → ``max_g_robust`` → ``max_g_p99`` → ``max_g_peak``.
+Tam başarı anahtarı ``success_rate`` ya da ``full_success_rate`` (ilk
+ölçülebilir). Eksik/geçersiz alanlar 0 sayılır; payda yine 1.55'tir.
 
-G Ceza ölçeği (``max_g_robust`` ya da geriye uyumlu ``max_g_p99``;
-ağırlık uygulanmadan önce [-1, 1]):
+Karar kuralı (``classify_promotion``; ``decide_promotion`` aynı çekirdeği
+``PromotionDecision``'a sarar):
 
-* ``g ≤ G_IDEAL (1.0)``          → bileşen 1.0 (yumuşak uçuş tam puan).
-* ``G_IDEAL < g ≤ G_TARGET (3.0)`` → doğrusal 1.0 → 0.0 (karar 16 sınırına
-  lineer yaklaşım; sınırda katkı 0).
-* ``g > G_TARGET``               → SERT CEZA: sınır aşısı ceza eğimi ödül
-  eğiminin iki katıdır (``G_PENALTY_SPAN = 1.0`` G'de doyar): g = 3.5 →
-  bileşen -0.5, ``g ≥ 4.0`` → -1.0 (ağırlıkla -0.2; skoru aşağı çeker).
-  Gerekçe: karar 8 "sert iniş G > 3.0 = başarısızlık" sayıldığından sınır
-  üstü G, başarı kazanımından daha hızlı cezalandırılmalıdır.
-
-Bileşen ölçülemediğinde (alan yok / sayı değil) o bileşen SKORA GİRMEZ ve
-ağırlığı normalizatörden düşer; kalan bileşenler kendi aralarında
-normalize edilir. Böylece "ölçülemeyen = 0" varsayımı yapılmaz. Tailstrike
-yalnız > 0 iken girer; 0 oran "ceza yok"tur (sabit katkı eklemez). Karşılaştırma
-dürüstlüğü: aday ve şampiyonun ölçülebilir bileşen kümeleri aynı olduğunda
-karşılaştırma elmalar-elmaladır; çok-nesilli sürücü (W9-B3) adayı ve
-şampiyonu aynı senaryo havuzunda (CRN: aynı ``seed``/``count``) koşarak bunu
-yapısal olarak sağlar. Sabitler tek yerde yaşar: karar 16'nın G kısıtı
-(``MAX_G_LIMIT``) A7 ``metrics.strategy``'den import edilir (bu modül kopya
-taşımaz). Plateau pencere/eşik sabitleri ise A8 ``plateau_check``'in
-A7'den aldığı varsayılanlardır.
+1. ``veto_reasons`` boş değilse → ``held`` (gerekçeler karar notuna yazılır).
+2. ``margin = skor(aday) − skor(şampiyon) ≤ 0`` → ``held``.
+3. ``eşik = max(PROMOTION_MARGIN, z·se)`` (``se`` yoksa ``PROMOTION_MARGIN``);
+   ``margin > eşik`` → ``promoted``.
+4. ``se`` verilmiş ve ``PROMOTION_MARGIN < margin ≤ z·se`` → ``gray``
+   (istatistiksel olarak anlamlı değil: onay havuzu gerekli; karar ``HOLD``).
+5. Aksi halde → ``held`` (mikro fark tie-breaker'ı geçemedi ya da gerileme).
 
 Kod sahipliği: A1 (plan.md §14.2).
 """
@@ -95,87 +69,122 @@ Kod sahipliği: A1 (plan.md §14.2).
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from metrics.strategy import MAX_G_LIMIT
 
 __all__ = [
+    "GRAY",
     "G_HARD",
-    "G_IDEAL",
-    "G_PENALTY_SPAN",
     "G_TARGET",
     "HOLD",
     "PROMOTE",
     "PROMOTION_MARGIN",
     "PROMOTION_MARGIN_PCT",
+    "PROMOTION_Z",
     "ROBUST_G_TOP_N",
+    "TAILSTRIKE_PENALTY_RATE",
     "WEIGHT_MAX_G",
     "WEIGHT_PARTIAL",
     "WEIGHT_SUCCESS",
+    "WEIGHT_SUM",
     "WEIGHT_TAILSTRIKE",
     "CompositeScore",
     "PromotionDecision",
+    "classify_promotion",
+    "composite_score",
     "decide_promotion",
+    "paired_outcome_stats",
     "robust_max_g",
     "score",
+    "second_highest",
+    "tailstrike_component",
 ]
 
 WEIGHT_SUCCESS: float = 1.0
 #: Birincil bileşen ağırlığı: tam görev başarısı oranı (plan.md §2 karar 16).
 
-WEIGHT_PARTIAL: float = 0.5
-#: Yarı başarı (go-around) ağırlığı: güvenli kaçış değerlidir ama nihai hedef
-#: gerçek iniş olduğu için tam başarının yarısı (plan.md §6).
+WEIGHT_PARTIAL: float = 0.25
+#: Yarı başarı (go-around) ağırlığı: W10'da 0.5 → 0.25 (A4: partial 0.5
+#: cömertti; güvenli kaçış değerlidir ama tam başarının çeyreği kadardır).
 
-WEIGHT_MAX_G: float = 0.2
-#: G ters-normalize bileşeninin ağırlığı (karar 16 ikincil kısıt; W9-B3:
-#: 0.3 → 0.2 — tam başarı kazancı G gürültüsüne yenilmesin, ağır G yine
-#: belirleyici olsun).
+WEIGHT_MAX_G: float = 0.20
+#: G ceza bileşeninin ağırlığı (bileşen [-1, 0]; yalnız g > 3.0 cezalandırır).
 
-WEIGHT_TAILSTRIKE: float = 0.2
-#: Tailstrike CEZA bileşeninin ağırlığı (yalnız ``tailstrike_rate > 0`` iken
-#: aktif; 0 oranda skora ve aktif ağırlığa girmez — sabit katkı yok).
+WEIGHT_TAILSTRIKE: float = 0.10
+#: Tailstrike ceza bileşeninin ağırlığı (bileşen [-1, 0]; 0 oran → katkı 0).
+
+WEIGHT_SUM: float = 1.55
+#: SABİT payda: WEIGHT_SUCCESS + WEIGHT_PARTIAL + WEIGHT_MAX_G +
+#: WEIGHT_TAILSTRIKE. Eksik/ölçülemeyen anahtar 0 sayılır; payda değişmez
+#: (eski "tailstrike 0 iken paydadan düşürme" kusuru kaldırıldı).
+
+G_TARGET: float = MAX_G_LIMIT
+#: G cezasının başladığı sınır = plan.md §2 karar 16 kısıtı (≤ 3.0); A7'den
+#: gelir. Bu değerin altı/eşiti ödül değil, nötrdür (bileşen 0.0).
+
+G_HARD: float = 4.0
+#: G cezasının doyduğu değer: ``g ≥ 4.0`` → bileşen -1.0 (ağırlıkla -0.20).
+
+TAILSTRIKE_PENALTY_RATE: float = 10.0
+#: Tailstrike ceza eğimi: bileşen ``−min(1.0, 10.0·rate)`` — oran %10'da
+#: (2/20 uçuş) doygunluğa ulaşır; 1/20 uçuş −0.5 (skor −0.05/1.55), 2/20 −1.0
+#: (−0.10/1.55): 0-2/20 bandında doğrusal (W9'daki eşik-doygun süreksizliği yok).
 
 ROBUST_G_TOP_N: int = 2
 #: Sağlam G göstergesinin ortalamasını aldığı en yüksek ``max_g`` sayısı
-#: (üst-2 ortalaması). n=20'de p99 = maksimum olduğundan tek uç uçuşu
-#: seyreltir; n < 2'de mevcut değerlerin ortalamasına düşer.
-
-G_IDEAL: float = 1.0
-#: G bileşeninin tam puan (1.0) aldığı referans G: bu değerin altı/eşiti
-#: "yumuşak uçuş" sayılır.
-
-G_TARGET: float = MAX_G_LIMIT
-#: G Ceza ölçeğinin sınırı = plan.md §2 karar 16 kısıtı (≤ 3.0); A7'den gelir.
-
-G_PENALTY_SPAN: float = 1.0
-#: Sert ceza doygunluk genişliği: sınır üstü her 1.0 G, bileşeni 0.0'dan
-#: -1.0'a doğrusal indirir; ``g ≥ G_TARGET + G_PENALTY_SPAN`` doygunluktur.
-
-G_HARD: float = G_TARGET + G_PENALTY_SPAN
-#: Sert cezanın doyduğu G değeri (bilgi amaçlı türev sabit; 4.0).
+#: (üst-2 ortalaması; geriye uyum için korunur). n < 2'de mevcut değerlerin
+#: ortalamasına düşer.
 
 PROMOTION_MARGIN_PCT: float = 0.01
 #: Tie-breaker eşiği, yüzde puan: adayın şampiyonun önüne geçmesi için
-#: bileşik skorda açması gereken asgari fark (%0.01 pp). Gürültülü küçük
-#: havuzlarda kura-üstü mikro farkların şampiyon değiştirmesini engeller.
+#: bileşik skorda açması gereken asgari fark (%0.01 pp).
 
 PROMOTION_MARGIN: float = PROMOTION_MARGIN_PCT / 100.0
-#: Eşiğin skor birimindeki karşılığı (0.0001); ``decide_promotion`` bunu kullanır.
+#: Eşiğin skor birimindeki karşılığı (0.0001); ``se`` verilmezse (ya da
+#: ``z·se`` bunun altında kalırsa) karar eşiği budur.
+
+PROMOTION_Z: float = 1.645
+#: Tek yönlü %95 anlamlılık çarpanı: eşik ``max(PROMOTION_MARGIN, z·se)``.
 
 PROMOTE: str = "promoted"
 #: ``PromotionDecision.decision`` değeri: aday şampiyonu geçti → şampiyon değişir.
 
 HOLD: str = "held"
-#: ``PromotionDecision.decision`` değeri: aday yetersiz → şampiyon korunur ve
-#: sonraki evrim turu şampiyon tanımından tekrar türetilir (tekrar-sarma).
+#: ``PromotionDecision.decision`` değeri: aday yetersiz / veto / gri bölge →
+#: şampiyon korunur ve sonraki evrim turu şampiyon tanımından tekrar türetilir.
+
+GRAY: str = "gray"
+#: ``classify_promotion`` dönüş değeri: fark pozitif ama ``z·se`` eşiğinin
+#: altında → gri bölge, onay havuzu gerekli (``decide_promotion`` bunu HOLD'a
+#: çevirir ve ``PromotionDecision.gray=True`` işaretler).
 
 _SUCCESS_KEYS: tuple[str, ...] = ("success_rate", "full_success_rate")
 #: Tam başarı oranının sözlükteki olası anahtarları: koşum özetleri
 #: ``success_rate``, A8 ``metrics.json`` sözleşmesi ``full_success_rate``
 #: yazar; ikisi de kabul edilir (sırayla ilk ölçülebilir kazanır).
+
+_G_KEYS: tuple[str, ...] = ("max_g_land_p90", "max_g_robust", "max_g_p99", "max_g_peak")
+#: G bileşeninin anahtar önceliği: ilk dolu/ölçülebilir anahtar kazanır.
+#: ``max_g_land_p90`` (iniş G'si p90) yoksa ``max_g_robust`` (üst-2 ort.),
+#: o da yoksa ``max_g_p99``, o da yoksa ``max_g_peak``a düşülür.
+
+_OUTCOME_RANKS: dict[str, int] = {
+    "full_success": 2,
+    "full": 2,
+    "partial_success": 1,
+    "partial": 1,
+}
+#: Sonuç sırası: full=2, partial=1, failure (ve bilinmeyen)=0.
+
+_OUTCOME_SCORES: dict[int, float] = {
+    2: WEIGHT_SUCCESS / WEIGHT_SUM,
+    1: WEIGHT_PARTIAL / WEIGHT_SUM,
+    0: 0.0,
+}
+#: Uçuş başına skor katkısı: s(full)=1.0/1.55, s(partial)=0.25/1.55, s(fail)=0.
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,20 +192,22 @@ class CompositeScore:
     """Bileşik şampiyon skorunun ölçüm bileşenleri (donmuş; ağırlıklar sabit).
 
     Alanlar ham ölçümleri taşır; ``value`` özelliği bunları modül docstring'inde
-    belgelenen ağırlık tablosuyla 0..1 aralığında tek bir skora indirger.
-    ``None`` alan = o bileşen ölçülemedi → skora girmez, ağırlığı normalizatörden
-    düşer (varsayım yok).
+    belgelenen W10 formülüyle 0..1 aralığında tek bir skora indirger. ``None``
+    alan = o bileşen ölçülemedi → skorda 0 sayılır (payda yine ``WEIGHT_SUM``).
 
     Attributes:
         success_rate: Tam görev başarısı oranı (0..1; birincil, ağırlık 1.0).
-        partial_success_rate: Yarı başarı oranı (0..1; ağırlık 0.5) ya da None.
-        max_g_p99: ``max_g`` p99 (n=20'de maksimum) G değeri; ``max_g_robust``
-            yoksa G bileşeninin geriye uyumlu kaynağıdır.
-        tailstrike_rate: Kuyruk vuruşu oranı (0..1); yalnız > 0 iken
-            ``−WEIGHT_TAILSTRIKE·rate`` cezası olarak girer (0 → sabit katkı yok).
+        partial_success_rate: Yarı başarı oranı (0..1; ağırlık 0.25) ya da None.
+        max_g_p99: ``max_g`` p99 (eski sözleşme alanı); ``max_g_robust`` /
+            ``max_g_land_p90`` yoksa G bileşeninin kaynağıdır.
+        tailstrike_rate: Kuyruk vuruşu oranı (0..1); ``−min(1, 20·rate)``
+            ceza bileşeni × 0.10 olarak girer (0 → katkı yok).
         max_g_robust: Sağlam G göstergesi (üst-2 ortalaması; bkz.
-            ``robust_max_g``); verilmişse G bileşeni bunu kullanır, yoksa
-            ``max_g_p99``'a düşülür (eski çağıranlarla geriye uyum).
+            ``robust_max_g``); geriye uyum için korunur.
+        max_g_land_p90: İniş (temas) G'sinin p90'ı (W10); en yüksek öncelikli
+            G kaynağıdır.
+        max_g_peak: Uçuş tepe G'si (W10 sözleşme alanı); en düşük öncelikli
+            G kaynağıdır (son çare).
     """
 
     success_rate: float | None = None
@@ -204,73 +215,59 @@ class CompositeScore:
     max_g_p99: float | None = None
     tailstrike_rate: float | None = None
     max_g_robust: float | None = None
+    max_g_land_p90: float | None = None
+    max_g_peak: float | None = None
 
     @property
     def g_value(self) -> float | None:
-        """G bileşeninin kullanacağı değer: ``max_g_robust`` varsa o, yoksa p99."""
-        if self.max_g_robust is not None:
-            return self.max_g_robust
-        return self.max_g_p99
+        """G bileşeninin kullanacağı değer (ilk dolu/geçerli anahtar).
 
-    @property
-    def g_component(self) -> float | None:
-        """Kullanılan G değerinin G Ceza ölçeğine göre [-1, 1] normalize hâli."""
-        g_value = self.g_value
-        if g_value is None:
-            return None
-        return _g_component(g_value)
-
-    @property
-    def tailstrike_component(self) -> float | None:
-        """Tailstrike ceza bileşeni: ``rate > 0`` iken ``−rate``; 0/None → None.
-
-        Oran 0 iken bileşen aktif değildir: skora sabit katkı eklemez ve
-        aktif ağırlığa girmez (W8'de her skora +0.1 ekleyen eski ters bileşen
-        kaldırıldı).
+        Öncelik: ``max_g_land_p90`` → ``max_g_robust`` → ``max_g_p99`` →
+        ``max_g_peak``. Geçersiz (None, NaN, sonsuz, negatif, sayı değil)
+        alanlar atlanır; hiçbiri geçerli değilse ``None``.
         """
-        if self.tailstrike_rate is None or self.tailstrike_rate <= 0.0:
-            return None
-        return -self.tailstrike_rate
+        for value in (
+            self.max_g_land_p90,
+            self.max_g_robust,
+            self.max_g_p99,
+            self.max_g_peak,
+        ):
+            parsed = _as_g(value)
+            if parsed is not None:
+                return parsed
+        return None
+
+    @property
+    def g_component(self) -> float:
+        """G ceza bileşeni ([-1, 0]); G ölçülemediyse 0.0 (ceza yok)."""
+        return _g_component(self.g_value)
+
+    @property
+    def tailstrike_component(self) -> float:
+        """Tailstrike ceza bileşeni ([-1, 0]); oran yoksa/0 ise 0.0."""
+        return _tailstrike_component(self.tailstrike_rate)
 
     @property
     def active_weight(self) -> float:
-        """Ölçülebilir bileşenlerin ağırlık toplamı (normalizatör)."""
-        return sum(
-            weight
-            for weight, value in (
-                (WEIGHT_SUCCESS, self.success_rate),
-                (WEIGHT_PARTIAL, self.partial_success_rate),
-                (WEIGHT_MAX_G, self.g_component),
-                (WEIGHT_TAILSTRIKE, self.tailstrike_component),
-            )
-            if value is not None
-        )
+        """Geriye uyum adı: W10'dan itibaren payda SABİT ``WEIGHT_SUM``."""
+        return WEIGHT_SUM
 
     @property
     def value(self) -> float:
-        """Bileşik skor (0..1; mono yukarı; ölçülemeyen bileşen hariç tutulur).
+        """Bileşik skor (0..1): ``kırp(pay / WEIGHT_SUM, 0, 1)``.
 
-        Hesap: ölçülebilir bileşenlerin ağırlıklı toplamı, ölçülebilir
-        ağırlık toplamına normalize edilir ve [0, 1]'e kırpılır. Hiç bileşen
-        ölçülemezse 0.0 döner — ölçülemeyen aday yükselmez (şampiyon korunur).
-        Negatif G/tailstrike cezası skoru aşağı çekebilir; kırpım yalnız
-        felaket köşesinde (tam başarısızlık + doygun ceza) doygunluk yaratır.
+        ``pay = 1.0·başarı + 0.25·yarı + 0.20·G_içerik + 0.10·TS_içerik``;
+        eksik anahtarlar 0 sayılır ve payda her zaman 1.55'tir. Negatif
+        ceza toplamı payı negatife çekerse skor 0.0'a kırpılır.
         """
-        parts: list[float] = []
+        pay = 0.0
         if self.success_rate is not None:
-            parts.append(WEIGHT_SUCCESS * self.success_rate)
+            pay += WEIGHT_SUCCESS * self.success_rate
         if self.partial_success_rate is not None:
-            parts.append(WEIGHT_PARTIAL * self.partial_success_rate)
-        g_component = self.g_component
-        if g_component is not None:
-            parts.append(WEIGHT_MAX_G * g_component)
-        tailstrike_component = self.tailstrike_component
-        if tailstrike_component is not None:
-            parts.append(WEIGHT_TAILSTRIKE * tailstrike_component)
-        active = self.active_weight
-        if active <= 0.0:
-            return 0.0
-        raw = sum(parts) / active
+            pay += WEIGHT_PARTIAL * self.partial_success_rate
+        pay += WEIGHT_MAX_G * self.g_component
+        pay += WEIGHT_TAILSTRIKE * self.tailstrike_component
+        raw = pay / WEIGHT_SUM
         return min(1.0, max(0.0, raw))
 
     def contributions(self) -> dict[str, float]:
@@ -278,12 +275,12 @@ class CompositeScore:
 
         Returns:
             Ölçülebilir bileşenler için ``{bileşen: ağırlık × bileşen değeri}``
-            sözlüğü (``success_rate``/``partial_success_rate``/``max_g_p99``
-            /``tailstrike_rate`` anahtarları). ``max_g_p99`` anahtarı G
-            bileşeninin katkısını taşır (hangi G istatistiği kullanılırsa
-            kullanılsın geriye uyum için ad korunur); ``tailstrike_rate``
-            yalnız oran > 0 iken (negatif katkı) bulunur. Rapor/olay kanıtı
-            içindir; skorun kendisi ``value`` özelliğindedir.
+            sözlüğü; değerlerin toplamı ``value`` hesabındaki paya (payda
+            1.55'ten önce) eşittir. Anahtarlar geriye uyum için korunur:
+            ``success_rate``, ``partial_success_rate``, ``max_g_p99`` (G
+            bileşeninin katkısı; hangi G istatistiği kullanılırsa kullanılsın
+            ad korunur) ve ``tailstrike_rate`` (yalnız oran > 0 iken, negatif
+            katkı). G ölçülemediyse ``max_g_p99`` anahtarı bulunmaz.
         """
         pairs: dict[str, float | None] = {
             "success_rate": (
@@ -295,11 +292,11 @@ class CompositeScore:
                 else WEIGHT_PARTIAL * self.partial_success_rate
             ),
             "max_g_p99": (
-                None if self.g_component is None else WEIGHT_MAX_G * self.g_component
+                None if self.g_value is None else WEIGHT_MAX_G * self.g_component
             ),
             "tailstrike_rate": (
                 None
-                if self.tailstrike_component is None
+                if self.tailstrike_rate is None or self.tailstrike_rate <= 0.0
                 else WEIGHT_TAILSTRIKE * self.tailstrike_component
             ),
         }
@@ -310,13 +307,21 @@ class CompositeScore:
 class PromotionDecision:
     """``decide_promotion`` kararı: aday-şampiyon kıyaslamanın tam kanıtı.
 
+    W10 alanları (``se``, ``veto_reasons``, ``gray``) varsayılanlıdır; eski
+    çağıranlar (yalnız ilk altı alanı dolduranlar) bozulmaz.
+
     Attributes:
         decision: ``PROMOTE`` (``"promoted"``) ya da ``HOLD`` (``"held"``).
         candidate_score: Adayın bileşik skoru (0..1).
         incumbent_score: Şampiyonun bileşik skoru (0..1).
         margin: ``candidate_score − incumbent_score`` (skor birimi).
-        threshold: Uygulanan tie-breaker eşiği (skor birimi; 0.0001).
+        threshold: Uygulanan eşik (skor birimi): ``se`` yoksa
+            ``PROMOTION_MARGIN`` (0.0001), varsa ``max(PROMOTION_MARGIN, z·se)``.
         note: Türkçe insan-okur gerekçe (olay günlüğü ve raporlar aynen taşır).
+        se: Farkın standart hatası (``paired_outcome_stats``); yoksa None.
+        veto_reasons: Kararı HOLD'a çeviren güvenlik vetosu gerekçeleri.
+        gray: Fark pozitif ama ``z·se`` eşiğinin altında mı (onay havuzu
+            gerekli mi)? ``decision`` bu durumda da ``HOLD`` kalır.
     """
 
     decision: str
@@ -325,6 +330,9 @@ class PromotionDecision:
     margin: float
     threshold: float
     note: str
+    se: float | None = None
+    veto_reasons: tuple[str, ...] = ()
+    gray: bool = False
 
     @property
     def promoted(self) -> bool:
@@ -332,38 +340,123 @@ class PromotionDecision:
         return self.decision == PROMOTE
 
 
-def _g_component(max_g: float) -> float:
-    """G değerini G Ceza ölçeğiyle [-1, 1] aralığına ters normalize eder.
+def _as_g(value: Any) -> float | None:
+    """Geçerli G değerini (sonlu, ≥ 0) döndürür; ölçülemiyorsa None döner.
 
-    Ölçek (ağırlık 0.2 bu fonksiyondan SONRA uygulanır):
+    bool sayılmaz; NaN, ±sonsuz, negatif ve sayı olmayan değerler geçersizdir.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0.0:
+        return None
+    return number
 
-    * ``g ≤ G_IDEAL (1.0)`` → 1.0 (yumuşak uçuş tam puan).
-    * ``1.0 < g ≤ G_TARGET (3.0)`` → 1.0'dan 0.0'a lineer (karar 16 sınırı).
-    * ``g > G_TARGET`` → sert ceza: 0.0'dan -1.0'a lineer, ``G_HARD (4.0)``
-      üzerinde doygun (sınır aşısı ödül eğiminin iki katı eğimle cezalanır).
+
+def _as_rate(value: Any) -> float | None:
+    """Sözleşme oranını [0, 1] bandında güvenle okur; ölçülemiyorsa None döner.
+
+    bool sayılmaz; NaN ve sonsuz ölçülemez sayılır.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    return min(1.0, max(0.0, number))
+
+
+def _g_component(max_g: Any) -> float:
+    """G değerini W10 G ceza ölçeğiyle [-1, 0] aralığına indirger.
+
+    Ölçek (ağırlık 0.20 bu fonksiyondan SONRA uygulanır):
+
+    * ``g ≤ G_TARGET (3.0)`` → 0.0 (ödül YOK; 3.0 altı nötr).
+    * ``3.0 < g < 4.0`` → ``−(g − 3.0)`` (doğrusal ceza; g = 3.5 → −0.5).
+    * ``g ≥ G_HARD (4.0)`` → −1.0 (doygun ceza).
+    * ``None`` / geçersiz (NaN, sonsuz, negatif, bool, sayı değil) → 0.0.
 
     Args:
-        max_g: G değeri (``max_g_robust`` ya da geriye uyumlu ``max_g_p99``; ≥ 0).
+        max_g: G değeri (``max_g_land_p90`` / ``max_g_robust`` /
+            ``max_g_p99`` / ``max_g_peak``; ≥ 0).
 
     Returns:
-        [-1, 1] aralığında normalize G bileşeni.
+        [-1, 0] aralığında G ceza bileşeni (pozitif değer döndürmez).
     """
-    if max_g <= G_IDEAL:
-        return 1.0
-    if max_g <= G_TARGET:
-        return (G_TARGET - max_g) / (G_TARGET - G_IDEAL)
-    return max(-1.0, -(max_g - G_TARGET) / G_PENALTY_SPAN)
+    g = _as_g(max_g)
+    if g is None or g <= G_TARGET:
+        return 0.0
+    if g >= G_HARD:
+        return -1.0
+    return -(g - G_TARGET)
+
+
+def _tailstrike_component(rate: Any) -> float:
+    """Tailstrike ceza bileşeni: ``−min(1.0, TAILSTRIKE_PENALTY_RATE·rate)``.
+
+    Oran 0 (ya da None/geçersiz) → 0.0 (ceza yok); oran 0.10'da (2/20 uçuş)
+    bileşen −1.0'a doyar (1/20 → −0.5), daha yüksek oranlarda −1.0 kalır.
+    """
+    parsed = _as_rate(rate)
+    if parsed is None or parsed <= 0.0:
+        return 0.0
+    return -min(1.0, TAILSTRIKE_PENALTY_RATE * parsed)
+
+
+def tailstrike_component(rate: Any) -> float:
+    """Tailstrike oranının ceza bileşeni ([-1, 0]; 0 → 0.0).
+
+    Formül: ``−min(1.0, 10.0·rate)``. Örnek: 0.01 → −0.10, 0.025 (1/40) →
+    −0.25, 0.05 (1/20) → −0.50, 0.10 (2/20) → −1.00 (doygun). Skordaki
+    ağırlıklı katkısı ``WEIGHT_TAILSTRIKE · bileşen`` = 0.10 × bileşen'dir;
+    yani 1/20 uçuş skordan −0.05/1.55, 2/20 −0.10/1.55 götürür (0–2/20
+    bandında doğrusal; W9'daki 1/20'de doyan eşik kaldırıldı).
+
+    Args:
+        rate: Tailstrike oranı (0..1) ya da None/geçersiz.
+
+    Returns:
+        [-1, 0] aralığında ceza bileşeni.
+    """
+    return _tailstrike_component(rate)
+
+
+def second_highest(values: Sequence[Any]) -> float | None:
+    """Geçerli (≥ 0, sonlu) değerlerin 2. en büyüğünü döndürür.
+
+    p90 benzeri göstergeler için (ör. ``max_g_land_p90``): ``max_g_p99``
+    n=20'de maksimuma eşitken 2. en büyük tek uç uçuşu dışarıda bırakır.
+    Tek geçerli değer varsa (n=1) o değerin kendisi döner; hiç geçerli değer
+    yoksa ``None``. Negatif, NaN, ±sonsuz, bool ve sayı olmayan değerler yok
+    sayılır (kırpılmaz, atlanır).
+
+    Args:
+        values: G değerleri (ör. ``flight_summaries.json`` satırlarındaki
+            ``max_g`` ya da ``max_g_land`` alanları).
+
+    Returns:
+        İkinci en büyük geçerli değer ya da ``None``.
+    """
+    valid = [g for g in (_as_g(value) for value in values) if g is not None]
+    if not valid:
+        return None
+    valid.sort(reverse=True)
+    if len(valid) == 1:
+        return valid[0]
+    return valid[1]
 
 
 def robust_max_g(values: Sequence[Any]) -> float | None:
-    """Havuzdaki ``max_g`` değerlerinden sağlam G göstergesi hesaplar.
+    """Havuzdaki ``max_g`` değerlerinden sağlam G göstergesi hesaplanır.
 
     W8 kusuru: ``metrics.engine._percentile`` ``ceil(0.99·(n−1))`` ile n=20'de
     sıralı dizinin maksimumunu verir; tek uç uçuş tüm G bileşenini belirler.
     Sağlam gösterge en yüksek ``ROBUST_G_TOP_N`` (2) değerin ortalamasıdır:
     20 uçuşluk havuzda bir 4.0 g'lık uçuş (kalan 1.2) → 2.6; iki kötü uçuş
-    yine de cezayı taşır. Geçersiz/NaN değerler atlanır; hiç geçerli değer
-    yoksa ``None`` (ölçüm yok — varsayım yapılmaz).
+    yine de cezayı taşır. Geçersiz/NaN/negatif değerler atlanır; hiç geçerli
+    değer yoksa ``None`` (ölçüm yok — varsayım yapılmaz). W10'da G skorunun
+    birincil kaynağı ``max_g_land_p90``dır; bu fonksiyon geriye uyum ve
+    ``max_g_robust`` üretimi için korunur.
 
     Args:
         values: ``max_g`` değerleri (ör. ``flight_summaries.json`` satırlarının
@@ -380,43 +473,16 @@ def robust_max_g(values: Sequence[Any]) -> float | None:
     return sum(top) / len(top)
 
 
-def _as_rate(value: Any) -> float | None:
-    """Sözleşme oranını [0, 1] bandında güvenle okur; ölçülemiyorsa None döner.
-
-    Args:
-        value: Sözlük alan değeri (bool sayılmaz; NaN ölçülemez sayılır).
-
-    Returns:
-        Bande kırpılmış oran ya da ``None`` (ölçüm yok).
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    number = float(value)
-    if math.isnan(number):
-        return None
-    return min(1.0, max(0.0, number))
-
-
-def _as_g(value: Any) -> float | None:
-    """G değerini ≥ 0 olarak güvenle okur; ölçülemiyorsa None döner."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    number = float(value)
-    if math.isnan(number):
-        return None
-    return max(0.0, number)
-
-
 def composite_score(metrics: dict[str, Any]) -> CompositeScore:
     """Ölçüm sözlüğünden ``CompositeScore`` bileşenlerini çözer.
 
     Anahtar eşlemesi: tam başarı için ``success_rate`` (koşum özeti) ya da
     ``full_success_rate`` (A8 ``metrics.json``) — ilk ölçülebilir kazanır;
-    ``partial_success_rate``, ``max_g_p99``, ``max_g_robust`` ve
-    ``tailstrike_rate`` doğrudan adlarıyla okunur. ``max_g_robust`` varsa G
-    bileşeni onu kullanır (yoksa ``max_g_p99`` — eski çağıranlar aynı kalır).
-    Alan yoksa / sayı değilse bileşen ``None`` kalır ve skora girmez (varsayım
-    yok).
+    ``partial_success_rate`` ve ``tailstrike_rate`` doğrudan adlarıyla okunur.
+    G için ``max_g_land_p90``, ``max_g_robust``, ``max_g_p99`` ve
+    ``max_g_peak`` alanları okunur; ``CompositeScore.g_value`` bunlardan ilk
+    dolu/ölçülebilir olanı (bu öncelik sırasıyla) kullanır. Alan yoksa / sayı
+    değilse bileşen ``None`` kalır ve skorda 0 sayılır (payda sabit 1.55).
 
     Args:
         metrics: Koşum özeti ya da ``metrics.json`` sözleşme sözlüğü.
@@ -430,75 +496,298 @@ def composite_score(metrics: dict[str, Any]) -> CompositeScore:
         if candidate is not None:
             success = candidate
             break
+    g_values = {key: _as_g(metrics.get(key)) for key in _G_KEYS}
     return CompositeScore(
         success_rate=success,
         partial_success_rate=_as_rate(metrics.get("partial_success_rate")),
-        max_g_p99=_as_g(metrics.get("max_g_p99")),
+        max_g_p99=g_values["max_g_p99"],
         tailstrike_rate=_as_rate(metrics.get("tailstrike_rate")),
-        max_g_robust=_as_g(metrics.get("max_g_robust")),
+        max_g_robust=g_values["max_g_robust"],
+        max_g_land_p90=g_values["max_g_land_p90"],
+        max_g_peak=g_values["max_g_peak"],
     )
 
 
 def score(metrics: dict[str, Any]) -> float:
     """Ölçüm sözlüğünü bileşik şampiyon skoruna indirger (0..1, mono yukarı).
 
-    ``CompositeScore`` ağırlık tablosunu uygular: başarı ×1.0 + yarı başarı
-    ×0.5 + G (ters, ceza ölçekli; ``max_g_robust`` varsa o, yoksa
-    ``max_g_p99``) ×0.2 − tailstrike cezası (yalnız oran > 0 iken ×0.2);
-    ölçülebilir bileşen ağırlığına normalize edilir. Aynı sözlük her zaman
-    aynı skoru verir (deterministik; rastgelelik yok).
+    W10 formülü: ``kırp((1.0·başarı + 0.25·yarı + 0.20·G_ceza +
+    0.10·TS_ceza) / 1.55, 0, 1)``; eksik anahtarlar 0 sayılır. Aynı sözlük her
+    zaman aynı skoru verir (deterministik; rastgelelik yok).
 
     Args:
         metrics: Koşum özeti ya da ``metrics.json`` sözleşme sözlüğü.
 
     Returns:
-        0..1 aralığında bileşik skor; hiçbir bileşen ölçülemezse 0.0.
+        0..1 aralığında bileşik skor; hiçbir bileşen yoksa 0.0.
     """
     return composite_score(metrics).value
 
 
+def _outcome_rank(outcome: Any) -> int:
+    """Sonuç sırası: full=2, partial=1, failure (ve bilinmeyen)=0."""
+    if isinstance(outcome, str):
+        return _OUTCOME_RANKS.get(outcome.strip().lower(), 0)
+    return 0
+
+
+def _mcnemar_exact_one_sided(b: int, c: int) -> float:
+    """Tek yönlü kesin McNemar p-değeri (b > c için; b ≤ c ya da b+c=0 → 1.0).
+
+    ``p = sum_{k=b}^{b+c} C(b+c, k) · 0.5^(b+c)``.
+    """
+    discordant = b + c
+    if discordant == 0 or b <= c:
+        return 1.0
+    tail = sum(math.comb(discordant, k) for k in range(b, discordant + 1))
+    return tail / (2**discordant)
+
+
+def paired_outcome_stats(
+    candidate_summaries: Sequence[Mapping[str, Any]],
+    incumbent_summaries: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Eşleştirilmiş uçuş özetlerinden paired b/c, SE ve kesin McNemar üretir.
+
+    Uçuşlar ``scenario_id`` ile eşleşir (CRN: aday ve şampiyon aynı senaryo
+    havuzunda koşulur). Sonuç sırası full=2, partial=1, failure=0;
+    ``b`` = adayın daha iyi olduğu çift sayısı, ``c`` = adayın daha kötü
+    olduğu çift sayısı, ``n`` = eşleşen çift sayısı. Uçuş başına skor katkısı
+    ``s(full)=1.0/1.55``, ``s(partial)=0.25/1.55``, ``s(fail)=0.0``;
+    ``d_i = s(aday) − s(şampiyon)``, ``delta_flight_score = ortalama(d)``,
+    ``se = std(d, ddof=1) / sqrt(n)`` (n < 2 → ``None``).
+
+    ``p_value`` tek yönlü kesin McNemar'dır: ``b > c`` için
+    ``sum_{k=b}^{b+c} C(b+c, k) · 0.5^(b+c)``; ``b ≤ c`` ya da ``b+c=0`` → 1.0.
+    ``n_incumbent_only`` = şampiyon özetinde olup aday özetinde eşleşmeyen
+    (yalnız şampiyona özgü) senaryo sayısı; adaya özgü fazla satırlar
+    eşleşmeye girmez. Aynı ``scenario_id`` birden çok kez geçerse ilk satır
+    kullanılır. Bilinmeyen/eksik ``outcome`` failure (0) sayılır.
+
+    Args:
+        candidate_summaries: Adayın uçuş özeti satırları (sözlükler;
+            ``scenario_id`` ve ``outcome`` alanları okunur).
+        incumbent_summaries: Şampiyonun aynı havuzdaki uçuş özeti satırları.
+
+    Returns:
+        ``{"b", "c", "n", "delta_flight_score", "se", "p_value",
+        "n_incumbent_only"}`` sözlüğü (``se`` n < 2 ise ``None``).
+    """
+    candidate_by_id: dict[str, Mapping[str, Any]] = {}
+    for row in candidate_summaries:
+        if not isinstance(row, Mapping):
+            continue
+        scenario_id = row.get("scenario_id")
+        if scenario_id is None:
+            continue
+        candidate_by_id.setdefault(str(scenario_id), row)
+    incumbent_by_id: dict[str, Mapping[str, Any]] = {}
+    for row in incumbent_summaries:
+        if not isinstance(row, Mapping):
+            continue
+        scenario_id = row.get("scenario_id")
+        if scenario_id is None:
+            continue
+        incumbent_by_id.setdefault(str(scenario_id), row)
+
+    b = 0
+    c = 0
+    diffs: list[float] = []
+    for scenario_id, incumbent_row in incumbent_by_id.items():
+        candidate_row = candidate_by_id.get(scenario_id)
+        if candidate_row is None:
+            continue
+        candidate_rank = _outcome_rank(candidate_row.get("outcome"))
+        incumbent_rank = _outcome_rank(incumbent_row.get("outcome"))
+        if candidate_rank > incumbent_rank:
+            b += 1
+        elif candidate_rank < incumbent_rank:
+            c += 1
+        diffs.append(_OUTCOME_SCORES[candidate_rank] - _OUTCOME_SCORES[incumbent_rank])
+
+    n = len(diffs)
+    n_incumbent_only = sum(
+        1 for scenario_id in incumbent_by_id if scenario_id not in candidate_by_id
+    )
+    delta_flight_score = sum(diffs) / n if n else 0.0
+    se: float | None
+    if n < 2:
+        se = None
+    else:
+        variance = sum((diff - delta_flight_score) ** 2 for diff in diffs) / (n - 1)
+        se = math.sqrt(variance) / math.sqrt(n)
+    return {
+        "b": b,
+        "c": c,
+        "n": n,
+        "delta_flight_score": delta_flight_score,
+        "se": se,
+        "p_value": _mcnemar_exact_one_sided(b, c),
+        "n_incumbent_only": n_incumbent_only,
+    }
+
+
+def _normalize_veto_reasons(veto_reasons: Sequence[str] | str | None) -> tuple[str, ...]:
+    """Veto gerekçelerini boş olmayan ``tuple[str, ...]`` biçimine getirir."""
+    if not veto_reasons:
+        return ()
+    if isinstance(veto_reasons, str):
+        stripped = veto_reasons.strip()
+        return (stripped,) if stripped else ()
+    return tuple(str(reason) for reason in veto_reasons if str(reason).strip())
+
+
+def _promotion_threshold(se: float | None, z: float) -> float:
+    """Karar eşiği: ``se`` yoksa ``PROMOTION_MARGIN``, varsa ``max(MARGIN, z·se)``.
+
+    NaN ya da negatif ``se`` geçersiz sayılır (tie-breaker eşiğine düşülür);
+    ``se = 0`` da eşiği ``PROMOTION_MARGIN``e indirir.
+    """
+    if se is None:
+        return PROMOTION_MARGIN
+    se_value = float(se)
+    if math.isnan(se_value) or se_value <= 0.0:
+        return PROMOTION_MARGIN
+    z_se = float(z) * se_value
+    if math.isnan(z_se):
+        return PROMOTION_MARGIN
+    return max(PROMOTION_MARGIN, z_se)
+
+
+def _evaluate_promotion(
+    candidate: dict[str, Any],
+    incumbent: dict[str, Any],
+    *,
+    se: float | None = None,
+    veto_reasons: Sequence[str] = (),
+    z: float = PROMOTION_Z,
+) -> tuple[str, float, float, float, float, tuple[str, ...]]:
+    """Sınıflandırma çekirdeği: (sınıf, aday skoru, şampiyon skoru, fark, eşik, veto).
+
+    Sınıf ``PROMOTE`` / ``HOLD`` / ``GRAY`` değerlerinden biridir. Gri bölge
+    yalnız ``se`` verilmişken ve ``PROMOTION_MARGIN < margin ≤ z·se`` iken
+    oluşur (``z·se < PROMOTION_MARGIN`` ise hiç gri bölge yoktur; mikro fark
+    tie-breaker nedeniyle ``HOLD``).
+    """
+    reasons = _normalize_veto_reasons(veto_reasons)
+    candidate_score = score(candidate)
+    incumbent_score = score(incumbent)
+    margin = candidate_score - incumbent_score
+    threshold = _promotion_threshold(se, z)
+    if reasons:
+        return HOLD, candidate_score, incumbent_score, margin, threshold, reasons
+    if margin <= 0.0:
+        return HOLD, candidate_score, incumbent_score, margin, threshold, reasons
+    if margin > threshold:
+        return PROMOTE, candidate_score, incumbent_score, margin, threshold, reasons
+    if se is not None and margin > PROMOTION_MARGIN:
+        return GRAY, candidate_score, incumbent_score, margin, threshold, reasons
+    return HOLD, candidate_score, incumbent_score, margin, threshold, reasons
+
+
+def classify_promotion(
+    candidate: dict[str, Any],
+    incumbent: dict[str, Any],
+    *,
+    se: float | None = None,
+    veto_reasons: Sequence[str] = (),
+    z: float = PROMOTION_Z,
+) -> str:
+    """Aday/şampiyon kıyasını sınıflandırır: ``"promoted"``, ``"held"``, ``"gray"``.
+
+    Sıra: (1) ``veto_reasons`` boş değilse → ``"held"``; (2) ``margin ≤ 0`` →
+    ``"held"``; (3) ``eşik = max(PROMOTION_MARGIN, z·se)`` (``se`` yoksa
+    ``PROMOTION_MARGIN``), ``margin > eşik`` → ``"promoted"``; (4) ``se``
+    verilmiş ve ``PROMOTION_MARGIN < margin ≤ z·se`` → ``"gray"`` (onay havuzu
+    gerekli); (5) aksi halde ``"held"``.
+
+    Args:
+        candidate: Aday neslin ölçüm sözlüğü (``score`` girdisi).
+        incumbent: Mevcut şampiyonun ölçüm sözlüğü (eşleştirilmiş havuz).
+        se: Farkın standart hatası (``paired_outcome_stats`` → ``se``);
+            verilmezse yalnız tie-breaker eşiği uygulanır.
+        veto_reasons: Güvenlik vetosu gerekçeleri; boş değilse karar ``"held"``.
+        z: Anlamlılık çarpanı (varsayılan ``PROMOTION_Z = 1.645``).
+
+    Returns:
+        ``PROMOTE`` (``"promoted"``), ``HOLD`` (``"held"``) ya da ``GRAY``
+        (``"gray"``).
+    """
+    classification, _candidate, _incumbent, _margin, _threshold, _reasons = (
+        _evaluate_promotion(
+            candidate, incumbent, se=se, veto_reasons=veto_reasons, z=z
+        )
+    )
+    return classification
+
+
 def decide_promotion(
-    candidate: dict[str, Any], incumbent: dict[str, Any]
+    candidate: dict[str, Any],
+    incumbent: dict[str, Any],
+    *,
+    se: float | None = None,
+    veto_reasons: Sequence[str] = (),
+    z: float = PROMOTION_Z,
 ) -> PromotionDecision:
     """Aday ile şampiyonu kıyaslar ve yükseltme kararını üretir.
 
-    Kural: ``score(candidate) > score(incumbent) + PROMOTION_MARGIN`` ise
-    ``PROMOTE``; aksi halde ``HOLD``. Eşik (%0.01 pp = 0.0001 skor birimi)
-    tie-breaker'dır: küçük havuz gürültüsünde kura-üstü farklar şampiyon
-    değiştiremez. HOLD'da şampiyon tanımı zincirde KALIR — sürücü sonraki
-    evrim turunu şampiyon tanımından tekrar türetir (tekrar-sarma; son
-    tanımdan değil). Karar ASLA gerilemeyi onaylamaz: skoru eşik altında
-    kalan her aday tutulur (gerileme koruması). Çağıran (``multigen``) iki
-    sözlüğü de aynı senaryo havuzundan (eşleştirilmiş/CRN) üretir.
+    ``classify_promotion`` ile aynı çekirdeği kullanır: veto → ``HOLD`` (not
+    veto gerekçelerini taşır); gri bölge → ``HOLD`` (``gray=True``, not
+    "onay havuzu gerekli" içerir); ``promoted`` → ``PROMOTE``; aksi halde
+    ``HOLD``. ``PromotionDecision.decision`` her durumda yalnız ``PROMOTE``
+    (``"promoted"``) ya da ``HOLD`` (``"held"``) değerini alır; gri bölge
+    ayrımı ``gray`` alanındadır. Karar ASLA gerilemeyi onaylamaz: ``margin ≤ 0``
+    olan aday her zaman tutulur (gerileme koruması).
 
     Args:
         candidate: Aday neslin ölçüm sözlüğü (koşum özeti biçimi).
         incumbent: Mevcut şampiyonun ölçüm sözlüğü (eşleştirilmiş koşum özeti).
+        se: Farkın standart hatası (``paired_outcome_stats`` → ``se``).
+        veto_reasons: Güvenlik vetosu gerekçeleri (ör. hard landing/crash
+            artışı); boş değilse karar ``HOLD`` olur ve gerekçeler saklanır.
+        z: Anlamlılık çarpanı (varsayılan ``PROMOTION_Z = 1.645``).
 
     Returns:
-        Skorlar, fark, eşik ve Türkçe gerekçeyi taşıyan ``PromotionDecision``.
+        Skorlar, fark, eşik, ``se``, ``veto_reasons``, ``gray`` ve Türkçe
+        gerekçeyi taşıyan ``PromotionDecision``.
     """
-    candidate_score = score(candidate)
-    incumbent_score = score(incumbent)
-    margin = candidate_score - incumbent_score
-    promoted = margin > PROMOTION_MARGIN
-    if promoted:
+    classification, candidate_score, incumbent_score, margin, threshold, reasons = (
+        _evaluate_promotion(
+            candidate, incumbent, se=se, veto_reasons=veto_reasons, z=z
+        )
+    )
+    se_value = None if se is None else float(se)
+    if classification == PROMOTE:
         note = (
             f"aday skoru {candidate_score:.6f}, şampiyon {incumbent_score:.6f} "
-            f"+ eşik {PROMOTION_MARGIN:.4f} → şampiyon değişir "
-            f"(fark {margin:+.6f})"
+            f"+ eşik {threshold:.6f} → şampiyon değişir (fark {margin:+.6f})"
+        )
+    elif classification == GRAY:
+        note = (
+            f"aday skoru {candidate_score:.6f}, şampiyon {incumbent_score:.6f} "
+            f"(fark {margin:+.6f}) z·SE eşiği {threshold:.6f} altında → gri bölge: "
+            "onay havuzu gerekli, şampiyon korunur"
+        )
+    elif reasons:
+        note = (
+            f"veto: {'; '.join(reasons)} → şampiyon korunur "
+            f"(aday skoru {candidate_score:.6f}, şampiyon {incumbent_score:.6f}, "
+            f"fark {margin:+.6f})"
         )
     else:
         note = (
             f"aday skoru {candidate_score:.6f}, şampiyon {incumbent_score:.6f} "
-            f"+ eşik {PROMOTION_MARGIN:.4f} eşiğini aşamadı → şampiyon korunur, "
+            f"+ eşik {threshold:.6f} eşiğini aşamadı → şampiyon korunur, "
             "sonraki tur şampiyon tanımından türetilir (gerileme koruması)"
         )
     return PromotionDecision(
-        decision=PROMOTE if promoted else HOLD,
+        decision=PROMOTE if classification == PROMOTE else HOLD,
         candidate_score=candidate_score,
         incumbent_score=incumbent_score,
         margin=margin,
-        threshold=PROMOTION_MARGIN,
+        threshold=threshold,
         note=note,
+        se=se_value,
+        veto_reasons=reasons,
+        gray=classification == GRAY,
     )

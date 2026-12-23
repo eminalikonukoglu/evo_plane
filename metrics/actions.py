@@ -5,8 +5,11 @@ plan.md §4 akışının Adım 6 güncelleme hedefine çevirir — bu döngünü
 budur: fiziksel kök neden AeroSandbox gövde optimizasyonuna (A2), kontrol
 kök neden PX4 kazanç/yapı güncellemesine (A5) gider.
 
-Kural tablosu ``ACTION_TABLE`` statiktir ve şeffaftır; her etiket 1–3
-aksiyon taşır. Ağırlık (0–1) önceliktir ve plan.md §4/§7'deki güncelleme
+Kural tablosu ``ACTION_TABLE`` statiktir ve şeffaftır; her etiket 1–8
+aksiyon taşır (W10: kalan 19 otopilot kazancı hedefi 11 RCA satırına
+dağıtıldı; ``flare.speed_law_block`` ölü yapı aksiyonu tablodan çıkarıldı,
+eski ``autopilot_def``'ler için ``px4_twin.evolve.GAIN_TARGET_MAP`` kaydı
+kaldı). Ağırlık (0–1) önceliktir ve plan.md §4/§7'deki güncelleme
 yönlendirmesini izler: kök nedenin kendi kategorisindeki birincil aksiyon
 0.90, destekleyici aynı-kategori aksiyon 0.60, yardımcı aksiyon 0.40.
 Aksiyon hedefleri F-16 taban çizgisine (``docs/jet_model_scan.md``: kanat
@@ -152,6 +155,28 @@ ACTION_TABLE: dict[str, tuple[EvolutionAction, ...]] = {
             ),
             source_cause=RCA_ENGINE_OUT_RECOVERY_INSUFFICIENT,
         ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="yaw_head_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Yaw başlık koordinasyon kazancı (fw_yaw_head_kp) yükseltilerek tek "
+                "motor asimetrisinde burun-yön SP otoritesi artırılır."
+            ),
+            source_cause=RCA_ENGINE_OUT_RECOVERY_INSUFFICIENT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="yaw_pid.ki",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Toplamsal crab trim integrali (fw_yaw_rate_ki; varsayılan 0) motor "
+                "kaybının kalıcı yaw trimini kapatır; toplamsal adım 0'dan açar."
+            ),
+            source_cause=RCA_ENGINE_OUT_RECOVERY_INSUFFICIENT,
+        ),
     ),
     RCA_LATE_FLARE: (
         EvolutionAction(
@@ -212,6 +237,29 @@ ACTION_TABLE: dict[str, tuple[EvolutionAction, ...]] = {
                 "Yardımcı kontrol katkısı: yönlendirme kazancı yükseltilerek doyum "
                 "eşiği geç erişilir; kök neden fiziksel olduğundan gövde "
                 "aksiyonları önceliklidir (plan.md §4 dalı)."
+            ),
+            source_cause=RCA_RUDDER_SATURATION_CROSSWIND,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="yaw_head_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Dümen koordinasyon başlık kazancı (fw_yaw_head_kp) artırılarak 25+ kt "
+                "yan rüzgârda burun-yön SP otoritesi güçlendirilir."
+            ),
+            source_cause=RCA_RUDDER_SATURATION_CROSSWIND,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="yaw_pid.ki",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Yan rüzgârda kalıcı crab trimini toplamsal integral üyesi "
+                "(fw_yaw_rate_ki; varsayılan 0) taşır; P dümen yetkisi doyuma "
+                "yakınken trim ofseti üretir."
             ),
             source_cause=RCA_RUDDER_SATURATION_CROSSWIND,
         ),
@@ -279,6 +327,72 @@ ACTION_TABLE: dict[str, tuple[EvolutionAction, ...]] = {
             ),
             source_cause=RCA_TRAJECTORY_TRACKING_WEAKNESS,
         ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="heading_pid.ki",
+            direction=Direction.INCREASE,
+            weight=0.60,
+            rationale=(
+                "Rota PI integral üyesi (fw_roll_head_ki) kalıcı rota hatasını "
+                "(yan rüzgâr/trim) sıfıra çeker; yol noktası sapması birikmez."
+            ),
+            source_cause=RCA_TRAJECTORY_TRACKING_WEAKNESS,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="roll_att_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.60,
+            rationale=(
+                "Tutum→p rate iç döngü kazancı (fw_roll_att_kp) artırılarak bank "
+                "komutu yörünge sapmasında daha çevik izlenir."
+            ),
+            source_cause=RCA_TRAJECTORY_TRACKING_WEAKNESS,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="roll_att_pid.ki",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Kanat tutum integrali (fw_roll_att_ki) aileron trim/denge sapmasını "
+                "kapatır; kalıcı bank biası azalır."
+            ),
+            source_cause=RCA_TRAJECTORY_TRACKING_WEAKNESS,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="xtk_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.60,
+            rationale=(
+                "Enine-iz PD oransal kazancı (fw_roll_xtk_kp) cross-track hatasını "
+                "doğrudan bank komutuna çevirir (cross_m beslenirse)."
+            ),
+            source_cause=RCA_TRAJECTORY_TRACKING_WEAKNESS,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="xtk_pid.kd",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Enine-iz sönümleme kazancı (fw_roll_xtk_kd) yaklaşma salınımını "
+                "bastırır; enine-iz PD çiftinin D ayağı."
+            ),
+            source_cause=RCA_TRAJECTORY_TRACKING_WEAKNESS,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="xtk_pid.ki",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Enine-iz integral kazancı (fw_roll_xtk_ki) kalıcı yanal ofseti "
+                "sıfırlar; kapalı-crab trimini integral üyesi taşır."
+            ),
+            source_cause=RCA_TRAJECTORY_TRACKING_WEAKNESS,
+        ),
     ),
     RCA_WIND_SHEAR_ENERGY_MGMT: (
         EvolutionAction(
@@ -315,6 +429,39 @@ ACTION_TABLE: dict[str, tuple[EvolutionAction, ...]] = {
             ),
             source_cause=RCA_WIND_SHEAR_ENERGY_MGMT,
         ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="pitch_alt_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "İrtifa→pitch dış döngü kazancı (fw_pitch_alt_kp) shear sırasında "
+                "irtifa kaybına daha hızlı pitch yanıtı verir."
+            ),
+            source_cause=RCA_WIND_SHEAR_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="pitch_att_pid.ki",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Pitch tutum integrali (fw_pitch_att_ki; varsayılan 0, toplamsal) "
+                "trim sapmasını kapatarak shear sonrası pitch takibini düzeltir."
+            ),
+            source_cause=RCA_WIND_SHEAR_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="throttle_pid.ki",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Hız PI integral üyesi (fw_throttle_ki) ani enerji kaybında kalıcı "
+                "hız hatasını kapatır."
+            ),
+            source_cause=RCA_WIND_SHEAR_ENERGY_MGMT,
+        ),
     ),
     # --- W4 genişlemesi (plan.md w4_five_agent_plan.md §2c/§3) ---------------
     # Kalıntı outcome reason'ları (a4 üretimi: no_touchdown_float /
@@ -338,14 +485,35 @@ ACTION_TABLE: dict[str, tuple[EvolutionAction, ...]] = {
             source_cause=RCA_FLARE_SPEED_LAW,
         ),
         EvolutionAction(
-            action_type=ActionType.AUTOPILOT_STRUCTURE,
-            target_param="flare.speed_law_block",
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="pitch_att_pid.kp",
             direction=Direction.INCREASE,
             weight=0.60,
             rationale=(
-                "Yapı değişikliği: flare penceresine yaklaşma-hız yasası bloğu "
-                "eklenir; kazanç tek başına hız referansını taşımazsa yasa kontrol "
-                "ağacına yazılır (karar 12: kazanç + yapı)."
+                "Flare penceresinde tutum→q kazancı (fw_pitch_att_kp) artırılarak "
+                "burun-yukarı flare yanıtı güçlendirilir."
+            ),
+            source_cause=RCA_FLARE_SPEED_LAW,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="pitch_rate_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.60,
+            rationale=(
+                "Pitch rate sönümleme kazancı (fw_pitch_rate_kp) flare sırasında q "
+                "salınımını bastırır; oturma tutumu daha kararlıdır."
+            ),
+            source_cause=RCA_FLARE_SPEED_LAW,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="pitch_att_pid.ki",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Pitch tutum integrali (fw_pitch_att_ki; varsayılan 0, toplamsal) "
+                "flare trim sapmasını taşır."
             ),
             source_cause=RCA_FLARE_SPEED_LAW,
         ),
@@ -375,6 +543,28 @@ ACTION_TABLE: dict[str, tuple[EvolutionAction, ...]] = {
             ),
             source_cause=RCA_APPROACH_ENERGY_EXCESS,
         ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="speedbrake_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.60,
+            rationale=(
+                "Hız freni kazancı (speedbrake_kp) artırılarak fazla yaklaşma "
+                "enerjisi hızla sönümlenir (deploy kesri per kt aşırı hız)."
+            ),
+            source_cause=RCA_APPROACH_ENERGY_EXCESS,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="throttle_pid.ki",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Gaz PI integral üyesi (fw_throttle_ki) kalıcı aşırı-hız hatasını "
+                "kapatır; wind_shear_energy_mgmt / shear_energy_mgmt ile birleşir."
+            ),
+            source_cause=RCA_APPROACH_ENERGY_EXCESS,
+        ),
     ),
     RCA_LATERAL_ENERGY_MGMT: (
         EvolutionAction(
@@ -399,6 +589,72 @@ ACTION_TABLE: dict[str, tuple[EvolutionAction, ...]] = {
                 "geçişinde yuvarlanma salınımı bastırılır; "
                 "trajectory_tracking_weakness kök nedeni aynı hedefi paylaşır ve "
                 "birleşir."
+            ),
+            source_cause=RCA_LATERAL_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="roll_att_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.60,
+            rationale=(
+                "Yanal enerji birikiminde tutum→p kazancı (fw_roll_att_kp) GA "
+                "geçişinde bank otoritesini artırır."
+            ),
+            source_cause=RCA_LATERAL_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="steer_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Yerde burun tekeri P kazancı (steer_kp) yan rüzgârda merkez hattı "
+                "takibini güçlendirir."
+            ),
+            source_cause=RCA_LATERAL_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="steer_pid.kd",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Burun tekeri D kazancı (steer_kd) yerde yaw hızı sönümlemesini "
+                "artırır; yanal savrulmayı erken keser."
+            ),
+            source_cause=RCA_LATERAL_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="steer_pid.ki",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Burun tekeri PI integral üyesi (steer_ki) kalıcı yanal savurmayı "
+                "kapatır."
+            ),
+            source_cause=RCA_LATERAL_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="steer.kcross",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Pist merkez hattı oransal kazancı (steer_kcross) cross_m sapmasını "
+                "daha güçlü düzeltir."
+            ),
+            source_cause=RCA_LATERAL_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="steer.kcross_ki",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Pist merkez hattı integral kazancı (steer_kcross_ki) yerde kalıcı "
+                "enine ofseti sıfırlar."
             ),
             source_cause=RCA_LATERAL_ENERGY_MGMT,
         ),
@@ -441,6 +697,61 @@ ACTION_TABLE: dict[str, tuple[EvolutionAction, ...]] = {
             ),
             source_cause=RCA_SHEAR_ENERGY_MGMT,
         ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="pitch_alt_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "İrtifa dış döngü kazancı (fw_pitch_alt_kp) shear dalışında irtifa "
+                "hatasını daha hızlı kapatır."
+            ),
+            source_cause=RCA_SHEAR_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="pitch_att_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Tutum→q kazancı (fw_pitch_att_kp) shear dalışından çıkışta pitch "
+                "yanıtını güçlendirir."
+            ),
+            source_cause=RCA_SHEAR_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="pitch_rate_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Pitch rate sönümü (fw_pitch_rate_kp) shear manevrasında q "
+                "salınımını bastırır."
+            ),
+            source_cause=RCA_SHEAR_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="throttle_pid.ki",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Gaz PI integral üyesi (fw_throttle_ki) shear sonrası kalıcı hız "
+                "hatasını kapatır."
+            ),
+            source_cause=RCA_SHEAR_ENERGY_MGMT,
+        ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="speedbrake_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Hız freni kazancı (speedbrake_kp) dalışta aşırı hızı daha çabuk "
+                "keser."
+            ),
+            source_cause=RCA_SHEAR_ENERGY_MGMT,
+        ),
     ),
     RCA_HEAVY_SHEAR_CRASH: (
         EvolutionAction(
@@ -477,6 +788,17 @@ ACTION_TABLE: dict[str, tuple[EvolutionAction, ...]] = {
             ),
             source_cause=RCA_HEAVY_SHEAR_CRASH,
         ),
+        EvolutionAction(
+            action_type=ActionType.AUTOPILOT_GAIN,
+            target_param="speedbrake_pid.kp",
+            direction=Direction.INCREASE,
+            weight=0.40,
+            rationale=(
+                "Hız freni kazancı (speedbrake_kp) ağır shear dalışında hızı daha "
+                "erken keserek dinamik basınç yükünü azaltır."
+            ),
+            source_cause=RCA_HEAVY_SHEAR_CRASH,
+        ),
     ),
 }
 
@@ -504,12 +826,19 @@ _ROUTING_LABELS: dict[ActionType, str] = {
 }
 
 
+#: Bir RCA etiketinin taşıyabileceği en fazla aksiyon (W10: kazanç hedefleri
+#: 11 etikete dağıtıldığından 3'ten 8'e çıkarıldı; en kalabalık satırlar
+#: trajectory_tracking_weakness, lateral_energy_mgmt ve shear_energy_mgmt = 8).
+_MAX_ACTIONS_PER_LABEL: int = 8
+
+
 def _validate_table() -> None:
     """Tabloyu içe aktarımda doğrular: birebir etiket eşleşmesi ve ağırlıklar.
 
     ``ACTION_TABLE`` anahtarları ``metrics.engine`` RCA etiketleriyle birebir
     eşleşmek zorundadır (yeni etiket eklenirse tablonun da güncellenmesi
-    import anında yakalanır).
+    import anında yakalanır). Her satır 1–``_MAX_ACTIONS_PER_LABEL`` aksiyon
+    taşır; aynı satırda aynı hedef iki kez bulunamaz.
     """
     expected = {
         RCA_APPROACH_ENERGY_EXCESS,
@@ -530,9 +859,17 @@ def _validate_table() -> None:
     if dangling:
         raise RuntimeError(f"RCA_ALIASES bilinmeyen etikete gidiyor: {sorted(dangling)}")
     for label, actions in ACTION_TABLE.items():
-        if not 1 <= len(actions) <= 3:
-            raise RuntimeError(f"{label}: aksiyon sayısı 1-3 bandı dışında")
+        if not 1 <= len(actions) <= _MAX_ACTIONS_PER_LABEL:
+            raise RuntimeError(
+                f"{label}: aksiyon sayısı 1-{_MAX_ACTIONS_PER_LABEL} bandı dışında"
+            )
+        seen_targets: set[str] = set()
         for action in actions:
+            if action.target_param in seen_targets:
+                raise RuntimeError(
+                    f"{label}: hedef satır içinde tekrar ediyor: {action.target_param!r}"
+                )
+            seen_targets.add(action.target_param)
             if not 0.0 < action.weight <= 1.0:
                 raise RuntimeError(f"{label}: ağırlık (0, 1] dışında: {action.weight}")
             if action.source_cause != label:
@@ -652,6 +989,42 @@ def _merge_actions(actions: list[EvolutionAction]) -> list[EvolutionAction]:
     return merged
 
 
+#: Etkin-parametre çakışma çiftleri: iki A7 hedefi de aynı fiziksel
+#: parametreyi (YAKLAŞMA fazı hızı) zıt yönlerde sürer. Çift birlikte
+#: önerilirse net etki sıfır olur; ``recommend`` ikisini birden eler.
+_EFFECTIVE_TARGET_CONFLICTS: tuple[tuple[str, str], ...] = (
+    ("approach.speed_margin_kt", "profile.approach_speed"),
+)
+
+
+def _drop_conflicting_effective_targets(
+    actions: list[EvolutionAction],
+) -> list[EvolutionAction]:
+    """Etkin parametreye zıt yönde giden hedef çiftlerini listeden eler.
+
+    Tekilleştirme kuralı (W10): ``approach.speed_margin_kt`` (görev profili
+    hız payı, INCREASE) ve ``profile.approach_speed`` (profil yaklaşma hızı,
+    DECREASE) ikisi de YAKLAŞMA fazının hızına iner. İkisi aynı öneri
+    listesinde ve ZIT yönlerde yer alıyorsa biri diğerini iptal eder (net 0
+    hareket); bu yüzden çiftin İKİSİ de listeden düşürülür. Tek başına
+    (ya da aynı yönde) gelen hedef korunur.
+    """
+    by_target = {action.target_param: action for action in actions}
+    dropped: set[str] = set()
+    for left, right in _EFFECTIVE_TARGET_CONFLICTS:
+        left_action = by_target.get(left)
+        right_action = by_target.get(right)
+        if (
+            left_action is not None
+            and right_action is not None
+            and left_action.direction is not right_action.direction
+        ):
+            dropped.update((left, right))
+    if not dropped:
+        return actions
+    return [action for action in actions if action.target_param not in dropped]
+
+
 def recommend(evidence: dict[str, Any]) -> list[EvolutionAction]:
     """Kök neden kanıtını evrim aksiyonlarına çevirir (plan.md §4 Adım 6).
 
@@ -667,6 +1040,12 @@ def recommend(evidence: dict[str, Any]) -> list[EvolutionAction]:
     Davranış: her etiketin tablo aksiyonları toplanır, aynı (tür, hedef)
     çifti birleştirilir (ağırlık toplamı, tavan 1.0; gerekçe birleşik),
     sonuç ağırlığa göre azalan, eşitlikte (tür, hedef) alfabetik sıralanır.
+
+    Etkin-parametre tekilleştirme kuralı (W10): ``approach.speed_margin_kt``
+    ve ``profile.approach_speed`` ikisi de YAKLAŞMA fazı hızını sürer
+    (birincisi hız payı ekler → INCREASE, ikincisi profili düşürür →
+    DECREASE). İkisi birlikte önerilir ve yönleri ZIT ise net 0 hareket
+    üretmemek için İKİSİ DE listeden elenir; tek başına gelen hedef korunur.
 
     Bilinmeyen etiket ``ValueError``; tip ihlali ``TypeError`` fırlatır.
     Boş etiket listesi boş liste döndürür (aksiyon üretme = döngünün bu
@@ -688,8 +1067,9 @@ def recommend(evidence: dict[str, Any]) -> list[EvolutionAction]:
         return []
 
     merged = _merge_actions(collected)
+    resolved = _drop_conflicting_effective_targets(merged)
     return sorted(
-        merged,
+        resolved,
         key=lambda action: (-action.weight, str(action.action_type), action.target_param),
     )
 

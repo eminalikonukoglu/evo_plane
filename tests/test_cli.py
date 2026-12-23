@@ -70,6 +70,18 @@ def test_parser_traces_every_subcommand() -> None:
     assert bare_gens.no_paired is False  # W9-B3: eşleştirilmiş değerlendirme varsayılan açık
     unpaired = parser.parse_args(["run-gens", "--no-paired"])
     assert unpaired.no_paired is True
+    # W10 bayrakları: --resume, --init-from, --cruise-speedup
+    assert bare_gens.resume is False
+    assert bare_gens.init_from is None
+    assert bare_gens.cruise_speedup == 1.0
+    w10 = parser.parse_args(
+        ["run-gens", "--resume", "--init-from", "artifacts/gen0_run/gen_000",
+         "--cruise-speedup", "4", "--max-minutes", "0"]
+    )
+    assert w10.resume is True
+    assert w10.init_from == "artifacts/gen0_run/gen_000"
+    assert w10.cruise_speedup == 4.0
+    assert w10.max_minutes == 0.0
     bare_run0 = parser.parse_args(["run-gen0"])
     assert (bare_run0.count, bare_run0.seed, bare_run0.evolve) == (3, 42, False)
 
@@ -264,8 +276,11 @@ def test_run_gens_passes_early_stop_and_base_twin_flags(
     assert "Twin modu        : gen_000 fallback" in dry_out
     assert "erken duruş kapalı" in dry_out
     assert "Eşleştirilmiş değ.: açık" in dry_out
-    assert "×0.2" in dry_out and "üst-2 ort." in dry_out
+    # W10 skor formülü + gri bölge onayı + vetolar + tekrar tespiti dry-run'da görünür
+    assert "×0.25" in dry_out and "1.55" in dry_out
+    assert "Gri bölge onayı" in dry_out and "Güvenlik vetoları" in dry_out
     assert "Tekrar tespiti" in dry_out
+    assert "SEYIR hız çarpanı: ×1" in dry_out
 
     code5 = cli.main(["run-gens", "--n", "2", "--dry-run", "--no-paired"])
     dry_out2 = capsys.readouterr().out
@@ -320,6 +335,301 @@ def test_status_blank_fields_render_dash(
     out = capsys.readouterr().out
     assert code == cli.EXIT_OK
     assert "-" in out  # boş şampiyon alanları '-' basılır
+
+
+# ------------------------------------------------------ W10: run-gens bayrakları
+
+
+def _fake_report(kwargs: dict[str, object], root: Path) -> dict[str, object]:
+    """CLI özetinin okuduğu asgari rapor sözlüğü (W10 alanları dâhil)."""
+    return {
+        "n_planned": int(kwargs.get("n_generations", 1)),
+        "completed": 1,
+        "failed": 0,
+        "paired": bool(kwargs.get("paired", True)),
+        "early_stop": bool(kwargs.get("early_stop", True)),
+        "init_from": kwargs.get("init_from"),
+        "cruise_speedup": kwargs.get("cruise_speedup", 1.0),
+        "generations": [],
+        "champion": None,
+        "errors": [],
+        "plateau": {"status": "insufficient", "note": "yetersiz veri"},
+        "stopped_reason": "completed",
+        "wall_s": 0.1,
+        "events_path": str(root / "artifacts" / "gen_events.jsonl"),
+        "epoch_times": [],
+        "epoch_times_path": str(root / "epoch_times.json"),
+        "report_path": str(root / "run_generations_report.json"),
+        "state_path": str(root / "run_state.json"),
+    }
+
+
+def test_run_gens_passes_w10_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--resume / --init-from / --cruise-speedup / --max-minutes 0 aktarılır."""
+    from orchestrator import multigen
+
+    calls: list[dict[str, object]] = []
+
+    def fake_run_generations(**kwargs: object) -> dict[str, object]:
+        calls.append(kwargs)
+        return _fake_report(kwargs, tmp_path)
+
+    monkeypatch.setattr(multigen, "run_generations", fake_run_generations)
+    snapshot = str(tmp_path / "artifacts" / "gen0_run" / "gen_000")
+
+    code = cli.main(
+        [
+            "run-gens", "--n", "2", "--count", "1", "--root", str(tmp_path),
+            "--resume", "--init-from", snapshot, "--cruise-speedup", "4.5",
+            "--max-minutes", "0",
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_OK
+    assert calls[0]["resume"] is True
+    assert calls[0]["init_from"] == snapshot
+    assert calls[0]["cruise_speedup"] == 4.5
+    assert calls[0]["max_minutes"] == 0.0
+    assert "Başlangıç paketi :" in out and "gen_000 atlandı" in out
+    assert "SEYIR hız çarpanı: ×4.5" in out
+    assert "bütçe: sınırsız" in out
+    assert "Durum dosyası" in out
+
+    # Bayraksız varsayılanlar: resume/init_from yok, cruise 1.0
+    code2 = cli.main(["run-gens", "--n", "1", "--count", "1", "--root", str(tmp_path)])
+    assert code2 == cli.EXIT_OK
+    assert calls[1]["resume"] is False
+    assert calls[1]["init_from"] is None
+    assert calls[1]["cruise_speedup"] == 1.0
+
+
+def test_run_gens_resume_without_state_is_explicit_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--resume state yoksa açık hata + çıkış 2 (gerçek run_generations yolu)."""
+    root = tmp_path / "bos"
+    root.mkdir()
+    code = cli.main(["run-gens", "--n", "2", "--count", "1", "--root", str(root), "--resume"])
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_ERROR == 2
+    assert "Hata:" in out
+    assert "run_state.json bulunamadı" in out
+
+
+def test_run_gens_dry_run_w10_warnings_and_estimates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Dry-run: n>50 + erken duruş uyarısı, tahmini süre/bütçe uyarısı, sınırsız."""
+    import json as json_mod
+
+    # Geçmiş epoch_times ortalaması 100 sn → n=60 için tahmini 100 dk.
+    (tmp_path / "epoch_times.json").write_text(
+        json_mod.dumps({"epochs": [{"generation": 0, "wall_s": 100.0}]}),
+        encoding="utf-8",
+    )
+
+    code = cli.main(
+        ["run-gens", "--n", "60", "--count", "1", "--max-minutes", "10",
+         "--root", str(tmp_path), "--dry-run"]
+    )
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_OK
+    assert "n=60 > 50" in out
+    assert "--no-early-stop önerilir" in out
+    assert "tahmini süre ~100.0 dk" in out
+    assert "--max-minutes 10 dk bütçesini aşıyor" in out
+    assert "Tahmini süre     : 6000 sn (~100.0 dk; 100 sn/nesil)" in out
+    assert "--resume" not in out
+
+    # --no-early-stop: erken duruş uyarısı kalkar; --max-minutes 0 sınırsız.
+    code2 = cli.main(
+        ["run-gens", "--n", "60", "--count", "1", "--max-minutes", "0",
+         "--no-early-stop", "--root", str(tmp_path), "--dry-run"]
+    )
+    out2 = capsys.readouterr().out
+    assert code2 == cli.EXIT_OK
+    assert "n=60 > 50" not in out2
+    assert "Süre bütçesi     : sınırsız (--max-minutes 0)" in out2
+    assert "bütçesini aşıyor" not in out2
+    assert "erken duruş kapalı" in out2
+
+    # --init-from + --cruise-speedup + --resume dry-run satırları
+    code3 = cli.main(
+        ["run-gens", "--n", "3", "--init-from", "X/gen_000", "--cruise-speedup", "2",
+         "--resume", "--root", str(tmp_path), "--dry-run"]
+    )
+    out3 = capsys.readouterr().out
+    assert code3 == cli.EXIT_OK
+    assert "Sıcak başlangıç  : X/gen_000" in out3
+    assert "SEYIR hız çarpanı: ×2" in out3
+    assert "Sürdürme         : --resume açık" in out3
+    assert "run_state.json (YOK" in out3
+
+
+def test_run_gens_start_warnings_on_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Başlangıçta n>50 + erken duruş ve tahmini süre bütçesi uyarıları stderr'e."""
+    import json as json_mod
+
+    from orchestrator import multigen
+
+    calls: list[dict[str, object]] = []
+
+    def fake_run_generations(**kwargs: object) -> dict[str, object]:
+        calls.append(kwargs)
+        return _fake_report(kwargs, tmp_path)
+
+    monkeypatch.setattr(multigen, "run_generations", fake_run_generations)
+    (tmp_path / "epoch_times.json").write_text(
+        json_mod.dumps({"epochs": [{"generation": 0, "wall_s": 120.0}]}),
+        encoding="utf-8",
+    )
+
+    code = cli.main(
+        ["run-gens", "--n", "60", "--count", "1", "--max-minutes", "5",
+         "--no-paired", "--root", str(tmp_path)]
+    )
+    captured = capsys.readouterr()
+    assert code == cli.EXIT_OK
+    assert "n=60 > 50" in captured.err
+    assert "--no-early-stop önerilir" in captured.err
+    assert "bütçesini aşıyor" in captured.err
+    assert calls and calls[0]["paired"] is False
+
+    # n<=50 ve bütçe yeterli: stderr uyarısı yok
+    code2 = cli.main(
+        ["run-gens", "--n", "2", "--count", "1", "--max-minutes", "30",
+         "--root", str(tmp_path / "temiz")]
+    )
+    captured2 = capsys.readouterr()
+    assert code2 == cli.EXIT_OK
+    assert "bütçesini aşıyor" not in captured2.err
+    assert "n=2 > 50" not in captured2.err
+
+
+# ------------------------------------------------------------ W10: status özeti
+
+
+def _write_chain_state(root: Path) -> None:
+    """status özeti testi için asgari run_state.json + epoch_times.json yazar."""
+    import json as json_mod
+
+    epoch_times = {
+        "n_planned": 4,
+        "completed_epochs": 2,
+        "total_wall_s": 200.0,
+        "epochs": [
+            {"generation": 0, "wall_s": 80.0, "status": "ok"},
+            {"generation": 1, "wall_s": 120.0, "status": "ok"},
+        ],
+    }
+    state = {
+        "schema_version": 1,
+        "n_planned": 4,
+        "count": 20,
+        "base_seed": 43,
+        "paired": True,
+        "early_stop": True,
+        "max_minutes": 30.0,
+        "base_use_twin": True,
+        "cruise_speedup": 1.0,
+        "next_generation": 2,
+        "produced_roots": ["r0", "r1"],
+        "incumbent": {"snapshot_dir": "x/gen_001"},
+        "champion_score": 0.4321,
+        "champion_generation": 1,
+        "incumbent_chain": [
+            {"generation": 0, "score": 0.3226, "champion_dir": "x/gen_000"},
+            {"generation": 1, "score": 0.4321, "champion_dir": "x/gen_001"},
+        ],
+        "strategy_weights": {},
+        "evaluated_fingerprints": [],
+        "evaluated_airframes": [],
+        "morph_attempt": 0,
+        "generations": [
+            {"generation": 0, "status": "ok", "score": 0.3226},
+            {"generation": 1, "status": "ok", "score": 0.4321},
+        ],
+        "errors": [],
+        "epoch_times": epoch_times["epochs"],
+        "stopped_reason": "",
+    }
+    (root / "run_state.json").write_text(json_mod.dumps(state), encoding="utf-8")
+    (root / "epoch_times.json").write_text(json_mod.dumps(epoch_times), encoding="utf-8") 
+
+
+def test_status_without_gen_state_prints_chain_summary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """gen_state.json yokken run_state.json varsa zincir özeti basılır."""
+    _write_chain_state(tmp_path)
+
+    code = cli.main(["status", "--root", str(tmp_path)])
+
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_OK
+    assert "Henüz koşum yok" not in out
+    assert "Zincir durumu" in out and "run_state.json" in out
+    assert "Tamamlanan/planlanan: 2 / 4" in out
+    assert "Ortalama süre     : 100.0 sn/nesil (2 epok)" in out
+    assert "Son skorlar" in out and "gen_001=0.4321" in out
+    assert "Şampiyon          : gen_001 (skor 0.4321)" in out
+    assert "Kalan süre (tah.) : 200.0 sn (~3.3 dk, 2 nesil kaldı)" in out
+    assert "Süre bütçesi      : 30 dk" in out
+    assert "devam ediyor" in out
+
+
+def test_status_epoch_times_only_prints_partial_summary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Yalnız epoch_times.json varsa (state yok) yine zincir özeti basılır."""
+    import json as json_mod
+
+    (tmp_path / "epoch_times.json").write_text(
+        json_mod.dumps(
+            {
+                "n_planned": 3,
+                "completed_epochs": 2,
+                "epochs": [
+                    {"generation": 0, "wall_s": 10.0},
+                    {"generation": 1, "wall_s": 30.0},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code = cli.main(["status", "--root", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_OK
+    assert "Henüz koşum yok" not in out
+    assert "Tamamlanan/planlanan: 2 / 3" in out
+    assert "Ortalama süre     : 20.0 sn/nesil (2 epok)" in out
+
+
+def test_status_with_gen_state_and_chain_prints_both(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """gen_state.json + run_state.json birlikteyse iki özet de basılır."""
+    state = GenState(generation=1, phase="snapshot", champion_autopilot="gen001-evolved")
+    state.save(tmp_path / cli.STATE_FILENAME)
+    _write_chain_state(tmp_path)
+
+    code = cli.main(["status", "--root", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_OK
+    assert "Durum dosyası" in out and "gen_state.json" in out
+    assert "Şampiyon otopilot  : gen001-evolved" in out
+    assert "Tamamlanan/planlanan: 2 / 4" in out
+    assert "Şampiyon          : gen_001 (skor 0.4321)" in out
 
 
 # ------------------------------------------------------------- timelapse.build

@@ -6,9 +6,13 @@ kilitlenir; değişiklik ancak aşağıdaki sürüm kuralı ile yapılabilir.
 
 Tüm şemalar **JSON Schema draft 2020-12** kullanır (`$schema` alanı zorunludur)
 ve `contracts/examples/` altında aynı kök adla doğrulanmış örneklerle eşleşir.
-Doğrulama: `python -m pytest tests -q` (bkz. `tests/test_contracts.py`;
-`scenario` sözleşmesinin sürüm/geriye-uyum testleri ayrıca
-`tests/test_schema_v110.py` içindedir).
+Güncel sürümler ve kabul edilen en eski sürümler `contracts/versions.json`
+içindedir. Doğrulama: `python -m pytest tests -q` (bkz. `tests/test_contracts.py`;
+sürüm/geriye-uyum makine denetimi `tests/test_contract_compat.py`;
+`aircraft_def` 1.1.0 için `tests/test_schema_aircraft_v110.py`;
+`autopilot_def` 1.1.0 için `tests/test_schema_autopilot_v110.py`;
+`scenario` için `tests/test_schema_v110.py`; `flight_summary` için
+`tests/test_schema_v120.py`).
 
 ## Sözleşme Listesi
 
@@ -56,8 +60,90 @@ Notlar:
    tüketici tarafı güncellenmelidir.
 5. Bu dizindeki **her değişiklik A10 tarafından yapılır**; diğer agent'lar
    yalnızca okur.
+6. **Sürüm artışı `contracts/versions.json` ile birlikte yapılır:** her kök
+   şema için `{"current": "x.y.z", "min_accepted": "x.y.z"}` kaydı güncellenir
+   (`current` = şemanın `x-version` değeri; `min_accepted` = tüketicilerin hâlâ
+   kabul ettiği en eski sürüm, back-compat penceresi). `test_contract_compat.py`
+   `x-version` ↔ `versions.json` uyumunu, SemVer biçimini, donmuş v1.0.0
+   `required` kümelerine karşı `required` listesinin büyümediğini ve donmuş
+   örneklerin güncel şemalarda geçerliliğini denetler. **Sürüm artışı olmadan
+   `required` büyütmek test kapısında reddedilir.**
+
+## Donmuş Örnek Kuralı
+
+- `contracts/examples/*.example.json` **DONMUŞTUR**: yeni alan eklendiğinde
+  (minor sürüm) bile değiştirilmez; eski örnek yeni şemada da geçerli olmak
+  zorundadır (geriye-uyum kanıtı). Bu dizinde yalnız 9 donmuş kök örnek
+  bulunur (7 çekirdek + `batch_row` + `queue_job`).
+- Yeni sürümlerin yeni alanlarını gösteren örnekler `tests/data/` altında
+  yaşar (ör. `tests/data/aircraft_def_v110_sample.json`,
+  `tests/data/autopilot_def_v110_sample.json`); `contracts/examples/` altına
+  yeni örnek eklenmez (`test_contracts.py` şema-örnek çiftlerini,
+  `test_contract_compat.py` örnek kök kümesini sabit 9 tutar).
+- `airframe/definition.py` gibi üretici veri modelleri yeni blokları ve
+  tanınmayan kök anahtarları (`extra`) kayıpsız taşır; `to_dict` çıktısı
+  yeni alanlar `None` iken v1.0.0 örneğiyle bayt-bayt aynı kalır.
 
 ## Sürüm Geçmişi
+
+### `aircraft_def` ve `autopilot_def` 1.0.0 → 1.1.0 (geriye-uyumlu; 2026-12-23, W10)
+
+W10 sözleşme dalgasında yapılan **minor** sürüm artışları. İki şemanın da
+`required` listesi, mevcut alan/enum anlamları ve `contracts/examples/*`
+donmuş v1.0.0 örnekleri değişmedi; v1.0.0 biçimindeki belgeler 1.1.0 altında
+geçerlidir. Kanıt testleri: `tests/test_contract_compat.py`,
+`tests/test_schema_aircraft_v110.py`, `tests/test_schema_autopilot_v110.py`.
+
+**`aircraft_def` 1.1.0** (`schemas/aircraft_def.schema.json`):
+
+1. **`geometry.tail_volume_ratio` gevşemesi:** `exclusiveMinimum: 0` →
+   `minimum: 0`. Kuyruksuz (tailless) uçaklarda 0 geçerlidir; negatif hâlâ
+   reddedilir. `airframe/definition.py::Geometry` doğrulaması da `< 0` reddeder
+   (kutu tarafı `airframe/limit_box.py` A2/EVOL sahipliğindedir; bu wave'de
+   dokunulmadı, kutu `tail_volume_ratio` alt sınırı 0.5 olarak kalmıştır).
+2. **`morph_genes` opsiyonel bloğu şemaya eklendi:** kapalı blok
+   (`additionalProperties: false`), hiçbir gen zorunlu değil; sınırlar
+   `airframe.morphology.MorphGenes` ile birebir (`camber` 0–0.09,
+   `camber_pos` 0.20–0.60, `thickness` 0.05–0.20, `taper` 0.25–1.0,
+   `tip_twist_deg` −10…5). Eksik genler `MorphGenes` varsayılanlarıyla
+   tamamlanır (tanım tarafı); bilinmeyen anahtar şemada da tanımda da reddedilir.
+3. **Yeni opsiyonel bloklar** (her biri kapalı ve açıklamalı; blok yoksa eski
+   davranış):
+   - `planform`: `stations[]` (`y_frac` 0–1, `chord_m` > 0, `le_x_m`, `z_m`,
+     `twist_deg`, `airfoil`) + `dihedral_deg`.
+   - `tails`: `kind` enum'u `conventional | t_tail | v_tail | canard |
+     three_surface | tailless`; `hstab_area_m2`, `vstab_area_m2`,
+     `canard_area_m2`, `span_m` (≥ 0; tailless'ta 0 geçerli).
+   - `propulsion`: `layout` + `units[]` (`position_m` sayı ya da sayı dizisi,
+     `thrust_n` ≥ 0, `type`, `count` ≥ 1).
+   - `fuselage`: `length_m`, `max_width_m`, `max_height_m` (> 0).
+4. **`engine.spool_tau_s` / `engine.sfc_scale`** opsiyonel motor alanları
+   olarak şemada açıklandı (`> 0`). `airframe/definition.py` bu iki kolu artık
+   `to_dict` çıktısında motor bloğuna yazar (yalnız `None` değilken; `None` iken
+   v1.0.0 örnek çıktısı bayt-eşit kalır).
+5. **`airframe/definition.py` kayıpsız tur:** `AircraftDefinition` yeni
+   blokları `planform`/`tails`/`propulsion`/`fuselage` alanlarında, tanınmayan
+   kök anahtarları `extra: dict` taşıyıcısında korur ve `to_dict`'e geri yazar;
+   `from_dict(d.to_dict()) == d` (yeni bloklar + spool/sfc + `morph_genes` +
+   `extra` dâhil). `base_model` v1.0.0 davranışındaki gibi `to_dict` dışıdır.
+   `extra` ayrılmış sözleşme anahtarlarını reddeder.
+
+**`autopilot_def` 1.1.0** (`schemas/autopilot_def.schema.json`):
+
+1. **`gain_schedule`** (opsiyonel): faz adı → kazanç sözlüğü (her fazın değeri
+   kazanç adı → sayı sözlüğü).
+2. **`limits`** (opsiyonel): kanal adı → sayı ya da serbest limit sözlüğü.
+3. **`fcs_blocks`** (opsiyonel): `{id, type, params}` blok dizisi; `id` ve
+   `type` zorunlu (boş olamaz), `params` serbest sözlük, blok kapalıdır.
+4. **`architecture`** (opsiyonel): serbest mimari etiketi (string).
+5. `required` (`name`, `generation`, `family`, `source`), `family` enum'u
+   (`pid`, `lqr`, `mpc`, `adaptive`, `px4_param`), `source` enum'u ve mevcut
+   `gains`/`structure` blokları değişmedi.
+
+Not: `px4_twin` (A5) tarafında `autopilot_def` turunun yeni alanları koruması
+ve `airframe/conversion.py` (A2/PHYS) dönüşümünün yeni blokları taşıması bu
+dosyaların sahiplerinin W10 işidir; bu sözleşme dalgası yalnız şema + tanım
+turudur.
 
 ### `batch_row` ve `queue_job` 1.0.0 (2026-12-22, W6.3)
 

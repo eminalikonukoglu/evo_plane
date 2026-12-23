@@ -15,18 +15,25 @@ Kapsam:
 * ``GAIN_TARGET_MAP`` — A7 hedef dizgesi (``EvolutionAction.target_param``)
   → ``autopilot_def.gains`` anahtarı / yapısal blok eşlemesi. A7
   ``ACTION_TABLE``'ındaki otopilot ve görev hedeflerinin **tam kapsamını**
-  taşır: 6 kazanç hedefinin tamamı canlıdır (W9-B2: ``yaw_pid.kp`` →
-  ``fw_yaw_rate_kp`` ve ``fw.approach_speed_kt`` → ``fw_approach_speed_kt``
-  dâhil her kazanç anahtarı controller'da ``_gain("<anahtar>")`` ile okunur;
-  ``tests/test_live_actions.py`` bunu kaynak taramasıyla doğrular), 3 yapı
-  hedefi blok adı olarak ``structure.blocks``'a yazılır, 3 görev profili
-  hedefi A3/A1 sahipliğindedir (skip). ``coverage_table()`` bu kapsamı
+  taşır: W10 itibarıyla ``DEFAULT_GAINS``'teki **25 kazancın tamamı** eşlidir
+  (W9-B2'nin 6 canlı hedefi + W10'da eklenen 19 kazanç; her kazanç anahtarı
+  controller'da ``_gain("<anahtar>")`` ile okunur, ``tests/test_live_actions.py``
+  ve ``tests/test_w10_gains.py`` bunu kaynak taramasıyla doğrular), yapı
+  hedefleri blok adı olarak ``structure.blocks``'a yazılır (3 harita kaydı;
+  ``engine_out.recovery_block`` + ``flare.trigger_altitude_m`` tabloda,
+  ``flare.speed_law_block`` W10'da ``ACTION_TABLE``'dan çıkarıldı ama eski
+  ``autopilot_def``'ler için haritada geriye uyum kaydı kalır), 3 görev
+  profili hedefi A3/A1 sahipliğindedir (skip). ``coverage_table()`` bu kapsamı
   makine-okur listeler.
 * ``apply_gain_actions`` — ağırlıkla ve ``step_scale`` ile ölçeklenen
-  **küçük** çarpımsal adımla kazanç güncellemesi (kp başına ±%10 bandı;
-  durgunluk boost'u ``step_scale`` ×1/×2/×3/×4 → adım ±%40 tavanına kadar
-  büyür); kazanç pozitifliği korunur, sahiplik dışı aksiyonlar
-  ``GainApplyResult.skipped``'e gerekçesiyle düşer.
+  **küçük** adımla kazanç güncellemesi: çarpımsal yolda kp başına ±%10 bandı
+  (durgunluk boost'u ``step_scale`` ×1/×2/×3/×4 → adım ±%40 tavanına kadar
+  büyür), varsayılanı 0 olan ``fw_pitch_att_ki``/``fw_yaw_rate_ki`` için
+  toplamsal yol (adım = yön × ağırlık × 0.02 × step_scale). W10'da
+  ``GainTargetSpec.min_value``/``max_value`` taban-tavan kırpması eklendi
+  (``fw_approach_speed_kt`` tabanı 140 kt controller güvenlik tabanı; diğer
+  çarpımsal kazançlar ``DEFAULT_GAINS × 0.25``, toplamsal kazançlar 0);
+  sahiplik dışı aksiyonlar ``GainApplyResult.skipped``'e gerekçesiyle düşer.
 * ``roundtrip_def`` — uygulanan sözleşmenin ``from_definition →
   to_definition`` gidiş-dönüş birebirliği + ``validate_mapping`` kanıtı +
   10 adımlık sentetik ``step`` dumanı (NaN yok, komutlar aralığında).
@@ -78,19 +85,31 @@ topladığından etkiler üst üste binmez.
 
 W9-B2 adım çarpanı: ``apply_gain_actions(..., step_scale=...)`` (varsayılan
 1.0 — geriye uyum). A7 ``adapt_actions`` durgunluk boost merdivenini
-(×1/×2/×3/×4) bu çarpanla geçirir: etkili adım
-``signed_step = yön × ağırlık × %10 × step_scale``. ``step_scale``
-``[MIN_STEP_SCALE, MAX_STEP_SCALE]`` = [0.25, 4.0] bandı dışındaysa
-``ValueError``; güvenlik tavanı ``MAX_ABS_SIGNED_STEP`` = ±%40'tır (weight ≤
-1, %10, ×4 → en fazla ±%40; aşım ``ValueError``). Böylece değer her adımda
-pozitif kalır (en kötü 0.60 × kazanç) ve taşma imkânsızdır; pozitiflik iç
-değişmezi yine ``RuntimeError`` ile savunulur. Clamp (değer kırpma) YOK:
-değer bandı yerine adım tavanı doğrulanır.
+(×1/×2/×3/×4) bu çarpanla geçirir: çarpımsal yolda etkili adım
+``signed_step = yön × ağırlık × %10 × step_scale``, toplamsal yolda
+``signed_step = yön × ağırlık × 0.02 × step_scale`` (mutlak birim).
+``step_scale`` ``[MIN_STEP_SCALE, MAX_STEP_SCALE]`` = [0.25, 4.0] bandı
+dışındaysa ``ValueError``; güvenlik tavanı ``MAX_ABS_SIGNED_STEP`` = ±%40'tır
+(çarpımsal: weight ≤ 1, %10, ×4 → en fazla ±%40; toplamsal: 0.02×4 = ±0.08;
+aşım ``ValueError``). Çarpımsal yolda değer kırpma olmadan da her adımda
+pozitif kalır (en kötü 0.60 × kazanç); pozitiflik iç değişmezi yine
+``RuntimeError`` ile savunulur.
 
-Kazanç pozitifliği: pozitif kazanç × (1 ± 0.40) her zaman pozitiftir
-(değişmez, ``RuntimeError`` ile savunulur); ``gains``'te 0/negatif gelen
-hedef kazancı DOKUNULMAZ ve ``skipped``'e gerekçeyle düşer — çarpımsal yasa
-sıfır kazancı hareket ettiremez, negatif kazanç ise polarite bozar.
+W10 taban/tavan kırpması: ``GainTargetSpec.min_value``/``max_value`` sonuç
+bandını kırpar. ``fw_approach_speed_kt`` için ``min_value=140.0`` controller
+güvenlik tabanıdır (``_VC_SPEED_FLOOR_KT``; altına inen referans etkisizdir):
+sonuç <140 ise 140'a kırpılır (``AppliedGain.clamped=True``,
+``requested_after`` kırpma öncesi ham hedef, ``note`` Türkçe kırpma notu);
+kazanç zaten 140'ta ve yön DECREASE ise aksiyon ``skipped`` ("tabanda
+(140 kt)") olur. Diğer çarpımsal kazançların tabanı varsayılan × 0.25'tir
+(``GAIN_MIN_FLOOR_FRACTION``; 0 altına/sıfıra inmez), toplamsal kazançların
+tabanı 0.0'dır (negatife inmez).
+
+Kazanç pozitifliği: çarpımsal yolda ``gains``'te 0/negatif gelen hedef
+kazanç DOKUNULMAZ ve ``skipped``'e gerekçeyle düşer (çarpımsal adım sıfırı
+hareket ettiremez, negatif kazanç polarite bozar). Toplamsal yolda 0 geçerli
+başlangıçtır (varsayılan 0'dan açılır); negatif gelen kazanç yine skip
+olur.
 
 Sahiplik: A5 (plan.md §14.1/§14.2); yazma hakkı yalnızca ``px4_twin/``.
 Sözleşme: ``contracts/autopilot_def.schema.json`` v1.0.0 DONMUŞTUR; kazanç
@@ -111,6 +130,8 @@ from .channel_map import F16_CHANNEL_MAP, validate_mapping
 from .controller import COMMAND_CHANNELS, DEFAULT_GAINS, PX4Twin
 
 __all__ = [
+    "GAIN_ADDITIVE_STEP_FRACTION",
+    "GAIN_MIN_FLOOR_FRACTION",
     "GAIN_STEP_FRACTION",
     "GAIN_TARGET_MAP",
     "MAX_ABS_SIGNED_STEP",
@@ -126,11 +147,23 @@ __all__ = [
     "roundtrip_def",
 ]
 
-#: Birim ağırlık başına göreli kazanç adımı:
+#: Birim ağırlık başına göreli kazanç adımı (``mode="multiplicative"``):
 #: ``signed_step = yön × ağırlık × 0.10 × step_scale``. Birincil aksiyon
 #: (0.90) step_scale=1'de ±%9, yardımcı (0.40) ±%4 etkir; gerekçe modül
 #: docstring'indedir ("küçük adımlar, evrim yakınsaması").
 GAIN_STEP_FRACTION: float = 0.10
+
+#: Birim ağırlık başına TOPLAMSAL kazanç adımı (``mode="additive"``):
+#: ``signed_step = yön × ağırlık × 0.02 × step_scale`` (mutlak birim).
+#: Varsayılanı 0 olan kazançlar (``fw_pitch_att_ki``, ``fw_yaw_rate_ki``)
+#: çarpımsal yasayla hareket edemez; toplamsal adım 0'dan açar ve aynı
+#: ``step_scale`` merdivenine/bandına ([0.25, 4.0]) tabidir.
+GAIN_ADDITIVE_STEP_FRACTION: float = 0.02
+
+#: Güvenli kazanç tabanı: varsayılan × 0.25 (``GainTargetSpec.min_value``
+#: için ortak ölçü). Çarpımsal adım zaten ±%40'ı aşamaz; taban, biriken
+#: DECREASE adımlarının kazancı sıfıra/negatife sürüklemesini engeller.
+GAIN_MIN_FLOOR_FRACTION: float = 0.25
 
 MIN_STEP_SCALE: float = 0.25
 #: Etkin adım çarpanı alt sınırı (metrics.strategy.MIN_STEP_SCALE ile aynı).
@@ -139,9 +172,10 @@ MAX_STEP_SCALE: float = 4.0
 #: Etkin adım çarpanı üst sınırı: durgunluk boost tavanı ×4.
 
 MAX_ABS_SIGNED_STEP: float = 0.40
-#: Tek aksiyonun işaretli göreli adım tavanı (|signed_step| ≤ 0.40):
-#: weight ≤ 1, GAIN_STEP_FRACTION = 0.10, step_scale ≤ 4 → en fazla ±%40;
-#: pozitif kazanç × (1 − 0.40) = 0.60 × kazanç > 0 — taşma/negatiflik imkânsız.
+#: Tek aksiyonun işaretli adım tavanı (|signed_step| ≤ 0.40): çarpımsal
+#: yolda göreli adım (weight ≤ 1, %10, ×4 → ±%40; pozitif kazanç × 0.60 > 0);
+#: toplamsal yolda mutlak adım (weight ≤ 1, 0.02, ×4 → ±0.08 ≤ 0.40) —
+#: taşma/negatiflik imkânsız, ayrıca ``min_value`` tabanı kırpar.
 
 #: Bu modülün (otopilot tarafının) sahiplik türleri; diğer türler skip'e düşer.
 _OWNED_TYPES: frozenset[ActionType] = frozenset(
@@ -171,6 +205,17 @@ class GainTargetSpec:
             yapısal belirteçleriyle seçilir (``validate_mapping`` FAZLA
             üretmesin diye).
         note: Kapsam notu; skip gerekçesi ve ``coverage_table`` buna düşer.
+        mode: Kazanç güncelleme yasası: ``"multiplicative"`` (varsayılan;
+            ``current × (1 + signed_step)``) ya da ``"additive"``
+            (``current + signed_step``; varsayılanı 0 olan kazançlar için).
+        min_value: Güvenli alt taban (``None`` = taban yok; çarpımsal
+            kayıtlarda ``DEFAULT_GAINS[key] × 0.25``, ``fw_approach_speed_kt``
+            için controller güvenlik tabanı 140 kt, toplamsal kayıtlarda 0.0).
+            Sonuç bu değerin altına inerse değer tabana kırpılır (``clamped``);
+            zaten tabanda ve yön DECREASE ise aksiyon ``skipped`` olur.
+        max_value: Güvenli üst tavan (``None`` = tavan yok); sonuç bunu
+            aşarsa tavana kırpılır, zaten tavanda ve yön INCREASE ise
+            ``skipped``.
     """
 
     target_param: str
@@ -178,6 +223,18 @@ class GainTargetSpec:
     gain_key: str | None
     structural_block: str | None
     note: str
+    mode: str = "multiplicative"
+    min_value: float | None = None
+    max_value: float | None = None
+
+
+def _gain_floor(gain_key: str) -> float:
+    """Varsayılan kazancın güvenli tabanı (varsayılan × 0.25).
+
+    Sıfır varsayılanlı kazançlarda 0.0 döner (toplamsal yol 0'dan açılır,
+    negatife inmez). Değer ``DEFAULT_GAINS``'ten okunur — sabit kopyalanmaz.
+    """
+    return DEFAULT_GAINS[gain_key] * GAIN_MIN_FLOOR_FRACTION
 
 
 #: A7 hedef dizgesi → otopilot karşılığı eşlemesi. ``metrics.ACTION_TABLE``
@@ -196,6 +253,7 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
             "A7 'iç döngü yan kanal kazancı' → p rate PID'si; DEFAULT_GAINS "
             "1.0 (cmd per rad/s)."
         ),
+        min_value=_gain_floor("fw_roll_rate_kp"),
     ),
     "heading_pid.kp": GainTargetSpec(
         target_param="heading_pid.kp",
@@ -207,6 +265,7 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
             "kazancı fw_roll_head_kp (rad bank per rad rota hatası). "
             "fw_yaw_head_kp yalnız rudder koordinasyon SP'sidir."
         ),
+        min_value=_gain_floor("fw_roll_head_kp"),
     ),
     "yaw_pid.kp": GainTargetSpec(
         target_param="yaw_pid.kp",
@@ -218,6 +277,7 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
             "(cmd per rad/s). CANLI: controller._gain('fw_yaw_rate_kp') "
             "yaw-rate kanalını sürer."
         ),
+        min_value=_gain_floor("fw_yaw_rate_kp"),
     ),
     "throttle_pid.kp": GainTargetSpec(
         target_param="throttle_pid.kp",
@@ -225,9 +285,10 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
         gain_key="fw_throttle_kp",
         structural_block=None,
         note=(
-            "Hız hattı PI P kazancı; anahtar birebir (Gen-0 taban 0.001, "
-            "cmd per fps)."
+            "Hız hattı PI P kazancı; anahtar birebir (controller.DEFAULT_GAINS "
+            "değeri, cmd per fps)."
         ),
+        min_value=_gain_floor("fw_throttle_kp"),
     ),
     "flare_pid.kp": GainTargetSpec(
         target_param="flare_pid.kp",
@@ -240,6 +301,7 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
             "(rad/(fps)). CANLI: controller._gain('fw_pitch_vs_kp') dikey hız "
             "yasasında (faz 3-5) okunur."
         ),
+        min_value=_gain_floor("fw_pitch_vs_kp"),
     ),
     "fw.approach_speed_kt": GainTargetSpec(
         target_param="fw.approach_speed_kt",
@@ -250,10 +312,230 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
             "A7 flare_speed_law DECREASE hedefi → yaklaşma-hız referansı "
             "tabanı (kt); ikiz faz 4-5'te bu kazancı controller._approach_speed_ref "
             "içinde _gain('fw_approach_speed_kt') ile canlı okur (W9-B4 hız "
-            "yasası). DEFAULT_GAINS 150.0 (plan §2b '150 kt taban')."
+            "yasası). DEFAULT_GAINS 150.0 (plan §2b '150 kt taban'). W10: "
+            "min_value=140.0 controller güvenlik tabanıdır (_VC_SPEED_FLOOR_KT); "
+            "sonuç <140 → 140'a kırpılır, 140'tayken DECREASE → skipped."
         ),
+        min_value=140.0,
     ),
-    # --- Bugün uygulanan yapı hedefleri (blok adı sözleşmeye yazılır) -------
+    # --- W10: kalan 19 kazanç hedefi (A5 sahipliği) --------------------------
+    # A7 hedef dizgesi → DEFAULT_GAINS anahtarı; anahtar adları controller.
+    # DEFAULT_GAINS'ten doğrulanır (_validate_map) ve controller._gain("<key>")
+    # ile canlı okunur. Taban: varsayılan × 0.25 (0 altına / sıfıra inmez).
+    "pitch_alt_pid.kp": GainTargetSpec(
+        target_param="pitch_alt_pid.kp",
+        owner="a5-autopilot",
+        gain_key="fw_pitch_alt_kp",
+        structural_block=None,
+        note=(
+            "İrtifa hatası → pitch SP dış döngü kazancı (rad/ft); "
+            "controller._gain('fw_pitch_alt_kp') faz 2-5 pitch yasasında okur."
+        ),
+        min_value=_gain_floor("fw_pitch_alt_kp"),
+    ),
+    "pitch_att_pid.kp": GainTargetSpec(
+        target_param="pitch_att_pid.kp",
+        owner="a5-autopilot",
+        gain_key="fw_pitch_att_kp",
+        structural_block=None,
+        note=(
+            "Pitch tutum → q SP iç döngü kazancı (rad/s per rad); "
+            "controller._gain('fw_pitch_att_kp') pitch tutum kaskadını sürer."
+        ),
+        min_value=_gain_floor("fw_pitch_att_kp"),
+    ),
+    "pitch_att_pid.ki": GainTargetSpec(
+        target_param="pitch_att_pid.ki",
+        owner="a5-autopilot",
+        gain_key="fw_pitch_att_ki",
+        structural_block=None,
+        note=(
+            "Pitch tutum integrali; DEFAULT_GAINS 0.0 (kapalı) → ADDITIVE mod: "
+            "adım = yön × ağırlık × 0.02 × step_scale, 0'dan açılır "
+            "(controller._gain('fw_pitch_att_ki'))."
+        ),
+        mode="additive",
+        min_value=_gain_floor("fw_pitch_att_ki"),
+    ),
+    "pitch_rate_pid.kp": GainTargetSpec(
+        target_param="pitch_rate_pid.kp",
+        owner="a5-autopilot",
+        gain_key="fw_pitch_rate_kp",
+        structural_block=None,
+        note=(
+            "Pitch rate (q) döngüsü kazancı (cmd per rad/s); "
+            "controller._gain('fw_pitch_rate_kp') elevator komutunu sürer."
+        ),
+        min_value=_gain_floor("fw_pitch_rate_kp"),
+    ),
+    "roll_att_pid.kp": GainTargetSpec(
+        target_param="roll_att_pid.kp",
+        owner="a5-autopilot",
+        gain_key="fw_roll_att_kp",
+        structural_block=None,
+        note=(
+            "Roll tutum → p SP iç döngü kazancı (rad/s per rad); "
+            "controller._gain('fw_roll_att_kp') bank kaskadını sürer."
+        ),
+        min_value=_gain_floor("fw_roll_att_kp"),
+    ),
+    "roll_att_pid.ki": GainTargetSpec(
+        target_param="roll_att_pid.ki",
+        owner="a5-autopilot",
+        gain_key="fw_roll_att_ki",
+        structural_block=None,
+        note=(
+            "Kanat tutum integrali (rad/s per rad·sn; aileron trim sapması); "
+            "controller._gain('fw_roll_att_ki') okur."
+        ),
+        min_value=_gain_floor("fw_roll_att_ki"),
+    ),
+    "heading_pid.ki": GainTargetSpec(
+        target_param="heading_pid.ki",
+        owner="a5-autopilot",
+        gain_key="fw_roll_head_ki",
+        structural_block=None,
+        note=(
+            "Rota PI integral üyesi (rad bank per rad·sn; kalıcı rota hatası/trim); "
+            "controller._gain('fw_roll_head_ki') okur."
+        ),
+        min_value=_gain_floor("fw_roll_head_ki"),
+    ),
+    "xtk_pid.kp": GainTargetSpec(
+        target_param="xtk_pid.kp",
+        owner="a5-autopilot",
+        gain_key="fw_roll_xtk_kp",
+        structural_block=None,
+        note=(
+            "Enine-iz PD oransal kazancı (rad bank per m; cross_m); "
+            "controller._gain('fw_roll_xtk_kp') okur."
+        ),
+        min_value=_gain_floor("fw_roll_xtk_kp"),
+    ),
+    "xtk_pid.ki": GainTargetSpec(
+        target_param="xtk_pid.ki",
+        owner="a5-autopilot",
+        gain_key="fw_roll_xtk_ki",
+        structural_block=None,
+        note=(
+            "Enine-iz integral kazancı (rad bank per m·sn; kapalı-crab trimi); "
+            "controller._gain('fw_roll_xtk_ki') okur."
+        ),
+        min_value=_gain_floor("fw_roll_xtk_ki"),
+    ),
+    "xtk_pid.kd": GainTargetSpec(
+        target_param="xtk_pid.kd",
+        owner="a5-autopilot",
+        gain_key="fw_roll_xtk_kd",
+        structural_block=None,
+        note=(
+            "Enine-iz D (sönümleme) kazancı (rad bank per m/sn); "
+            "controller._gain('fw_roll_xtk_kd') okur."
+        ),
+        min_value=_gain_floor("fw_roll_xtk_kd"),
+    ),
+    "yaw_head_pid.kp": GainTargetSpec(
+        target_param="yaw_head_pid.kp",
+        owner="a5-autopilot",
+        gain_key="fw_yaw_head_kp",
+        structural_block=None,
+        note=(
+            "Rota hatası → yaw SP koordinasyon kazancı (rad/s per rad); "
+            "controller._gain('fw_yaw_head_kp') okur."
+        ),
+        min_value=_gain_floor("fw_yaw_head_kp"),
+    ),
+    "yaw_pid.ki": GainTargetSpec(
+        target_param="yaw_pid.ki",
+        owner="a5-autopilot",
+        gain_key="fw_yaw_rate_ki",
+        structural_block=None,
+        note=(
+            "Crab rudder trim integrali; DEFAULT_GAINS 0.0 (kapalı) → ADDITIVE "
+            "mod: adım = yön × ağırlık × 0.02 × step_scale, 0'dan açılır "
+            "(controller._gain('fw_yaw_rate_ki'))."
+        ),
+        mode="additive",
+        min_value=_gain_floor("fw_yaw_rate_ki"),
+    ),
+    "throttle_pid.ki": GainTargetSpec(
+        target_param="throttle_pid.ki",
+        owner="a5-autopilot",
+        gain_key="fw_throttle_ki",
+        structural_block=None,
+        note=(
+            "Hız hattı PI integral kazancı (cmd per fps·sn; integral kıskacı "
+            "±300); controller._gain('fw_throttle_ki') okur."
+        ),
+        min_value=_gain_floor("fw_throttle_ki"),
+    ),
+    "steer_pid.kp": GainTargetSpec(
+        target_param="steer_pid.kp",
+        owner="a5-autopilot",
+        gain_key="steer_kp",
+        structural_block=None,
+        note=(
+            "Yerde burun tekeri P kazancı (rad hatası); "
+            "controller._gain('steer_kp') okur."
+        ),
+        min_value=_gain_floor("steer_kp"),
+    ),
+    "steer_pid.kd": GainTargetSpec(
+        target_param="steer_pid.kd",
+        owner="a5-autopilot",
+        gain_key="steer_kd",
+        structural_block=None,
+        note=(
+            "Yerde burun tekeri D kazancı (yaw hızı sönümü); "
+            "controller._gain('steer_kd') okur."
+        ),
+        min_value=_gain_floor("steer_kd"),
+    ),
+    "steer_pid.ki": GainTargetSpec(
+        target_param="steer_pid.ki",
+        owner="a5-autopilot",
+        gain_key="steer_ki",
+        structural_block=None,
+        note=(
+            "Yerde yön PI integral kazancı (cmd per rad·sn); "
+            "controller._gain('steer_ki') okur."
+        ),
+        min_value=_gain_floor("steer_ki"),
+    ),
+    "steer.kcross": GainTargetSpec(
+        target_param="steer.kcross",
+        owner="a5-autopilot",
+        gain_key="steer_kcross",
+        structural_block=None,
+        note=(
+            "Pist merkez hattı oransal kazancı (cmd per m; cross_m); "
+            "controller._gain('steer_kcross') okur."
+        ),
+        min_value=_gain_floor("steer_kcross"),
+    ),
+    "steer.kcross_ki": GainTargetSpec(
+        target_param="steer.kcross_ki",
+        owner="a5-autopilot",
+        gain_key="steer_kcross_ki",
+        structural_block=None,
+        note=(
+            "Pist merkez hattı integral kazancı (cmd per m·sn); "
+            "controller._gain('steer_kcross_ki') okur."
+        ),
+        min_value=_gain_floor("steer_kcross_ki"),
+    ),
+    "speedbrake_pid.kp": GainTargetSpec(
+        target_param="speedbrake_pid.kp",
+        owner="a5-autopilot",
+        gain_key="speedbrake_kp",
+        structural_block=None,
+        note=(
+            "Hız freni kazancı (deploy kesri per kt aşırı hız); "
+            "controller._gain('speedbrake_kp') okur."
+        ),
+        min_value=_gain_floor("speedbrake_kp"),
+    ),
+    # --- W10: yapı hedefleri (blok adı sözleşmeye yazılır) ------------------
     "engine_out.recovery_block": GainTargetSpec(
         target_param="engine_out.recovery_block",
         owner="a5-autopilot",
@@ -287,7 +569,10 @@ GAIN_TARGET_MAP: dict[str, GainTargetSpec] = {
             "structure.blocks'a 'flare_speed_law_guidance' yazılır "
             "('guidance' yapısal belirteçlidir → validate_mapping temiz). "
             "Blok adı sözleşme taşıyıcısıdır; yasanın davranışı bu dalda "
-            "controller.py'de canlıdır (fw_approach_speed_kt kazanç yolu)."
+            "controller.py'de canlıdır (fw_approach_speed_kt kazanç yolu). "
+            "W10: ACTION_TABLE'dan çıkarıldı (artık önerilmez; yasa canlı "
+            "fw.approach_speed_kt kazanç yoluyla yürür) — eski autopilot_def'lerde "
+            "blok geçerli kalsın diye GAIN_TARGET_MAP kaydı geriye uyum için durur."
         ),
     ),
     # --- A3/A1 sahipliğindeki hedefler (skip) --------------------------------
@@ -337,11 +622,21 @@ class AppliedGain:
         signed_step: Etkili işaretli göreli adım
             (yön × ağırlık × %10 × ``step_scale``).
         before: Uygulama öncesi kazanç (anahtar yoksa DEFAULT_GAINS değeri).
-        after: Uygulama sonrası kazanç (pozitif; clamp yok).
+        after: Uygulama sonrası kazanç (``min_value``/``max_value`` kırpması
+            uygulanmış nihai değer; çarpımsal yolda pozitif, toplamsal yolda
+            ≥ taban).
         from_default: Kazanç anahtarı sözleşmede yoktu ve DEFAULT_GAINS
             değerinden türetildi mi? (True ise uygulama anahtarı
             *malzemeler*: evrim izi sözleşmeye yazılır.)
         step_scale: Uygulamada kullanılan etkin adım çarpanı (varsayılan 1.0).
+        mode: Uygulanan yasa (``"multiplicative"``/``"additive"``).
+        clamped: Değer ``min_value``/``max_value`` taban/tavanına kırpıldı mı?
+            (W10; kırpma öncesi ham hedef ``requested_after``'da, gerekçe
+            ``note``'ta görünür. Kırpma yine de bir uygulama kaydıdır; değer
+            zaten tabandayken DECREASE gelirse kayıt buraya değil
+            ``skipped``'e düşer.)
+        requested_after: Kırpma öncesi ham sonuç (kırpma yoksa ``None``).
+        note: Kırpma notu (Türkçe; kırpma yoksa boş dizge).
     """
 
     target_param: str
@@ -354,6 +649,10 @@ class AppliedGain:
     after: float
     from_default: bool
     step_scale: float = 1.0
+    mode: str = "multiplicative"
+    clamped: bool = False
+    requested_after: float | None = None
+    note: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,7 +744,11 @@ def _validate_map() -> None:
        eklediğinde eksik kayıt import anında yakalanır.
     2. Her ``gain_key`` ``DEFAULT_GAINS`` dağarcında olmalı ("alan adını
        TESPİT ET" hedefi; en yakın anahtar seçimi burada çapraz denetlenir).
-    3. Her ``structural_block`` adı ``validate_mapping``'e göre kanal
+    3. Kazanç kayıtlarının ``mode`` değeri ``multiplicative``/``additive``
+       olmalı; ``min_value``/``max_value`` sonlu ve tutarlı (min < max) olmalı;
+       çarpımsal kayıtta taban pozitif, toplamsal kayıtta ≥ 0 olmalı
+       (pozitiflik/negatifsizlik iç değişmezi).
+    4. Her ``structural_block`` adı ``validate_mapping``'e göre kanal
        haritasıyla uyumlu olmalı (FAZLA/UYARI üretmemeli).
     """
     scoped = {ActionType.AUTOPILOT_GAIN, ActionType.AUTOPILOT_STRUCTURE, ActionType.MISSION_PROFILE}
@@ -462,11 +765,46 @@ def _validate_map() -> None:
             f"{sorted(missing)}"
         )
     for spec in GAIN_TARGET_MAP.values():
-        if spec.gain_key is not None and spec.gain_key not in DEFAULT_GAINS:
-            raise RuntimeError(
-                f"GAIN_TARGET_MAP[{spec.target_param!r}] kazanç anahtarı DEFAULT_GAINS'te yok: "
-                f"{spec.gain_key!r}"
-            )
+        if spec.gain_key is not None:
+            if spec.gain_key not in DEFAULT_GAINS:
+                raise RuntimeError(
+                    f"GAIN_TARGET_MAP[{spec.target_param!r}] kazanç anahtarı DEFAULT_GAINS'te yok: "
+                    f"{spec.gain_key!r}"
+                )
+            if spec.mode not in {"multiplicative", "additive"}:
+                raise RuntimeError(
+                    f"GAIN_TARGET_MAP[{spec.target_param!r}] bilinmeyen mod: {spec.mode!r}"
+                )
+            for label, bound in (("min_value", spec.min_value), ("max_value", spec.max_value)):
+                if bound is not None and (
+                    isinstance(bound, bool)
+                    or not isinstance(bound, (int, float))
+                    or not math.isfinite(float(bound))
+                ):
+                    raise RuntimeError(
+                        f"GAIN_TARGET_MAP[{spec.target_param!r}] {label} sonlu sayı olmalı: "
+                        f"{bound!r}"
+                    )
+            if (
+                spec.min_value is not None
+                and spec.max_value is not None
+                and not float(spec.min_value) < float(spec.max_value)
+            ):
+                raise RuntimeError(
+                    f"GAIN_TARGET_MAP[{spec.target_param!r}] min_value < max_value değil: "
+                    f"{spec.min_value!r} >= {spec.max_value!r}"
+                )
+            if spec.min_value is not None:
+                if spec.mode == "multiplicative" and not float(spec.min_value) > 0.0:
+                    raise RuntimeError(
+                        f"GAIN_TARGET_MAP[{spec.target_param!r}] çarpımsal taban pozitif olmalı: "
+                        f"{spec.min_value!r}"
+                    )
+                if spec.mode == "additive" and not float(spec.min_value) >= 0.0:
+                    raise RuntimeError(
+                        f"GAIN_TARGET_MAP[{spec.target_param!r}] toplamsal taban negatif olamaz: "
+                        f"{spec.min_value!r}"
+                    )
         if spec.structural_block is None:
             continue
         probe = {
@@ -512,20 +850,29 @@ def apply_gain_actions(
     """Evrim aksiyonlarını otopilot sözleşmesine uygular (plan.md §4 Adım 6, A5).
 
     Kazanç aksiyonu (``AUTOPILOT_GAIN``): etki büyüklüğü ağırlıkla ölçeklenen
-    küçük çarpımsal adımdır — ``signed_step = yön × ağırlık × %10`` ve yeni
-    değer ``current × (1 + signed_step)``. Gerekçe modül docstring'inde
-    ("küçük adımlar"; clamp yok — adım başına ±%10 zaten küçüktür, sertifika
-    tavanı Faz 2+). Anahtar sözleşmede yoksa ``DEFAULT_GAINS`` değerinden
+    küçük adımdır. Varsayılan ``mode="multiplicative"`` yolda
+    ``signed_step = yön × ağırlık × %10 × step_scale`` ve yeni değer
+    ``current × (1 + signed_step)``; varsayılanı 0 olan iki kazançta
+    (``fw_pitch_att_ki`` → ``pitch_att_pid.ki``, ``fw_yaw_rate_ki`` →
+    ``yaw_pid.ki``) ``mode="additive"`` yolu:
+    ``signed_step = yön × ağırlık × 0.02 × step_scale`` ve yeni değer
+    ``current + signed_step`` (0'dan açılabilir; ``step_scale`` yine
+    [0.25, 4.0] bandındadır). Gerekçe modül docstring'inde ("küçük
+    adımlar"). Anahtar sözleşmede yoksa ``DEFAULT_GAINS`` değerinden
     malzelenir (``from_default=True``): evrim izi sözleşmeye yazılır, yoksa
     ikiz koşumunda değişiklik görünmez olurdu. Aksiyonlar **sırayla**
     uygulanır; aynı hedefe ikinci aksiyon gelirse birincinin çıktısı
     üzerinden hesaplanır (``recommend`` birleşmesi zaten tek aksiyon toplar).
+    Sonuç ``GainTargetSpec.min_value``/``max_value`` bandına kırpılır
+    (``AppliedGain.clamped=True``, ``requested_after``, ``note``); değer
+    zaten tabanda ve yön DECREASE ise (ör. ``fw_approach_speed_kt`` 140 kt)
+    aksiyon ``skipped``'e "tabanda (140 kt)" gerekçesiyle düşer.
 
     Yapı aksiyonu (``AUTOPILOT_STRUCTURE``): hedef ``GAIN_TARGET_MAP``'teki
     blok adı ``structure.blocks``'a eklenir (şemada alan mevcuttur; sözleşme
     DONMUŞ — alan eklenmez). DECREASE yönü bugün uygulanmaz (blok çıkarma
     Faz 2+ kararı) ve skip olur; aynı blok ikinci kez istenirse idempotent
-    skip olur.
+    skip olur ("blok zaten mevcut").
 
     Kural zinciri (A2 ``apply_actions`` ile paralel):
 
@@ -533,10 +880,15 @@ def apply_gain_actions(
        A3/A1) aksiyon ``skipped``'e gerekçesiyle düşer — otopilota
        dokunulmaz.
     2. Hedef haritada kayıtsızsa ``skipped``'e düşer (sessiz kayıp yok).
-    3. Hedef kazanç sözleşmede 0/negatifse ``skipped``'e düşer: çarpımsal
-       adım pozitifliği korur ama sıfır/negatifi iyileştiremez (negatif
-       kazanç polarite bozar); kazanç pozitifliği değişmezi
-       ``RuntimeError`` ile savunulur (uç durum; normal yolda imkânsız).
+    3. Çarpımsal yolda hedef kazanç sözleşmede 0/negatifse ``skipped``'e
+       düşer: çarpımsal adım pozitifliği korur ama sıfır/negatifi
+       iyileştiremez (negatif kazanç polarite bozar). Toplamsal yolda 0
+       geçerli başlangıçtır (varsayılan 0'dan açılır), negatif kazanç skip
+       olur. Pozitiflik/negatifsizlik değişmezi ``RuntimeError`` ile
+       savunulur (uç durum; normal yolda imkânsız).
+    4. Sonuç tabanın altındaysa tabana, tavanın üstündeyse tavana kırpılır
+       (``clamped=True``); değer zaten tabanda/tavanda ve yön sınırı zorluyorsa
+       (tabanda DECREASE / tavanda INCREASE) ``skipped``'e düşer.
 
     Args:
         definition: Uygulanacak baz sözleşme (``autopilot_def`` sözlüğü ya
@@ -614,7 +966,23 @@ def apply_gain_actions(
                 raise ValueError(
                     f"{action.target_param}: kazanç sonlu olmalı; gelen: {current!r}"
                 )
-            if current <= 0.0:
+            additive = spec.mode == "additive"
+            if additive:
+                if current < 0.0:
+                    skipped.append(
+                        SkippedAction(
+                            target_param=action.target_param,
+                            action_type=action.action_type,
+                            direction=action.direction,
+                            weight=action.weight,
+                            reason=(
+                                f"{spec.gain_key} negatif ({current!r}); toplamsal adım "
+                                "negatif kazancı iyileştirmez — kazanç dokunulmadan bırakıldı"
+                            ),
+                        )
+                    )
+                    continue
+            elif current <= 0.0:
                 skipped.append(
                     SkippedAction(
                         target_param=action.target_param,
@@ -629,16 +997,72 @@ def apply_gain_actions(
                 )
                 continue
             sign = 1.0 if action.direction is Direction.INCREASE else -1.0
-            signed_step = sign * action.weight * GAIN_STEP_FRACTION * scale
+            if additive:
+                signed_step = sign * action.weight * GAIN_ADDITIVE_STEP_FRACTION * scale
+            else:
+                signed_step = sign * action.weight * GAIN_STEP_FRACTION * scale
             if abs(signed_step) > MAX_ABS_SIGNED_STEP + 1e-12:
                 raise ValueError(
-                    f"{action.target_param}: etkili adım ±%{MAX_ABS_SIGNED_STEP * 100:.0f} "
+                    f"{action.target_param}: etkili adım ±{MAX_ABS_SIGNED_STEP:g} "
                     f"tavanını aşıyor: {signed_step:.4f} (weight={action.weight}, "
                     f"step_scale={scale})"
                 )
-            after = current * (1.0 + signed_step)
-            if not math.isfinite(after) or after <= 0.0:
-                raise RuntimeError(  # iç değişmez: pozitif × (1 ± 0.4) her zaman pozitif
+            requested_after = (
+                current + signed_step if additive else current * (1.0 + signed_step)
+            )
+            if not math.isfinite(requested_after):
+                raise RuntimeError(
+                    f"sonlu olmayan kazanç hedefi: {spec.gain_key} "
+                    f"{current!r} → {requested_after!r}"
+                )
+            after = requested_after
+            clamped = False
+            clamp_note = ""
+            if spec.min_value is not None and requested_after < float(spec.min_value):
+                if action.direction is Direction.DECREASE and current <= float(spec.min_value):
+                    unit = " kt" if spec.gain_key == "fw_approach_speed_kt" else ""
+                    skipped.append(
+                        SkippedAction(
+                            target_param=action.target_param,
+                            action_type=action.action_type,
+                            direction=action.direction,
+                            weight=action.weight,
+                            reason=(
+                                f"tabanda ({spec.min_value:g}{unit}): azaltma yönü "
+                                "kırpılamaz — kazanç dokunulmadan bırakıldı"
+                            ),
+                        )
+                    )
+                    continue
+                after = float(spec.min_value)
+                clamped = True
+                clamp_note = (
+                    f"taban {spec.min_value:g} değerine kırpıldı: istenen "
+                    f"{requested_after:.6g} → {after:.6g}"
+                )
+            elif spec.max_value is not None and requested_after > float(spec.max_value):
+                if action.direction is Direction.INCREASE and current >= float(spec.max_value):
+                    skipped.append(
+                        SkippedAction(
+                            target_param=action.target_param,
+                            action_type=action.action_type,
+                            direction=action.direction,
+                            weight=action.weight,
+                            reason=(
+                                f"tavanda ({spec.max_value:g}): artırma yönü "
+                                "kırpılamaz — kazanç dokunulmadan bırakıldı"
+                            ),
+                        )
+                    )
+                    continue
+                after = float(spec.max_value)
+                clamped = True
+                clamp_note = (
+                    f"tavan {spec.max_value:g} değerine kırpıldı: istenen "
+                    f"{requested_after:.6g} → {after:.6g}"
+                )
+            if not math.isfinite(after) or after < 0.0 or (not additive and after <= 0.0):
+                raise RuntimeError(  # iç değişmez: taban/kırpma sonrası pozitif / ≥ 0
                     f"pozitiflik değişmezi ihlali: {spec.gain_key} {current!r} → {after!r}"
                 )
             gains[spec.gain_key] = after
@@ -654,6 +1078,10 @@ def apply_gain_actions(
                     after=after,
                     from_default=from_default,
                     step_scale=scale,
+                    mode=spec.mode,
+                    clamped=clamped,
+                    requested_after=requested_after if clamped else None,
+                    note=clamp_note,
                 )
             )
             continue
@@ -678,7 +1106,7 @@ def apply_gain_actions(
                     action_type=action.action_type,
                     direction=action.direction,
                     weight=action.weight,
-                    reason=f"yapı bloğu {block!r} zaten mevcut (idempotent uygulama)",
+                    reason=f"blok zaten mevcut: {block!r} (idempotent uygulama)",
                 )
             )
             continue
@@ -898,9 +1326,21 @@ def coverage_table() -> list[dict[str, Any]]:
             if spec is not None and owned:
                 if spec.gain_key is not None:
                     status = "apply"
+                    if spec.mode == "additive":
+                        step_text = (
+                            f"toplamsal ±{GAIN_ADDITIVE_STEP_FRACTION:g}/ağırlık "
+                            "×step_scale (0'dan açılır)"
+                        )
+                    else:
+                        step_text = f"±{GAIN_STEP_FRACTION:.0%}/ağırlık ×step_scale"
+                    floor_text = (
+                        ""
+                        if spec.min_value is None
+                        else f"; taban {spec.min_value:g}"
+                    )
                     detail = (
-                        f"gains.{spec.gain_key} ±{GAIN_STEP_FRACTION:.0%}/ağırlık "
-                        "×step_scale (controller._gain canlı okur)"
+                        f"gains.{spec.gain_key} {step_text}{floor_text} "
+                        "(controller._gain canlı okur)"
                     )
                 else:
                     status = "apply"

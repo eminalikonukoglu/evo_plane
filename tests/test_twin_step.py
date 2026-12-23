@@ -338,7 +338,7 @@ def test_constructor_validates_schema_constraints() -> None:
 
 
 def test_definition_roundtrip_and_unknown_fields() -> None:
-    """from→to gidiş-dönüş birebir; bilinmeyen alanlar sessizce yoksayılır."""
+    """from→to gidiş-dönüş birebir; W10 bilinmeyen üst düzey alanlar KAYIPSIZ taşınır."""
     definition: dict[str, object] = {
         "name": "gen0-baseline",
         "generation": 0,
@@ -350,9 +350,35 @@ def test_definition_roundtrip_and_unknown_fields() -> None:
     twin = PX4Twin.from_definition(dict(definition))
     assert twin.to_definition() == definition
 
-    augmented = dict(definition, extra_field=42)
+    # v1.1 şema alanları (gain_schedule/limits/fcs_blocks/architecture) ve
+    # keyfi üst düzey alanlar _extra'da saklanır ve to_definition'da geri yazılır.
+    extras: dict[str, object] = {
+        "gain_schedule": {"phases": {"approach": {"kp": 1.1}}},
+        "limits": {"bank_rad": 0.35},
+        "fcs_blocks": ["tecs", "flare_servo_twin"],
+        "architecture": {"type": "tecs"},
+        "extra_field": 42,
+    }
+    augmented = {**definition, **extras}
     tolerated = PX4Twin.from_definition(augmented)
-    assert tolerated.to_definition() == definition, "bilinmeyen alan taşınmamalı"
+    roundtrip = tolerated.to_definition()
+    assert roundtrip == augmented
+    assert roundtrip["architecture"] == {"type": "tecs"}
+    assert roundtrip["fcs_blocks"] == ["tecs", "flare_servo_twin"]
+    # Derin kopya: dış sözlük mutasyonu ikizi/to_definition'ı etkilemez.
+    extras["limits"]["bank_rad"] = 9.0  # type: ignore[index]
+    expected = {
+        **definition,
+        "gain_schedule": {"phases": {"approach": {"kp": 1.1}}},
+        "limits": {"bank_rad": 0.35},
+        "fcs_blocks": ["tecs", "flare_servo_twin"],
+        "architecture": {"type": "tecs"},
+        "extra_field": 42,
+    }
+    assert tolerated.to_definition() == expected
+    # reset() sözleşme alanlarına/extra'ya dokunmaz.
+    tolerated.reset()
+    assert tolerated.to_definition() == expected
 
 
 # -------------------------------------------------- verification public API

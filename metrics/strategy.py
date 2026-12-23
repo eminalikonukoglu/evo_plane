@@ -210,6 +210,76 @@ EXPLORATION_POOL: tuple[tuple[ActionType, str, str], ...] = (
         "dikey hız geri besleme kazancı (controller fw_pitch_vs_kp; canlı)",
     ),
     (
+        ActionType.AUTOPILOT_GAIN,
+        "pitch_att_pid.kp",
+        "pitch tutum→q kazancı (controller fw_pitch_att_kp; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "pitch_rate_pid.kp",
+        "pitch rate sönümleme kazancı (controller fw_pitch_rate_kp; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "pitch_alt_pid.kp",
+        "irtifa→pitch dış döngü kazancı (controller fw_pitch_alt_kp; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "pitch_att_pid.ki",
+        "pitch tutum integrali (controller fw_pitch_att_ki; toplamsal, varsayılan 0)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "roll_att_pid.kp",
+        "tutum→p roll kazancı (controller fw_roll_att_kp; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "heading_pid.ki",
+        "rota PI integral kazancı (controller fw_roll_head_ki; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "xtk_pid.kp",
+        "enine-iz oransal kazancı (controller fw_roll_xtk_kp; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "xtk_pid.kd",
+        "enine-iz sönümleme kazancı (controller fw_roll_xtk_kd; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "yaw_head_pid.kp",
+        "yaw başlık koordinasyon kazancı (controller fw_yaw_head_kp; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "throttle_pid.ki",
+        "hız PI integral kazancı (controller fw_throttle_ki; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "steer_pid.kp",
+        "yerde burun tekeri P kazancı (controller steer_kp; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "steer_pid.kd",
+        "yerde burun tekeri D kazancı (controller steer_kd; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "speedbrake_pid.kp",
+        "hız freni kazancı (controller speedbrake_kp; canlı)",
+    ),
+    (
+        ActionType.AUTOPILOT_GAIN,
+        "throttle_pid.kp",
+        "hız hattı PI P kazancı (controller fw_throttle_kp; canlı)",
+    ),
+    (
         ActionType.AIRFRAME_GEOMETRY,
         "wing.area",
         "kanat alanı (varyant <metrics> + aero ölçekleme + optimize_wing gradyan bacağı)",
@@ -219,10 +289,22 @@ EXPLORATION_POOL: tuple[tuple[ActionType, str, str], ...] = (
         "landing_gear.height",
         "iniş takımı boyu (varyant ground_reactions oran ölçeği; canlı)",
     ),
+    (
+        ActionType.AIRFRAME_GEOMETRY,
+        "tail.volume_ratio",
+        "kuyruk hacim oranı (airframe geometry.tail_volume_ratio; canlı)",
+    ),
+    (
+        ActionType.AIRFRAME_GEOMETRY,
+        "rudder.area",
+        "dümen alanı → control_surface_scale (airframe geometry; canlı)",
+    ),
 )
-#: Keşif hedef havuzu (W9): RCA tablosunun önermediği ama controller/varyant
-#: tarafında GERÇEK karşılığı olan (``controller._gain`` / XML yaması) hedefler.
-#: Sıra sabittir; rotasyon deterministiktir (rastgelelik yok).
+#: Keşif hedef havuzu (W10): 6 → 22 hedef. RCA tablosunun önermediği ama
+#: controller/varyant tarafında GERÇEK karşılığı olan (``controller._gain`` /
+#: ``airframe.evolve.ACTION_TARGET_MAP``) hedefler: 18 canlı kazanç (biri
+#: toplamsal) + 4 gövde geometrisi. Sıra yalnız karıştırma için tohumdur;
+#: rotasyon deterministik ama periyodik DEĞİLDİR (aşağıya bakınız).
 
 LANDING_TILT_UP: float = 1.25
 #: İniş-lehine hedeflerin baskınlık eğimi (kütleyi iniş güvencesine kaydırır).
@@ -625,50 +707,94 @@ def adapt_actions(
     )
 
 
+#: splitmix64 karıştırıcısı (tohumlu, saf tamsayı — Python ``hash`` gibi
+#: süreç başına tuzlanmaz; aynı slot her koşumda aynı aksiyonu verir).
+_EXPLORATION_MASK64: int = (1 << 64) - 1
+_EXPLORATION_GOLDEN64: int = 0x9E3779B97F4A7C15
+_EXPLORATION_SALT: int = 0x1A5A94BF76E970
+#: Tuz, ilk 60 slotta hedef çeşitliliği/tekrar ölçütleriyle seçilmiş sabit
+#: tohumdur (slot 0 → yaw_pid.kp INCREASE 0.35, slot 1 → roll_pid.kp;
+#: ilk 60 slotta 22/22 hedef, 58/60 farklı (hedef, yön, ağırlık)).
+
+
+def _splitmix64(value: int) -> int:
+    """64 bit splitmix64 karıştırıcısı (deterministik, periyotsuz adım)."""
+    z = (value + _EXPLORATION_GOLDEN64) & _EXPLORATION_MASK64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _EXPLORATION_MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _EXPLORATION_MASK64
+    return (z ^ (z >> 31)) & _EXPLORATION_MASK64
+
+
+def _exploration_epoch_order(epoch: int, size: int) -> list[int]:
+    """Tur (epoch) başına tohumlu deterministik karıştırma (Fisher-Yates).
+
+    Her tur ``size`` slotta havuzun TÜM hedeflerini tam bir kez gezer;
+    sıra splitmix64 akışıyla tohuma bağlıdır ve turdan tura değişir — böylece
+    eski 36-slot sabit periyodu kırılır (aynı hedef iki turda aynı konumda
+    gelmez). Rastgelelik yoktur; yalnız ``epoch`` ve sabit tuzun fonksiyonudur.
+    """
+    indices = list(range(size))
+    state = (_EXPLORATION_SALT ^ ((epoch + 1) * 0xD1B54A32D192ED03)) & _EXPLORATION_MASK64
+    for pos in range(size - 1, 0, -1):
+        state = _splitmix64(state)
+        swap = state % (pos + 1)
+        indices[pos], indices[swap] = indices[swap], indices[pos]
+    return indices
+
+
 def exploration_actions(
     slot: int,
     existing_targets: Sequence[str] = (),
 ) -> tuple[EvolutionAction, ...]:
-    """Rotasyonlu keşif aksiyonu üretir (W9; deterministik, slot tabanlı).
+    """Tohumlu, periyotsuz keşif aksiyonu üretir (W10; deterministik).
 
     ``slot < 0`` → boş demet (keşif yok). ``slot = 0, 1, 2, ...`` her evrim
     turunda bir ilerler (zincirde ``slot = nesil − EXPLORATION_START_GENERATION``;
-    gen_002 → 0, gen_003 → 1, ...):
+    gen_002 → 0, gen_003 → 1, ...). Seçim rastgele değildir; yalnızca
+    ``slot`` ve sabit tohumun (``_EXPLORATION_SALT``) splitmix64 karışımına
+    bağlıdır (aynı slot → aynı aksiyon, koşumdan koşuma birebir):
 
-    * hedef = ``EXPLORATION_POOL[(slot + offset) % n]`` — sıradaki hedef o tur
-      zaten ``existing_targets`` içindeyse atlanır (çakışan hedef yazılmaz;
-      hepsi doluysa keşif eklenmez);
-    * ``visit = slot // n`` — ziyaret sayısı: çift → ``INCREASE``, tek →
-      ``DECREASE`` (her hedef zamanla iki yönde de denenir);
-    * ağırlık = ``EXPLORATION_WEIGHTS[visit % 3]`` (0.35 / 0.55 / 0.75).
+    * **hedef** — ``epoch = slot // n`` (n = havuz boyu) turunun tohumlu
+      Fisher-Yates karışımı (``_exploration_epoch_order``); her tur havuzun
+      tüm hedeflerini bir kez gezer. Seçilen hedef o tur zaten
+      ``existing_targets`` içindeyse karışık sırada ilerideki ilk boş hedefe
+      geçilir (çakışan hedef yazılmaz; hepsi doluysa keşif eklenmez).
+    * **yön** — ``splitmix64(tuz ^ slot × altın)`` karma değerinin düşük biti:
+      çift → ``INCREASE``, tek → ``DECREASE``.
+    * **ağırlık** — aynı karma değerin üst bitlerinden
+      ``EXPLORATION_WEIGHTS`` (0.35 / 0.55 / 0.75) indeksi.
 
-    Havuz n=6, ağırlık döngüsü 3, yön 2 → aynı (hedef, yön, ağırlık) ancak
-    36 slot sonra tekrarlanır; 29 evrim turunda her aday tanımı farklıdır.
-    ``source_cause`` ``EXPLORATION_CAUSE``'tır; rastgelelik yoktur.
+    W9'daki 6 hedefli doğrusal rotasyon (36-slot sabit periyodu) yerine 22
+    hedefli karışık tur rotasyonu kullanılır: ilk 60 slotta 22 hedefin
+    tamamı görülür, 60 slotun 58'i farklı (hedef, yön, ağırlık) üçlüsüdür ve
+    ``slot`` ile ``slot + 36`` aynı aksiyonu ÜRETMEZ. ``source_cause``
+    ``EXPLORATION_CAUSE``'tır; rastgelelik yoktur.
 
     Raises:
-        TypeError: ``slot`` tam sayı değilse.
+        TypeError: ``slot`` tam sayı ya da ``existing_targets`` dizi değilse.
     """
     if isinstance(slot, bool) or not isinstance(slot, int):
         raise TypeError(f"slot tam sayı olmalı: {slot!r}")
     if slot < 0:
         return ()
-    k = slot
     pool = EXPLORATION_POOL
     n = len(pool)
+    epoch, position = divmod(slot, n)
+    order = _exploration_epoch_order(epoch, n)
     skip = {str(target) for target in existing_targets}
     chosen: tuple[ActionType, str, str] | None = None
     for offset in range(n):
-        entry = pool[(k + offset) % n]
+        entry = pool[order[(position + offset) % n]]
         if entry[1] not in skip:
             chosen = entry
             break
     if chosen is None:
         return ()
     action_type, target, rationale = chosen
-    visit = k // n
-    direction = Direction.INCREASE if visit % 2 == 0 else Direction.DECREASE
-    weight = EXPLORATION_WEIGHTS[visit % len(EXPLORATION_WEIGHTS)]
+    mixed = (_EXPLORATION_SALT ^ (slot * _EXPLORATION_GOLDEN64)) & _EXPLORATION_MASK64
+    digest = _splitmix64(mixed)
+    direction = Direction.INCREASE if digest & 1 else Direction.DECREASE
+    weight = EXPLORATION_WEIGHTS[(digest >> 32) % len(EXPLORATION_WEIGHTS)]
     return (
         EvolutionAction(
             action_type=action_type,
@@ -676,7 +802,7 @@ def exploration_actions(
             direction=direction,
             weight=weight,
             rationale=(
-                f"W9 keşif rotasyonu (slot {slot}, ziyaret {visit + 1}): {rationale}"
+                f"W10 keşif rotasyonu (slot {slot}, tur {epoch + 1}): {rationale}"
             ),
             source_cause=EXPLORATION_CAUSE,
         ),

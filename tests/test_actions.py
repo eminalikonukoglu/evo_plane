@@ -4,7 +4,9 @@
 
 * ``ACTION_TABLE`` etiketleri ``metrics.engine`` RCA sabitleriyle birebir
   eşleşmeli (modül import anında ``RuntimeError`` ile kendini korur; test
-  hem içe aktarımın yaşadığını hem küme eşitliğini ayrıca doğrular)
+  hem içe aktarımın yaşadığını hem küme eşitliğini ayrıca doğrular); W10'da
+  her etiket 1-8 aksiyon taşır (19 yeni kazanç hedefi 11 RCA satırına
+  dağıtıldı)
 * ``recommend`` birleştirme: iki kök neden aynı hedefe işaret ederse
   ağırlıklar toplanır (tavan 1.0), gerekçe/kaynak birleşir
 * bilinmeyen etiket ``ValueError``, kanıt anahtarı yoksa ``ValueError``
@@ -83,10 +85,12 @@ def test_all_aliases_point_into_action_table() -> None:
 
 @pytest.mark.parametrize("label", sorted(EXPECTED_RCA_LABELS))
 def test_table_actions_respect_weight_and_cause_contract(label: str) -> None:
-    """Her etiket 1-3 aksiyon taşır; ağırlık (0,1] ve source_cause etikete eşit."""
+    """Her etiket 1-8 aksiyon taşır; ağırlık (0,1] ve source_cause etikete eşit."""
     actions = ACTION_TABLE[label]
 
-    assert 1 <= len(actions) <= 3
+    assert 1 <= len(actions) <= 8
+    targets = [action.target_param for action in actions]
+    assert len(targets) == len(set(targets)), f"{label}: hedef satır içinde tekrar ediyor"
     for action in actions:
         assert 0.0 < action.weight <= 1.0, f"{label}: ağırlık bandı dışı {action.weight}"
         assert action.source_cause == label

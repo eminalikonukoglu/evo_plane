@@ -39,16 +39,19 @@ kusuru (aşağıda "Dürüst sınırlar") kütle geri-beslemesi olmadan kutunun
 artışıyla azalır, CD0 ise yaklaşık sabittir. Bu mod kusuru iki mekanizma
 ile kapatır:
 
-1. **Kütle geri-beslemesi:** kanat alanı büyüdükçe tahmini kanat yapısal
-   kütlesi ve MTOW bütçesi büyür — ``MTOW_est(S) = MTOW + w·m_empty·
-   (S/S_gen0 − 1)`` (kanat grubu kütle kesri ``w ≈ 0.13``; literatür: Raymer,
-   *Aircraft Design: A Conceptual Approach*, kanat-grup ağırlık tabloları
-   savaşçı/transport sınıfında kanat grubunu boş kütlenin ~%11-14'ü olarak
-   verir — %12-15 bandı bu aralıktır; alan çapası donmuş Gen 0
-   sözleşmesidir, ``_STRUCTURAL_REF_SOURCE``). ``CL_cruise`` bu
-   ``MTOW_est`` ile hesaplanır: geniş kanadın verim avantajı kendi kütle
-   cezasıyla dengelenir (S↑ → CL_cruise↓ avantajı, MTOW↑ ile kısmen
-   geri döner).
+1. **Kütle geri-beslemesi:** kanat alanı ve açıklığı büyüdükçe tahmini kanat
+   yapısal kütlesi ve MTOW bütçesi büyür — ``MTOW_est(S,b) = MTOW + w·m_empty·
+   ((S/S_gen0)·(b/b_gen0)^2.5 − 1)`` (kanat grubu kütle kesri ``w ≈ 0.13``;
+   literatür: Raymer, *Aircraft Design: A Conceptual Approach*, kanat-grup
+   ağırlık tabloları savaşçı/transport sınıfında kanat grubunu boş kütlenin
+   ~%11-14'ü olarak verir — %12-15 bandı bu aralıktır; alan + açıklık çapası
+   donmuş Gen 0 sözleşmesidir, ``_STRUCTURAL_REF_SOURCE``). W10 span-bending
+   terimi ``(b/b_gen0)^2.5`` açıklık büyümesini kendi kütle cezasıyla
+   dengeler (``_SPAN_BENDING_EXPONENT``; eğilme momenti ∝ b ve boyutlandırılmış
+   kesit ∝ b^1.5 → b^2.5); Gen 0 çapasında çarpan 1'dir.
+   ``CL_cruise`` bu ``MTOW_est`` ile hesaplanır: geniş kanadın verim avantajı
+   kendi kütle cezasıyla dengelenir (S↑ → CL_cruise↓ avantajı, MTOW↑ ile
+   kısmen geri döner; b↑ → k↓ avantajı, MTOW↑ ve n_limit↓ ile dengelenir).
 2. **max-G cezası:** ``q_limit`` (seyir çalışma noktası dinamik basıncı)
    darbesinde ``n_limit = q·S·CL_max/W``; MTOW'un kütle cezayla büyümesi
    n_limit'i düşürür, n_limit karar 16 (plan.md §2: G ≤ 3.0) eşiğine
@@ -57,12 +60,11 @@ ile kapatır:
    ``CL_max`` stok f16 CL(α, δe=0) tablosunun tepe değeridir (≈1.829);
    VLM stall modellemez — dürüst sınır.
 
-Beklenen etki: optimum üst köşeden içeri çekilir — S iç bölgede. Dürüst
-not: **açıklık (b)** bu indirgenmiş kütle modelinde kutu üst sınırında
-kalabilir; modelde span-bending (eğilme momenti) kütle terimi yoktur ve
-CDi'nin 1/AR bavantajı her makul kanat-kütle kesrinden güçlüdür — span
-cezası Faz 3 devamı işidir. Gradyan makinesi (kutu + bant kısıtları,
-Armijo kabul/ret, yakınsama kanıtı) her iki modda da tam ve gerçektir.
+Beklenen etki: optimum üst köşeden içeri çekilir — S iç bölgede; W10
+span-bending kütle terimi (``(b/b_gen0)^2.5``) ile b de kutu üst sınırından
+(20 m) içeri dengelenir (varsayılan kutuda ölçüm: b ≈ 18.6 m). Gradyan
+makinesi (kutu + bant kısıtları, Armijo
+kabul/ret, yakınsama kanıtı) her iki modda da tam ve gerçektir.
 
 **Dürüst sınırlar (yalın mod, ``impose_structural=False``):** yalın kanat
 modeli kütle modeliyle bağlanmadığında J, kutu içinde b/S↑ yönünde monoton
@@ -189,7 +191,21 @@ _CL_MAX_REF: float = 1.829
 #: KENDİSİNİ referans alırsa her noktada kimlik olur ve ceza sıfırlanır
 #: (yalnış-ankraj tuzağı). Gen 0 tanımı çapada kimliktir (ceza 0).
 _STRUCTURAL_REF_AREA_M2: float = float(F16_GEN0_SOURCE["geometry"]["wing_area_m2"])
-_STRUCTURAL_REF_SOURCE: str = "F16_GEN0_SOURCE (donmuş Gen 0 sözleşme alan çapası)"
+_STRUCTURAL_REF_SPAN_M: float = float(F16_GEN0_SOURCE["geometry"]["wingspan_m"])
+_STRUCTURAL_REF_SOURCE: str = (
+    "F16_GEN0_SOURCE (donmuş Gen 0 sözleşme alan + açıklık çapası)"
+)
+
+#: Span-bending kütle üssü (W10): kanat yapısal kütlesi açıklıkla
+#: ``(b/b_ref)^_SPAN_BENDING_EXPONENT`` ölçeğinde büyür. Eğilme momenti ∝ b,
+#: boyutlandırılmış kesit (kayma/burkulma) ∝ b^1.5 → toplam b^2.5; bu üs
+#: varsayılan kutuda (8–20 m) optimumu b ≈ 18.6 m'de iç bölgeye çeker (b^1.5
+#: ile 20 m duvarına yapışıyordu — W10 ölçümü). Alan terimiyle birlikte:
+#: ``m_wing ∝ (S/S_ref)·(b/b_ref)^2.5`` — Gen 0 çapasında (S=S_ref, b=b_ref)
+#: çarpan 1 → MTOW_est = MTOW (J kimlikte eski değerle aynı). 14→20 m box
+#: genişlemesiyle birlikte açıklık artık kendi kütle cezasını öder
+#: (CL_cruise↑ → CDi↑, n_limit↓).
+_SPAN_BENDING_EXPONENT: float = 2.5
 
 #: Tasarım değişkenleri (``limit_box`` alan adlarıyla birebir): yalnız
 #: kanat açıklığı ve alanı (plan.md §2 karar 14'ün kanat kolları).
@@ -250,10 +266,12 @@ def _structural_spec() -> str:
     cached = _G_LIMIT_CACHE.get("spec")
     if cached is None:
         cached = (
-            "MTOW_est(S) = MTOW + "
-            f"{_WING_MASS_FRACTION:g}·m_empty·(S/{_STRUCTURAL_REF_AREA_M2:g}−1) "
-            "(kanat kütle kesri; Raymer kanat-grup ~%11-14 bandı; alan çapası "
-            "donmuş Gen 0 sözleşmesi); n_limit = q_limit·S·CL_max/W_est, "
+            "MTOW_est(S,b) = MTOW + "
+            f"{_WING_MASS_FRACTION:g}·m_empty·((S/{_STRUCTURAL_REF_AREA_M2:g})·"
+            f"(b/{_STRUCTURAL_REF_SPAN_M:g})^{_SPAN_BENDING_EXPONENT:g}−1) "
+            "(kanat kütle kesri; Raymer kanat-grup ~%11-14 bandı; alan + "
+            "span-bending açıklık çapası donmuş Gen 0 sözleşmesi); "
+            "n_limit = q_limit·S·CL_max/W_est, "
             f"CL_max = stok f16 tepe ≈ {_CL_MAX_REF:g}; "
             "ceza = ağırlık·max(0, n_limit−G_limit·(1−marj))², "
             f"ağırlık {_G_PENALTY_WEIGHT:g}, marj {_G_SOFT_MARGIN:g}, "
@@ -400,40 +418,50 @@ def _as_definition(value: AircraftDefinition | dict[str, Any], arg: str) -> Airc
 
 
 def _structural_feedback(
-    definition: AircraftDefinition, area_m2: float
+    definition: AircraftDefinition, area_m2: float, span_m: float | None = None
 ) -> dict[str, float]:
-    """Kütle geri-beslemesi: kanat alanına bağlı tahmini kütle bütçesi.
+    """Kütle geri-beslemesi: kanat alanı + açıklığa bağlı tahmini kütle bütçesi.
 
     Dürüst vekil model (gerçek ağırlık buildup'ı Faz 3 devamıdır):
 
-    * kanat yapısal kütlesi ``m_wing(S) = w·m_empty·(S/S_gen0)`` — kanat
-      grubu kütle kesri ``w = _WING_MASS_FRACTION`` (Raymer kanat-grup
-      ~%11-14 bandı; docstring "Yapısal/max-G cezası" gerekçesi), kütle
-      kesri değerlendirilen tanımın boş kütlesine uygulanır;
-    * MTOW bütçesi 1:1 taşınır: ``MTOW_est(S) = MTOW + w·m_empty·
-      (S/S_gen0 − 1)`` — sabit payload+yakıt politikası (yakıt-yakıt
-      kaskadı Faz 3 devamı).
+    * kanat yapısal kütlesi ``m_wing(S,b) = w·m_empty·(S/S_gen0)·
+      (b/b_gen0)^2.5`` — kanat grubu kütle kesri ``w = _WING_MASS_FRACTION``
+      (Raymer kanat-grup ~%11-14 bandı; docstring "Yapısal/max-G cezası"
+      gerekçesi), kütle kesri değerlendirilen tanımın boş kütlesine uygulanır.
+      Span-bending terimi (W10): açıklık büyüdükçe eğilme momenti (∝ b) ve
+      boyutlandırılmış kanat yapısı (∝ b^1.5) toplam ``b^2.5`` ile ağırlaşır;
+      kutu duvarına yapışan gradyan artık span'ın kendi kütle cezasını öder;
+    * MTOW bütçesi 1:1 taşınır: ``MTOW_est(S,b) = MTOW + w·m_empty·
+      ((S/S_gen0)·(b/b_gen0)^2.5 − 1)`` — sabit payload+yakıt politikası
+      (yakıt-yakıt kaskadı Faz 3 devamı).
 
-    Alan çapası **donmuş Gen 0 sözleşmesidir** (``_STRUCTURAL_REF_AREA_M2``;
+    Alan ve açıklık çapaları **donmuş Gen 0 sözleşmesidir**
+    (``_STRUCTURAL_REF_AREA_M2`` / ``_STRUCTURAL_REF_SPAN_M``;
     ``_STRUCTURAL_REF_SOURCE``): kütle-geribeslemesi global ve
-    çağıran-bağımsızdır. Değerlendirilen noktanın kendi alanı referans
-    alınsaydı oran her noktada 1 olur ve ceza kimliğe çökerdi (yanlış
-    ankraj tuzağı); Gen 0 tanımı çapada kimliktir (ceza 0), büyüyen alan
-    bütçeyi büyütür, küçülen alan serbest bırakır.
+    çağıran-bağımsızdır. Değerlendirilen noktanın kendi alanı/açıklığı referans
+    alınsaydı oran her noktada 1 olur ve ceza kimliğe çökerdi (yanlış ankraj
+    tuzağı); Gen 0 tanımı çapada kimliktir (ceza 0, J eski değerle aynı),
+    büyüyen alan/açıklık bütçeyi büyütür, küçülen serbest bırakır.
 
     Args:
         definition: Değerlendirilen tanım (kütle alanları okunur;
             değiştirilmez).
         area_m2: Değerlendirilen kanat alanı (m²).
+        span_m: Değerlendirilen kanat açıklığı (m); ``None`` → tanımın
+            ``geometry.wingspan_m`` alanı okunur.
 
     Returns:
         JSON-dönüştürülebilir geri-besleme sözlüğü: çapa/referans değerleri,
-        alan oranı, tahmini kanat kütlesi, ``delta_empty_kg`` ve
-        ``mtow_est_kg``.
+        alan oranı, açıklık oranı ve span-bending çarpanı, birleşik kütle
+        oranı, tahmini kanat kütlesi, ``delta_empty_kg`` ve ``mtow_est_kg``.
     """
     ref_empty = float(definition.mass.empty_kg)
     ref_mtow = float(definition.mass.mtow_kg)
-    ratio = float(area_m2) / _STRUCTURAL_REF_AREA_M2
+    span = float(definition.geometry.wingspan_m) if span_m is None else float(span_m)
+    area_ratio = float(area_m2) / _STRUCTURAL_REF_AREA_M2
+    span_ratio = span / _STRUCTURAL_REF_SPAN_M
+    span_factor = span_ratio**_SPAN_BENDING_EXPONENT
+    ratio = area_ratio * span_factor
     wing_mass = _WING_MASS_FRACTION * ref_empty * ratio
     delta_empty = _WING_MASS_FRACTION * ref_empty * (ratio - 1.0)
     mtow_est = ref_mtow + delta_empty
@@ -441,7 +469,13 @@ def _structural_feedback(
         "spec": _structural_spec(),
         "ref_source": _STRUCTURAL_REF_SOURCE,
         "ref_area_m2": _STRUCTURAL_REF_AREA_M2,
-        "area_ratio": ratio,
+        "ref_span_m": _STRUCTURAL_REF_SPAN_M,
+        "area_ratio": area_ratio,
+        "span_m": span,
+        "span_ratio": span_ratio,
+        "span_bending_exponent": _SPAN_BENDING_EXPONENT,
+        "span_factor": span_factor,
+        "mass_ratio": ratio,
         "empty_kg": ref_empty,
         "mtow_kg": ref_mtow,
         "wing_mass_fraction": _WING_MASS_FRACTION,
@@ -497,10 +531,11 @@ def objective_report(
         raise ValueError(f"velocity_mps pozitif olmalı: {velocity_mps}")
     analysis = analyze_wing(defn, velocity_mps=velocity_mps)
     area = float(analysis["geometry"]["wing_area_m2"])
+    span = float(analysis["geometry"]["wingspan_m"])
     structural: dict[str, float] | None = None
     mtow_kg = float(defn.mass.mtow_kg)
     if impose_structural:
-        structural = _structural_feedback(defn, area)
+        structural = _structural_feedback(defn, area, span)
         mtow_kg = float(structural["mtow_est_kg"])
     weight_n = mtow_kg * _G0
     q = 0.5 * _ISA_DENSITY_SL * float(velocity_mps) ** 2
@@ -716,12 +751,11 @@ def optimize_wing(
     (bayt-uyumluluk; ``run0.py`` çağrısı bu imzayla kırılmaz).
 
     ``impose_structural=True``: fiziksel kapanış — hedefe (1) kütle
-    geri-beslemesi (``CL_cruise`` kütle-geribeslemeli ``MTOW_est(S)`` ile;
-    kanat kütle kesri ~%13, Raymer kanat-grup bandı) ve (2) karar 16
-    (G ≤ 3.0) eşiğine yaklaşmada sert kuadratik max-G cezası
-    (``n_limit = q_limit·S·CL_max/W_est``) eklenir. Optimum üst köşeden
-    içeri çekilir (S iç bölgede; dürüst not: açıklık bu modelde span-bending
-    cezası olmadığından kutu üst sınırında kalabilir — Faz 3 devamı).
+    geri-beslemesi (``CL_cruise`` kütle-geribeslemeli ``MTOW_est(S,b)`` ile;
+    kanat kütle kesri ~%13, Raymer kanat-grup bandı; W10 span-bending terimi
+    ``(b/b_gen0)^2.5``) ve (2) karar 16 (G ≤ 3.0) eşiğine yaklaşmada sert
+    kuadratik max-G cezası (``n_limit = q_limit·S·CL_max/W_est``) eklenir.
+    Optimum üst köşeden içeri çekilir (S ve b iç bölgede).
 
     Döngü (VLM-in-the-loop):
 

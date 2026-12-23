@@ -75,16 +75,32 @@ def _seed_of(scenario_id: str) -> int:
     return int(scenario_id.split("-", 1)[0][1:])
 
 
-def _fake_summary(scenario_id: str, outcome: str, max_g: float) -> dict[str, Any]:
-    """Script'e uyan tek flight_summary (kaza etiketi outcome ile tutarlı)."""
-    return {
+def _fake_summary(
+    scenario_id: str,
+    outcome: str,
+    max_g: float,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Script'e uyan tek flight_summary (W10: max_g_land / max_g_flight dolu).
+
+    ``extra`` alanları (ör. ``max_g_land``, ``failure_reasons``) taban değerleri
+    ezer; varsayılan ``max_g_land = max_g_flight = max_g`` (CORE sözleşmesi).
+    """
+    row: dict[str, Any] = {
         "scenario_id": scenario_id,
         "tier": "tier1",
         "outcome": outcome,
         "max_g": max_g,
-        "failure_reasons": ["crash"] if outcome == FAIL else [],
+        "max_g_land": max_g,
+        "max_g_flight": max_g,
+        # W10: kaza/hard_landing vetoları ``failure_reasons``'tan okunur; varsayılan
+        # FAIL nedensiz başarısızlıktır (testler kaza/hard_landing'i ``extra`` ile verir).
+        "failure_reasons": [],
         "tailstrike": False,
     }
+    if extra:
+        row.update(extra)
+    return row
 
 
 class _ScriptedRunner:
@@ -141,10 +157,12 @@ class _ScriptedRunner:
         if scripted is None:
             scripted = self.script[seed]
         assert len(scripted) == len(scenarios), "script/count uyumsuz"
-        return [
-            _fake_summary(str(item["scenario_id"]), outcome, max_g)
-            for item, (outcome, max_g) in zip(scenarios, scripted, strict=True)
-        ]
+        rows: list[dict[str, Any]] = []
+        for item, entry in zip(scenarios, scripted, strict=True):
+            outcome, max_g = entry[0], entry[1]
+            extra = entry[2] if len(entry) > 2 else None
+            rows.append(_fake_summary(str(item["scenario_id"]), outcome, max_g, extra))
+        return rows
 
 
 def _stub_run_flight() -> Any:
@@ -229,10 +247,11 @@ def test_champion_promoted_when_candidate_beats_threshold(
     _install_stubs(
         monkeypatch,
         {
-            101: ((FULL, 1.2), (FAIL, 1.2)),  # gen_000 (taban): tam %50 → 0.400
-            # gen_001 aynı havuz (seed 102): aday %100 → 0.694118; eşleştirilmiş
-            # şampiyon (taban) %50 → 0.400 (CRN: aynı seed, farklı tanım).
-            102: ((FULL, 1.2), (FAIL, 1.2)),
+            101: ((FULL, 1.2), (FAIL, 1.2)),  # gen_000 (taban): tam %50 → 0.5/1.55
+            # gen_001 aynı havuz (seed 102): aday %100 → 1.0/1.55; eşleştirilmiş
+            # şampiyon (taban) %0 → 0.0 (CRN: aynı seed, farklı tanım).
+            # Tüm çiftler aday lehine (b=2, c=0, se=0) → doğrudan promoted.
+            102: ((FAIL, 1.2), (FAIL, 1.2)),
             (102, "gen001-evolved"): ((FULL, 1.2), (FULL, 1.2)),
         },
     )
@@ -241,22 +260,37 @@ def test_champion_promoted_when_candidate_beats_threshold(
 
     promotion = report["generations"][1]["promotion"]
     assert promotion["decision"] == "promoted"
-    # Yeni skor: (1.0 + 0.2·0.9) / 1.7 = 1.18/1.7; taban (0.5 + 0.18)/1.7 = 0.4.
-    assert promotion["candidate_score"] == pytest.approx(1.18 / 1.7)
-    assert promotion["incumbent_score"] == pytest.approx(0.4)
-    assert promotion["margin"] == pytest.approx(1.18 / 1.7 - 0.4)
+    # W10 skoru: (1.0·tam + 0.25·yarı + 0.20·G_pen + 0.10·TS) / 1.55; g ≤ 3 → G_pen 0.
+    assert promotion["candidate_score"] == pytest.approx(1.0 / 1.55)
+    assert promotion["incumbent_score"] == pytest.approx(0.0)
+    assert promotion["margin"] == pytest.approx(1.0 / 1.55)
     assert promotion["margin"] > promotion["threshold"]  # eşik %0.01 pp aşılır
     assert promotion["champion_generation"] == 1
     assert promotion["paired"] is True
     assert promotion["incumbent_seed"] == 102
+    # W10 karar kanıtı alanları
+    assert promotion["se"] == pytest.approx(0.0)
+    assert promotion["veto_reasons"] == []
+    assert promotion["gray"] is False
+    assert promotion["confirm_pools"] == 0
+    assert (promotion["paired_b"], promotion["paired_c"]) == (2, 0)
+    assert promotion["paired_p_value"] == pytest.approx(0.25)  # kesin McNemar b=2, c=0
+    assert promotion["max_g_land_p90"] == pytest.approx(1.2)
+    assert promotion["maneuver_g90"] == pytest.approx(1.2)
+    assert promotion["audit_score"] is None  # audit havuzu script'te yok → hata yutuldu
+    assert "audit_error" in promotion
     record = report["generations"][1]
     assert record["paired"] is True
-    assert record["paired_incumbent_score"] == pytest.approx(0.4)
+    assert record["paired_incumbent_score"] == pytest.approx(0.0)
     assert record["max_g_robust"] == pytest.approx(1.2)
+    assert record["max_g_land_p90"] == pytest.approx(1.2)
+    assert record["maneuver_g90"] == pytest.approx(1.2)
+    assert record["incumbent_max_g_land_p90"] == pytest.approx(1.2)
+    assert record["incumbent_maneuver_g90"] == pytest.approx(1.2)
     assert record["paired_incumbent_max_g_robust"] == pytest.approx(1.2)
     assert report["champion"] == {
         "generation": 1,
-        "score": pytest.approx(1.18 / 1.7),
+        "score": pytest.approx(1.0 / 1.55),
         "snapshot_dir": report["generations"][1]["snapshot_dir"],
     }
 
@@ -269,7 +303,7 @@ def test_promotion_event_score_formatting(
         monkeypatch,
         {
             101: ((FULL, 1.2), (FAIL, 1.2)),
-            102: ((FULL, 1.2), (FAIL, 1.2)),
+            102: ((FAIL, 1.2), (FAIL, 1.2)),
             (102, "gen001-evolved"): ((FULL, 1.2), (FULL, 1.2)),
         },
     )
@@ -291,6 +325,16 @@ def test_promotion_event_score_formatting(
     assert promotion_event["candidate_max_g_robust"] == "1.200"
     assert promotion_event["incumbent_max_g_p99"] == "1.200"
     assert promotion_event["incumbent_max_g_robust"] == "1.200"
+    # W10 olay alanları (SE, veto, gri, onay havuzu, iniş G p90, audit).
+    assert promotion_event["se"] == "0.000000"
+    assert promotion_event["veto_reasons"] == "-"
+    assert promotion_event["gray"] == "False"
+    assert promotion_event["confirm_pools"] == "0"
+    assert (promotion_event["paired_b"], promotion_event["paired_c"]) == ("2", "0")
+    assert promotion_event["paired_p_value"] == "0.250000"
+    assert promotion_event["max_g_land_p90"] == "1.200"
+    assert promotion_event["maneuver_g90"] == "1.200"
+    assert promotion_event["audit_score"] == "-"
 
 
 # ----------------------------------------------------------- HOLD/tekrar-sarma
@@ -299,89 +343,124 @@ def test_promotion_event_score_formatting(
 def test_hold_rewraps_from_champion_and_boost_resets_to_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """gen_004 senaryosu: kaynak %100 → hedef %66.67 held; tekrar-sarma + ×1.
+    """HOLD → sonraki tur ŞAMPİYON tanımından türetilir; boost şampiyon skorunu izler.
 
-    Gece koşusu kanıtındaki (gen_events.jsonl L172) zincir şekli: aday
-    eşiği aşamaz (held) → sonraki tur ŞAMPİYON tanımından türetilir; son
-    geçiş iyileşme olduğundan boost merdiveni ×1'e düşer (birikim yok).
+    W10 zinciri: gen_001 promote; gen_002 adayı eşleştirilmiş şampiyona yenilir
+    (held + tam başarı düşüşü vetosu) → gen_003 aynı şampiyondan türetilir
+    (tekrar-sarma) ama gövdesi gen_002 ile aynıdır → paired uçuş YAPMADAN
+    ``duplicate_airframe_of=2`` ile held; gen_004 morf aday sayacı 2'de
+    (``auto`` önerisi) yeni gövdeyle koşulur ve durgunluk boost ×2 ile
+    yükselir. Strateji girdisi ŞAMPİYON zincirinin skorlarıdır: gen_002
+    şampiyon skorunu 0.430→0.645 yükselttiği için gen_003 boost ×1.0'a döner;
+    gen_003 skoru 0.645'te bıraktığı için gen_004 durgun (stagnant 1 → ×2).
     """
-    one_full = ((FULL, 1.2), (FAIL, 1.2), (FAIL, 1.2))  # tam %33.33 → 0.301961
-    two_thirds = ((FULL, 1.2), (FULL, 1.2), (FAIL, 1.2))  # tam %66.67 → 0.498039
-    perfect = ((FULL, 1.2), (FULL, 1.2), (FULL, 1.2))  # tam %100 → 0.694118
-    perfect_soft = ((FULL, 1.0), (FULL, 1.0), (FULL, 1.0))  # %100 + yumuşak G → 0.705882
-    _install_stubs(
+    one_full = ((FULL, 1.2), (FAIL, 1.2), (FAIL, 1.2))  # tam %33.33 → 0.215054
+    two_thirds = ((FULL, 1.2), (FULL, 1.2), (FAIL, 1.2))  # tam %66.67 → 0.430108
+    perfect = ((FULL, 1.2), (FULL, 1.2), (FULL, 1.2))  # tam %100 → 0.645161
+    perfect_soft = ((FULL, 1.0), (FULL, 1.0), (FULL, 1.0))  # g ≤ 3 → G cezası 0
+    all_fail = ((FAIL, 1.2), (FAIL, 1.2), (FAIL, 1.2))  # tam %0 → 0.0
+    runners = _install_stubs(
         monkeypatch,
         {
-            200: one_full,  # gen_000
-            # gen_001 (seed 201): aday two_thirds (RCA aksiyon üretir),
-            # eşleştirilmiş taban one_full → promoted (şampiyon).
-            201: one_full,
+            200: one_full,  # gen_000 (taban): 0.215054
+            # gen_001 (seed 201): aday two_thirds vs eşleştirilmiş taban all_fail
+            # (b=2, c=0 → margin 0.430 > z·SE 0.354) → promoted.
+            201: all_fail,
             (201, "gen001-evolved"): two_thirds,
-            # gen_002 (seed 202): aday two_thirds; eşleştirilmiş şampiyon
-            # gen_001 perfect → held; şampiyon skoru aynı havuzdan 0.694118.
+            # gen_002 (seed 202): eşleştirilmiş şampiyon gen_001 perfect (0.645161),
+            # aday two_thirds (0.430108) → held; şampiyon skoru taze havuzdan 0.645.
             202: perfect,
             (202, "gen002-evolved"): two_thirds,
-            # gen_003 (seed 203): durgunluk boost ×2 (adım ×2) → tanım gen_002'den
-            # farklı; aday perfect_soft, eşleştirilmiş şampiyon one_full →
-            # 0.705882 > 0.301961 → promoted (G bileşeni eşikten geçirir).
-            203: one_full,
-            (203, "gen003-evolved"): perfect_soft,
-            # gen_004 (seed 204): aday ve eşleştirilmiş şampiyon gen_003 aynı
-            # script'te eşit skor (0.705882) → held. Şampiyon dönemi gen_003'e
-            # geçtiğinden bu tur gen_003 tanımına karşı YENİ değerlendirmedir
-            # (tekrar tespiti devreye girmez); son geçiş iyileşme olduğundan
-            # boost ×1.0'a döner.
-            204: perfect_soft,
+            # gen_003 (seed 203): aynı şampiyondan (gen_001) aynı morf önerisi
+            # (morph_round 1 → planform, round 0 ile aynı) → gövde parmak izi
+            # gen_002 ile aynı → paired uçuş yok, duplicate_airframe_of=2.
+            203: two_thirds,
+            (203, "gen003-evolved"): two_thirds,
+            # gen_004 (seed 204): morph_round 2 → auto (farklı gövde), boost ×2;
+            # eşleştirilmiş şampiyon gen_001 one_full (0.215054), aday perfect_soft
+            # (0.645161): b=2, c=0 → promoted.
+            204: one_full,
+            (204, "gen004-evolved"): perfect_soft,
         },
     )
 
     report = run_generations(n_generations=5, count=3, base_seed=200, out_root=tmp_path)
 
     records = {record["generation"]: record for record in report["generations"]}
-    # gen_003: durgunluk boost'u adımı büyütür (step_scale ×2) → yeni tanım.
+    # gen_001: temiz terfi
+    gen1 = records[1]
+    assert gen1["promotion"]["decision"] == "promoted"
+    assert gen1["promotion"]["candidate_score"] == pytest.approx(2.0 / 3.0 / 1.55)
+    assert gen1["promotion"]["incumbent_score"] == pytest.approx(0.0)
+    assert gen1["promotion"]["gray"] is False
+    # gen_002: held (gerileme + tam başarı düşüşü vetosu); şampiyon skoru taze havuzdan
+    gen2 = records[2]
+    assert gen2["promotion"]["decision"] == "held"
+    assert gen2["promotion"]["paired"] is True
+    assert gen2["promotion"]["veto_reasons"] == ["tam_basari_dususu"]
+    assert gen2["promotion"]["candidate_score"] == pytest.approx(2.0 / 3.0 / 1.55)
+    assert gen2["promotion"]["incumbent_score"] == pytest.approx(1.0 / 1.55)
+    assert gen2["promotion"]["champion_generation"] == 1
+    # gen_003: gövde tekrarı → eşleştirilmiş uçuş YOK, held
     gen3 = records[3]
+    assert gen3["status"] == "ok"
     assert gen3.get("duplicate_of") is None
-    assert gen3["promotion"]["decision"] == "promoted"
-    assert gen3["promotion"]["candidate_score"] == pytest.approx(1.2 / 1.7)
-    assert gen3["promotion"]["incumbent_score"] == pytest.approx(
-        (1.0 / 3.0 + 0.18) / 1.7
-    )
+    assert gen3["duplicate_airframe_of"] == 2
+    assert gen3["paired"] is False
+    assert gen3["promotion"]["decision"] == "held"
+    assert gen3["promotion"]["duplicate_airframe_of"] == 2
+    assert gen3["promotion"]["paired"] is False
+    assert gen3["promotion"]["incumbent_seed"] is None
+    assert "gövde tekrarı" in gen3["promotion"]["note"]
     assert gen3["definition_fingerprint"] != records[2]["definition_fingerprint"]
-    # gen_004: aday eşiği aşamadı → şampiyon korundu (gerileme koruması).
-    # Yeni şampiyon dönemi (gen_003) → tekrar tespiti değil, eşleştirilmiş koşu.
+    assert gen3["aircraft_fingerprint"] == records[2]["aircraft_fingerprint"]
+    # Strateji girdisi şampiyon zinciri: gen_002'de skor 0.430→0.645 yükseldi →
+    # gen_003 boost ×1.0 (sıfırlanma); gen_003 skoru korudu → gen_004 stagnant 1 ×2.
+    assert gen3["strategy_boost"] == 1.0
+    assert gen3["strategy_stagnant"] == 0
     gen4 = records[4]
-    assert gen4.get("duplicate_of") is None
-    assert gen4["promotion"]["decision"] == "held"
-    assert gen4["promotion"]["paired"] is True
-    assert gen4["promotion"]["candidate_score"] == pytest.approx(
-        gen4["promotion"]["incumbent_score"]
-    )
-    assert gen4["promotion"]["champion_generation"] == 3
-    assert gen4["promotion"]["incumbent_score"] == pytest.approx(1.2 / 1.7)
-    # Boost merdiveni ×1'e düştü: son geçiş (0.6667 → 1.0) iyileşmedir.
-    assert gen4["strategy_boost"] == 1.0
-    assert gen4["strategy_stagnant"] == 0
+    assert gen4["promotion"]["decision"] == "promoted"
+    assert gen4["promotion"]["gray"] is False
+    assert gen4["promotion"]["champion_generation"] == 4
+    assert gen4["promotion"]["candidate_score"] == pytest.approx(1.0 / 1.55)
+    assert gen4["promotion"]["incumbent_score"] == pytest.approx(1.0 / 3.0 / 1.55)
+    assert gen4["strategy_boost"] == 2.0
+    assert gen4["strategy_stagnant"] == 1
+    assert gen4.get("duplicate_airframe_of") is None
 
     events = _read_events(tmp_path)
     started = {
         int(record["generation"]): record for record in _events_by_name(events, "gen_started")
     }
-    # Tekrar-sarma: gen_003 turu, REDDEDİLEN gen_002 adayından değil,
-    # ŞAMPİYON gen_001 tanımından türetilmiştir.
+    # Tekrar-sarma: gen_003 ve gen_004 turları, REDDEDİLEN gen_002 adayından
+    # değil, ŞAMPİYON gen_001 tanımından türetilmiştir.
     assert started[3]["source"] == records[1]["snapshot_dir"]
     assert started[3]["source"] != records[2]["snapshot_dir"]
-    # gen_004 turu şampiyon gen_003 paketinden türetilir.
-    assert started[4]["source"] == records[3]["snapshot_dir"]
-    # Aynı zincirde strateji olayı boost ×1.0'ı raporlar (run0 katmanı kendi
-    # günlüğüne yazar: <out_root>/gen_events.jsonl — sürücü günlüğünden ayrı).
+    assert started[4]["source"] == records[1]["snapshot_dir"]
     strategy_events = _events_by_name(_read_run0_events(tmp_path), "strategy_applied")
     boost_by_target = {
-        int(record["target_generation"]): record["boost_factor"]
+        int(record["target_generation"]): float(record["boost_factor"])
         for record in strategy_events
     }
-    assert boost_by_target[4] == "1.0"
-    assert report["stopped_reason"] == STOP_COMPLETED
-    assert report["champion"]["generation"] == 3
+    assert boost_by_target[3] == pytest.approx(1.0)
+    assert boost_by_target[4] == pytest.approx(2.0)
+    # seed 203'te YALNIZ aday koşumu var (gövde tekrarı → eşleştirilmiş uçuş yok).
+    calls = [call for runner in runners for call in runner.calls]
+    seed_203 = [call for call in calls if call["seed"] == 203]
+    assert len(seed_203) == 1 and seed_203[0]["name"] == "gen003-evolved"
+    # Durum dosyası: morf aday sayacı terfiyle sıfırlandı; gövde parmak izleri
+    # aynı şampiyon döneminde (period 1) iki değerlendirilmiş gövde (gen_002, gen_004).
+    state = json.loads((tmp_path / "run_state.json").read_text(encoding="utf-8"))
+    assert state["morph_attempt"] == 0
+    assert state["champion_generation"] == 4
+    period1 = [
+        item["generation"]
+        for item in state["evaluated_airframes"]
+        if item["period"] == 1
+    ]
+    assert sorted(period1) == [2, 4]
+    assert report["stopped_reason"] == STOP_PLATEAU
+    assert report["champion"]["generation"] == 4
 
 
 # ------------------------------------------------------------------- plateau
@@ -423,11 +502,20 @@ def test_completed_cycle_reports_final_champion(
     _install_stubs(
         monkeypatch,
         {
-            120: ((FAIL, 1.2), (PARTIAL, 1.2)),  # gen_000: 0.43/1.7 = 0.252941
-            121: ((FAIL, 1.2), (PARTIAL, 1.2)),  # eşleştirilmiş taban (seed 121)
-            (121, "gen001-evolved"): ((FULL, 1.2), (FAIL, 1.2)),  # 0.68/1.7 → promoted
-            122: ((FULL, 1.2), (FAIL, 1.2)),  # eşleştirilmiş şampiyon gen_001
-            (122, "gen002-evolved"): ((FULL, 1.2), (FULL, 1.2)),  # 1.18/1.7 → promoted
+            # gen_000: tam %0 + yarı %50 → 0.25·0.5/1.55 = 0.080645
+            120: ((FAIL, 1.2), (PARTIAL, 1.2)),
+            121: ((FAIL, 1.2), (FAIL, 1.2)),  # eşleştirilmiş taban (seed 121) → 0.0
+            (121, "gen001-evolved"): ((FULL, 1.2), (FULL, 1.2)),  # → 0.645161 promoted
+            122: ((FULL, 1.2), (FAIL, 1.2)),  # eşleştirilmiş şampiyon gen_001 → 0.322581
+            # b=1, c=0, n=2 → margin 0.3226 ≤ z·SE 0.5307 → GRI BÖLGE.
+            (122, "gen002-evolved"): ((FULL, 1.2), (FULL, 1.2)),
+            # 2 onay havuzu (seed+1000, seed+2000) adayı net üstün doğrular.
+            1120: ((FAIL, 1.2), (FAIL, 1.2)),
+            (1120, "gen002-evolved"): ((FULL, 1.2), (FULL, 1.2)),
+            2120: ((FAIL, 1.2), (FAIL, 1.2)),
+            (2120, "gen002-evolved"): ((FULL, 1.2), (FULL, 1.2)),
+            # Out-of-sample audit havuzu (base_seed+9000, count=20).
+            9120: tuple((FULL, 1.2) for _ in range(20)),
         },
     )
 
@@ -443,6 +531,21 @@ def test_completed_cycle_reports_final_champion(
         if "promotion" in record
     ]
     assert decisions == ["promoted", "promoted"]
+    # gen_002 gri bölgeden 2 onay havuzuyla terfi etti; audit skoru kayda girdi.
+    gen2 = report["generations"][2]
+    promotion = gen2["promotion"]
+    assert promotion["confirm_pools"] == 2
+    assert promotion["combined_se"] == pytest.approx(0.0)
+    assert promotion["combined_margin"] == pytest.approx(1.0 / 1.55)
+    assert promotion["candidate_score"] == pytest.approx(1.0 / 1.55)
+    assert promotion["incumbent_score"] == pytest.approx(0.0)
+    assert gen2["audit_score"] == pytest.approx(1.0 / 1.55)
+    assert promotion["audit_score"] == pytest.approx(1.0 / 1.55)
+    # Onay havuzu çıktıları ayrı kökte (confirm_eval/gen002_rK/{candidate,incumbent}).
+    for pool in (1, 2):
+        pool_dir = tmp_path / "confirm_eval" / f"gen002_r{pool}"
+        assert (pool_dir / "candidate" / "artifacts" / "gen2_run" / "flight_summaries.json").is_file()
+        assert (pool_dir / "incumbent" / "artifacts" / "gen2_run" / "flight_summaries.json").is_file()
 
 
 def test_boost_ladder_climbs_and_stops_at_ceiling(
@@ -531,10 +634,10 @@ def test_events_log_written_under_artifacts(
         monkeypatch,
         {
             60: ((FULL, 1.2),),
-            # gen_001 adayı (seed 61) FULL 1.0 → 0.705882; eşleştirilmiş taban
-            # (seed 61) FULL 1.2 → 0.694118 → aday eşiği aşar.
-            61: ((FULL, 1.2),),
-            (61, "gen001-evolved"): ((FULL, 1.0),),
+            # gen_001 adayı (seed 61) FULL → 1.0/1.55; eşleştirilmiş taban
+            # (seed 61) FAIL → 0.0; count=1 → se None, eşik tie-breaker → promoted.
+            61: ((FAIL, 1.2),),
+            (61, "gen001-evolved"): ((FULL, 1.2),),
         },
     )
 
@@ -782,7 +885,10 @@ def test_paired_incumbent_runs_same_pool_in_separate_root(
     )
     assert [row["outcome"] for row in candidate_summaries] == [FULL, FULL]
     assert [row["outcome"] for row in paired_summaries] == [FULL, FAIL]
-    assert (paired_root / "gen_001" / "metrics.json").is_file()
+    # W10 slim paired: eşleştirilmiş koşu telemetri/snapshot YAZMAZ (skor/karar
+    # için flight_summaries yeterli); adayın kendi paketi tam kalır.
+    assert not (paired_root / "gen_001").exists()
+    assert not list(paired_root.glob("champion_flight_*"))
     assert (candidate_root / "gen_001" / "metrics.json").is_file()
     # Eşleştirilmiş koşu şampiyonun TANIMINI kullanır (kendi adı/kimliği).
     base_autopilot = json.loads(
@@ -814,9 +920,9 @@ def test_paired_same_pool_holds_candidate_that_unpaired_would_promote(
     _install_stubs(
         monkeypatch,
         {
-            101: ((FAIL, 1.2), (FAIL, 1.2)),  # taban: skor 0.18/1.7 = 0.105882
-            102: ((FULL, 1.2), (FULL, 1.2)),  # eşleştirilmiş taban: 1.18/1.7
-            (102, "gen001-evolved"): ((FULL, 1.2), (FAIL, 1.2)),  # aday: 0.68/1.7
+            101: ((FAIL, 1.2), (FAIL, 1.2)),  # taban: skor 0.0
+            102: ((FULL, 1.2), (FULL, 1.2)),  # eşleştirilmiş taban: 1.0/1.55
+            (102, "gen001-evolved"): ((FULL, 1.2), (FAIL, 1.2)),  # aday: 0.5/1.55
         },
     )
 
@@ -826,18 +932,19 @@ def test_paired_same_pool_holds_candidate_that_unpaired_would_promote(
     promotion = records[1]["promotion"]
     assert promotion["decision"] == "held"
     assert promotion["paired"] is True and promotion["incumbent_seed"] == 102
-    assert promotion["candidate_score"] == pytest.approx(0.68 / 1.7)
-    assert promotion["incumbent_score"] == pytest.approx(1.18 / 1.7)
+    assert promotion["candidate_score"] == pytest.approx(0.5 / 1.55)
+    assert promotion["incumbent_score"] == pytest.approx(1.0 / 1.55)
     assert promotion["incumbent_score"] > promotion["candidate_score"]
+    assert promotion["veto_reasons"] == ["tam_basari_dususu"]  # aday tam oranı düşük
     # Adayın kendi skoru ayrı; eşleştirilmiş şampiyon skoru ayrı alanlarda.
-    assert records[1]["score"] == pytest.approx(0.68 / 1.7)
-    assert records[1]["paired_incumbent_score"] == pytest.approx(1.18 / 1.7)
-    assert records[0]["score"] == pytest.approx(0.18 / 1.7)
+    assert records[1]["score"] == pytest.approx(0.5 / 1.55)
+    assert records[1]["paired_incumbent_score"] == pytest.approx(1.0 / 1.55)
+    assert records[0]["score"] == pytest.approx(0.0)
     # Şampiyon SKORU aynı-havuz koşusuyla güncellenir; tanımı/paketi değişmez.
     assert report["champion"]["generation"] == 0
-    assert report["champion"]["score"] == pytest.approx(1.18 / 1.7)
+    assert report["champion"]["score"] == pytest.approx(1.0 / 1.55)
     assert report["champion"]["snapshot_dir"] == records[0]["snapshot_dir"]
-    # Eski eşleştirilmemiş kıyas (aday 0.4 > taban 0.105882) yükseltirdi.
+    # Eski eşleştirilmemiş kıyas (aday 0.3226 > taban 0.0) yükseltirdi.
     assert score(records[1]) > score(records[0])
 
 
@@ -856,7 +963,14 @@ def test_robust_g_prevents_single_extreme_flight_from_deciding(
         {
             301: ((FULL, 1.2), (FULL, 1.2), (FAIL, 1.2)),
             302: ((FULL, 1.2), (FULL, 1.2), (FAIL, 1.2)),
+            # Tek uç uçuş 4.0 g (max_g = max_g_land = max_g_flight = 4.0).
             (302, "gen001-evolved"): ((FULL, 4.0), (FULL, 1.2), (FULL, 1.2)),
+            # Eşleştirilmiş istatistik b=1, c=0 → GRI BÖLGE; 2 onay havuzu adayı
+            # net üstün doğrular (b=2, c=0 → margin 0.430 > z·SE 0.354).
+            1301: ((FAIL, 1.2), (FAIL, 1.2), (FAIL, 1.2)),
+            (1301, "gen001-evolved"): ((FULL, 1.2), (FULL, 1.2), (FAIL, 1.2)),
+            2301: ((FAIL, 1.2), (FAIL, 1.2), (FAIL, 1.2)),
+            (2301, "gen001-evolved"): ((FULL, 1.2), (FULL, 1.2), (FAIL, 1.2)),
         },
     )
 
@@ -866,33 +980,52 @@ def test_robust_g_prevents_single_extreme_flight_from_deciding(
     promotion = record["promotion"]
     assert record["max_g_p99"] == pytest.approx(4.0)  # n=3'te p99 = maksimum
     assert record["max_g_robust"] == pytest.approx(2.6)  # (4.0 + 1.2) / 2
+    assert record["max_g_land_p90"] == pytest.approx(1.2)  # 2. en yüksek max_g_land
+    assert record["maneuver_g90"] == pytest.approx(1.2)
     assert record["paired_incumbent_max_g_p99"] == pytest.approx(1.2)
     assert record["paired_incumbent_max_g_robust"] == pytest.approx(1.2)
     assert promotion["candidate_max_g_p99"] == pytest.approx(4.0)
     assert promotion["candidate_max_g_robust"] == pytest.approx(2.6)
+    assert promotion["max_g_land_p90"] == pytest.approx(1.2)
     assert promotion["incumbent_max_g_p99"] == pytest.approx(1.2)
     assert promotion["incumbent_max_g_robust"] == pytest.approx(1.2)
+    assert promotion["confirm_pools"] == 2  # gri bölge → 2 onay havuzu
     assert promotion["decision"] == "promoted"
-    assert promotion["candidate_score"] == pytest.approx(1.04 / 1.7)
-    assert promotion["incumbent_score"] == pytest.approx((2.0 / 3.0 + 0.18) / 1.7)
-    # Karşı olgu: yalnız p99 kullanılsaydı aday (0.8/1.7) şampiyona yenilirdi.
+    # Kayıt skoru adayın kendi (ana havuz) skoru; terfi kararı onay havuzlarının
+    # birleşik skorlarıyla verilir (aday 2/3, şampiyon 0).
+    assert record["score"] == pytest.approx(1.0 / 1.55)
+    assert promotion["candidate_score"] == pytest.approx((2.0 / 3.0) / 1.55)
+    assert promotion["incumbent_score"] == pytest.approx(0.0)
+    assert promotion["combined_margin"] == pytest.approx((2.0 / 3.0) / 1.55)
+    # Karşı olgu: yalnız p99 kullanılsaydı G cezası (−(4−3)/1 = −1 ×0.20) uygulanırdı.
     candidate_p99_only = {
         "success_rate": 1.0,
         "partial_success_rate": 0.0,
         "max_g_p99": 4.0,
         "tailstrike_rate": 0.0,
     }
-    assert score(candidate_p99_only) == pytest.approx(0.8 / 1.7)
-    assert score(candidate_p99_only) < promotion["incumbent_score"]
+    assert score(candidate_p99_only) == pytest.approx(0.8 / 1.55)
+    # Sağlam G (2.6 ≤ 3) ve iniş p90 (1.2 ≤ 3) ceza yazmaz (G cezası yalnız g > 3).
+    robust_only = {
+        "success_rate": 1.0,
+        "partial_success_rate": 0.0,
+        "max_g_robust": 2.6,
+        "max_g_p99": 4.0,
+        "tailstrike_rate": 0.0,
+    }
+    assert score(robust_only) == pytest.approx(1.0 / 1.55)
     # Rapor olaylarında iki G değeri de görünür.
-    promotion_event = _events_by_name(_read_events(tmp_path), PROMOTION_EVENT)[-1]
+    promotion_events = _events_by_name(_read_events(tmp_path), PROMOTION_EVENT)
+    promotion_event = promotion_events[-1]
     assert promotion_event["candidate_max_g_p99"] == "4.000"
     assert promotion_event["candidate_max_g_robust"] == "2.600"
     assert promotion_event["incumbent_max_g_p99"] == "1.200"
     assert promotion_event["incumbent_max_g_robust"] == "1.200"
+    assert promotion_event["max_g_land_p90"] == "1.200"
     completed_event = _events_by_name(_read_events(tmp_path), "gen_completed")[-1]
     assert completed_event["max_g_p99"] == "4.000"
     assert completed_event["max_g_robust"] == "2.600"
+    assert completed_event["max_g_land_p90"] == "1.200"
 
 
 # --------------------------------------------------- W9-B3: tekrar tespiti
@@ -920,21 +1053,23 @@ def test_duplicate_candidate_definition_is_held_without_paired_flight(
     one_full = ((FULL, 1.2), (FAIL, 1.2), (FAIL, 1.2), (FAIL, 1.2))  # %25
     two_full = ((FULL, 1.2), (FULL, 1.2), (FAIL, 1.2), (FAIL, 1.2))  # %50
     three_full = ((FULL, 1.2), (FULL, 1.2), (FULL, 1.2), (FAIL, 1.2))  # %75
-    all_full = ((FULL, 1.2),) * 4  # %100 → 1.18/1.7 = 0.694118
-    soft_full = ((FULL, 1.0),) * 4  # %100 yumuşak G → 1.2/1.7 = 0.705882
+    all_fail = ((FAIL, 1.2),) * 4  # %0 → 0.0
+    all_full = ((FULL, 1.2),) * 4  # %100 → 1.0/1.55 = 0.645161
+    soft_full = ((FULL, 1.0),) * 4  # %100, g ≤ 3 → G cezası 0 → 0.645161
     runners = _install_stubs(
         monkeypatch,
         {
-            500: one_full,  # gen_000: %25 → 0.252941
-            # gen_001 (seed 501): aday %50 → 0.4; eşleştirilmiş taban %25 → promoted.
-            501: one_full,
+            500: one_full,  # gen_000: %25 → 0.161290
+            # gen_001 (seed 501): aday %50; eşleştirilmiş taban %0 (b=2, c=0,
+            # n=4 → margin 0.3226 > z·SE 0.3065) → promoted (0.322581).
+            501: all_fail,
             (501, "gen001-evolved"): two_full,
             # gen_002 (seed 502): aday %75; eşleştirilmiş şampiyon gen_001 %100
-            # → held (şampiyon skoru taze eşleştirilmiş koşudan 0.694118).
+            # → held (şampiyon skoru taze eşleştirilmiş koşudan 0.645161).
             502: all_full,
             (502, "gen002-evolved"): three_full,
-            # gen_003 (seed 503): evolve aynı şampiyondan (gen_001) aynı tanımı
-            # üretir → tekrar tespiti; eşleştirilmiş uçuş YOK.
+            # gen_003 (seed 503): evolve (keşif kapalı + morf önerisi sabit) aynı
+            # şampiyondan (gen_001) aynı tanımı üretir → tekrar tespiti; paired YOK.
             503: two_full,
             (503, "gen003-evolved"): soft_full,
         },
@@ -944,23 +1079,26 @@ def test_duplicate_candidate_definition_is_held_without_paired_flight(
 
     records = {record["generation"]: record for record in report["generations"]}
     assert records[1]["promotion"]["decision"] == "promoted"
+    assert records[1]["promotion"]["candidate_score"] == pytest.approx(0.5 / 1.55)
     assert records[2]["promotion"]["decision"] == "held"
+    assert records[2]["promotion"]["incumbent_score"] == pytest.approx(1.0 / 1.55)
     gen3 = records[3]
     assert gen3["status"] == "ok"
     assert gen3["duplicate_of"] == 2
+    assert gen3.get("duplicate_airframe_of") is None  # tam tanım kontrolü önce gelir
     assert gen3["paired"] is False
     assert gen3["definition_fingerprint"] == records[2]["definition_fingerprint"]
-    assert gen3["score"] == pytest.approx(1.2 / 1.7)  # adayın kendi skoru (soft_full)
+    assert gen3["score"] == pytest.approx(1.0 / 1.55)  # adayın kendi skoru
     assert gen3["promotion"]["decision"] == "held"
     assert gen3["promotion"]["duplicate_of"] == 2
     assert gen3["promotion"]["paired"] is False
     assert gen3["promotion"]["incumbent_seed"] is None
     assert "gen_002" in gen3["promotion"]["note"]
-    assert gen3["promotion"]["incumbent_score"] == pytest.approx(1.18 / 1.7)
+    assert gen3["promotion"]["incumbent_score"] == pytest.approx(1.0 / 1.55)
     # Şampiyon değişmedi; raporun durma nedeni tekrar tespitinden etkilenmedi.
     assert report["champion"]["generation"] == 1
     assert report["champion"]["snapshot_dir"] == records[1]["snapshot_dir"]
-    assert report["champion"]["score"] == pytest.approx(1.18 / 1.7)
+    assert report["champion"]["score"] == pytest.approx(1.0 / 1.55)
     assert report["stopped_reason"] == STOP_COMPLETED
     # seed 503'te YALNIZ aday koşumu var; eşleştirilmiş şampiyon çağrısı yok.
     calls = [call for runner in runners for call in runner.calls]
@@ -1093,11 +1231,14 @@ def test_paired_false_restores_unpaired_comparison(
     assert promotion["decision"] == "promoted"
     assert promotion["paired"] is False
     assert promotion["incumbent_seed"] is None
-    assert promotion["candidate_score"] == pytest.approx(1.18 / 1.7)
-    assert promotion["incumbent_score"] == pytest.approx(0.18 / 1.7)  # tabanın kendi ölçümü
+    assert promotion["candidate_score"] == pytest.approx(1.0 / 1.55)
+    assert promotion["incumbent_score"] == pytest.approx(0.0)  # tabanın kendi ölçümü
+    assert promotion["se"] is None  # eşleştirilmemiş mod: SE/veto yok
+    assert promotion["veto_reasons"] == []
     assert record["paired"] is False
-    assert record["paired_incumbent_score"] == pytest.approx(0.18 / 1.7)
+    assert record["paired_incumbent_score"] == pytest.approx(0.0)
     assert record["max_g_robust"] == pytest.approx(1.2)
+    assert record["max_g_land_p90"] == pytest.approx(1.2)
     assert report["paired"] is False
     assert report["champion"]["generation"] == 1
     assert _robust_g_from_run_dir(tmp_path / "artifacts" / "gen0_run") == pytest.approx(1.2)

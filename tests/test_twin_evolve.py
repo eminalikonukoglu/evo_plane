@@ -2,13 +2,15 @@
 
 ``px4_twin/evolve.py`` jsbsim'siz sınanır (uygulayıcı sözleşme işleyicidir):
 
-* ``GAIN_TARGET_MAP``: A7 otopilot/görev hedeflerinin tam kapsamı (12 kayıt);
-  6 kazanç hedefi GERÇEK ``DEFAULT_GAINS`` anahtarlarına eşlenir, 3 yapı
-  hedefi blok adıdır, 3 görev hedefi A3/A1 skip'idir
+* ``GAIN_TARGET_MAP``: A7 otopilot/görev hedeflerinin tam kapsamı (W10: 31
+  kayıt); 25 kazanç hedefi GERÇEK ``DEFAULT_GAINS`` anahtarlarına eşlenir,
+  3 yapı hedefi blok adıdır (``flare.speed_law_block`` tabloda yok, haritada
+  geriye uyum kaydı), 3 görev hedefi A3/A1 skip'idir
 * ``apply_gain_actions``: kazanç adımı ±%10·ağırlık (0.90 → ±%9), eksik
   anahtar ``DEFAULT_GAINS``'ten malzelenir (``from_default=True``); 0/negatif
-  kazanç skip, sonlu olmayan kazanç ``ValueError``, pozitiflik değişmezi
-  ``RuntimeError`` ile savunulur
+  kazanç skip (toplamsal iki kazanç 0'dan açılır), sonlu olmayan kazanç
+  ``ValueError``, pozitiflik değişmezi ``RuntimeError`` ile savunulur;
+  ``min_value`` tabanı (ör. ``fw_approach_speed_kt`` 140 kt) kırpar
 * yapı blokları: ``structure.blocks``'a ekleme, DECREASE skip, ikinci istek
   idempotent skip; girdi sözleşmesi MUTASYONA UĞRAMAZ
 * ``roundtrip_def`` dumanı: birebir gidiş-dönüş + temiz harita + 10 adımlık
@@ -34,17 +36,36 @@ from px4_twin.evolve import (
 from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
 
 #: A7 tablosundaki otopilot kazanç/yapı + görev profili hedeflerinin sayısı
-#: (W4-A5: fw.approach_speed_kt, flare.speed_law_block, profile.approach_speed).
-_MAP_TARGETS: int = 12
+#: (W10: 25 kazanç + 3 yapı kaydı [speed_law_block geriye uyum] + 3 görev).
+_MAP_TARGETS: int = 31
 
-#: Kazanç hedefi → DEFAULT_GAINS gerçek anahtarı eşlemesi (modül docstring'i).
+#: Kazanç hedefi → DEFAULT_GAINS gerçek anahtarı eşlemesi (25 kazanç; W10).
 _GAIN_KEY_MAP: dict[str, str] = {
     "roll_pid.kp": "fw_roll_rate_kp",
     "heading_pid.kp": "fw_roll_head_kp",
+    "heading_pid.ki": "fw_roll_head_ki",
     "yaw_pid.kp": "fw_yaw_rate_kp",
+    "yaw_pid.ki": "fw_yaw_rate_ki",
     "throttle_pid.kp": "fw_throttle_kp",
+    "throttle_pid.ki": "fw_throttle_ki",
     "flare_pid.kp": "fw_pitch_vs_kp",
     "fw.approach_speed_kt": "fw_approach_speed_kt",
+    "pitch_alt_pid.kp": "fw_pitch_alt_kp",
+    "pitch_att_pid.kp": "fw_pitch_att_kp",
+    "pitch_att_pid.ki": "fw_pitch_att_ki",
+    "pitch_rate_pid.kp": "fw_pitch_rate_kp",
+    "roll_att_pid.kp": "fw_roll_att_kp",
+    "roll_att_pid.ki": "fw_roll_att_ki",
+    "xtk_pid.kp": "fw_roll_xtk_kp",
+    "xtk_pid.ki": "fw_roll_xtk_ki",
+    "xtk_pid.kd": "fw_roll_xtk_kd",
+    "yaw_head_pid.kp": "fw_yaw_head_kp",
+    "steer_pid.kp": "steer_kp",
+    "steer_pid.kd": "steer_kd",
+    "steer_pid.ki": "steer_ki",
+    "steer.kcross": "steer_kcross",
+    "steer.kcross_ki": "steer_kcross_ki",
+    "speedbrake_pid.kp": "speedbrake_kp",
 }
 
 
@@ -80,9 +101,16 @@ def _base() -> dict:
 
 
 def test_gain_target_map_covers_scope_with_real_default_gain_keys() -> None:
-    """12 kayıt; kazanç anahtarları DEFAULT_GAINS dağarcından; bloklar adlandırılmış."""
+    """31 kayıt (25 kazanç); anahtarlar DEFAULT_GAINS dağarcından; bloklar adlı."""
     assert len(GAIN_TARGET_MAP) == _MAP_TARGETS
+    assert len(_GAIN_KEY_MAP) == 25
     assert GAIN_STEP_FRACTION == pytest.approx(0.10)
+    mapped = {
+        target: spec.gain_key
+        for target, spec in GAIN_TARGET_MAP.items()
+        if spec.gain_key is not None
+    }
+    assert mapped == _GAIN_KEY_MAP
 
     for target, gain_key in _GAIN_KEY_MAP.items():
         spec = GAIN_TARGET_MAP[target]
@@ -111,6 +139,9 @@ def test_gain_target_map_covers_scope_with_real_default_gain_keys() -> None:
 def test_apply_gain_actions_materializes_gain_from_default_with_weighted_step() -> None:
     """Eksik kazanç DEFAULT_GAINS'ten malzelenir: ±%10·weight çarpımsal adım."""
     base = _base()
+    # DEFAULT_AUTOPILOT_DEF artık DEFAULT_GAINS'ten türetiliyor; anahtarı kaldır
+    # ki malzeme yolu (from_default=True) sınansın.
+    base["gains"].pop("fw_roll_rate_kp", None)
 
     result = apply_gain_actions(base, [_action("roll_pid.kp", weight=0.9)])
 
@@ -179,7 +210,7 @@ def test_apply_gain_actions_blocks_idempotent_and_decrease_skip() -> None:
         "engine_out_recovery_guidance",
     ]
     assert len(result.skipped) == 2
-    assert "zaten mevcut" in result.skipped[0].reason  # idempotent uygulama
+    assert "blok zaten mevcut" in result.skipped[0].reason  # idempotent uygulama
     assert "Faz 2+" in result.skipped[1].reason  # blok çıkarma bekliyor
 
 
@@ -254,18 +285,24 @@ def test_roundtrip_def_smoke_passes_on_evolved_definition() -> None:
 
 
 def test_coverage_table_reports_autopilot_scope() -> None:
-    """28 satır (tüm tablo): 15 apply (12 kazanç + 3 blok) / 13 foreign (A2+görev)."""
+    """57 satır (W10 tablosu): 44 apply (42 kazanç + 2 blok) / 13 foreign."""
     rows = coverage_table()
 
-    assert len(rows) == 28
-    assert Counter(row["status"] for row in rows) == {"apply": 15, "foreign": 13}
+    assert len(rows) == 57
+    assert Counter(row["status"] for row in rows) == {"apply": 44, "foreign": 13}
 
     apply_rows = [row for row in rows if row["status"] == "apply"]
     assert all(row["owner"] == "a5-autopilot" for row in apply_rows)
     gain_rows = [row for row in apply_rows if "gains." in str(row["detail"])]
     block_rows = [row for row in apply_rows if "structure.blocks" in str(row["detail"])]
-    assert len(gain_rows) == 12  # W4: roll..flare_pid + fw.approach_speed_kt satırları
-    assert len(block_rows) == 3  # recovery_guidance + flare_trigger + flare_speed_law
+    # 25 kazanç hedefinin tablodaki tüm satırları (bazıları birden çok RCA'da).
+    assert len(gain_rows) == 42
+    assert len({row["target_param"] for row in gain_rows}) == 25
+    assert len(block_rows) == 2  # recovery_guidance + flare_trigger (speed_law çıktı)
+    assert {row["target_param"] for row in block_rows} == {
+        "engine_out.recovery_block",
+        "flare.trigger_altitude_m",
+    }
 
     foreign = [row for row in rows if row["status"] == "foreign"]
     mission = [row for row in foreign if row["owner"] == "a3-mission"]

@@ -98,6 +98,7 @@ class _StubRunner:
         tag: str,
         autopilot_def: dict,
         use_twin_commands: bool = False,
+        cruise_speedup: float = 1.0,
         aircraft_def: dict | None = None,
     ) -> list[dict]:
         """Koşum çağrısını kaydeder; senaryo sırasına göre özet üretir."""
@@ -109,6 +110,7 @@ class _StubRunner:
                 "autopilot": dict(autopilot_def),
                 "aircraft_def": None if aircraft_def is None else dict(aircraft_def),
                 "twin": bool(use_twin_commands),
+                "cruise_speedup": float(cruise_speedup),
             }
         )
         return [
@@ -126,6 +128,7 @@ def _stub_run_flight(calls: list[dict[str, Any]]) -> Any:
         *,
         telemetry_path: Path | None = None,
         use_twin_commands: bool = False,
+        cruise_speedup: float = 1.0,
         aircraft_def: dict | None = None,
     ) -> dict[str, Any]:
         calls.append(
@@ -134,6 +137,7 @@ def _stub_run_flight(calls: list[dict[str, Any]]) -> Any:
                 "autopilot": dict(autopilot_def),
                 "aircraft_def": None if aircraft_def is None else dict(aircraft_def),
                 "twin": bool(use_twin_commands),
+                "cruise_speedup": float(cruise_speedup),
             }
         )
         if telemetry_path is not None:
@@ -208,19 +212,20 @@ def test_evolve_generation_full_turn_numbers_event_and_package(
         source_run_dir=source, count=1, seed=43, use_twin=True, out_root=out_root
     )
 
-    # Aksiyon dağılımı: 14 birleşik aksiyon → 12 uygulandı / 0 kırpıldı / 2 skip.
+    # Aksiyon dağılımı (W10 A7 tablosu: kalan 19 kazanç eklendi): 25 birleşik
+    # aksiyon → 23 uygulandı (22 apply + 1 gradyan) / 0 kırpıldı / 2 skip.
     # (Doğrulama: _action_fates zinciri stub kanıtla koşuldu — mission_profile
     # hedefleri artık A3 bacağına gider; approach.speed_margin_kt uygulanır.)
     assert summary["mode"] == "evolve"
     assert summary["source_generation"] == 0
     assert summary["target_generation"] == 1
-    assert summary["actions_total"] == 14
-    assert summary["actions_applied"] == 12
+    assert summary["actions_total"] == 25
+    assert summary["actions_applied"] == 23
     assert summary["actions_clamped"] == 0
     assert summary["actions_skipped"] == 2
 
     fates = {record["target_param"]: record for record in summary["actions"]}
-    assert len(fates) == 14
+    assert len(fates) == 25
     assert {
         target
         for target, record in fates.items()
@@ -258,7 +263,10 @@ def test_evolve_generation_full_turn_numbers_event_and_package(
     ap_def = runner_call["autopilot"]
     assert ap_def["name"] == "gen001-evolved" and ap_def["generation"] == 1
     assert ap_def["gains"]["fw_yaw_rate_kp"] == pytest.approx(0.5 * 1.08)  # w=0.8
-    assert ap_def["gains"]["fw_throttle_kp"] == pytest.approx(0.4 * 1.06)  # w=0.6
+    # W10-CORE: tek kaynak DEFAULT_GAINS (fw_throttle_kp 0.001); eski 0.4 kopyası kalktı.
+    assert ap_def["gains"]["fw_throttle_kp"] == pytest.approx(
+        DEFAULT_GAINS["fw_throttle_kp"] * 1.06
+    )  # w=0.6
     assert ap_def["structure"]["blocks"][-2:] == [
         "engine_out_recovery_guidance",
         "flare_trigger_phase_gate",
@@ -318,7 +326,7 @@ def test_evolve_generation_full_turn_numbers_event_and_package(
     assert event["event"] == EVOLVE_EVENT == "gen_evolved"
     assert event["source_generation"] == "000"
     assert event["target_generation"] == "001"
-    assert event["actions_total"] == "14 (12 uygulandı, 0 kırpıldı, 2 atlandı)"
+    assert event["actions_total"] == "25 (23 uygulandı, 0 kırpıldı, 2 atlandı)"
     assert "landing_gear.height:applied" in event["actions"]
     assert "approach.speed_margin_kt:applied" in event["actions"]
     assert "payload.margin_kg:skipped" in event["actions"]
@@ -346,7 +354,7 @@ def test_evolve_generation_writes_ledger_and_diff_artifacts(
 
     diff = _read_json(run_dir / "evolution_diff.json")
     assert diff["mode"] == "evolve"
-    assert len(diff["actions"]) == 14
+    assert len(diff["actions"]) == 25
     # wing.area hedefi gradyan bacağını tetikler (optimizer bu ortamda
     # koşabildiyse wingspan_m + wing_area_m2 gradyan deltası da eklenir;
     # bağımlılık yoksa düşüş modu yalnız küçük-adım alanlarını bırakır).
@@ -362,11 +370,22 @@ def test_evolve_generation_writes_ledger_and_diff_artifacts(
         assert diff["gradient_optimizer"]["impose_structural"] is True
         assert "morph_optimizer" in diff
     assert set(diff["gains_delta"]) == {
-        "fw_roll_rate_kp",
-        "fw_roll_head_kp",
-        "fw_yaw_rate_kp",
-        "fw_throttle_kp",
+        "fw_pitch_alt_kp",
+        "fw_pitch_att_ki",
         "fw_pitch_vs_kp",
+        "fw_roll_att_ki",
+        "fw_roll_att_kp",
+        "fw_roll_head_ki",
+        "fw_roll_head_kp",
+        "fw_roll_rate_kp",
+        "fw_roll_xtk_kd",
+        "fw_roll_xtk_ki",
+        "fw_roll_xtk_kp",
+        "fw_throttle_ki",
+        "fw_throttle_kp",
+        "fw_yaw_head_kp",
+        "fw_yaw_rate_ki",
+        "fw_yaw_rate_kp",
     }
     assert diff["blocks_added"] == [
         "engine_out_recovery_guidance",
@@ -426,7 +445,11 @@ def test_default_autopilot_def_is_the_evolution_base() -> None:
     """Evrim tabanı: DEFAULT_AUTOPILOT_DEF kazançlarından malzeme doğrulanır."""
     assert DEFAULT_GAINS["fw_roll_rate_kp"] == pytest.approx(1.0)
     assert DEFAULT_GAINS["fw_yaw_rate_kp"] == pytest.approx(0.5)
-    assert DEFAULT_AUTOPILOT_DEF["gains"]["fw_throttle_kp"] == pytest.approx(0.4)
+    # W10-CORE: DEFAULT_AUTOPILOT_DEF["gains"] = dict(DEFAULT_GAINS) — tek Gen-0 tabanı.
+    assert DEFAULT_AUTOPILOT_DEF["gains"]["fw_throttle_kp"] == pytest.approx(
+        DEFAULT_GAINS["fw_throttle_kp"]
+    )
+    assert DEFAULT_AUTOPILOT_DEF["gains"] == DEFAULT_GAINS
 
 
 # ------------------------------------------------- W5: tanım/kazanç birikimi
@@ -542,7 +565,9 @@ def test_evolve_generation_applies_morph_step_and_reports(
     source = _empty_rca_source(out_root)
     calls: list[str] = []
 
-    def fake_morph_step(definition: Any, *, budget: int = 6) -> tuple[Any, dict[str, Any]]:
+    def fake_morph_step(
+        definition: Any, *, budget: int = 10, proposal: str = "auto"
+    ) -> tuple[Any, dict[str, Any]]:
         calls.append(definition.aircraft_id)
         updates: dict[str, Any] = {
             "geometry": replace(definition.geometry, wing_area_m2=27.95),
@@ -626,7 +651,9 @@ def test_evolve_generation_use_morph_false_skips_with_reason(
     morphology = pytest.importorskip("airframe.morphology")
     called: list[Any] = []
 
-    def fake_morph_step(definition: Any, *, budget: int = 6) -> tuple[Any, dict[str, Any]]:
+    def fake_morph_step(
+        definition: Any, *, budget: int = 10, proposal: str = "auto"
+    ) -> tuple[Any, dict[str, Any]]:
         called.append(definition)
         return definition, {"yontem": "should-not-run"}
 
@@ -646,3 +673,75 @@ def test_evolve_generation_use_morph_false_skips_with_reason(
 
     assert called == []
     assert summary["morph_optimizer"] == {"ran": False, "reason": "use_morph=False"}
+
+
+# ------------------------------------------- W10: morph_round + cruise_speedup
+
+
+def test_evolve_generation_morph_round_and_cruise_speedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W10: morph_round → morph_proposal_for_round(morph_round); hız çarpanı geçer."""
+    from dataclasses import replace
+
+    morphology = pytest.importorskip("airframe.morphology")
+    runners, flight_calls = _install_stubs(monkeypatch)
+    out_root = tmp_path / "run"
+    source = _empty_rca_source(out_root)
+    seen: list[dict[str, Any]] = []
+
+    def fake_morph_step(
+        definition: Any, *, budget: int = 10, proposal: str = "auto"
+    ) -> tuple[Any, dict[str, Any]]:
+        seen.append({"budget": budget, "proposal": proposal})
+        return replace(definition), {"before": {}, "after": {}, "delta": {}, "wall_s": 0.0}
+
+    monkeypatch.setattr(morphology, "morph_step", fake_morph_step, raising=False)
+
+    summary = evolve_generation(
+        source_run_dir=source,
+        count=1,
+        seed=43,
+        use_twin=True,
+        out_root=out_root,
+        morph_round=5,
+        cruise_speedup=2.5,
+    )
+
+    # morph_round=5 açıkça verildi: target_generation−1=0 ("planform") değil,
+    # morph_proposal_for_round(5) = "auto" uygulanır.
+    assert morphology.morph_proposal_for_round(5) == "auto"
+    assert seen == [{"budget": 10, "proposal": "auto"}]
+    assert summary["morph_optimizer"]["proposal"] == "auto"
+    (runner,) = runners
+    assert runner.calls[0]["cruise_speedup"] == pytest.approx(2.5)
+    (flight_call,) = flight_calls
+    assert flight_call["cruise_speedup"] == pytest.approx(2.5)
+
+
+def test_evolve_generation_default_morph_round_is_target_generation_minus_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """morph_round=None → eski davranış target_generation−1 (gen_001 → round 0)."""
+    from dataclasses import replace
+
+    morphology = pytest.importorskip("airframe.morphology")
+    _install_stubs(monkeypatch)
+    out_root = tmp_path / "run"
+    source = _empty_rca_source(out_root)
+    seen: list[dict[str, Any]] = []
+
+    def fake_morph_step(
+        definition: Any, *, budget: int = 10, proposal: str = "auto"
+    ) -> tuple[Any, dict[str, Any]]:
+        seen.append({"budget": budget, "proposal": proposal})
+        return replace(definition), {"before": {}, "after": {}, "delta": {}, "wall_s": 0.0}
+
+    monkeypatch.setattr(morphology, "morph_step", fake_morph_step, raising=False)
+
+    evolve_generation(
+        source_run_dir=source, count=1, seed=43, use_twin=True, out_root=out_root
+    )
+
+    assert morphology.morph_proposal_for_round(0) == "planform"
+    assert seen == [{"budget": 10, "proposal": "planform"}]

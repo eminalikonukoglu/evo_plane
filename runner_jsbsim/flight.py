@@ -88,11 +88,12 @@ import shutil
 import tempfile
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from px4_twin.channel_map import F16_CHANNEL_MAP, FcsRole, validate_mapping
-from px4_twin.controller import PX4Twin
+from px4_twin.controller import DEFAULT_GAINS, PX4Twin
 from runner_jsbsim._lazy import require_jsbsim
 from scenarios.mission import FULL_MISSION, mission_total_s
 
@@ -141,6 +142,9 @@ SPD_TARGETS: tuple[float, ...] = tuple(
     9999.0 if idx == 0 else phase.speed_kt for idx, phase in enumerate(FULL_MISSION)
 )
 #: Kalkış hız hedefi kullanılmaz (9999 = "yok"); diğer fazlar görev hızları.
+_FULL_SPD_TARGETS: tuple[float, ...] = tuple(phase.speed_kt for phase in FULL_MISSION)
+#: FULL_MISSION'un kendi hız sütunu (faz 0 = 180; senaryo ``phases`` karşılaştırma tabanı).
+_FULL_DURATIONS: tuple[float, ...] = tuple(phase.duration_s for phase in FULL_MISSION)
 
 PHASE_START: list[float] = []
 _ACC = 0.0
@@ -148,6 +152,25 @@ for _PH in FULL_MISSION:
     PHASE_START.append(_ACC)
     _ACC += _PH.duration_s
 PHASE_START.append(_ACC)
+
+_SCHEMA_PHASE_NAMES: tuple[str, ...] = (
+    "takeoff",
+    "climb",
+    "cruise",
+    "descent",
+    "approach",
+    "landing",
+)
+#: scenario.schema.json v1.1.0 ``phases[].name`` kanonik sırası.
+_PHASE_NAME_ALIASES: dict[str, str] = {
+    "kalkis": "takeoff",
+    "tirmanis": "climb",
+    "seyir": "cruise",
+    "alcalma": "descent",
+    "yaklasma": "approach",
+    "inis": "landing",
+}
+#: Türkçe görev faz adlarının şema adına eşlemesi (elle yazılmış senaryolar).
 
 DRY_LBS: float = 17_630.0
 MIN_FUEL_LBS: float = 3_000.0
@@ -177,10 +200,21 @@ LANDING_GRACE_MAX_AGL_FT: float = 500.0
 #: İniş ek süresinin açık kalabileceği en yüksek AGL (ft): üstündeki uçak
 #: "kısa finâlde" sayılmaz, görev MISSION_END_S'de normal biter.
 
-GO_AROUND_DURATION_S: float = 60.0
-#: Go-around güvenli tırmanış penceresi (sn). KABA kural: tırmanış→devre→
-#: yeniden yaklaşma YOKTUR — yalnız güvenli tırmanış ve görev bitişi
-#: (+60 sn); karar 9'un "nihai hâlâ iniş zorunlu" şartı Faz 4'te rafine.
+LANDING_GRACE_HDOT_FPS: float = 1.0
+#: W10: iniş ek süresinin "alçalma trendi" eşiği (ft/s). Görev sonu 760 sn'de
+#: uçak kısa finâlde 5,7 ft AGL'de sensor_noise hdot gürültüsüyle hover
+#: yapıyorsa (hdot≈0) eski katı ``hdot < 0`` koşulu grace'i kapatıp görevi
+#: bitiriyordu. LPF'li hdot bu eşiğin altındaysa alçalma trendi sürüyor
+#: sayılır (ham hdot gürültüsü grace'i titretmez).
+
+LANDING_GRACE_HDOT_TAU_S: float = 0.3
+#: Grace kararı için hdot alçak geçiren zaman sabiti (sn; run_flight içi).
+
+GO_AROUND_DURATION_S: float = 20.0
+#: Go-around güvenli tırmanış penceresi (sn; W10: 60 → 20). KABA kural:
+#: tırmanış→devre→yeniden yaklaşma YOKTUR — yalnız güvenli tırmanış ve
+#: görev bitişi (+20 sn); karar 9'un "nihai hâlâ iniş zorunlu" şartı Faz
+#: 4'te rafine. ``ga_end_t = ga_t + GO_AROUND_DURATION_S`` mantığı korunur.
 
 GA_DEVIATION_M: float = RUNWAY_HALF_WIDTH_M
 #: Go-around sapma eşiği (m): pist yarısı genişlik sınırıyla aynı — iniş
@@ -205,16 +239,41 @@ GA_MIN_SPEED_KT: float = 130.0
 #: altı enerji kaybı işaretidir (ör. motor çıkışı; stall marjı).
 
 GA_THETA_RAD: float = 0.09
-#: Go-around tırmanış burnu (rad ≈ 5.2°) — mil güçte sürdürülebilir.
+#: Go-around tırmanış burnu (rad ≈ 5.2°) — mil güçte sürdürülebilir; W10'da
+#: yalnız ≤ ``GA_THETA_FAST_KT`` hızda hedeftir (hızla azaltılır: hız kesme
+#: önce + G-sınırlı çekiliş; hedef GA tepe G'si ≤ ~3,5).
 
 GA_THETA_LOW_RAD: float = 0.04
 #: Düşük hızda (150 kt altı) go-around burnu: kalkışma/paydal koruması.
+
+GA_THETA_FAST_KT: float = 200.0
+#: W10 G-sınırlı go-around: bu hızın üstünde (1) burun hedefi
+#: ``GA_THETA_RAD × (GA_THETA_FAST_KT / vc_kt)²`` ile azaltılır, (2) gaz
+#: ``GA_FAST_THROTTLE_CAP`` ile kısılır ve süruptör açılır (hız kesme önce;
+#: yüksek hızda tam çekiliş ~6 g üretiyordu).
+
+GA_FAST_THROTTLE_CAP: float = 0.05
+#: GA_THETA_FAST_KT üstünde go-around gaz tavanı (hız kesme önce).
+
+GA_NZ_SOFT: float = 2.4
+#: W10 G-sınırlayıcı yumuşak eşik (g): anlık nz bunun üstündeyse go-around
+#: elevator komutuna burun-aşağı düzeltmesi eklenir.
+
+GA_NZ_GAIN: float = 0.9
+#: G-sınırlayıcı kazancı (elevator komutu / g aşımı; pozitif = burun aşağı).
 
 GA_MIN_THRUST_CAP: float = 0.20
 #: Go-around itki şartı: karar anında kalan gaz kapasitesi (THR_MIL
 #: kesri) bunun altındaysa tırmanış sürdürülemez sayılır — go-around
 #: DENENMEZ, normal failure yolu sürer (ör. yüksek şiddetli motor
 #: çıkışı; motor severity ≥ ~0.6 → kapasite yetersiz).
+
+FLARE_HDOT_FILTER_TAU_S: float = 0.15
+#: W10: flare servosu hdot alçak geçiren zaman sabiti (sn). sensor_noise
+#: hdot'a σ = 2 ft/s gürültü ekler; ham hdot ile ``max(0, -hdot)`` pozitif
+#: yanlı (E[max(0,-hdot)] > 0) burun-yukarı üretip uçağı takım yüksekliğinde
+#: (~5,7 ft) hover'da tutuyordu. τ = 0,15 sn gürültü std'sini ~6× küçültür
+#: (120 Hz'de α = 1 - exp(-dt/τ)); temiz uçusta yalnız 0,15 sn gecikme.
 
 FLARE_ENGAGE_AGL_FT: float = 45.0
 #: INIS flare penceresi (ft AGL): bu yüksekliğin altında (ilk temastan
@@ -434,11 +493,17 @@ DEFAULT_AUTOPILOT_DEF: dict[str, Any] = {
     "generation": 0,
     "family": "px4_param",
     "source": "twin",
-    "gains": {
-        "fw_throttle_kp": 0.4,
-        "steer_kp": 0.2,
-        "speedbrake_kp": 0.1,
-    },
+    # W10: TEK KAYNAK — px4_twin.controller.DEFAULT_GAINS (25 çekirdek kazanç +
+    # 4 opsiyonel flare anahtarı). Önceden yalnız 3 anahtar taşınıyor, 22'si
+    # twin içinde DEFAULT_GAINS fallback'inden geliyordu (tutarsızlık:
+    # fw_throttle_kp 0.4 vs 0.001, steer_kp 0.2 vs 3.2). Gerekçeli seçim:
+    # DEFAULT_GAINS DEĞERLERİ korunur (steer_kp 3.2, fw_throttle_kp 0.001) —
+    # bunlar W7/W9 twin kalibrasyonu ve px4_twin.verification sentetik bitki
+    # eşiklerinin (F-steer, K-kazanc) dayandığı değerlerdir; etki 6 temsili
+    # real uçuşta ölçüldü (tümü full_success, max G farkı ≤0.06 g, temas
+    # ±0.15 s — bkz. W10-CORE raporu). Böylece twin'in tek varsayılan seti
+    # tüm 25 anahtarla basılan Gen-0 tanımında da geçerlidir.
+    "gains": dict(DEFAULT_GAINS),
     "structure": {
         "blocks": ["position_ctrl", "attitude_ctrl", "rate_ctrl", "mixer"],
     },
@@ -846,6 +911,116 @@ def _apply_twin_commands(
         ap._write(fdm, channel, value_f)
 
 
+@dataclass(frozen=True, slots=True)
+class _PhasePlan:
+    """Senaryo ``phases`` alanından türetilen uçuş planı (W10 profil bağlama).
+
+    ``alt_targets``/``spd_targets`` 6 fazlı irtifa (ft) / hız (kt) hedefleri;
+    ``phase_start`` 7 elemanlı kümülatif başlangıç zamanları (son eleman görev
+    sonu); ``custom_targets`` profilin irtifa/hız hedefleri FULL_MISSION'dan
+    farklı mı; ``custom_schedule`` faz süreleri farklı mı. Varsayılan plan
+    (``phases`` yok / geçersiz / FULL_MISSION ile aynı) modül sabitleriyle
+    bayt-bayt aynıdır.
+    """
+
+    alt_targets: tuple[float, ...]
+    spd_targets: tuple[float, ...]
+    phase_start: tuple[float, ...]
+    mission_end_s: float
+    custom_targets: bool
+    custom_schedule: bool
+
+
+def _phase_number(value: Any, *, positive: bool) -> float | None:
+    """Faz alanı sayısal mı (bool/NaN/inf/aralık dışı → None)?"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    if positive and number <= 0.0:
+        return None
+    if not positive and number < 0.0:
+        return None
+    return number
+
+
+def _scenario_phase_plan(scenario: dict[str, Any]) -> _PhasePlan:
+    """``scenario["phases"]`` listesinden faz hedefleri/süreleri türetir (W10).
+
+    Alan yoksa, 6 fazlı değilse, adlar kanonik sırayla uyuşmuyorsa (şema adı
+    ``takeoff..landing`` ya da Türkçe karşılıkları) veya irtifa/hız sayısal
+    değilse modül sabitlerine (FULL_MISSION) düşülür — eski senaryolar
+    bayt-bayt eski davranışla uçar. Süre alanı eksik/bozuksa o fazın varsayılan
+    süresi kullanılır. Profilin FULL_MISSION ile aynı olması ``custom_*``
+    bayraklarını False bırakır: davranış farkı YOKTUR.
+    """
+    default = _PhasePlan(
+        ALT_TARGETS, SPD_TARGETS, tuple(PHASE_START), MISSION_END_S, False, False
+    )
+    if not isinstance(scenario, dict):
+        return default
+    raw = scenario.get("phases")
+    if not isinstance(raw, (list, tuple)) or len(raw) != N_PHASES:
+        return default
+    alts: list[float] = []
+    spds: list[float] = []
+    durs: list[float] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            return default
+        name = item.get("name")
+        if name is not None:
+            if not isinstance(name, str):
+                return default
+            normalized = name.strip().lower()
+            normalized = _PHASE_NAME_ALIASES.get(normalized, normalized)
+            if normalized != _SCHEMA_PHASE_NAMES[index]:
+                return default
+        alt = _phase_number(item.get("altitude_ft"), positive=False)
+        spd = _phase_number(item.get("speed_kt"), positive=True)
+        if alt is None or spd is None:
+            return default
+        alts.append(alt)
+        spds.append(spd)
+        dur = _phase_number(item.get("duration_s"), positive=True)
+        durs.append(_FULL_DURATIONS[index] if dur is None else dur)
+    alt_targets = tuple(alts)
+    spd_targets = tuple(spds)
+    starts: list[float] = []
+    acc = 0.0
+    for duration in durs:
+        starts.append(acc)
+        acc += duration
+    starts.append(acc)
+    custom_targets = any(
+        abs(a - b) > 1e-9 for a, b in zip(alt_targets, ALT_TARGETS)
+    ) or any(
+        abs(a - b) > 1e-9 for a, b in zip(spd_targets, _FULL_SPD_TARGETS)
+    )
+    custom_schedule = any(
+        abs(a - b) > 1e-9 for a, b in zip(durs, _FULL_DURATIONS)
+    )
+    return _PhasePlan(
+        alt_targets, spd_targets, tuple(starts), acc, custom_targets, custom_schedule
+    )
+
+
+def _setpoint_axis(values: Any, default: tuple[float, ...]) -> tuple[float, ...]:
+    """Opsiyonel faz hedef dizisini savunmacı okur; geçersizse varsayılanı döner."""
+    if not isinstance(values, (list, tuple)) or len(values) != len(default):
+        return default
+    out: list[float] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return default
+        number = float(value)
+        if not math.isfinite(number):
+            return default
+        out.append(number)
+    return tuple(out)
+
+
 class _BaselineAutopilot:
     """Gen-0 taban otopilotu: kaba dış-döngü otomati (ikiz stub yedeği).
 
@@ -866,9 +1041,41 @@ class _BaselineAutopilot:
     runner_jsbsim/README.md "Varyant-adaptif flare".
     """
 
-    def __init__(self, psi0: float, failure: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        psi0: float,
+        failure: dict[str, Any],
+        *,
+        alt_targets: Any = None,
+        spd_targets: Any = None,
+        gains: Any = None,
+    ) -> None:
         self.psi0 = psi0
         self.failure = failure
+        # W10 profil bağlama: senaryo phases'ından gelen faz hedefleri
+        # (varsayılan: modül sabitleri → eski davranış bayt-bayt).
+        self.alt_targets = _setpoint_axis(alt_targets, ALT_TARGETS)
+        self.spd_targets = _setpoint_axis(spd_targets, SPD_TARGETS)
+        # Opsiyonel flare parametreleri autopilot_def.gains'ten (fw_flare_*);
+        # tanımsız/geçersizse modül sabitleri (geriye uyum — W10).
+        self._gains: dict[str, Any] = dict(gains) if isinstance(gains, dict) else {}
+        self._flare_engage_agl_ft = self._flare_gain(
+            ("fw_flare_pitch_engage_agl_ft", "fw_flare_engage_agl_ft"),
+            FLARE_ENGAGE_AGL_FT,
+        )
+        self._flare_kp = self._flare_gain(
+            ("fw_flare_pitch_kp", "fw_flare_kp"), FLARE_KP
+        )
+        self._flare_hdot_gain = self._flare_gain(
+            ("fw_flare_pitch_hdot_gain", "fw_flare_hdot_gain"), FLARE_HDOT_GAIN
+        )
+        self._flare_sink_fps = self._flare_gain(
+            ("fw_flare_pitch_sink_fps", "fw_flare_sink_fps"),
+            FLARE_SINK_TARGET_FPS,
+        )
+        self._hdot_lpf: float | None = None
+        #: W10 flare servosu hdot LPF durumu (τ = FLARE_HDOT_FILTER_TAU_S);
+        #: ilk adımda ham hdot'a başlatılır (soğuk rampa yok).
         self.engine_started = False
         self.gear_state = 1.0
         self.theta_s = 0.0
@@ -922,6 +1129,21 @@ class _BaselineAutopilot:
         #: ``flap_gear`` gecikmeli uzama rampasının başlangıç sim-süresi.
         self._gear_frozen_cmd: float | None = None
         #: ``flap_gear`` tam kilitlenmede kolun donduğu konum (0..1).
+
+    def _flare_gain(self, keys: tuple[str, ...], default: float) -> float:
+        """Opsiyonel flare parametresini okur; tanımsız/pozitif değilse sabiti döner.
+
+        ``keys`` sırayla denenir (ilk geçerli: ``DEFAULT_GAINS`` anahtarı
+        ``fw_flare_pitch_*``; geriye/kullanıcı tanımı için ``fw_flare_*``).
+        """
+        for key in keys:
+            raw = self._gains.get(key)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                continue
+            value = float(raw)
+            if math.isfinite(value) and value > 0.0:
+                return value
+        return default
 
     def _gear_frozen(self) -> float:
         """Tam kilitlenmede kol konumunu arıza anında dondurur (tek sefer)."""
@@ -989,6 +1211,15 @@ class _BaselineAutopilot:
         alt, agl = s["alt"], s["agl"]
         vc, vt, hdot = s["vc"], s["vt"], s["hdot"]
         theta, phi, p, q, r = s["theta"], s["phi"], s["p"], s["q"], s["r"]
+        # W10 flare servosu hdot LPF'si (τ = 0,15 sn): ham hdot sensor_noise
+        # gürültüsünü doğrudan servo burun komutuna taşıyıp ~5,7 ft hover
+        # üretiyordu; yeni _read_state anahtarı EKLENMEDEN burada süzülür.
+        if self._hdot_lpf is None:
+            self._hdot_lpf = hdot
+        else:
+            alpha_hdot = 1.0 - math.exp(-max(dt, 0.0) / FLARE_HDOT_FILTER_TAU_S)
+            self._hdot_lpf += alpha_hdot * (hdot - self._hdot_lpf)
+        hdot_filt = self._hdot_lpf
         on_ground = agl < 5.6 and t > 1.0
         td_time = s.get("td_time", -1.0)
         # s["td_time"] MUTLAK temas zamanidir (run_flight m["td_t"] = t atar;
@@ -1002,8 +1233,8 @@ class _BaselineAutopilot:
         #: işler. Temas gerçeği radyo-altimetreden (agl) temiz gelir; bu
         #: yüzeyde sensor_noise gibi arıza gürültüsü yoktur.
 
-        alt_t = ALT_TARGETS[phase]
-        vt_t = SPD_TARGETS[phase] * KT2FPS
+        alt_t = self.alt_targets[phase]
+        vt_t = self.spd_targets[phase] * KT2FPS
         alt_err_c = alt_t - alt
         if phase != self._phase_last:  # faz geçişi: pitch görevini anında hizala
             self.theta_s = theta
@@ -1055,7 +1286,10 @@ class _BaselineAutopilot:
             fdm.set_property_value("gear/gear-cmd-norm", self.gear_state)
         else:  # fazlar 1..5 ortak iskelet
             if phase == 1:  # TIRMANIS
-                thr = 0.50 if agl < 1500.0 else (0.30 if vc > 380.0 * KT2FPS else 0.42)
+                # Eşik profil TIRMANIS hızı + 30 kt (varsayılan 350 + 30 = 380
+                # kt, eski sabitle birebir; profilde ölçeklenir).
+                climb_fast = vc > (self.spd_targets[1] + 30.0) * KT2FPS
+                thr = 0.50 if agl < 1500.0 else (0.30 if climb_fast else 0.42)
             elif phase == 2:  # SEYIR
                 thr = _clamp(0.30 + (vt_t - vt) * 0.0010, 0.16, thr_cap)
                 if alt_err_c > 400.0:  # seyir yakalaması: tırmanış öne çıksın
@@ -1087,7 +1321,13 @@ class _BaselineAutopilot:
                 # flare penceresinde (aşağıda) batış-servolu flare yasası
                 th_lo, th_hi = -0.12, 0.14
                 kp, kd, a_lim = 2.2, 1.5, 0.40
-                thr = 0.10 if vc > 150.0 * KT2FPS else 0.20
+                # Eşik profil INIS hızı + 10 kt (varsayılan 140 + 10 = 150 kt,
+                # eski sabit eşikle birebir; profilde INIS hızı değişirse ölçeklenir).
+                thr = (
+                    0.10
+                    if vc > (self.spd_targets[5] + 10.0) * KT2FPS
+                    else 0.20
+                )
             theta_t = _clamp(theta_raw, th_lo, th_hi)
             # W7-C1: takımı yukarı kilitli (flap_gear tam arıza + kol yukarı
             # donmuş) uçakta göbek inişi. Düşük sürüklemeli bu konfigürasyonda
@@ -1133,7 +1373,7 @@ class _BaselineAutopilot:
                 # düşer (aşağıdaki else, eski davranışla birebir); balloon
                 # sonrası yeniden silahlanma dik batış şartına döner.
                 if (
-                    agl < FLARE_ENGAGE_AGL_FT
+                    agl < self._flare_engage_agl_ft
                     and not gear_stuck_up
                     and (
                         max(0.0, -hdot) * FPS2MS > FLARE_REARM_SINK_MS
@@ -1141,7 +1381,7 @@ class _BaselineAutopilot:
                     )
                 ):
                     self.flare_on = True  # kapı açıldı (latch: temas dek)
-                flare_active = self.flare_on and agl < FLARE_ENGAGE_AGL_FT
+                flare_active = self.flare_on and agl < self._flare_engage_agl_ft
                 if flare_active:
                     self._flare_used = True  # yumuşak yol tek atımlık
             if flare_active:
@@ -1155,13 +1395,13 @@ class _BaselineAutopilot:
                 # ezer) kullanır; hedef SIFIRDAN BÜYÜKTÜR — uçak takım
                 # yüksekliğinde hover yapmaz, temasa kadar iner. Girdiler
                 # agl (temiz) + hdot'tur; sensor_noise kirletmez.
-                sink_fps = max(0.0, -hdot)
-                prop = sink_fps * FLARE_HDOT_GAIN
+                sink_fps = max(0.0, -hdot_filt)
+                prop = sink_fps * self._flare_hdot_gain
                 if prop < FLARE_THETA_MAX_RAD:
                     # anti-windup: oransal pay üst sınırdayken (ilk pull-up)
                     # bütünleyici donar; hata bandı dışı hata kırpılır.
                     err = _clamp(
-                        sink_fps - FLARE_SINK_TARGET_FPS,
+                        sink_fps - self._flare_sink_fps,
                         FLARE_ERR_CLAMP_MIN_FPS,
                         FLARE_ERR_CLAMP_FPS,
                     )
@@ -1226,18 +1466,31 @@ class _BaselineAutopilot:
             else:
                 gear_cmd = 1.0
             fdm.set_property_value("gear/gear-cmd-norm", gear_cmd)
-            fast = vc > (SPD_TARGETS[phase] + 15.0) * KT2FPS
+            fast = vc > (self.spd_targets[phase] + 15.0) * KT2FPS
             sb = 1.0 if (fast and phase >= 4) else 0.0
             self._write(fdm, "fcs/speedbrake-cmd-norm", sb)
 
         if self.go_around and phase == 5:
-            # Go-around modu (KABA): INIS faz yazılarını ezer — gaz mil
-            # kapasitesine (motor arızasında kalan itkiye) çıkarılır, burun
-            # sınırlı tırmanış açısına çekilir, süruptör toplanır. Takım
-            # geri kuralı yukarıdaki zincirde uygulanır (kilitli kol hariç).
-            thr = thr_cap
-            theta_t = GA_THETA_RAD if vc > 150.0 * KT2FPS else GA_THETA_LOW_RAD
-            self._write(fdm, "fcs/speedbrake-cmd-norm", 0.0)
+            # Go-around modu (W10 G-sınırlı; KABA): INIS faz yazılarını ezer.
+            # Hız kesme önce: GA_THETA_FAST_KT (200 kt) üstünde gaz kesilir
+            # (hız bırakılır), süruptör açılır ve burun hedefi hızın
+            # karesiyle azaltılır (200 kt: 0.09 rad; 280 kt: ~0.046 rad).
+            # Bu hızın altında gaz mil kapasitesine (motor arızasında kalan
+            # itkiye) çıkarılır, burun GA_THETA_RAD / GA_THETA_LOW_RAD olur;
+            # anlık nz geri beslemesi (aşağıda e_cmd üstüne) tepe G'yi
+            # ~GA_NZ_SOFT + pay bandında tutar (hedef tepe ≤ ~3,5 g).
+            vc_kt_ga = vc / KT2FPS
+            if vc_kt_ga > GA_THETA_FAST_KT:
+                thr = min(thr_cap, GA_FAST_THROTTLE_CAP)
+                scale_ga = (GA_THETA_FAST_KT / vc_kt_ga) ** 2
+                theta_t = GA_THETA_RAD * scale_ga
+                self._write(fdm, "fcs/speedbrake-cmd-norm", 1.0)
+            else:
+                thr = thr_cap
+                theta_t = (
+                    GA_THETA_RAD if vc_kt_ga > 150.0 else GA_THETA_LOW_RAD
+                )
+                self._write(fdm, "fcs/speedbrake-cmd-norm", 0.0)
 
         # --- ortak kuyruk: INIS yerde tutuş, pitch sürek, yüzey komutları ---
         if phase == 5 and on_ground and td_el >= TD_DEROT_DELAY_S:
@@ -1245,14 +1498,14 @@ class _BaselineAutopilot:
             theta_t = 0.0
         if phase == 5 and td_time >= 0.0:
             slew = TD_SLEW  # temas sonrası: yumuşak derotasyon (sivri darbe yok)
-        elif phase == 5 and not self.go_around and agl < FLARE_ENGAGE_AGL_FT:
+        elif phase == 5 and not self.go_around and agl < self._flare_engage_agl_ft:
             slew = FLARE_SLEW  # flare pull-up: dalıştan çıkış hızlı ama sınırlı
         else:
             slew = 0.0012 if (phase == 5 and agl < 60.0) else 0.0005
         slew *= dt / DT  # süre-bazlı oran: sıkıştırmada fiziksel hız korunur
         self.theta_s += _clamp(theta_t - self.theta_s, -slew, slew)
         if phase == 5 and not self.go_around and (
-            td_time >= 0.0 or agl < FLARE_ENGAGE_AGL_FT
+            td_time >= 0.0 or agl < self._flare_engage_agl_ft
         ):
             # INIS flare/derotasyon penceresinde sönümleme işareti düzeltmesi:
             # bu F16 FCS'inde POZİTİF elevator komutu burun AŞAĞI döndürür
@@ -1278,10 +1531,26 @@ class _BaselineAutopilot:
                 # spin-up yüküyle ~ (batış × yer sürati) ölçeklenir: droop'u
                 # kapatmak hem batışı erken keser hem temas anında burun-
                 # yukarı dönüş momentumu bırakır (takım impulsuna karşı).
-                kp = FLARE_KP
+                kp = self._flare_kp
             e_cmd = -kp * (self.theta_s - theta) + kd * q
         else:
             e_cmd = -kp * (self.theta_s - theta) - kd * q
+
+        if self.go_around and phase == 5:
+            # W10 G-sınırlayıcı: anlık nz GA_NZ_SOFT üstüne çıkarsa elevator
+            # komutuna burun-aşağı (pozitif elevator) düzeltmesi eklenir —
+            # go-around çekilişinin tepe G'si hedef bandında (≤ ~3,5 g) kalır.
+            raw_nz = s.get("nz", 1.0)
+            if (
+                isinstance(raw_nz, bool)
+                or not isinstance(raw_nz, (int, float))
+                or not math.isfinite(float(raw_nz))
+            ):
+                nz_now = 1.0
+            else:
+                nz_now = abs(float(raw_nz))
+            if nz_now > GA_NZ_SOFT:
+                e_cmd += GA_NZ_GAIN * (nz_now - GA_NZ_SOFT)
 
         if ftype == "cg_shift" and phase >= int(s.get("failure_phase", 99)):
             # Ani sıçrama değil: kütle/yük kayması üstel rampayla yayılır
@@ -1618,7 +1887,11 @@ def _setup_fdm(
 
 
 def _eval_gate(
-    phase: int, s: dict[str, float] | None, m: dict[str, Any]
+    phase: int,
+    s: dict[str, float] | None,
+    m: dict[str, Any],
+    *,
+    alt_targets: tuple[float, ...] | None = None,
 ) -> dict[str, Any]:
     """Faz kapanırken A3 kapısını kaba değerlendirir (Gen-0 izlemesi).
 
@@ -1626,15 +1899,17 @@ def _eval_gate(
     kırılganlığı olmasın (phugoid ortalaması kapıyı adil ölçer). INIS
     kapısı temas anı batışını kullanır: ``m["td_sink"]`` — temas öncesi
     ~0,2 sn pencere ortalaması; değer ve eşik ft/s biriminde tutarlıdır
-    (kapı adındaki "fpm" yalnızca A3'ten kopya etikettir).
+    (kapı adındaki "fpm" yalnızca A3'ten kopya etikettir). ``alt_targets``
+    W10'da senaryo profilinden gelir (varsayılan: modül sabiti).
     """
     h_mean = m.get("h_mean")
+    alt_ref = ALT_TARGETS if alt_targets is None else alt_targets
     gates: tuple[tuple[str, Any, float], ...] = (
         ("lateral_dev < 15 ft", lambda: m.get("cross_max"), 4.57),
         ("vspeed > 500 fpm", lambda: h_mean, 8.33),
         (
             "alt_dev < 200 ft",
-            lambda: (abs(s["alt"] - ALT_TARGETS[2]) if s else None),
+            lambda: (abs(s["alt"] - alt_ref[2]) if s else None),
             200.0,
         ),
         ("sink_rate < 3000 fpm", lambda: (-h_mean if h_mean is not None else None), 50.0),
@@ -1753,7 +2028,12 @@ class _TelemetryWriter:
 
 
 def _landing_grace_active(
-    m: dict[str, Any], last_s: dict[str, float] | None, t: float
+    m: dict[str, Any],
+    last_s: dict[str, float] | None,
+    t: float,
+    *,
+    mission_end_s: float = MISSION_END_S,
+    hdot_lpf: float | None = None,
 ) -> bool:
     """Görev sonu (``MISSION_END_S``) sonrasında iniş ek süresi açık mı?
 
@@ -1761,21 +2041,35 @@ def _landing_grace_active(
     teması 758,9 sn'ye sıkışmıştı. Varyant tanımla uçak 760 sn'de hâlâ kısa
     finâlde (ör. 94 ft AGL, 12 ft/s alçalma) ise ~8 sn sonra güvenle temas
     edecekken ``no_touchdown_float`` alıyordu. Ek süre yalnız şu koşullarda
-    açıktır: ``t < MISSION_END_S + LANDING_GRACE_S``, son faz (INIS) aktif,
+    açıktır: ``t < mission_end_s + LANDING_GRACE_S``, son faz (INIS) aktif,
     go-around / temas / kaza yok, son ölçülen durumda AGL ≤
-    ``LANDING_GRACE_MAX_AGL_FT`` ve alçalma (``hdot < 0``). Aksi hâlde görev
-    eskisi gibi ``MISSION_END_S``'de biter; ``t < MISSION_END_S`` olan tüm
-    uçuşlar bayt-bayt değişmez.
+    ``LANDING_GRACE_MAX_AGL_FT`` ve alçalma trendi. Aksi hâlde görev eskisi
+    gibi ``mission_end_s``'de biter; ``t < mission_end_s`` olan tüm uçuşlar
+    bayt-bayt değişmez.
+
+    W10 hover/grace: ``hdot_lpf`` verilmişse (run_flight LPF'li hdot'u
+    geçirir) alçalma koşulu ``hdot_lpf < LANDING_GRACE_HDOT_FPS`` (+1 ft/s)
+    olur — 5,7 ft AGL'de sensor_noise hdot gürültüsüyle (hdot≈0) asılı kalan
+    uçakta grace kapanıp görev erken bitmez. ``hdot_lpf=None`` (varsayılan;
+    eski çağrılar/testler) eski katı ``hdot < 0`` koşulunu birebir korur.
     """
+    descending = (
+        last_s is not None
+        and (
+            last_s["hdot"] < 0.0
+            if hdot_lpf is None
+            else hdot_lpf < LANDING_GRACE_HDOT_FPS
+        )
+    )
     return (
-        t < MISSION_END_S + LANDING_GRACE_S - 1e-9
+        t < mission_end_s + LANDING_GRACE_S - 1e-9
         and m["phase_idx"] == N_PHASES - 1
         and not m["go_around"]
         and not m["touched"]
         and not m["crashed"]
         and last_s is not None
         and last_s["agl"] <= LANDING_GRACE_MAX_AGL_FT
-        and last_s["hdot"] < 0.0
+        and descending
     )
 
 
@@ -1797,7 +2091,8 @@ def run_flight(
     kapı izlemesi → sonuç eşleme. Dönüş sözlüğü ``runner.summarize``
     girdileriyle uyumlu ham alanlar taşır: ``outcome``, ``reasons``
     (``failure_reasons`` hammaddesi; W4'te ``NEW_FAILURE_REASONS`` üçlüsünü
-    de üretir), ``max_g``, ``sink_rate_ms``, ``tailstrike``,
+    de üretir), ``max_g``, ``max_g_flight``, ``max_g_land``,
+    ``crash_cause`` (W10), ``sink_rate_ms``, ``tailstrike``,
     ``runway_deviation_m``, ``recovery_time_s``, temas gerçekleştiyse şema
     1.2.0 ``touchdown`` bloğu; artı izleme alanları (``aircraft_id``,
     ``gates``, ``phase_times``, ``td_*``, ``dive_vc_kt``, ``twin_mode``,
@@ -1805,6 +2100,19 @@ def run_flight(
     verildiyse ``aircraft_variant`` bloğu (model, def hash, önbellek
     isabeti, export süresi, aero-scaling/motor-yaması kanıtı) ve
     ``flight_result``'ta ``aircraft_model``/``aircraft_def_hash`` eklenir.
+
+    W10 özet alanları (additive; telemetri/CSV değişmez): ``max_g_flight``
+    eski 100 Hz tüm-uçuş maksimumu; ``max_g_land`` temas ±0,5 sn
+    penceresindeki 120 Hz ``land_nz`` maksimumu (temas yoksa None);
+    ``max_g`` = max(``max_g_flight``, ``max_g_land``) — hard_landing eşiği
+    (``land_nz > 3,0``) ile özet G aynı ölçümden gelir. ``crash_cause``
+    kaza nedenidir (``sink>6`` / ``roll>25`` / ``nz>9`` / ``early_touch`` /
+    ``solver``; kaza yoksa None). Profil bağlama: ``scenario["phases"]``
+    (name/duration_s/altitude_ft/speed_kt) FULL_MISSION'dan farklıysa faz
+    irtifa/hız hedefleri ve statik süreleri plandan gelir; ``PX4Twin`` ve
+    ``_BaselineAutopilot`` bu hedefleri kullanır (aynıysa/yoksa eski yol
+    bayt-bayt korunur). Hover/grace: iniş ek süresi LPF'li hdot < +1 ft/s
+    koşuluyla açıktır; taban flare servosu hdot'ı τ = 0,15 sn LPF'den geçirir.
 
     Tanım-bazlı model (``aircraft_def``; B1): verilmezse (``None``) davranış
     eski stok f16 ile birebir aynıdır. Sözlük verilmişse
@@ -1831,9 +2139,10 @@ def run_flight(
     aşar veya hız ``GA_MIN_SPEED_KT``'nin altına iner; karar tabanı
     ``GA_MIN_AGL_FT``'in üstünde ve kalan gaz kapasitesi
     ``GA_MIN_THRUST_CAP``'in üstünde — otopilot ``GO_AROUND_DURATION_S``
-    boyunca güvenli tırmanışa döner (kalan itki kapasitesi + sınırlı burun
-    yukarı, takım/süruptör geri) ve uçuş temas olmadan ``partial_success``
-    ile kapanır. Go-around, kaza/sert iniş yollarının İKAMESİ DEĞİLDİR:
+    (W10: 20 sn) boyunca G-sınırlı güvenli tırmanışa döner (hız kesme önce:
+    >200 kt'ta gaz kısılır + süruptör açılır + burun hızla azaltılır; nz
+    geri beslemesi çekilişi ~3,5 g altında tutar; takım/süruptör geri) ve
+    uçuş temas olmadan ``partial_success`` ile kapanır. Go-around, kaza/sert iniş yollarının İKAMESİ DEĞİLDİR:
     karar tabanının altında veya itkisi yetmeyen uçuşta go-around
     DENENMEZ (normal iniş/kaza yolu), tırmanışta yere temas go-around'u
     bozar (takım geride: kaza), itki yoksa tırmanış gerçekleşmez — normal
@@ -1943,6 +2252,10 @@ def run_flight(
             f"gelen: {cruise_speedup!r}"
         )
     definition = dict(autopilot_def) if autopilot_def is not None else dict(DEFAULT_AUTOPILOT_DEF)
+    plan = _scenario_phase_plan(scenario)
+    #: W10 profil bağlama: senaryo ``phases`` alanı FULL_MISSION'dan farklıysa
+    #: faz irtifa/hız hedefleri ve süreleri plandan gelir; yoksa/aynıysa modül
+    #: sabitleri (davranış bayt-bayt eski).
     twin_mode = "real" if use_twin_commands else "fallback"
     jsbsim = require_jsbsim()
     variant: dict[str, Any] | None = None
@@ -1954,8 +2267,17 @@ def run_flight(
         jsbsim, scenario, variant
     )
     rng = random.Random(int(str(scenario["scenario_id"]).split("-")[-1]) + int(scenario["seed"]))
-    ap = _BaselineAutopilot(psi0, scenario["failure"])
+    gains_cfg = definition.get("gains")
+    ap = _BaselineAutopilot(
+        psi0,
+        scenario["failure"],
+        alt_targets=plan.alt_targets,
+        spd_targets=plan.spd_targets,
+        gains=gains_cfg if isinstance(gains_cfg, dict) else None,
+    )
     twin = PX4Twin.from_definition(definition)
+    if plan.custom_targets:
+        twin.set_phase_targets(plan.alt_targets, plan.spd_targets)
     twin_stub = False
     twin_fault = False
     twin_acc = 0.0
@@ -1971,13 +2293,16 @@ def run_flight(
     m: dict[str, Any] = {
         "max_g": 0.0, "dive_sink": 0.0, "dive_vc_kt": 0.0,
         "dev_max_after_td": 0.0, "touched": False,
-        "crashed": False, "td_sink": 0.0, "td_theta": 0.0, "td_dev": 0.0,
+        "crashed": False, "crash_cause": None,
+        "td_sink": 0.0, "td_theta": 0.0, "td_dev": 0.0,
         "td_t": -1.0, "td_agl": 0.0, "td_vc_kt": 0.0, "land_nz": 0.0,
         "phase_times": [0.0] * N_PHASES,
         "phase_idx": 0, "t_phase_start": 0.0, "gates": [], "cross_max": 0.0,
         "h_sum": 0.0, "h_n": 0,
         "go_around": False, "ga_t": -1.0, "ga_reason": None,
     }
+    hdot_grace: float | None = None
+    #: W10 iniş ek süresi için LPF'li hdot (ft/s); _landing_grace_active'e geçer.
     was_airborne = False
     last_s: dict[str, float] | None = None
     td_win: deque[float] = deque(maxlen=TD_WIN_SAMPLES)
@@ -1991,15 +2316,15 @@ def run_flight(
     failure_t: float | None = None
     #: Arıza başlangıç sim-süresi: spool-down/rampa saatleri bununla işler
     #: (faz indeksi yalnız eşik; zaman hassasiyeti bu damgadan gelir).
-    ga_end_t = MISSION_END_S
+    ga_end_t = plan.mission_end_s
     #: Go-around güvenli tırmanış penceresinin bitişi (tetiklenmezse görev sonu).
     if telemetry_path is not None:
         writer = _TelemetryWriter(telemetry_path)
 
-    n_steps = int((MISSION_END_S + LANDING_GRACE_S + GO_AROUND_DURATION_S) / DT) + 1
+    n_steps = int((plan.mission_end_s + LANDING_GRACE_S + GO_AROUND_DURATION_S) / DT) + 1
     # üst sınır; sıkıştırmada erken tamamlanır, go-around penceresine pay
     # verilir (normal uçusta zamandan erken break: adım dizisi birebir aynı)
-    end_t = MISSION_END_S
+    end_t = plan.mission_end_s
     try:
         t = 0.0
         cruise_extra = 0.0  # sıkıştırılmış adımların taban-üstü sim süresi
@@ -2010,8 +2335,10 @@ def run_flight(
                 if t >= ga_end_t - 1e-9:
                     end_t = ga_end_t  # go-around penceresi doldu: güvenli bitiş
                     break
-            elif t >= MISSION_END_S - 1e-9:
-                if _landing_grace_active(m, last_s, t):
+            elif t >= plan.mission_end_s - 1e-9:
+                if _landing_grace_active(
+                    m, last_s, t, mission_end_s=plan.mission_end_s, hdot_lpf=hdot_grace
+                ):
                     end_t = t  # iniş ek süresi: faz 5'te kalınır, tempo aynı
                 else:
                     break  # sıkıştırma: görev sim süresi doldu — normal bitiş
@@ -2023,9 +2350,13 @@ def run_flight(
             while (
                 m["phase_idx"] < N_PHASES - 1
                 and not m["go_around"]  # go-around: faz ilerlemez (INIS'te kalınır)
-                and t >= PHASE_START[m["phase_idx"] + 1]
+                and t >= plan.phase_start[m["phase_idx"] + 1]
             ):
-                m["gates"].append(_eval_gate(m["phase_idx"], last_s, m))
+                m["gates"].append(
+                    _eval_gate(
+                        m["phase_idx"], last_s, m, alt_targets=plan.alt_targets
+                    )
+                )
                 m["phase_times"][m["phase_idx"]] = t - m["t_phase_start"]
                 m["t_phase_start"] = t
                 m["phase_idx"] += 1
@@ -2050,7 +2381,7 @@ def run_flight(
             # inilir (yumuşak geçiş); speedup=1 iken dt_eff == DT olur ve
             # fdm'in dt'sine hiç dokunulmaz (taban çizgisi birebir korunur).
             if cruise_speedup > 1.0 and m["phase_idx"] == 2:
-                remaining = PHASE_START[3] - t  # seyir çıkış sınırı
+                remaining = plan.phase_start[3] - t  # seyir çıkış sınırı
                 dt_eff = min(DT * cruise_speedup, max(remaining, DT * 0.001))
             else:
                 dt_eff = DT
@@ -2120,12 +2451,20 @@ def run_flight(
 
             if not fdm.run():  # False: çözücü durdu (çözemsizlik vb.)
                 m["crashed"] = True
+                m["crash_cause"] = "solver"
                 end_t = t
                 break
 
             s2 = _read_state(fdm, scenario["failure"], rng)
             prev_s = last_s  # bir önceki fizik adımının durumu (temas ΔAGL'i)
             last_s = s2
+            if hdot_grace is None:
+                hdot_grace = s2["hdot"]
+            else:
+                alpha_grace = 1.0 - math.exp(
+                    -max(dt_eff, 0.0) / LANDING_GRACE_HDOT_TAU_S
+                )
+                hdot_grace += alpha_grace * (s2["hdot"] - hdot_grace)
             m["h_sum"] += s2["hdot"]
             m["h_n"] += 1
             if m["h_n"]:
@@ -2150,6 +2489,7 @@ def run_flight(
             # 9 g temas kaza düzeyi yapısal yüktür).
             if nz > 9.0:  # uçuşta/yerde yapısal aşımla düşme (120 Hz denetim)
                 m["crashed"] = True
+                m["crash_cause"] = "nz>9"
                 end_t = t
                 break
             g_acc += dt_eff * TELEMETRY_HZ
@@ -2190,6 +2530,13 @@ def run_flight(
                     or m["go_around"]  # takım geride: temas = gövde teması (kaza)
                 ):
                     m["crashed"] = True
+                    # W10 crash_cause: INIS dışında/görev-dışı temas = erken
+                    # temas; INIS'te aşırı batış = sink>6 (eşik CRASH_SINK_MS).
+                    m["crash_cause"] = (
+                        "early_touch"
+                        if (m["phase_idx"] < 5 or m["go_around"])
+                        else "sink>6"
+                    )
                     end_t = t
                     break
             if m["touched"] and t <= m["td_t"] + 0.5:  # iniş G penceresi
@@ -2198,6 +2545,7 @@ def run_flight(
                 m["dev_max_after_td"] = max(m["dev_max_after_td"], abs(cross2))
                 if abs(math.degrees(s2["phi"])) > 25.0:  # devrilme
                     m["crashed"] = True
+                    m["crash_cause"] = "roll>25"
                     end_t = t
                     break
             if (
@@ -2246,7 +2594,7 @@ def run_flight(
     wall = time.perf_counter() - t0
     m["phase_times"][m["phase_idx"]] = end_t - m["t_phase_start"]
     if m["phase_idx"] == 5:  # INIS kapısı: temas anı / görev sonu
-        m["gates"].append(_eval_gate(5, last_s, m))
+        m["gates"].append(_eval_gate(5, last_s, m, alt_targets=plan.alt_targets))
 
     reasons: list[str] = []
     outcome = "full_success"
@@ -2293,10 +2641,23 @@ def run_flight(
         if variant_mass is not None
         else DRY_LBS
     )
+    max_g_land: float | None = round(m["land_nz"], 4) if m["touched"] else None
+    #: W10: iniş G'si yalnız temas ±0,5 sn penceresindeki 120 Hz ``land_nz``
+    #: maksimumudur (hard_landing ile aynı ölçüm); temas yoksa None (uydurma 0
+    #: G listesine karışmasın).
+    max_g_flight: float = round(m["max_g"], 4)
+    #: W10: eski ``max_g`` — 100 Hz kafesli tüm uçuş maksimumu.
+    effective_max_g = max(m["max_g"], m["land_nz"] if m["touched"] else 0.0)
+    #: W10 özet ``max_g`` = max(100 Hz uçuş max'ı, temas ±0,5 sn 120 Hz
+    #: ``land_nz``): hard_landing (land_nz > 3,0) ile özet G tutarlı olur
+    #: (eskiden 120 Hz temas zirvesi 100 Hz özetinde kaybolabiliyordu).
     result: dict[str, Any] = {
         "outcome": outcome,
         "reasons": reasons,
-        "max_g": round(m["max_g"], 4),
+        "max_g": round(effective_max_g, 4),
+        "max_g_flight": max_g_flight,
+        "max_g_land": max_g_land,
+        "crash_cause": m["crash_cause"],
         "sink_rate_ms": round(m["td_sink"], 3),  # temas anı batışı (şema tanımı)
         "dive_sink_ms": round(m["dive_sink"], 3),  # izleme: faz-4+ dalış zirvesi
         "dive_vc_kt": round(m["dive_vc_kt"], 1),  # izleme: alçalma hız zirvesi

@@ -100,15 +100,21 @@ def test_adapt_actions_step_scale_follows_boost_ladder() -> None:
     actions = recommend({"root_causes": [RCA_TRAJECTORY_TRACKING_WEAKNESS]})
     assert [(a.target_param, a.weight) for a in actions] == [
         ("roll_pid.kp", 0.90),
+        ("heading_pid.ki", 0.60),
         ("heading_pid.kp", 0.60),
+        ("roll_att_pid.kp", 0.60),
+        ("xtk_pid.kp", 0.60),
+        ("roll_att_pid.ki", 0.40),
+        ("xtk_pid.kd", 0.40),
+        ("xtk_pid.ki", 0.40),
     ]
 
     cases = [
         # (oranlar, beklenen streak, beklenen boost, beklenen flips)
         ((0.80, 0.95), 0, 1.0, ()),
         ((0.90, 0.90), 1, 2.0, ()),
-        ((0.90, 0.90, 0.90), 2, 3.0, ("heading_pid.kp",)),
-        ((0.90, 0.90, 0.90, 0.90), 3, 4.0, ("roll_pid.kp",)),
+        ((0.90, 0.90, 0.90), 2, 3.0, ("xtk_pid.ki",)),
+        ((0.90, 0.90, 0.90, 0.90), 3, 4.0, ("xtk_pid.kd",)),
     ]
     seen_scales: list[float] = []
     for rates, streak, boost, flips in cases:
@@ -118,10 +124,19 @@ def test_adapt_actions_step_scale_follows_boost_ladder() -> None:
         assert result.boost_factor == pytest.approx(boost)
         assert result.step_scale == pytest.approx(boost)
         assert result.diversity_flips == flips
-        # Boost ağırlığa KARIŞMAZ: tablo ağırlıkları (0.90/0.60) korunur,
-        # 1.0'a normalize edilip boost iptal edilmez.
+        # Boost ağırlığa KARIŞMAZ: tablo ağırlıkları korunur, 1.0'a normalize
+        # edilip boost iptal edilmez.
         weights = {a.target_param: a.weight for a in result.actions}
-        assert weights == {"roll_pid.kp": pytest.approx(0.90), "heading_pid.kp": pytest.approx(0.60)}
+        assert weights == {
+            "roll_pid.kp": pytest.approx(0.90),
+            "heading_pid.kp": pytest.approx(0.60),
+            "heading_pid.ki": pytest.approx(0.60),
+            "roll_att_pid.kp": pytest.approx(0.60),
+            "xtk_pid.kp": pytest.approx(0.60),
+            "roll_att_pid.ki": pytest.approx(0.40),
+            "xtk_pid.kd": pytest.approx(0.40),
+            "xtk_pid.ki": pytest.approx(0.40),
+        }
         seen_scales.append(result.step_scale)
 
     assert seen_scales == [1.0, 2.0, 3.0, 4.0]
@@ -136,7 +151,7 @@ def test_adapt_actions_plateau_forced_boost_keeps_step_scale_and_no_flip() -> No
     assert result.boost_factor == pytest.approx(2.0)
     assert result.step_scale == pytest.approx(2.0)
     assert result.diversity_flips == ()
-    assert [a.direction for a in result.actions] == [Direction.INCREASE, Direction.INCREASE]
+    assert [a.direction for a in result.actions] == [Direction.INCREASE] * len(actions)
 
 
 def test_adapt_actions_landing_tilt_rescale_does_not_cancel_boost() -> None:
@@ -168,13 +183,15 @@ def test_adapt_actions_diversity_cycle_is_deterministic_and_replayable() -> None
     second = adapt_actions(actions, _strategy((0.90, 0.90, 0.90)))
     assert first == second
 
-    # Durgun tur 2 → en zayıf (heading), 3 → roll; 4 → döngü başa döner.
-    for rates, expected in [
-        ((0.9, 0.9, 0.9), {"roll_pid.kp": Direction.INCREASE, "heading_pid.kp": Direction.DECREASE}),
-        ((0.9,) * 4, {"roll_pid.kp": Direction.DECREASE, "heading_pid.kp": Direction.INCREASE}),
-        ((0.9,) * 5, {"roll_pid.kp": Direction.INCREASE, "heading_pid.kp": Direction.DECREASE}),
+    # Durgun tur 2 → en zayıf (xtk_pid.ki), 3 → xtk_pid.kd; 4 → roll_att_pid.ki.
+    base_dirs = {a.target_param: Direction.INCREASE for a in actions}
+    for rates, weakest in [
+        ((0.9, 0.9, 0.9), "xtk_pid.ki"),
+        ((0.9,) * 4, "xtk_pid.kd"),
+        ((0.9,) * 5, "roll_att_pid.ki"),
     ]:
         adapted = adapt_actions(actions, _strategy(rates))
+        expected = {**base_dirs, weakest: Direction.DECREASE}
         assert {a.target_param: a.direction for a in adapted.actions} == expected
 
 
@@ -522,7 +539,8 @@ def test_consecutive_stagnant_rounds_yield_three_distinct_candidates(
 
     # Boost merdiveni değerleri: yaklaşma hızı 180 − 4.5·2/3/4 = 171 / 166.5 / 162.
     assert [c["approach_speed"] for c in candidates] == pytest.approx([171.0, 166.5, 162.0])
-    # Çeşitlendirme durgun tur 2 ve 3'te devrede (deterministik flips).
+    # Çeşitlendirme durgun tur 2 ve 3'te devrede (deterministik flips;
+    # W10 tablosu: en zayıf aksiyon sırası payload.margin_kg → xtk_pid.ki).
     assert candidates[0]["strategy"]["diversity_flips"] == []
     assert candidates[1]["strategy"]["diversity_flips"] == ["payload.margin_kg"]
-    assert candidates[2]["strategy"]["diversity_flips"] == ["throttle_pid.kp"]
+    assert candidates[2]["strategy"]["diversity_flips"] == ["xtk_pid.ki"]

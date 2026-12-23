@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "aircraft_def.schema.json",
-  "x-version": "1.0.0",
+  "x-version": "1.1.0",
   "title": "aircraft_def",
-  "description": "Parametrik gövde tanımı sözleşmesi. Üretici: A2 (Gövde / AeroSandbox). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur.",
+  "description": "Parametrik gövde tanımı sözleşmesi. Üretici: A2 (Gövde / AeroSandbox). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur. v1.1.0: geriye uyumlu opsiyonel morph_genes, planform, tails, propulsion ve fuselage blokları eklendi; tail_volume_ratio minimum 0 oldu (tailless); required listesi değişmedi.",
   "type": "object",
   "required": [
     "aircraft_id",
@@ -50,8 +50,8 @@
         },
         "tail_volume_ratio": {
           "type": "number",
-          "exclusiveMinimum": 0,
-          "description": "Kuyruk hacim oranı (dimensionless)."
+          "minimum": 0,
+          "description": "Kuyruk hacim oranı (dimensionless); 0 = kuyruksuz (tailless) konfigürasyon için geçerlidir (v1.1.0'da exclusiveMinimum 0 → minimum 0 gevşemesi)."
         },
         "gear_height_m": {
           "type": "number",
@@ -115,6 +115,207 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "description": "Motor başına maksimum itki (newton)."
+        },
+        "spool_tau_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Opsiyonel (v1.1.0): N2 spool zaman ölçeği (saniye); yoksa stok F100 davranışı (Gen 0 baseline). A2 itki kapısı evrim kolu."
+        },
+        "sfc_scale": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Opsiyonel (v1.1.0): yakıt özgül tüketim ölçeği; yoksa 1.0 (Gen 0 baseline). A2 itki kapısı evrim kolu."
+        }
+      }
+    },
+    "morph_genes": {
+      "type": "object",
+      "description": "Opsiyonel (v1.1.0): W5 morfoloji genleri. Sınırlar airframe.morphology.MorphGenes ile birebir; hiçbir gen zorunlu değildir (eksikler MorphGenes varsayılanlarıyla tamamlanır), bilinmeyen anahtar reddedilir.",
+      "additionalProperties": false,
+      "properties": {
+        "camber": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.09,
+          "description": "Maksimum kamber oranı (kord kesri; 0–0.09)."
+        },
+        "camber_pos": {
+          "type": "number",
+          "minimum": 0.2,
+          "maximum": 0.6,
+          "description": "Maksimum kamber konumu (kord kesri; 0.20–0.60)."
+        },
+        "thickness": {
+          "type": "number",
+          "minimum": 0.05,
+          "maximum": 0.2,
+          "description": "Maksimum kalınlık oranı (kord kesri; 0.05–0.20)."
+        },
+        "taper": {
+          "type": "number",
+          "minimum": 0.25,
+          "maximum": 1.0,
+          "description": "Uç/kök kord oranı (0.25–1.0; 1.0 = dikdörtgen kanat)."
+        },
+        "tip_twist_deg": {
+          "type": "number",
+          "minimum": -10,
+          "maximum": 5,
+          "description": "Uç kesit burulması (derece; −10…5; negatif = washout)."
+        }
+      }
+    },
+    "planform": {
+      "type": "object",
+      "description": "Opsiyonel (v1.1.0): kanat planformu — istasyon bazlı kord/konum/burulma ve dihedral (W11 genom v2 hazırlığı). Blok yoksa uçak eski tek-kord temsiliyle tanımlanır.",
+      "additionalProperties": false,
+      "properties": {
+        "stations": {
+          "type": "array",
+          "description": "Kanat istasyonları (kökten uca sıralı).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "y_frac": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "Yarı açıklık kesri (0 = kök, 1 = uç)."
+              },
+              "chord_m": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "Yerel kord (metre)."
+              },
+              "le_x_m": {
+                "type": "number",
+                "description": "Hücum kenarı x konumu (metre)."
+              },
+              "z_m": {
+                "type": "number",
+                "description": "Dikey konum (metre)."
+              },
+              "twist_deg": {
+                "type": "number",
+                "description": "Yerel burulma (derece)."
+              },
+              "airfoil": {
+                "type": "string",
+                "description": "Kesit profili (ör. 'naca0012', 'NACA 2412' ya da Kulfan adı)."
+              }
+            }
+          }
+        },
+        "dihedral_deg": {
+          "type": "number",
+          "description": "Kanat dihedral açısı (derece; yukarı pozitif)."
+        }
+      }
+    },
+    "tails": {
+      "type": "object",
+      "description": "Opsiyonel (v1.1.0): kuyruk/canard konfigürasyonu. kind 'tailless' iken alanlar 0 olabilir; kuyruksuz uçakta geometry.tail_volume_ratio=0 ile birlikte kullanılır.",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "conventional",
+            "t_tail",
+            "v_tail",
+            "canard",
+            "three_surface",
+            "tailless"
+          ],
+          "description": "Kuyruk düzeni türü."
+        },
+        "hstab_area_m2": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Yatay stabilize alanı (m²; 0 = yok)."
+        },
+        "vstab_area_m2": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Dikey stabilize alanı (m²; 0 = yok)."
+        },
+        "canard_area_m2": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Canard alanı (m²; 0 = yok)."
+        },
+        "span_m": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Kuyruk/canard açıklığı (metre; 0 = yok)."
+        }
+      }
+    },
+    "propulsion": {
+      "type": "object",
+      "description": "Opsiyonel (v1.1.0): itki grubu yerleşimi (W11 çok-motor / TVC hazırlığı); engine bloğundan bağımsız ek yerleşim detayıdır.",
+      "additionalProperties": false,
+      "properties": {
+        "layout": {
+          "type": "string",
+          "description": "Yerleşim etiketi (ör. 'single', 'twin_fuselage', 'pusher', 'distributed')."
+        },
+        "units": {
+          "type": "array",
+          "description": "İtki birimleri (konum, itki, tür ve adet).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "position_m": {
+                "type": [
+                  "number",
+                  "array"
+                ],
+                "items": {
+                  "type": "number"
+                },
+                "description": "Konum (metre): [x, y, z] vektörü ya da tek eksen değeri."
+              },
+              "thrust_n": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Birim başına itki (newton)."
+              },
+              "type": {
+                "type": "string",
+                "description": "İtki birimi türü (ör. turbofan, turbojet, piston, electric)."
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Bu birimden adet."
+              }
+            }
+          }
+        }
+      }
+    },
+    "fuselage": {
+      "type": "object",
+      "description": "Opsiyonel (v1.1.0): gövde zarf ölçüleri (W11 gövde modeli hazırlığı).",
+      "additionalProperties": false,
+      "properties": {
+        "length_m": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Gövde boyu (metre)."
+        },
+        "max_width_m": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "En büyük genişlik (metre)."
+        },
+        "max_height_m": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "En büyük yükseklik (metre)."
         }
       }
     }

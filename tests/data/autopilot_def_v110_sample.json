@@ -1,0 +1,62 @@
+{
+  "name": "px4_twin_v110_sample_g001",
+  "generation": 1,
+  "family": "px4_param",
+  "source": "twin",
+  "gains": {
+    "mc_roll_p": 0.45,
+    "mc_pitch_p": 0.55,
+    "mc_yaw_p": 0.22
+  },
+  "structure": {
+    "blocks": [
+      "position_ctrl",
+      "attitude_ctrl",
+      "rate_ctrl",
+      "mixer"
+    ]
+  },
+  "gain_schedule": {
+    "takeoff": {
+      "mc_roll_p": 0.5,
+      "mc_pitch_p": 0.6
+    },
+    "cruise": {
+      "mc_roll_p": 0.4,
+      "mc_pitch_p": 0.5,
+      "mc_pos_xy_p": 0.95
+    },
+    "landing": {
+      "mc_roll_p": 0.45,
+      "mc_pitch_p": 0.55,
+      "mc_pos_z_p": 1.1
+    }
+  },
+  "limits": {
+    "roll_rate_dps": 180.0,
+    "pitch_rate_dps": {
+      "min": -60.0,
+      "max": 60.0,
+      "note": "trim zarfı"
+    }
+  },
+  "fcs_blocks": [
+    {
+      "id": "roll_rate_pid",
+      "type": "pid",
+      "params": {
+        "kp": 0.45,
+        "ki": 0.05,
+        "kd": 0.0
+      }
+    },
+    {
+      "id": "mixer",
+      "type": "mixer",
+      "params": {
+        "layout": "quad_x"
+      }
+    }
+  ],
+  "architecture": "px4_mc_cascaded_pid"
+}

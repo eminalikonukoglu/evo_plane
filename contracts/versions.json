@@ -1,0 +1,38 @@
+{
+  "aircraft_def": {
+    "current": "1.1.0",
+    "min_accepted": "1.0.0"
+  },
+  "autopilot_def": {
+    "current": "1.1.0",
+    "min_accepted": "1.0.0"
+  },
+  "batch_row": {
+    "current": "1.0.0",
+    "min_accepted": "1.0.0"
+  },
+  "flight_result": {
+    "current": "1.0.0",
+    "min_accepted": "1.0.0"
+  },
+  "flight_summary": {
+    "current": "1.2.0",
+    "min_accepted": "1.0.0"
+  },
+  "metrics": {
+    "current": "1.0.0",
+    "min_accepted": "1.0.0"
+  },
+  "queue_job": {
+    "current": "1.0.0",
+    "min_accepted": "1.0.0"
+  },
+  "scenario": {
+    "current": "1.1.0",
+    "min_accepted": "1.0.0"
+  },
+  "snapshot_manifest": {
+    "current": "1.0.0",
+    "min_accepted": "1.0.0"
+  }
+}

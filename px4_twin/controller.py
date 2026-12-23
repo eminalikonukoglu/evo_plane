@@ -19,9 +19,11 @@ ampirik olarak doğrulanmıştır (2026-12-17 JSBSim f16 probu, repo dışı):
 havada ``rudder-cmd-norm`` + = SOLA yaw (gömülü yaw yasası ters çevirir),
 yerde ``steer-cmd-norm`` + = sağa dönüş. Kazanç kaynağı: ``self.gains``
 (autopilot_def sözleşmesi); eksik anahtarlar ``DEFAULT_GAINS`` Gen-0
-varsayılanlarını kullanır (A4'ün donmuş Gen-0 tanımı yalnızca
-``fw_throttle_kp``/``steer_kp``/``speedbrake_kp`` taşır — diğer eksenler
-varsayılanla uçar; not ayrıca ``DEFAULT_GAINS`` docstring'inde).
+varsayılanlarını kullanır. W10'dan itibaren A4'ün ``DEFAULT_AUTOPILOT_DEF``
+tanımı bu 25 çekirdek (+4 opsiyonel flare) anahtarın tamamını doğrudan
+``DEFAULT_GAINS``'ten taşır (tek kaynak; eski 3 anahtarlı kısmi tanım yok).
+Ayrıca opsiyonel ``phase_targets`` (senaryo profili) ve bilinmeyen üst
+düzey tanım alanlarının kayıpsız turu (``_extra``) bu modüldedir.
 
 Hata sözleşmesi: tür ihlalleri ``TypeError``, değer/şema ihlalleri
 ``ValueError`` (Türkçe mesaj); QA kapısı (A10, plan.md §14.1) bunlara
@@ -34,6 +36,7 @@ Sözleşme: ``contracts/autopilot_def.schema.json`` v1.0.0 (plan.md §14.3-3);
 
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass, field
 
@@ -201,6 +204,19 @@ DEFAULT_GAINS: dict[str, float] = {
     # flare_speed_law satırının fw.approach_speed_kt hedefinin canlı taşıyıcısı.
     "fw_approach_speed_kt": 150.0,
     "speedbrake_kp": 0.1,         # deploy kesri per kt aşırı hız
+    # W10: taban flare servosunun opsiyonel kazanç/parametre anahtarları —
+    # tanımsızsa ``runner_jsbsim.flight`` modül sabitleri (45 ft, 4.5,
+    # 0.0035, 3.0 ft/s) kullanılır; geriye uyum bozulmaz. Twin flare yasası
+    # bu anahtarları bu dalga OKUMAZ (ertelendi). Anahtar adları "pitch"
+    # belirtecini taşır: ``channel_map.validate_mapping`` bir kazanç anahtarını
+    # rol takma adlarına (PITCH: pitch/elevator/attitude/rate) göre denetler;
+    # ``fw_flare_kp`` gibi çıplak adlar FAZLA bulgusu üretirdi (channel_map.py
+    # bu dalgada başka ajanın/izin dışı dosya — ad bu yüzden uyumlu seçildi;
+    # taban otopilot ayrıca eski ``fw_flare_*`` adlarını da okur).
+    "fw_flare_pitch_kp": 4.5,              # flare penceresi pitch kazancı
+    "fw_flare_pitch_hdot_gain": 0.0035,    # rad / (ft/s) batış oransal kazancı
+    "fw_flare_pitch_sink_fps": 3.0,        # flare batış hedefi (ft/s)
+    "fw_flare_pitch_engage_agl_ft": 45.0,  # flare kapısı (ft AGL)
 }
 #: Gen-0 varsayılan kazanç seti (autopilot_def ``gains`` anahtarı yoksa).
 #: Değerler A4'ün ispatlanmış Gen-0 taban otopilotuyla hizalı seçildi; pitch
@@ -237,8 +253,8 @@ DEFAULT_GAINS: dict[str, float] = {
 #:   hedefi olarak açık kalabilir (test-pinned rudder −0.15 büyük hatada
 #:   kapı sayesinde korunur).
 #: * ``steer_ki``/``steer_kcross``: yerde yön PI + merkez-hat dönüşü (katkı
-#:   −kcross·cross; cross sağdaysa burun solu). Donmuş Gen-0 tanımının
-#:   ``steer_kp=0.2`` zayıf P kazancına karşı integral, yuvarlanma boyunca
+#:   −kcross·cross; cross sağdaysa burun solu). Eski 3 anahtarlı Gen-0
+#:   tanımının açık ``steer_kp=0.2`` sapmasına karşı integral, yuvarlanma boyunca
 #:   yatay rüzgâr burun-savurma momentini taşır (m42-000001 kanıtı: zayıf
 #:   steer ile yerde +98 m sapma).
 #:
@@ -452,6 +468,40 @@ def _validate_blocks(blocks: list[str]) -> None:
             raise TypeError(f"yapı blok adı boş olmayan dizge olmalı; gelen: {block!r}")
 
 
+_KNOWN_DEFINITION_KEYS: frozenset[str] = frozenset(
+    {"name", "generation", "family", "source", "gains", "structure"}
+)
+#: ``from_definition``'ın tanıdığı üst düzey sözleşme alanları; bunların
+#: dışındakiler ``_extra`` içinde kayıpsız saklanır (v1.1 alanları).
+
+
+def _phase_tuple(value: object, name: str, lo: float, hi: float) -> tuple[float, ...]:
+    """6 fazlı hedef dizisini doğrular ve float demetine çevirir (W10).
+
+    Raises:
+        TypeError: Dizi/liste değilse ya da öğe bool/sayısal değilse.
+        ValueError: Uzunluk ``PHASE_COUNT`` değilse ya da öğe sonlu değil /
+            aralık dışıysa.
+    """
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise TypeError(f"{name} dizi/liste olmalı; gelen: {type(value).__name__}")
+    if len(value) != PHASE_COUNT:
+        raise ValueError(
+            f"{name} {PHASE_COUNT} faz içermeli; gelen uzunluk: {len(value)}"
+        )
+    out: list[float] = []
+    for index, item in enumerate(value):
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise TypeError(f"{name}[{index}] sayısal olmalı; gelen: {item!r}")
+        number = float(item)
+        if not math.isfinite(number):
+            raise ValueError(f"{name}[{index}] sonlu olmalı; gelen: {item!r}")
+        if number < lo or number > hi:
+            raise ValueError(f"{name}[{index}] [{lo}, {hi}] dışında: {number!r}")
+        out.append(number)
+    return tuple(out)
+
+
 @dataclass(slots=True)
 class PX4Twin:
     """Otopilot adayı: PX4 ikizinin kazanç seti + kontrol yapısı durumu.
@@ -489,6 +539,26 @@ class PX4Twin:
     structure_blocks: list[str] = field(default_factory=list)
 
     # --- dahili koşum durumu (slottan alanlar; şema verisi değildir) ---
+    _extra: dict[str, object] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    #: ``from_definition`` sırasında görülen bilinmeyen ÜST DÜZEY alanlar
+    #: (ör. autopilot_def v1.1 ``gain_schedule``/``limits``/``fcs_blocks``/
+    #: ``architecture``); ``to_definition`` bunları geri yazar — kayıpsız tur.
+    _phase_alt_ft: tuple[float, ...] = field(
+        default=_ALT_TARGETS_FT, init=False, repr=False, compare=False
+    )
+    _phase_spd_kt: tuple[float, ...] = field(
+        default=_SPD_TARGETS_KT, init=False, repr=False, compare=False
+    )
+    _profile_speed_bound: bool = field(
+        default=False, init=False, repr=False, compare=False
+    )
+    #: ``set_phase_targets`` ile özgün (FULL_MISSION'dan farklı) bir hız profili
+    #: bağlandıysa True: faz 4/5 hız hedefi artık ``fw_approach_speed_kt``
+    #: kazancı + 140 kt tabanı değil, profilin YAKLASMA/INIS hızıdır (rampalı
+    #: referans aynı kalır; fiziksel kıskaç [_VC_REF_MIN_KT, _VC_REF_MAX_KT]).
+    #: False iken W9-B4 VC yasası bayt-bayt eski davranıştadır.
     _integrals: dict[str, float] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
@@ -588,7 +658,12 @@ class PX4Twin:
         self.reset()
 
     @classmethod
-    def from_definition(cls, definition: dict) -> PX4Twin:
+    def from_definition(
+        cls,
+        definition: dict,
+        *,
+        phase_targets: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
+    ) -> PX4Twin:
         """``autopilot_def`` sözleşme sözlüğünden ikiz kurar (plan.md §14.3-3).
 
         Zorunlu alanlar (``name``, ``generation``, ``family``, ``source``)
@@ -596,19 +671,29 @@ class PX4Twin:
         olarak raporlanır. Opsiyonel ``gains`` değerleri ``float``'a
         zorlanır; ``structure`` verilmişse ``blocks`` zorunludur ve şema
         kısıtları (dizge öğeler, ``minItems: 1``) denetlenir. Şema
-        ``additionalProperties`` kısıtı içermediğinden bilinmeyen alanlar
-        yoksayılır (ileriye dönük uyumluluk).
+        ``additionalProperties`` kısıtı içermediğinden bilinmeyen ÜST DÜZEY
+        alanlar (ör. v1.1 ``gain_schedule``/``limits``/``fcs_blocks``/
+        ``architecture``) ``_extra`` sözlüğünde saklanır ve ``to_definition``
+        ile geri yazılır (W10 kayıpsız tur; ileriye dönük uyumluluk).
+
+        ``phase_targets`` (W10, opsiyonel): senaryo/profil faz hedefleri
+        ``(altitude_ft_tuple, speed_kt_tuple)`` — 6 fazlı; verilmezse
+        ``FULL_MISSION`` sabitleri kullanılır ve davranış bayt-bayt eskisidir.
+        Varsayılan ``FULL_MISSION`` değerleriyle aynı tuple'lar da eski
+        (``fw_approach_speed_kt`` + 140 kt tabanı) davranışa düşer.
 
         Args:
             definition: Şemaya uygun (veya alt kümesinde zorunlu alanları
                 taşıyan) sözleşme sözlüğü.
+            phase_targets: Opsiyonel ``(alt_ft_demeti, spd_kt_demeti)`` faz
+                profili; bkz. ``set_phase_targets``.
 
         Returns:
             PX4Twin: Doğrulanmış ikiz kaydı.
 
         Raises:
             ValueError: Zorunlu alan eksik ya da bir değer/şema kısıtı
-                ihlal edilirse (enum, min 0, minItems).
+                ihlal edilirse (enum, min 0, minItems, geçersiz faz hedefi).
             TypeError: ``definition`` sözlük değilse ya da alan türleri
                 uymazsa.
         """
@@ -640,7 +725,12 @@ class PX4Twin:
             _validate_blocks(blocks)
             if not blocks:
                 raise ValueError("structure.blocks boş olamaz (şema minItems: 1)")
-        return cls(
+        extra = {
+            key: copy.deepcopy(value)
+            for key, value in definition.items()
+            if key not in _KNOWN_DEFINITION_KEYS
+        }
+        twin = cls(
             name=name,
             generation=generation,
             family=family,
@@ -648,6 +738,10 @@ class PX4Twin:
             gains=gains_raw,
             structure_blocks=blocks,
         )
+        twin._extra = extra
+        if phase_targets is not None:
+            twin.set_phase_targets(*phase_targets)
+        return twin
 
     def to_definition(self) -> dict:
         """Sözleşme sözlüğüne çevirir; ``from_definition`` ile gidiş-dönüş birebirdir.
@@ -655,7 +749,9 @@ class PX4Twin:
         ``gains`` her zaman yazılır (boş sözlük şemaya uygundur);
         ``structure`` ise yalnızca bloklar doluyken yazılır, çünkü şema
         ``blocks`` için ``minItems: 1`` ister — boş listede alan çıkarılarak
-        şema geçerliliği korunur.
+        şema geçerliliği korunur. ``from_definition``'da görülen bilinmeyen
+        üst düzey alanlar (``_extra``) derin kopyayla geri yazılır: W10
+        kayıpsız tur (v1.1 şema alanları kaybolmaz).
         """
         payload: dict = {
             "name": self.name,
@@ -666,7 +762,50 @@ class PX4Twin:
         }
         if self.structure_blocks:
             payload["structure"] = {"blocks": list(self.structure_blocks)}
+        for key, value in self._extra.items():
+            payload[key] = copy.deepcopy(value)
         return payload
+
+    def set_phase_targets(
+        self,
+        altitude_ft: object = None,
+        speed_kt: object = None,
+    ) -> None:
+        """Opsiyonel profil faz hedeflerini bağlar (W10; 6 fazlı).
+
+        ``None`` verilen eksen varsayılan ``_ALT_TARGETS_FT``/``_SPD_TARGETS_KT``
+        (FULL_MISSION) kalır. Varsayılan hız tuple'ıyla aynı bir hız profili
+        verilirse ``_profile_speed_bound`` False kalır ve faz 4/5 yaklaşma-hız
+        yasası W9-B4'teki gibi ``fw_approach_speed_kt`` + 140 kt tabanını
+        izler (bayt-bayt eski davranış). Özgün hız profilinde (ör. YAKLASMA
+        160 kt) faz 4/5 gaz/speedbrake hedefi doğrudan profilin ilgili faz
+        hızıdır: [_VC_REF_MIN_KT, _VC_REF_MAX_KT] kıskacına alınır, 140 kt
+        tabanı UYGULANMAZ (profilin 123 kt'si maskelenmez; güvenlik 130 kt
+        GA düşük-hız eşiğinde dürüstçe görünür).
+
+        Args:
+            altitude_ft: 6 uzunlukta irtifa hedefi dizisi (ft, MSL; ≥ 0) ya da
+                ``None`` (varsayılan).
+            speed_kt: 6 uzunlukta hız hedefi dizisi (kt; > 0) ya da ``None``
+                (varsayılan).
+
+        Raises:
+            TypeError: Diziler dizi/liste değilse ya da öğeler sayısal değilse.
+            ValueError: Uzunluk 6 değilse, değer sonlu değilse ya da aralık
+                dışındaysa (irtifa < 0, hız ≤ 0, değerler 1e6 üstü).
+        """
+        self._phase_alt_ft = (
+            _ALT_TARGETS_FT if altitude_ft is None else _phase_tuple(altitude_ft, "altitude_ft", 0.0, 1e6)
+        )
+        self._phase_spd_kt = (
+            _SPD_TARGETS_KT if speed_kt is None else _phase_tuple(speed_kt, "speed_kt", 1e-6, 1e6)
+        )
+        self._profile_speed_bound = any(
+            abs(a - b) > 1e-9 for a, b in zip(self._phase_spd_kt, _SPD_TARGETS_KT)
+        )
+        # Hedef değişince rampalı yaklaşma-hız referansı ölçülen hızdan
+        # yeniden başlasın (adım sıçraması yok).
+        self._vc_ref = None
 
     def reset(self) -> None:
         """Dahili koşum durumunu sıfırlar (integral, önceki komut, rate tahmini).
@@ -902,7 +1041,41 @@ class PX4Twin:
         self._prev_att = raw
         self._prev_t = t
 
-    def _approach_speed_target_fps(self) -> float:
+    def _profile_speed_target_kt(self, phase: int) -> float:
+        """Profilin yaklaşma hız hedefi (kt; W10): [_VC_REF_MIN_KT, _VC_REF_MAX_KT] kıskacı.
+
+        Yalnız ``set_phase_targets`` ile özgün hız profili bağlandığında
+        (``_profile_speed_bound``) kullanılır. 140 kt tabanı bilinçli olarak
+        UYGULANMAZ: profil YAKLASMA hızı 123 kt ise hedef 123 kt olur ve
+        uçak gerçekten o hızı uçurur (fiziksel kıskaç 90-200 kt korunur;
+        güvenlik 130 kt GA düşük-hız eşiğinde dürüstçe görünür).
+
+        Faz 4 (YAKLASMA) ve 5 (INIS) aynı yaklaşma-hız referansını paylaşır:
+        W9-B4 VC yasası da her iki fazda tek yaklaşma hedefi kullanıyordu
+        (``fw_approach_speed_kt``); profil bağlandığında o tek hedefin yerini
+        profilin YAKLASMA hızı alır. Profilin INIS hızı taban otopilotun
+        faz-5 gaz eşiğinde ve VC yasası kapalı yolda (``_phase_spd_kt[phase]``)
+        ayrıca kullanılır.
+        """
+        target_phase = min(4, phase)
+        return saturation(
+            self._phase_spd_kt[target_phase], _VC_REF_MIN_KT, _VC_REF_MAX_KT
+        )
+
+    def _approach_target_kt(self, phase: int) -> float:
+        """Yaklaşma-hız rampasının ham hedefi (kt): profil bağlıysa profilden.
+
+        Profil bağlı değilken (varsayılan) W9-B4 davranışı birebir eski:
+        ``fw_approach_speed_kt`` kazancı kıskanmış hali; 140 kt tabanı step
+        içinde hedefe uygulanır.
+        """
+        if self._profile_speed_bound:
+            return self._profile_speed_target_kt(phase)
+        return saturation(
+            self._gain("fw_approach_speed_kt"), _VC_REF_MIN_KT, _VC_REF_MAX_KT
+        )
+
+    def _approach_speed_target_fps(self, phase: int | None = None) -> float:
         """Kıskanmış ve tabanlı yaklaşma hızı hedefi (fps) — speedbrake kıskacı.
 
         ``fw_approach_speed_kt`` kazancının [_VC_REF_MIN_KT, _VC_REF_MAX_KT]
@@ -914,13 +1087,20 @@ class PX4Twin:
         için fren 2-3 sn geri çekilir, 40 kt rüzgârlı dalışta hız profili
         kayar ve W7-90'da 5 senaryonun outcome'u bozulurdu (W9-B4 ölçümü;
         düz referans deneyi bu 5 senaryoyu birebir W7 sonucuna döndürdü).
+
+        W10: özgün profil hızı bağlıyken (``_profile_speed_bound``) hedef
+        profilin ilgili faz hızıdır (faz verilmezse faz 5); 140 kt tabanı
+        uygulanmaz — speedbrake karşılaştırması bu değerle (profile göre) yapılır.
         """
+        if self._profile_speed_bound:
+            target_phase = 5 if phase is None else phase
+            return self._profile_speed_target_kt(target_phase) * KT2FPS
         raw_kt = saturation(
             self._gain("fw_approach_speed_kt"), _VC_REF_MIN_KT, _VC_REF_MAX_KT
         )
         return max(raw_kt, _VC_SPEED_FLOOR_KT) * KT2FPS
 
-    def _approach_speed_ref(self, vc: float, dt_f: float) -> float:
+    def _approach_speed_ref(self, vc: float, dt_f: float, phase: int = 4) -> float:
         """Yaklaşma hız referansını rampalı üretir (plan §2b; W9-B4).
 
         Ham referans ``fw_approach_speed_kt`` kazancıdır (kt; A7'nin
@@ -939,13 +1119,13 @@ class PX4Twin:
         Args:
             vc: Ölçülen kalibre hız (fps).
             dt_f: Adım süresi (sn).
+            phase: Geçerli faz (W10; yalnız profil bağlıyken hedef seçer:
+                faz 4 YAKLASMA hızı, faz 5 INIS hızı; varsayılan 4 eski yol).
 
         Returns:
             float: Sürüklenmiş hız referansı (fps); ``_vc_ref`` slotuna yazılır.
         """
-        raw_kt = saturation(
-            self._gain("fw_approach_speed_kt"), _VC_REF_MIN_KT, _VC_REF_MAX_KT
-        )
+        raw_kt = self._approach_target_kt(phase)
         raw = raw_kt * KT2FPS
         ref = self._vc_ref
         if ref is None:
@@ -994,7 +1174,7 @@ class PX4Twin:
             return pitch_override
         if phase == 0:
             return self._takeoff_pitch(agl, vc, on_ground)
-        alt_target = self._override.get("alt_ft", _ALT_TARGETS_FT[phase])
+        alt_target = self._override.get("alt_ft", self._phase_alt_ft[phase])
         raw = self._gain("fw_pitch_alt_kp") * (alt_target - alt)
         raw -= self._gain("fw_pitch_vs_kp") * hdot
         if (
@@ -1305,10 +1485,16 @@ class PX4Twin:
         if phase == 1:  # TIRMANIS
             if agl < 1500.0:
                 return 0.50
-            return 0.30 if vc > 380.0 * KT2FPS else 0.42
+            # Eşik profil TIRMANIS hızı + 30 kt (varsayılan 350 + 30 = 380 kt,
+            # eski sabitle birebir; profilde tırmanış hızı değişirse ölçeklenir).
+            return (
+                0.30
+                if vc > (self._phase_spd_kt[1] + 30.0) * KT2FPS
+                else 0.42
+            )
         if phase == 2:  # SEYIR: taban + yakalama desteği
             base = 0.30
-            alt_target = self._override.get("alt_ft", _ALT_TARGETS_FT[2])
+            alt_target = self._override.get("alt_ft", self._phase_alt_ft[2])
             if alt_target - alt > 400.0:
                 base = max(base, 0.42)
             return base
@@ -1316,7 +1502,9 @@ class PX4Twin:
             return 0.14
         if phase == 4:  # YAKLASMA: idle dalış
             return 0.08
-        return 0.10 if vc > 150.0 * KT2FPS else 0.20  # INIS
+        # INIS: eşik profil INIS hızı + 10 kt (varsayılan 140 + 10 = 150 kt,
+        # W9 öncesi sabit eşikle birebir; profilde INIS hızı değişirse ölçeklenir).
+        return 0.10 if vc > (self._phase_spd_kt[5] + 10.0) * KT2FPS else 0.20
 
     def _speedbrake_target(
         self, phase: int, vc: float, on_ground: bool, speed_target: float
@@ -1430,7 +1618,7 @@ class PX4Twin:
         override_spd = self._override.get("spd_fps")
         vc_ref: float | None = None
         if _VC_LAW_ENABLED and phase >= 4 and override_spd is None:
-            vc_ref = self._approach_speed_ref(vc, dt_f)
+            vc_ref = self._approach_speed_ref(vc, dt_f, phase)
         else:
             self._vc_ref = None
         if override_spd is not None:
@@ -1441,9 +1629,16 @@ class PX4Twin:
             # tabanı (_VC_SPEED_FLOOR_KT) hedefi GA düşük-hız eşiğinin
             # (130 kt) üstünde tutar. Faz ≤3 / override / _VC_LAW_ENABLED=
             # False yolları eski _SPD_TARGETS_KT davranışındadır.
-            speed_target = max(vc_ref, _VC_SPEED_FLOOR_KT * KT2FPS)
+            # W10: özgün profil hızı bağlıyken hedef doğrudan profildir
+            # (_approach_speed_ref profilin faz hızına rampalar; 140 kt
+            # tabanı uygulanmaz — profilin 123 kt'si maskelenmez).
+            speed_target = (
+                vc_ref
+                if self._profile_speed_bound
+                else max(vc_ref, _VC_SPEED_FLOOR_KT * KT2FPS)
+            )
         else:
-            speed_target = _SPD_TARGETS_KT[phase] * KT2FPS
+            speed_target = self._phase_spd_kt[phase] * KT2FPS
         cross_m = self._read_cross_m(state)
         cross_rate = self._cross_rate_update(cross_m, t) if cross_m is not None else 0.0
         psi_err_filt = self._filter("psi_err", psi_err, dt_f, _ERR_FILTER_TAU)
@@ -1641,7 +1836,9 @@ class PX4Twin:
         # bkz. _approach_speed_target_fps); diğer yollarda eski
         # _SPD_TARGETS_KT / override hedefi bayt-bayt korunur.
         sb_speed_target = (
-            self._approach_speed_target_fps() if vc_ref is not None else speed_target
+            self._approach_speed_target_fps(phase)
+            if vc_ref is not None
+            else speed_target
         )
         sb_target = self._speedbrake_target(phase, vc, on_ground, sb_speed_target)
         rudder = 0.0 if on_ground else rudder_air

@@ -50,10 +50,12 @@ from runner_jsbsim._lazy import require_jsbsim
 from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF, NEW_FAILURE_REASONS, run_flight
 
 __all__ = [
+    "CRASH_CAUSES",
     "DEFAULT_BATCH_SIZE",
     "DEFAULT_TIMEOUT_S",
     "DEFAULT_WORKERS",
     "FAILURE_REASONS",
+    "INFRA_RETRY_ATTEMPTS",
     "OUTCOMES",
     "Tier1Runner",
     "chunked",
@@ -68,6 +70,17 @@ T = TypeVar("T")
 OUTCOMES: tuple[str, ...] = ("full_success", "partial_success", "failure")
 # flight_summary.schema.json "outcome" enum'u; go-around = partial_success
 # (plan.md §2 karar 9: yarı başarı politikası).
+
+CRASH_CAUSES: tuple[str, ...] = (
+    "sink>6",
+    "roll>25",
+    "nz>9",
+    "early_touch",
+    "solver",
+)
+#: W10 ``crash_cause`` sözleşme değerleri (flight_summary ek alanı; additive):
+#: INIS'te aşırı batış teması, temasta devrilme, yapısal nz aşımı, INIS
+#: dışı/GA sırasında temas, çözücü durması. Uçuş kaza değilse None.
 
 FAILURE_REASONS: tuple[str, ...] = (
     "crash",
@@ -90,6 +103,11 @@ DEFAULT_BATCH_SIZE: int = 512
 
 DEFAULT_TIMEOUT_S: float = 120.0
 # Porsiyon başına watchdog süresi (saniye); aşan porsiyon düşürülür (Faz 1).
+
+INFRA_RETRY_ATTEMPTS: int = 2
+#: W10: bir senaryo uçuşu istisnayla düşerse toplam deneme sayısı (ilk deneme
+#: + 1 tekrar). Hâlâ düşen uçuş ``infra_failure: True`` ile işaretlenir; chunk'ın
+#: kalanı ve diğer senaryolar etkilenmez.
 
 #: İptal işareti dosya adı için güvensiz karakterler (``engine.worker.safe_name`` ile aynı).
 _CANCEL_UNSAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -146,6 +164,11 @@ def summarize(
     runway_deviation_m: float = 0.0,
     recovery_time_s: float = 0.0,
     touchdown: dict[str, float] | None = None,
+    max_g_land: float | None = None,
+    max_g_flight: float | None = None,
+    crash_cause: str | None = None,
+    infra_failure: bool = False,
+    infra_error: str | None = None,
 ) -> dict[str, Any]:
     """Bir senaryonun ``flight_summary`` kaydını üretir (A4 → A7 sözleşmesi).
 
@@ -158,6 +181,13 @@ def summarize(
     ayrı sayaçta izlenir. ``touchdown`` (şema 1.2.0 opsiyonel blok) verilirse
     sözlüğe aynen eklenir; None kalırsa alan YAZILMAZ (temas ölçümü yok =
     varsayım yok).
+
+    W10 ek alanları (additive; şema ``additionalProperties`` serbest):
+    ``max_g_land`` (temas ±0,5 sn 120 Hz iniş G'si; temas yoksa None),
+    ``max_g_flight`` (100 Hz uçuş max'ı; verilmezse ``max_g``), ``crash_cause``
+    (``CRASH_CAUSES`` üyesi ya da None), ``infra_failure`` (bool; izole edilmiş
+    uçuş istisnası/watchdog düşmesi = True — sözleşme adı ``"infra_failure"``)
+    ve yalnız altyapı hatasında ``infra_error`` (kısa istisna metni).
     """
     if outcome not in OUTCOMES:
         allowed = ", ".join(OUTCOMES)
@@ -166,19 +196,43 @@ def summarize(
     unknown = [reason for reason in reasons if reason not in FAILURE_REASONS]
     if unknown:
         raise ValueError(f"bilinmeyen failure_reasons üyeleri: {unknown!r}")
-    if max_g < 0.0:
+    if not math.isfinite(max_g) or max_g < 0.0:
         raise ValueError(f"max_g negatif olamaz: {max_g}")
+    if max_g_land is not None and (not math.isfinite(max_g_land) or max_g_land < 0.0):
+        raise ValueError(f"max_g_land negatif olamaz: {max_g_land}")
+    if max_g_flight is not None and (
+        not math.isfinite(max_g_flight) or max_g_flight < 0.0
+    ):
+        raise ValueError(f"max_g_flight negatif olamaz: {max_g_flight}")
+    if crash_cause is not None and crash_cause not in CRASH_CAUSES:
+        raise ValueError(
+            f"bilinmeyen crash_cause: {crash_cause!r} (izinli: {list(CRASH_CAUSES)})"
+        )
+    # W10 sözleşme tutarlılığı: özet max_g = max(100 Hz uçuş max'ı, temas
+    # ±0,5 sn 120 Hz iniş G'si) — hard_landing eşiği (land_nz > 3.0) ile
+    # özet G aynı ölçüme dayanır. Çağıran yalnız ham uçuş max'ı + iniş G'si
+    # verdiyse birleştirme burada da garanti edilir.
+    flight_max_g = max_g if max_g_flight is None else float(max_g_flight)
+    effective_max_g = max(
+        float(max_g), flight_max_g, 0.0 if max_g_land is None else float(max_g_land)
+    )
     summary: dict[str, Any] = {
         "scenario_id": scenario["scenario_id"],
         "tier": "tier1",
         "outcome": outcome,
-        "max_g": max_g,
+        "max_g": effective_max_g,
+        "max_g_flight": flight_max_g,
+        "max_g_land": max_g_land,
+        "crash_cause": crash_cause,
+        "infra_failure": bool(infra_failure),
         "failure_reasons": reasons,
         "sink_rate_ms": sink_rate_ms,
         "tailstrike": tailstrike,
         "runway_deviation_m": runway_deviation_m,
         "recovery_time_s": recovery_time_s,
     }
+    if infra_error is not None:
+        summary["infra_error"] = infra_error
     if touchdown is not None:
         summary["touchdown"] = dict(touchdown)
     return summary
@@ -339,15 +393,25 @@ class Tier1Runner:
         ]
 
 
-def _dropped_summary(scenario: dict[str, Any]) -> dict[str, Any]:
+def _dropped_summary(
+    scenario: dict[str, Any], *, error: str | None = None
+) -> dict[str, Any]:
     """Watchdog/istisna düşürmesi için kapanış ``flight_summary``'i üretir.
 
     plan.md §2 karar 25: süresi aşan porsiyon düşürülür ama havuz asla
     kilitlenmez; uçuş kaydı açıkça ``failure`` olarak kapanır. Serbest
-    metrik alanları 0/False kalır; sebep listesi boştur (süresi aşan
-    porsiyondan ölçüm gelmemiştir — uydurma sebep yazılmaz).
+    metrik alanları 0/False kalır; sebep listesi boştur (ölçüm gelmemiştir —
+    uydurma sebep yazılmaz). W10: kayıt ``infra_failure: True`` taşır
+    (metrics/engine.py sözleşmesi); ``error`` verilirse ``infra_error``
+    alanına kısa istisna metni yazılır.
     """
-    return summarize(scenario, "failure", 0.0)
+    return summarize(
+        scenario,
+        "failure",
+        0.0,
+        infra_failure=True,
+        infra_error=error,
+    )
 
 
 def worker_entry(
@@ -410,32 +474,51 @@ def worker_entry(
         if telemetry_dir is not None:
             # Dosya adı safe_name (_cancel_name) ile güvenli: Windows'ta ':' NTFS ADS oluşturmaz.
             telemetry_path = telemetry_dir / f"{base_name}.csv"
-        metrics = run_flight(
-            scenario,
-            autopilot_def,
-            telemetry_path=telemetry_path,
-            use_twin_commands=use_twin_commands,
-            cruise_speedup=cruise_speedup,
-            aircraft_def=aircraft_def,
-        )
-        if telemetry_dir is not None and "flight_result" in metrics:
-            result_path = telemetry_dir / f"{base_name}.flight_result.json"
-            result_path.write_text(
-                json.dumps(metrics["flight_result"], indent=2), encoding="utf-8"
-            )
-        summaries.append(
-            summarize(
-                scenario,
-                metrics["outcome"],
-                metrics["max_g"],
-                failure_reasons=metrics["reasons"],
-                sink_rate_ms=metrics["sink_rate_ms"],
-                tailstrike=metrics["tailstrike"],
-                runway_deviation_m=metrics["runway_deviation_m"],
-                recovery_time_s=metrics["recovery_time_s"],
-                touchdown=metrics.get("touchdown"),
-            )
-        )
+        # W10: uçuş döngüsü senaryo başına izole edilir — bir uçuşun
+        # istisnası (ör. çözücü/varyant/telemetri yazımı) chunk'ın kalanını
+        # düşürmez (W9b'de 60/600 aday uçuşu 4'lük chunk bloklarını
+        # düşürmüştü: failure + failure_reasons=[] + max_g=0). Düşen uçuş
+        # bir kez yeniden denenir; yine düşerse ``infra_failure: True``
+        # özetiyle kayda girer (skordan ayrı sayaç sözleşmesi).
+        summary: dict[str, Any] | None = None
+        last_error: str | None = None
+        for _attempt in range(max(INFRA_RETRY_ATTEMPTS, 1)):
+            try:
+                metrics = run_flight(
+                    scenario,
+                    autopilot_def,
+                    telemetry_path=telemetry_path,
+                    use_twin_commands=use_twin_commands,
+                    cruise_speedup=cruise_speedup,
+                    aircraft_def=aircraft_def,
+                )
+                if telemetry_dir is not None and "flight_result" in metrics:
+                    result_path = telemetry_dir / f"{base_name}.flight_result.json"
+                    result_path.write_text(
+                        json.dumps(metrics["flight_result"], indent=2), encoding="utf-8"
+                    )
+                summary = summarize(
+                    scenario,
+                    metrics["outcome"],
+                    metrics["max_g"],
+                    failure_reasons=metrics["reasons"],
+                    sink_rate_ms=metrics["sink_rate_ms"],
+                    tailstrike=metrics["tailstrike"],
+                    runway_deviation_m=metrics["runway_deviation_m"],
+                    recovery_time_s=metrics["recovery_time_s"],
+                    touchdown=metrics.get("touchdown"),
+                    max_g_land=metrics.get("max_g_land"),
+                    max_g_flight=metrics.get("max_g_flight"),
+                    crash_cause=metrics.get("crash_cause"),
+                )
+                break
+            except Exception as exc:  # noqa: BLE001 — senaryo bazlı izolasyon
+                last_error = f"{type(exc).__name__}: {exc}"[:500]
+                summary = None
+        if summary is None:
+            summaries.append(_dropped_summary(scenario, error=last_error))
+        else:
+            summaries.append(summary)
     return summaries
 
 

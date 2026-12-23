@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "autopilot_def.schema.json",
-  "x-version": "1.0.0",
+  "x-version": "1.1.0",
   "title": "autopilot_def",
-  "description": "Otopilot adayı sözleşmesi: kazanç seti + yapı ağacı. Üretici: A5 (PX4 İkizi — ikiz kazançları ve PX4 parametre adayları). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur.",
+  "description": "Otopilot adayı sözleşmesi: kazanç seti + yapı ağacı. Üretici: A5 (PX4 İkizi — ikiz kazançları ve PX4 parametre adayları). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur. v1.1.0: geriye uyumlu opsiyonel gain_schedule, limits, fcs_blocks ve architecture alanları eklendi; required listesi ve family/source enum'ları değişmedi.",
   "type": "object",
   "required": [
     "name",
@@ -31,7 +31,7 @@
         "adaptive",
         "px4_param"
       ],
-      "description": "Kontrolcü ailesi; PX4 ikizi/parametre adayları 'px4_param' olur."
+      "description": "Kontrolcü ailesi; PX4 ikizi/parametre adayları 'px4_param' olur (v1.1.0'da değişmedi)."
     },
     "source": {
       "type": "string",
@@ -40,7 +40,7 @@
         "px4",
         "candidate"
       ],
-      "description": "Kaynak: 'twin' = PX4 ikizi türevi, 'px4' = gerçek PX4 SITL kalibrasyonu, 'candidate' = bağımsız aday."
+      "description": "Kaynak: 'twin' = PX4 ikizi türevi, 'px4' = gerçek PX4 SITL kalibrasyonu, 'candidate' = bağımsız aday (v1.1.0'da değişmedi)."
     },
     "gains": {
       "type": "object",
@@ -62,6 +62,62 @@
           "description": "Sıralı kontrol blok adları (ör. position_ctrl, attitude_ctrl, rate_ctrl, mixer)."
         }
       }
+    },
+    "gain_schedule": {
+      "type": "object",
+      "description": "Opsiyonel (v1.1.0): faz adı → kazanç sözlüğü eşlemesi (ör. takeoff/cruise/landing fazlarında farklı kazanç setleri); her fazın değeri kazanç adı → sayı sözlüğüdür.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "number"
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "description": "Opsiyonel (v1.1.0): kanal adı → limit değeri; değer ya sayı ya da kanal alt limitlerini taşıyan serbest sözlüktür (ör. {'roll_rate_dps': 180.0, 'pitch': {'min': -60, 'max': 60}}).",
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "number"
+          },
+          {
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "fcs_blocks": {
+      "type": "array",
+      "description": "Opsiyonel (v1.1.0): uçuş kontrol sistemi blokları (sıralı); her blok kimlik (id), tür (type) ve serbest parametre sözlüğü (params) taşır.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "type"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Blok kimliği (ör. 'roll_rate_pid')."
+          },
+          "type": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Blok türü (ör. 'pid', 'lqr', 'mixer', 'filter')."
+          },
+          "params": {
+            "type": "object",
+            "description": "Bloka özgü serbest parametreler (ör. kp, ki, kd, limit)."
+          }
+        }
+      }
+    },
+    "architecture": {
+      "type": "string",
+      "description": "Opsiyonel (v1.1.0): kontrol mimarisi etiketi (ör. 'px4_mc_cascaded_pid', 'lqr_augmented'); family enum'undan bağımsız serbest metindir."
     }
   }
 }

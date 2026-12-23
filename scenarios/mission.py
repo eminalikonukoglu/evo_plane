@@ -735,6 +735,35 @@ def inject_phase(profile: str, scenario: dict[str, Any]) -> dict[str, Any]:
     return updated
 
 
+SCENARIO_EMPTY_KG: float = 6400.0
+#: SCENARIO üreticisinin boş ağırlık varsayılanı (``ScenarioGenerator()``
+#: ``base_empty_kg=6400``; W10 kütle kırpımı tabanı; tanım uçağının boş
+#: kütlesiyle uyumlu — ``aircraft_def`` örneği de 6400 kg).
+LB_TO_KG: float = 0.45359237
+#: lb → kg (flight.py tank/sabitleriyle aynı çevrim).
+SCENARIO_MTOW_KG: float = 12000.0
+#: SCENARIO üreticisinin MTOW varsayılanı (``ScenarioGenerator()`` ``mtow_kg``);
+#: ``payload.margin_kg`` kütle kırpımı sonrası bunun üzerinden türetilir.
+
+
+def _scenario_mass_bounds_kg(empty_kg: float = SCENARIO_EMPTY_KG) -> tuple[float, float]:
+    """W10 senaryo kütle bandı (kg): ``[empty + min_fuel, empty + tank]``.
+
+    ``runner_jsbsim.flight`` sabitleri TEK KAYNAK olarak tembel import
+    edilir (modül düzeyinde import flight → mission döngüsü yaratırdı):
+    ``MIN_FUEL_LBS=3000`` (≈ 1360,8 kg) ve ``TANK_INT_LBS + TANK_EXT_LBS``
+    (12954 lb ≈ 5875,8 kg). Varsayılan boş 6400 kg ile bant ≈
+    **[7760,8, 12275,8] kg** — eski havuzun 6400 kg (150 köşe) ve 13296 /
+    14388 kg (MTOW+%20) uçları ``flight.py``'da kırpılıp beyan dışı kütleyle
+    uçuyordu (%49,3 senaryo). ``flight.py`` kırpımı güvenlik ağı olarak kalır.
+    """
+    from runner_jsbsim.flight import MIN_FUEL_LBS, TANK_EXT_LBS, TANK_INT_LBS
+
+    min_kg = empty_kg + float(MIN_FUEL_LBS) * LB_TO_KG
+    max_kg = empty_kg + (float(TANK_INT_LBS) + float(TANK_EXT_LBS)) * LB_TO_KG
+    return min_kg, max_kg
+
+
 def gen_mission_scenarios(
     count: int,
     seed: int = 42,
@@ -764,6 +793,12 @@ def gen_mission_scenarios(
     kayıtlara yazılması RNG zincirini etkilemez: tohum ve çekirdek alanlar
     aynı seed'de birebir aynıdır.
 
+    W10 kütle kırpımı: her kaydın ``mass_kg``'i ``[empty_kg + min_fuel,
+    empty_kg + tank]`` bandına (varsayılan ≈ [7760,8, 12275,8] kg) çekilir;
+    ``payload.margin_kg`` bant sonrası kütleyle tutarlı yeniden türetilir.
+    Rüzgâr/CG/arıza çekilişleri generator'ın aynı RNG zincirinden gelir
+    (yalnız kütle değerleri değişir).
+
     Args:
         count: Üretilecek senaryo sayısı (0 → boş liste).
         seed: Örnekleme tohumu; MC alt havuzu generator kuralı gereği
@@ -792,10 +827,32 @@ def gen_mission_scenarios(
         if profile is not None
         else None
     )
+    mass_min_kg, mass_max_kg = _scenario_mass_bounds_kg()
+    #: W10 kütle kırpımı: generator havuzu (rüzgâr/CG/arıza çekilişleri AYNI
+    #: RNG zinciriyle) üretildikten sonra yalnız ``mass_kg`` beyan edilen bant
+    #: [empty + min_fuel, empty + tank] içine çekilir (6400 → ≈7760,8;
+    #: 13296/14388 → ≈12275,8). ``payload.margin_kg`` kütle ile tutarlı
+    #: yeniden türetilir (MTOW üstü → kütle − MTOW; altı → alan kaldırılır).
+    #: Rüzgâr/arıza dağılımı ve seed eşlemesi değişmez; yalnız kütle değerleri
+    #: (ve türetilmiş payload marjı) değişir.
     scenarios: list[dict[str, Any]] = []
     for index, item in enumerate(pool):
         record = item.to_dict()
         record["scenario_id"] = f"m{seed}-{index:06d}"
+        raw_mass = float(record["mass_kg"])
+        if raw_mass < mass_min_kg:
+            record["mass_kg"] = mass_min_kg
+        elif raw_mass > mass_max_kg:
+            record["mass_kg"] = mass_max_kg
+        else:
+            record["mass_kg"] = raw_mass
+        clamped_mass = float(record["mass_kg"])
+        if clamped_mass > SCENARIO_MTOW_KG + 1e-9:
+            record["payload"] = {
+                "margin_kg": round(clamped_mass - SCENARIO_MTOW_KG, 3)
+            }
+        else:
+            record.pop("payload", None)
         if phases_detail is not None:
             record["phases"] = [dict(phase) for phase in phases_detail]
         scenarios.append(inject_phase("full_mission", record))

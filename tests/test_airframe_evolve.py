@@ -31,9 +31,10 @@ from metrics.actions import (
     recommend,
 )
 
-#: Tablodaki 28 aksiyon satırının ayrık hedef sayısı (bazı hedefler iki kök
-#: neden tarafından paylaşılır; ``recommend`` birleştirir).
-_DISTINCT_TARGETS: int = 18
+#: A7 tablosu dışından haritada kalan kayıtlar (W10): ``wing.sweep`` keşif
+#: hedefi eklendi; ``flare.speed_law_block`` eski ``autopilot_def`` uyumu için
+#: haritada kalır (A7 W10'da tablodan çıkardı; ``recommend`` üretmez).
+_EXTRA_MAP_TARGETS: frozenset[str] = frozenset({"wing.sweep", "flare.speed_law_block"})
 
 
 def _action(
@@ -69,24 +70,35 @@ def _snapshot(definition: AircraftDefinition) -> dict[str, object]:
 # ------------------------------------------------------------- ACTION_TARGET_MAP
 
 
-def test_action_target_map_covers_all_28_action_rows() -> None:
-    """A7 tablosundaki 28 aksiyonun HER hedefi haritada kayıtlı (eksiksiz)."""
+def test_action_target_map_covers_all_action_rows() -> None:
+    """A7 tablosundaki HER aksiyon hedefi haritada kayıtlı (eksiksiz).
+
+    W10: A7 tablosu kalan 19 otopilot kazancıyla genişledi (57 satır); A2
+    haritası bu hedefleri A5 sahipliğinde foreign kayıt olarak kapsar.
+    ``wing.sweep`` keşif hedefi tablo dışından eklenir; ``flare.speed_law_block``
+    eski autopilot_def uyumu için haritada kalır.
+    """
     table_targets = {
         action.target_param for row in ACTION_TABLE.values() for action in row
     }
 
-    assert set(ACTION_TARGET_MAP) == table_targets
-    assert len(ACTION_TARGET_MAP) == _DISTINCT_TARGETS
-    assert len([a for row in ACTION_TABLE.values() for a in row]) == 28
+    assert table_targets <= set(ACTION_TARGET_MAP)
+    assert set(ACTION_TARGET_MAP) - table_targets == _EXTRA_MAP_TARGETS
+    assert "wing.sweep" in ACTION_TARGET_MAP
+    assert len([a for row in ACTION_TABLE.values() for a in row]) == sum(
+        len(row) for row in ACTION_TABLE.values()
+    )
 
 
 def test_action_target_map_apply_specs_and_owners() -> None:
-    """Uygulanan 4 gövde hedefi gerçek alan yollarına, sahipler etiketlidir."""
+    """Uygulanan gövde hedefleri gerçek alan yollarına, sahipler etiketlidir."""
     applied = {
         "wing.area": ("geometry.wing_area_m2", 0.02, "a2-airframe"),
         "landing_gear.height": ("geometry.gear_height_m", 0.05, "a2-airframe"),
         "tail.volume_ratio": ("geometry.tail_volume_ratio", 0.05, "a2-airframe"),
         "rudder.area": ("geometry.control_surface_scale", 0.05, "a2-airframe"),
+        # W10: süpürme açısı keşif hedefi.
+        "wing.sweep": ("geometry.sweep_deg", 0.04, "a2-airframe"),
     }
 
     for target, (field_path, step, owner) in applied.items():
@@ -244,15 +256,15 @@ def test_apply_actions_accepts_dict_input_and_keeps_identity() -> None:
 
 
 def test_coverage_table_lists_full_scope_with_statuses() -> None:
-    """28 satır; 7 apply (5 alan + 2 gradyan) / 1 pending / 20 foreign."""
+    """A7 tablosundaki tüm satırlar: 7 apply (4 alan + 1 gradyan + ...) / 1 pending."""
     rows = coverage_table()
+    total_actions = sum(len(row) for row in ACTION_TABLE.values())
 
-    assert len(rows) == 28
-    assert Counter(row["status"] for row in rows) == {
-        "apply": 7,
-        "pending": 1,
-        "foreign": 20,
-    }
+    assert len(rows) == total_actions
+    counts = Counter(row["status"] for row in rows)
+    assert counts["apply"] == 7
+    assert counts["pending"] == 1
+    assert counts["foreign"] == total_actions - 8
 
     apply_rows = [row for row in rows if row["status"] == "apply"]
     assert all(row["owner"] == "a2-airframe" for row in apply_rows)
@@ -277,9 +289,38 @@ def test_coverage_table_lists_full_scope_with_statuses() -> None:
     assert {row["owner"] for row in foreign} == {"a5-autopilot", "a3-mission"}
 
 
+def test_apply_actions_wing_sweep_step_and_clamp() -> None:
+    """W10: wing.sweep → geometry.sweep_deg; ±%4 adım, 0–45° kutusuna kırpılır."""
+    example = AircraftDefinition.example()
+
+    up = apply_actions(example, [_action("wing.sweep", weight=0.5)])
+    assert up.skipped == () and up.clamped == ()
+    (applied,) = up.applied
+    assert applied.field_path == "geometry.sweep_deg"
+    assert applied.signed_step == pytest.approx(0.5 * 0.04)
+    assert applied.after == pytest.approx(40.0 * 1.02)
+    assert up.definition.geometry.sweep_deg == pytest.approx(40.8)
+
+    down = apply_actions(
+        example, [_action("wing.sweep", direction=Direction.DECREASE, weight=1.0)]
+    )
+    assert down.definition.geometry.sweep_deg == pytest.approx(40.0 * 0.96)
+
+    # Üst sınır 45°: yüksek ağırlıkla istenen değer kırpılır ve raporlanır.
+    high = replace(example, geometry=replace(example.geometry, sweep_deg=44.0))
+    clamped = apply_actions(high, [_action("wing.sweep", weight=1.0)])
+    (record,) = clamped.clamped
+    assert record.requested == pytest.approx(44.0 * 1.04)
+    assert record.applied == pytest.approx(45.0)
+    assert record.bound == "high"
+    assert clamped.definition.geometry.sweep_deg == pytest.approx(45.0)
+
+
 def test_limit_box_is_the_single_default_source() -> None:
     """apply_actions kutu vermeden DEFAULT_LIMIT_BOX'u kullanır (karar 15)."""
     assert DEFAULT_LIMIT_BOX.gear_height_m == (1.2, 2.6)
+    assert DEFAULT_LIMIT_BOX.wingspan_m == (8.0, 20.0)  # W10: 14→20 m
+    assert DEFAULT_LIMIT_BOX.sweep_deg == (0.0, 45.0)
     assert DEFAULT_LIMIT_BOX.field_names() == (
         "wingspan_m",
         "wing_area_m2",

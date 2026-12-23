@@ -230,11 +230,11 @@ STRATEGY_APPLIED_EVENT = "strategy_applied"
 #: için yazılır; ``strategy_input=None`` turlarda yazılmaz (bayt-uyumluluk).
 
 _GRADIENT_NOTE: str = (
-    "Yapısal mod (karar 35): kütle geri-beslemesi + max-G cezası optimumu kutu "
-    "üst köşesinden iç bölgeye çeker (ölçümlü: S 39.999→29.651 m², J %43.29, "
-    "n_limit 2.81 ≤ 3.0). Dürüst not: açıklık bu modelde span-bending cezası "
-    "olmadığından kutu üst sınırında kalabilir — span cezası Faz 3 devamı "
-    "(airframe/optimizer.py docstring)."
+    "Yapısal mod (karar 35): kütle geri-beslemesi (alan + W10 span-bending "
+    "b^2.5) + max-G cezası optimumu kutu üst köşesinden iç bölgeye çeker "
+    "(ölçümlü: S 39.999→29.651 m², J %43.29, n_limit 2.81 ≤ 3.0; W10: "
+    "wingspan üst sınırı 14→20 m, span-bending kütle terimi açıklığı da "
+    "iç bölgede dengeler — airframe/optimizer.py docstring)."
 )
 #: ``gradient_optimizer`` bloğuna taşınan dürüstlük notu (yapısal mod).
 
@@ -404,6 +404,10 @@ def run_generation(
     complete_event: str | None = "gen0_run_complete",
     failed_event: str = "gen0_run_failed",
     error_label: str = "Mini-nesil koşumu",
+    scenarios: Sequence[dict[str, Any]] | None = None,
+    write_telemetry: bool = True,
+    write_snapshot: bool = True,
+    cruise_speedup: float = 1.0,
 ) -> dict[str, Any]:
     """Uçtan uca tek nesil koşumunu yürütür ve özet sözlük döndürür (çekirdek).
 
@@ -430,9 +434,25 @@ def run_generation(
     * ``complete_event``: başarı olayı adı; ``None`` olay yazmaz (evrim
       turu kendi zengin olayını yazar). ``failed_event`` / ``error_label``
       hata olayını ve Türkçe ``RuntimeError`` önekini seçer.
+    * ``scenarios`` (W10): verilmişse senaryo havuzu **yeniden üretilmez**;
+      verilen kayıtlar kullanılır ve ``scenarios.json``'a aynen yazılır
+      (eşleştirilmiş/paired koşular aynı havuzu paylaşır; ``count`` yerine
+      havuz uzunluğu geçerlidir).
+    * ``write_telemetry`` (W10): ``False`` → şampiyon telemetri uçuşu
+      (``run_flight``) koşulmaz; ``champion_flight_*.csv`` ve
+      ``champion_flight_result.json`` yazılmaz (slim koşu).
+      ``flight_summaries.json`` ve metrikler yine üretilir.
+    * ``write_snapshot`` (W10): ``False`` → ``SnapshotWriter`` paketi
+      yazılmaz (``gen_NNN/`` ve manifest yok); özette ``snapshot_dir=None``,
+      manifest/metric yolları ve ``manifest_sha256`` boş dizgedir (slim koşu).
+    * ``cruise_speedup`` (W10): SEYIR fazı sim-süre sıkıştırma çarpanı;
+      ``Tier1Runner.run`` ve (``write_telemetry=True`` iken) şampiyon
+      ``run_flight`` çağrısına geçirilir (varsayılan 1.0 → eski davranış
+      birebir; 1.0 iken stub uyumu için kwarg gönderilmez).
 
     Args:
-        count: Koşulacak senaryo (uçuş) sayısı; en az 1.
+        count: Koşulacak senaryo (uçuş) sayısı; en az 1 (``scenarios``
+            verilmediğinde; verilmişse havuz uzunluğu kullanılır).
         seed: Senaryo üretim tohumu (tekrarlanabilirlik).
         out_root: Çıktı kökü; ``None`` ise geçerli çalışma dizini.
         generation: Nesil numarası (paket/dizin adlandırması + metrikler).
@@ -444,38 +464,55 @@ def run_generation(
         complete_event: Başarı olayı adı; ``None`` olay yazmaz.
         failed_event: Hata olayı adı.
         error_label: ``RuntimeError`` mesaj öneki.
+        scenarios: Hazır senaryo havuzu (W10); verilirse yeniden üretilmez.
+        write_telemetry: Şampiyon telemetri uçuşu/CSV/result yazımı (W10).
+        write_snapshot: ``SnapshotWriter`` paket yazımı (W10).
+        cruise_speedup: SEYIR fizik adımı sıkıştırma çarpanı (W10; ≥ 1.0).
 
     Returns:
         Özet sözlüğü: ``generation``, ``success_rate``, ``partial_success_rate``,
         ``crash_rate``, ``max_g_p99``, ``max_g_peak``, ``outcomes``,
-        ``champion_scenario_id``, ``wall_s`` ve tüm çıktı dosya yolları.
+        ``champion_scenario_id``, ``wall_s`` ve tüm çıktı dosya yolları
+        (slim koşuda telemetri/snapshot yolları boş ya da ``None``).
 
     Raises:
-        ValueError: ``count`` 1'den küçükse, profil kanonik 6 fazı taşımıyorsa
-            veya plan doğrulaması ihlal edilirse.
+        ValueError: ``count`` 1'den küçükse, ``scenarios`` boşsa, profil
+            kanonik 6 fazı taşımıyorsa veya plan doğrulaması ihlal edilirse.
         RuntimeError: Herhangi bir katman hata verirse; özgün hata ``from``
             ile korunur.
     """
-    if count < 1:
+    if count < 1 and scenarios is None:
         raise ValueError(f"count en az 1 olmalı (mevcut: {count})")
     root = Path.cwd() if out_root is None else Path(out_root)
     run_name = GEN0_RUN_DIRNAME if generation == MINI_GENERATION else f"gen{generation}_run"
     run_dir = root / "artifacts" / run_name
     events_path = root / EVENTS_FILENAME
-    workers = min(int(count), WORKERS_CEILING)
     autopilot = (
         dict(autopilot_def) if autopilot_def is not None else dict(DEFAULT_AUTOPILOT_DEF)
     )
     t0 = time.perf_counter()
     try:
-        overrides: dict[str, Any] = {"scenario_pool_size": int(count), "workers": workers}
+        # W10: verilmiş havuz yeniden üretilmez; verilen kayıtlar kullanılır.
+        if scenarios is not None:
+            scenario_list = [dict(item) for item in scenarios]
+            if not scenario_list:
+                raise ValueError("scenarios boş olamaz (en az 1 senaryo)")
+        else:
+            scenario_list = None
+        effective_count = int(count) if scenario_list is None else len(scenario_list)
+        workers = min(effective_count, WORKERS_CEILING)
+        overrides: dict[str, Any] = {
+            "scenario_pool_size": effective_count,
+            "workers": workers,
+        }
         if plan_overrides:
             overrides.update(plan_overrides)
         plan = build_plan(overrides)
         issues = validate_plan(plan)
         if issues:
             raise ValueError(f"Gen {generation} planı geçersiz: {'; '.join(issues)}")
-        scenarios = gen_mission_scenarios(int(count), int(seed), profile=profile)
+        if scenario_list is None:
+            scenario_list = gen_mission_scenarios(int(count), int(seed), profile=profile)
         run_dir.mkdir(parents=True, exist_ok=True)
         plan_path = run_dir / "plan.json"
         plan_path.write_text(to_json(plan), encoding="utf-8")
@@ -491,7 +528,7 @@ def run_generation(
         _write_json(aircraft_def_path, effective_aircraft_def)
         autopilot_def_path = run_dir / AUTOPILOT_DEF_FILENAME
         _write_json(autopilot_def_path, autopilot)
-        _write_json(run_dir / "scenarios.json", scenarios)
+        _write_json(run_dir / "scenarios.json", scenario_list)
         profile_trace_path = run_dir / PROFILE_TRACE_FILENAME
         if profile is not None:
             _write_json(profile_trace_path, _profile_trace(profile))
@@ -499,62 +536,59 @@ def run_generation(
         runner = Tier1Runner(workers=workers)
         # W9-B2 + B1: evrilmiş aircraft_def (morph_genes dâhil) Tier-1 koşumuna
         # geçirilir — B1 tanımdan türetilen JSBSim varyantını kullanır.
+        # W10: cruise_speedup yalnız varsayılan dışındayken kwarg olarak
+        # geçirilir (1.0 = eski davranış birebir; eski stub imzaları uyumlu).
+        run_kwargs: dict[str, Any] = {"aircraft_def": effective_aircraft_def}
         if use_twin_commands:
-            summaries = runner.run(
-                scenarios,
-                "",
-                autopilot,
-                use_twin_commands=True,
-                aircraft_def=effective_aircraft_def,
-            )
-        else:
-            summaries = runner.run(
-                scenarios,
-                "",
-                autopilot,
-                aircraft_def=effective_aircraft_def,
-            )
+            run_kwargs["use_twin_commands"] = True
+        if cruise_speedup != 1.0:
+            run_kwargs["cruise_speedup"] = float(cruise_speedup)
+        summaries = runner.run(scenario_list, "", autopilot, **run_kwargs)
         _write_json(run_dir / "flight_summaries.json", summaries)
 
-        scenario_map = {str(item["scenario_id"]): item for item in scenarios}
+        scenario_map = {str(item["scenario_id"]): item for item in scenario_list}
         metrics = evaluate(summaries, generation, scenarios=scenario_map)
 
         champion = _select_champion(summaries)
         champion_id = str(champion["scenario_id"])
-        csv_path = run_dir / f"champion_flight_{champion_id}.csv"
-        if use_twin_commands:
+        csv_path: Path | None = None
+        result_path: Path | None = None
+        rows: list[dict[str, Any]] = []
+        if write_telemetry:
+            csv_path = run_dir / f"champion_flight_{champion_id}.csv"
+            flight_kwargs: dict[str, Any] = {
+                "telemetry_path": csv_path,
+                "aircraft_def": effective_aircraft_def,
+            }
+            if use_twin_commands:
+                flight_kwargs["use_twin_commands"] = True
+            if cruise_speedup != 1.0:
+                flight_kwargs["cruise_speedup"] = float(cruise_speedup)
             raw = run_flight(
                 scenario_map[champion_id],
                 autopilot,
-                telemetry_path=csv_path,
-                use_twin_commands=True,
-                aircraft_def=effective_aircraft_def,
+                **flight_kwargs,
             )
-        else:
-            raw = run_flight(
-                scenario_map[champion_id],
-                autopilot,
-                telemetry_path=csv_path,
-                aircraft_def=effective_aircraft_def,
-            )
-        result_path = run_dir / "champion_flight_result.json"
-        _write_json(result_path, raw.get("flight_result", raw))
-        rows = _telemetry_rows(csv_path)
+            result_path = run_dir / "champion_flight_result.json"
+            _write_json(result_path, raw.get("flight_result", raw))
+            rows = _telemetry_rows(csv_path)
 
-        writer = SnapshotWriter(root=run_dir)
-        manifest = writer.write_generation_snapshot(
-            generation=generation,
-            metrics=metrics,
-            aircraft_mesh=_generation_mesh(plan, aircraft_def, generation),
-            autopilot_graph_mmd=_autopilot_graph_mmd(autopilot),
-            champion_flight_rows=rows,
-        )
+        manifest: dict[str, Any] | None = None
+        gen_dirname = f"gen_{generation:03d}"
+        if write_snapshot:
+            writer = SnapshotWriter(root=run_dir)
+            manifest = writer.write_generation_snapshot(
+                generation=generation,
+                metrics=metrics,
+                aircraft_mesh=_generation_mesh(plan, aircraft_def, generation),
+                autopilot_graph_mmd=_autopilot_graph_mmd(autopilot),
+                champion_flight_rows=rows,
+            )
         wall = round(time.perf_counter() - t0, 3)
         outcome_counts = Counter(str(item.get("outcome")) for item in summaries)
-        gen_dirname = f"gen_{generation:03d}"
         summary: dict[str, Any] = {
             "generation": generation,
-            "count": int(count),
+            "count": int(effective_count),
             "seed": int(seed),
             "workers": workers,
             "use_twin_commands": bool(use_twin_commands),
@@ -576,13 +610,19 @@ def run_generation(
             "autopilot_def_path": str(autopilot_def_path),
             "scenarios_path": str(run_dir / "scenarios.json"),
             "flight_summaries_path": str(run_dir / "flight_summaries.json"),
-            "champion_csv_path": str(csv_path),
-            "champion_result_path": str(result_path),
+            "champion_csv_path": str(csv_path) if csv_path is not None else "",
+            "champion_result_path": str(result_path) if result_path is not None else "",
             "profile_trace_path": str(profile_trace_path) if profile is not None else "",
-            "snapshot_dir": str(run_dir / gen_dirname),
-            "manifest_path": str(run_dir / gen_dirname / MANIFEST_FILENAME),
-            "metrics_path": str(run_dir / gen_dirname / "metrics.json"),
-            "manifest_sha256": str(manifest["sha256"]),
+            "snapshot_dir": str(run_dir / gen_dirname) if write_snapshot else None,
+            "manifest_path": (
+                str(run_dir / gen_dirname / MANIFEST_FILENAME) if write_snapshot else ""
+            ),
+            "metrics_path": (
+                str(run_dir / gen_dirname / "metrics.json") if write_snapshot else ""
+            ),
+            "manifest_sha256": (
+                str(manifest["sha256"]) if manifest is not None else ""
+            ),
             "events_path": str(events_path),
         }
         if complete_event is not None:
@@ -590,7 +630,7 @@ def run_generation(
                 events_path,
                 complete_event,
                 {
-                    "count": count,
+                    "count": effective_count,
                     "seed": seed,
                     "workers": workers,
                     "full_success_rate": f"{metrics['full_success_rate']:.4f}",
@@ -1186,7 +1226,7 @@ def _morph_leg(
     """W5 morf gen aktarımı: ``airframe.morphology.morph_step`` (tembel; W9-B2).
 
     ``morph_step`` B5 tarafından eklenir
-    (``morph_step(definition, *, budget=6, proposal="auto")
+    (``morph_step(definition, *, budget=10, proposal="auto")
     -> (AircraftDefinition, dict)``; deterministik, ``definition.morph_genes``
     alanını günceller, rapor ``before/after/delta/wall_s/yontem/proposal``
     taşır). Modül/fonksiyon henüz yoksa tur çökmez: tanım değişmeden
@@ -1195,6 +1235,8 @@ def _morph_leg(
 
     W9 morf öneri döngüsü: ``round_index`` (durgun tur) →
     ``morph_proposal_for_round`` → ``proposal`` (planform/planform/auto).
+    W10: ``evolve_generation(morph_round=...)`` bu ``round_index``'i açıkça
+    verebilir (varsayılan ``target_generation−1``); adaylar iki yönlüdür.
     Eski imzalı (``proposal`` kabul etmeyen) ``morph_step`` varsa varsayılan
     çağrıya düşülür (geriye uyum).
     """
@@ -1513,6 +1555,8 @@ def evolve_generation(
     target_generation: int | None = None,
     use_morph: bool = True,
     exploration_round: int | None = None,
+    morph_round: int | None = None,
+    cruise_speedup: float = 1.0,
 ) -> dict[str, Any]:
     """Kaynak neslin gerçek sonuçlarından bir sonraki nesli üretir (evrim turu).
 
@@ -1594,6 +1638,13 @@ def evolve_generation(
             ``morph_optimizer`` alanına (özet + diff) yazılır. Modül/fonksiyon
             yoksa çökmez: ``{"ran": False, "reason": "morph_step yok"}``.
             ``False`` → atlanır, ``{"ran": False, "reason": "use_morph=False"}``.
+        morph_round: W10 — morf öneri döngüsü tur indeksi; verilmişse
+            ``_morph_leg(evolved_aircraft, round_index=morph_round)`` çağrılır
+            (``morph_proposal_for_round(morph_round)`` uygulanır). ``None``
+            (varsayılan) → eski davranış ``target_generation−1``.
+        cruise_speedup: W10 — SEYIR fazı sim-süre sıkıştırma çarpanı; kendi
+            ``run_generation`` çağrısına aynen geçirilir (varsayılan 1.0 →
+            eski davranış birebir).
 
     Returns:
         Evrim turu özeti: aksiyon sayıları (``actions_applied`` /
@@ -1791,9 +1842,15 @@ def evolve_generation(
         if use_morph:
             # W9 morf öneri döngüsü nesil sayacına bağlıdır (deterministik):
             # gen_001 → planform, gen_002 → planform, gen_003 → auto, ...
-            morph_round = max(0, int(target_generation) - 1)
+            # W10: morph_round verilmişse açık tur indeksi kullanılır (morf
+            # aday sayacı); None → eski davranış (target_generation−1).
+            resolved_morph_round = (
+                int(morph_round)
+                if morph_round is not None
+                else max(0, int(target_generation) - 1)
+            )
             evolved_aircraft, morph_report = _morph_leg(
-                evolved_aircraft, round_index=morph_round
+                evolved_aircraft, round_index=resolved_morph_round
             )
         else:
             morph_report = {"ran": False, "reason": "use_morph=False"}
@@ -1869,6 +1926,7 @@ def evolve_generation(
         complete_event=None,  # evrim turu kendi zengin olayını sonda yazar
         failed_event=EVOLVE_FAILED_EVENT,
         error_label=EVOLVE_ERROR_LABEL,
+        cruise_speedup=cruise_speedup,
     )
 
     try:

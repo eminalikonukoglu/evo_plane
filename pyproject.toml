@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "evo-plane"
-version = "0.17.0"
+version = "0.18.0"
 description = "Closed-loop co-design engine: evolves airframe and PX4 autopilot together, generation by generation."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -64,3 +64,9 @@ target-version = "py311"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+  "slow: uzun süren uçtan uca / çok nesilli testler",
+  "sim: gerçek JSBSim/AeroSandbox koşumu gerektirir",
+  "http: yerel sunucu gerektirir",
+  "golden: donmuş davranış pini",
+]

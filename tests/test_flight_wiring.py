@@ -22,7 +22,7 @@ import sys
 
 import pytest
 
-from px4_twin.controller import COMMAND_CHANNELS, STATE_KEYS
+from px4_twin.controller import COMMAND_CHANNELS, DEFAULT_GAINS, STATE_KEYS
 from runner_jsbsim import _lazy, flight
 from runner_jsbsim.flight import (
     DEFAULT_AUTOPILOT_DEF,
@@ -224,18 +224,26 @@ def test_baseline_autopilot_step_runs_without_jsbsim() -> None:
 
 
 def test_default_autopilot_def_is_frozen_gen0_contract() -> None:
-    """A4'ün donmuş Gen-0 tanımı birebir korunmalı (v1 taban çizgisi)."""
+    """Gen-0 tanımı W10'da DEFAULT_GAINS'ten türetilir (tek kaynak, kayıpsız)."""
+    core_keys = {key for key in DEFAULT_GAINS if not key.startswith("fw_flare_pitch_")}
+    assert len(core_keys) == 25
+    assert set(DEFAULT_GAINS) - core_keys == {
+        "fw_flare_pitch_kp",
+        "fw_flare_pitch_hdot_gain",
+        "fw_flare_pitch_sink_fps",
+        "fw_flare_pitch_engage_agl_ft",
+    }
     assert DEFAULT_AUTOPILOT_DEF == {
         "name": "gen0-baseline",
         "generation": 0,
         "family": "px4_param",
         "source": "twin",
-        "gains": {
-            "fw_throttle_kp": 0.4,
-            "steer_kp": 0.2,
-            "speedbrake_kp": 0.1,
-        },
+        "gains": dict(DEFAULT_GAINS),
         "structure": {
             "blocks": ["position_ctrl", "attitude_ctrl", "rate_ctrl", "mixer"],
         },
     }
+    # W7/W9 twin varsayılanları korunur; Gen-0 tanımı bunlarla tutarlıdır.
+    assert DEFAULT_AUTOPILOT_DEF["gains"]["fw_throttle_kp"] == 0.001
+    assert DEFAULT_AUTOPILOT_DEF["gains"]["steer_kp"] == 3.2
+    assert DEFAULT_AUTOPILOT_DEF["gains"]["speedbrake_kp"] == 0.1
