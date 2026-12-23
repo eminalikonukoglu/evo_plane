@@ -1,13 +1,23 @@
 # W12 D4 — Kabul ve Sürüm Raporu (KAPI 4)
 
 Tarih: 2026-12-23 · Dal: `w12-onarim` · Plan: [`docs/w12_duzeltme_plani_5_ajan.md`](w12_duzeltme_plani_5_ajan.md) §5 **D4** + §2 tohumlar + §9 kararlar
-Rol: **A5** (kabul aracı, testler, rapor iskeleti) · Durum: **iskelet — KAPI 4 koşuları koordinatörce yapılacak, "Ölçüm" sütunları koşu sonrası doldurulacak**
+Rol: **A5** (kabul aracı, testler, rapor) · Durum: **BAŞLATILMADI — KAPI 3 GEÇİLMEDİ (2026-12-23)**
 
-> Bu belge D4'ün boş iskeletidir: kabul aracı `scripts/w12_acceptance.py`, birim
-> testleri `tests/test_w12_d4_acceptance.py` ve komutlar hazırdır. Aşağıdaki
-> **KAPI 4 tablosu** ile **koşu özeti** bölümleri, gerçek 20 nesillik iki evrim
-> koşusu ve tek son denetim koşusundan gelen JSON ile doldurulur. Eşikler
-> sonuç görüldükten sonra **gevşetilmez**; şart tutmazsa bu rapor bunu açıkça
+> **KAPI 4 ölçümü yapılmadı (dürüst durum).** Plan §5 kuralı: *"Bir kapı geçilmeden sonraki dalga
+> başlamaz."* KAPI 3 (D3) iki gerçek 5 nesillik koşuda da **güvenlik geçen finalist oranı** satırında
+> kaldı: ilk koşu `artifacts/w12_gate3_fail_safety` **7/20 = %35**; ön eleme + ortak sentez tohumu
+> düzeltmesinden sonraki koşu `artifacts/w12_gate3` **9/20 = %45 < %50** (diğer satırlar geçti: 5/5
+> nesil, 0 altyapı hatası, 21 farklı gövde, bütçe 1996/1996 — ayrıntı `docs/w12_d3_raporu.md` §5).
+> Eşikler sonuç görüldükten sonra gevşetilmedi; bu nedenle 20 nesillik iki evrim koşusu (seed 43 ve
+> seed 44) ve 9000'li tohumlardaki tek son denetim **başlatılmadı**; `main`'e birleştirme ve sürüm
+> yapılmadı (plan §9: "Yayın: main dalına birleştirme yalnız KAPI 4 sonrasında"). Aşağıdaki KAPI 4
+> tablosu, koşu komutları ve kabul aracı (`scripts/w12_acceptance.py`, 39 birim testi) KAPI 3
+> geçildiğinde koşuma hazırdır; "Ölçüm" sütunlarında ölçüm yoktur.
+>
+> Bu belge D4'ün iskeletidir: kabul aracı `scripts/w12_acceptance.py`, birim testleri
+> `tests/test_w12_d4_acceptance.py` ve komutlar hazırdır. Aşağıdaki **KAPI 4 tablosu** ile **koşu
+> özeti** bölümleri, gerçek 20 nesillik iki evrim koşusu ve tek son denetim koşusundan gelen JSON
+> ile doldurulur. Eşikler sonuç görüldükten sonra **gevşetilmez**; şart tutmazsa bu rapor bunu açıkça
 > yazar (plan §5, §9).
 
 ## 1. KAPI 4 tablosu

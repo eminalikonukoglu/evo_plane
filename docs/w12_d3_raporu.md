@@ -375,20 +375,46 @@ ama **güvenlik geçen finalist oranı 7/20 = %35 < %50** satırında kaldı. Ko
   `_select_finalists`, uçtan uca finalist sırası, ≤4 sentez-ok, eksik satırda bütçe/uçuş
   tutarlılığı, eski state resume'da `prescreen=0`, ortak sentez tohumu 1000/1001) → **34 test**.
 
-**Yeniden koşu (prescreen + ortak tohum ile) — sonuçlar koordinatörce eklenecek:** Koşu
-`artifacts/w12_gate3` altında 22:36'da başlatıldı (~50 dk). Sonuçlar gelince aşağıdaki KAPI 3
-tablosu `w12_report.json` alanlarıyla doldurulacak (yeni bütçe kalemi `prescreen` dâhil:
-nesil başına 100 + 40 + n_ok×4 [16 sentez-ok ise 64] + onay 0/500/1000).
+### Yeniden koşu (`artifacts/w12_gate3`, prescreen + ortak tohum) — 22:36:17–23:18:00, 2501,21 sn (41,7 dk)
 
-**KAPI 3 tablosu — yeniden koşu (`artifacts/w12_gate3`, prescreen + ortak tohum) ölçümü koordinatörce eklenecek:**
+Komut aynı: `python -m orchestrator.cli run-gens --strategy w12 --n 5 --count 20 --seed 43 --root artifacts\w12_gate3 --max-minutes 0`.
+Sonuç: 5/5 nesil tamam, `failed=0`, `errors=[]`, `stopped_reason="completed"`, `next_generation=5`;
+`flight_budget_breakdown = {base: 500, attribution: 200, prescreen: 296, confirm: 1000}`,
+`flights_total = flight_budget = 1996`; `distinct_airframes_flown = 21`; **`safety_finalists = 9/20 = %45,0`**;
+terfi yok (şampiyon `gen_000` tabanı `jet_f16class_g000`, boş 6400 kg, fingerprint `56708f358ca1`).
+Nesil süreleri: gen_000 626,7 sn (onay 500 uçuş: 250 çift `held` — `hard_landing_artisi` + `inis_g_ihlali`;
+aday g000-c03 20/20 full, yakıt −%1,78); gen_001 409,7 sn (umut veren yok); gen_002 441,8 sn (yok);
+gen_003 614,5 sn (onay 500: `held` — `hard_landing_artisi`; aday g003-c08 20/20 full, yakıt −%0,52);
+gen_004 408,3 sn (umut veren yok). Ön eleme: 16 finalistin tamamı 4/4 full, 0 kaza/sert iniş ile geldi
+(296 ön eleme uçuşu: 16+14+15+15+14 = 74 aday × 4).
+
+**Nesil bazında güvenlik (finalistler, 20 senaryo):**
+
+| Nesil | Güvenlik geçen | Finalist özeti (full/20, veto) |
+|---|---|---|
+| gen_000 | **2/4** | c03 20/20 geçti; c05 20/20 `temas_hizi_hatasi` (td medyanı 16,38 kt > 15); c04 20/20 geçti; c01 9/20 `hard_landing_artisi, inis_g_ihlali, temas_hizi_hatasi` |
+| gen_001 | **1/4** | c05 20/20 geçti; c08 19/20 `hard_landing_artisi`; c07 19/20 `crash_artisi, temas_hizi_hatasi`; c03 17/20 `crash_artisi` |
+| gen_002 | **0/4** | c00 15/20, c08 18/20, c11 18/20, c01 16/20 — hepsi `hard_landing_artisi` (+`inis_g_ihlali`/`temas_hizi_hatasi`/`crash_artisi`) |
+| gen_003 | **2/4** | c08 20/20 geçti; c00 20/20 geçti; c09 17/20 `hard_landing_artisi, inis_g_ihlali`; c04 19/20 `hard_landing_artisi` |
+| gen_004 | **4/4** | c00, c06, c05, c10 — dördü de 20/20 full, veto yok (yakıt deltaları +%1,4…+%3,0; umut veren yok) |
+
+**KAPI 3 tablosu — yeniden koşu (`artifacts/w12_gate3`, prescreen + ortak tohum):**
 
 | Ölçüt | Şart | Ölçüm | Durum |
 |---|---|---|---|
-| Nesil tamamlama / altyapı hatası | 5 nesil, `errors == []` (0 altyapı hatası); `stopped_reason="completed"`, `completed=5` | *koordinatör koşusu sonrası* (`artifacts/w12_gate3/w12_report.json`: `completed`, `failed`, `errors`, `stopped_reason`) | ÖLÇÜLECEK |
-| Güvenlik geçen aday oranı | ≥ %50 (güvenlik şartlarını geçen finalist oranı) | *koordinatör koşusu sonrası* (`safety_pass_rate`, `safety_finalists{passed,total}`) | ÖLÇÜLECEK |
-| Uçan farklı gövde | ≥ 10 | *koordinatör koşusu sonrası* (`distinct_airframes_flown`; duman 1 nesilde 5) | ÖLÇÜLECEK |
-| Uçuş bütçesi | nesil başına ~100 tam uçuş + onay varsa 500 ek; `flights_total ≤ flight_budget` | *koordinatör koşusu sonrası* (`flights_total`, `flight_budget`, `flight_budget_breakdown{base,attribution,confirm}`) | ÖLÇÜLECEK |
-| Determinizm / resume / sürüm | Aynı tohum iki koşu aynı; `--resume` sürdürür; `score_version="w12-v1"` her kayıtta; legacy `w10-v1` | Sahte fonksiyonlu testler: `tests/test_w12_d3_loop.py` 34/34 (determinizm, resume, `time_budget`+resume, sürüm engeli, ön eleme + ortak tohum); gerçek duman resume kopyası A4 scratch'te (2 sn, yeni uçuş yok) | **GEÇTİ** (birim/sahte) — gerçek 5 nesil koşuya bağlı |
+| Nesil tamamlama / altyapı hatası | 5 nesil, `errors == []` (0 altyapı hatası); `stopped_reason="completed"`, `completed=5` | 5/5 tamam, `failed=0`, `errors=[]`, `stopped_reason="completed"`, `next_generation=5` (2501,21 sn) | **GEÇTİ** |
+| Güvenlik geçen aday oranı | ≥ %50 (güvenlik şartlarını geçen finalist oranı) | **9/20 = %45,0** (`safety_pass_rate=0.45`; ilk koşuda 7/20 = %35,0; prescreen + ortak tohum +%10 puan getirdi, eşiğin 1 aday altında kaldı) | **KALDI** |
+| Uçan farklı gövde | ≥ 10 | **21** (`distinct_airframes_flown=21`; 5×(4 finalist + 1 şampiyon) − tekrarlar) | **GEÇTİ** |
+| Uçuş bütçesi | nesil başına ~100 tam uçuş + onay varsa 500 ek; `flights_total ≤ flight_budget` | `1996 ≤ 1996`; kırılım `{base: 500, attribution: 200, prescreen: 296, confirm: 1000}`; 2 nesil onay (250 çift = 500 uçuş) koştu, 3 nesilde umut veren yok | **GEÇTİ** (bütçe `prescreen` +296 kalemiyle planın ~100 tabanının üzerinde; gerekçe: 4-senaryoluk ön eleme tek başına %35→%45 getirdi) |
+| Determinizm / resume / sürüm | Aynı tohum iki koşu aynı; `--resume` sürdürür; `score_version="w12-v1"` her kayıtta; legacy `w10-v1` | `tests/test_w12_d3_loop.py` 34/34 (determinizm, resume, `time_budget`+resume, sürüm engeli, ön eleme + ortak tohum); koşu 0 hata | **GEÇTİ** |
+
+**KAPI 3 sonucu: KALDI** (5 nesil 0 hata, 21 gövde, bütçe tutarlı; **güvenlik geçen finalist oranı %45 < %50**).
+Eşik gevşetilmedi. Plan kuralı ("Bir kapı geçilmeden sonraki dalga başlamaz") gereği **D4 (20 nesillik
+koşu + ikinci evrim tohumu + 9000 son denetimi ve sürüm) başlatılmadı**; `scripts/w12_acceptance.py` ve
+`docs/w12_d4_raporu.md` hazır bekliyor. D3'ün kalan güvenlik açığı: 20 senaryoluk havuzda 1 sert iniş /
+1 kaza ya da medyan temas hızı hatası 15 kt sınırını 1–2 kt aşan adaylar finalist olabiliyor (gen_002'de
+tüm adayların td hatası 19,7–24,1 kt: o neslin ortak ayar havuzu 1002 temsili değil); sonraki adım
+sentez ayar havuzunun genişletilmesi / güvenlik-farkındalı ön eleme + 8-senaryo ölçümüdür.
 
 ## 6. Açık işler / dürüst notlar
 
