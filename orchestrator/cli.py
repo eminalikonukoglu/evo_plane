@@ -45,7 +45,19 @@ değerlendirmeyi kapatır; ``--max-minutes 0`` sınırsız; ``--resume``
 zincirin planını (W10 karar kuralları, uyarılar, tahmini süre dâhil) basar.
 ``status --root`` ``gen_state.json`` yanında ``run_state.json`` /
 ``epoch_times.json`` varsa zincir özetini (tamamlanan/planlanan, ortalama
-süre, son skorlar, şampiyon, kalan süre) basar.
+süre, son skorlar, şampiyon, kalan süre) basar; ``w12_state.json`` /
+``w12_report.json`` varsa W12 evrim özetini (strateji, ``score_version``,
+şampiyon, son nesil kararları, uçuşlar, uçan farklı gövde) basar.
+
+W12 D3: ``run-gens --strategy {w12, legacy}`` (varsayılan **w12**). ``w12``
+yeni evrim döngüsünü (``orchestrator.w12_loop.run_w12_generations``: CMA-ES +
+arşiv/çeşitlilik adayları → ``propose_airframe`` → ekran → ``synthesize_autopilot``
+→ 4 finalist → 20 senaryo → w12-v1 güvenlik kapısı + 250/500 onay havuzu)
+çağırır; ``--dry-run`` W12 planını basar. ``legacy`` eski W10
+``orchestrator.multigen.run_generations`` yolunu birebir çağırır (rapor
+``strategy="legacy"``, ``score_version="w10-v1"``). Her iki stratejide
+``--workers`` işçi sayısını açıkça verir (varsayılan: ``EVO_WORKERS`` ya da
+``max(1, çekirdek − 4)``).
 """
 
 from __future__ import annotations
@@ -302,6 +314,25 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     gens_cmd.add_argument(
+        "--strategy",
+        choices=("w12", "legacy"),
+        default="w12",
+        help=(
+            "Evrim stratejisi: 'w12' (varsayılan; W12 D3: CMA-ES + otopilot sentezi + "
+            "w12-v1 seçim kuralı, 250/500 onay havuzu) ya da 'legacy' (eski W10 "
+            "run_generations yolu: sabit aksiyon tablosu + w10-v1 skoru)."
+        ),
+    )
+    gens_cmd.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help=(
+            "Uçuş işçi (süreç) sayısı; verilmezse EVO_WORKERS ortam değişkeni ya da "
+            "max(1, çekirdek sayısı − 4) kullanılır (her iki stratejide geçerli)."
+        ),
+    )
+    gens_cmd.add_argument(
         "--root",
         default=".",
         help="Çıktı kökü; artifacts/genN_run/ ve olay günlüğü bunun altına yazılır.",
@@ -468,9 +499,100 @@ def _print_status(root: Path) -> int:
         print(f"Son güncelleme(UTC): {_display(state.updated_utc)}")
         printed_state = True
     printed_chain = _print_chain_status(root)
-    if not printed_state and not printed_chain:
+    printed_w12 = _print_w12_status(root)
+    if not printed_state and not printed_chain and not printed_w12:
         print("Henüz koşum yok (Gen 0 bekleniyor)")
     return EXIT_OK
+
+
+W12_STATE_FILENAME = "w12_state.json"
+W12_REPORT_FILENAME = "w12_report.json"
+#: W12 D3 evrim döngüsünün kalıcı durum / rapor dosyaları (``status`` özeti).
+
+
+def _fmt_optional_num(value: Any, spec: str = ".2f") -> str:
+    """İsteğe bağlı sayıyı biçimler; None/geçersiz için kısa çizgi döner."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "-"
+    return format(float(value), spec)
+
+
+def _print_w12_status(root: Path) -> bool:
+    """``w12_state.json`` / ``w12_report.json`` varsa W12 evrim özetini basar.
+
+    Hiçbir W12 izi yoksa hiçbir şey basmaz ve ``False`` döner (legacy zincir
+    özetini etkilemez).
+    """
+    state_path = root / W12_STATE_FILENAME
+    report_path = root / W12_REPORT_FILENAME
+    state = _read_json_dict(state_path) if state_path.is_file() else None
+    report = _read_json_dict(report_path) if report_path.is_file() else None
+    if state is None and report is None:
+        return False
+    source = report if report is not None else state
+    assert source is not None
+    print(f"W12 evrim durumu  : {state_path if state is not None else report_path}")
+    print(
+        f"Strateji          : {source.get('strategy', 'w12')} "
+        f"(score_version={source.get('score_version', '-')})"
+    )
+    params = source.get("params") if isinstance(source.get("params"), dict) else {}
+    n_planned = source.get("n_planned", params.get("n_generations"))
+    completed = source.get("completed")
+    if completed is None and state is not None:
+        completed = sum(
+            1
+            for item in state.get("generations", [])
+            if isinstance(item, dict) and item.get("status") == "ok"
+        )
+    if n_planned is not None:
+        print(f"Tamamlanan/planlanan: {completed if completed is not None else 0} / {n_planned}")
+    champion = source.get("champion") if isinstance(source.get("champion"), dict) else None
+    if champion:
+        candidate_id = champion.get("candidate_id")
+        origin_text = f"/{candidate_id}" if candidate_id else ""
+        print(
+            f"Şampiyon          : gen_{int(champion.get('generation', 0)):03d}{origin_text} "
+            f"(empty_kg={_fmt_optional_num(champion.get('empty_kg'))}, "
+            f"fingerprint={str(champion.get('fingerprint', ''))[:12]})"
+        )
+    else:
+        print("Şampiyon          : yok")
+    generations = (
+        source.get("generations") if isinstance(source.get("generations"), list) else []
+    )
+    rows: list[str] = []
+    for record in generations:
+        if not isinstance(record, dict):
+            continue
+        decision = "promoted" if record.get("promoted") else (
+            "held" if record.get("status") == "ok" else "error"
+        )
+        summary = (
+            (record.get("champion_flight") or {}).get("summary")
+            if isinstance(record.get("champion_flight"), dict)
+            else None
+        )
+        full_rate = summary.get("full_rate") if isinstance(summary, dict) else None
+        text = f"gen_{int(record.get('generation', 0)):03d}={decision}"
+        if isinstance(full_rate, (int, float)) and not isinstance(full_rate, bool):
+            text += f"/full {float(full_rate):.2f}"
+        rows.append(text)
+    if rows:
+        print("Son nesil kararları: " + " · ".join(rows[-5:]))
+    if "flights_total" in source:
+        print(
+            f"Uçuşlar           : {source.get('flights_total')} / bütçe "
+            f"{source.get('flight_budget')}"
+        )
+    if "distinct_airframes_flown" in source:
+        print(f"Uçan farklı gövde : {source.get('distinct_airframes_flown')}")
+    stopped = str(source.get("stopped_reason") or "")
+    if stopped:
+        print(f"W12 durumu        : {stopped}")
+    elif isinstance(source.get("next_generation"), int):
+        print("W12 durumu        : devam ediyor / kesintiye uğramış (--resume)")
+    return True
 
 
 def _run_command(args: argparse.Namespace) -> int:
@@ -573,6 +695,7 @@ def _run_gen0_command(args: argparse.Namespace) -> int:
     # Ağır import zinciri (runner_jsbsim/snapshots) yalnızca bu komutta
     # yüklenir; ``status``/``plan-gen0`` hızlı kalmaya devam eder.
     from orchestrator.run0 import run_mini_generation
+    from orchestrator.workers import resolve_workers
     from scenarios.mission import gen_mission_scenarios
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -583,7 +706,9 @@ def _run_gen0_command(args: argparse.Namespace) -> int:
 
     count = int(args.count)
     seed = int(args.seed)
-    plan = build_plan({"scenario_pool_size": count, "workers": min(count, 5)})
+    plan = build_plan(
+        {"scenario_pool_size": count, "workers": min(count, resolve_workers())}
+    )
     issues = validate_plan(plan)
     if issues:
         print("Mini-nesil koşumu planı geçersiz; şu ihlaller bulundu:")
@@ -847,15 +972,255 @@ def _estimate_chain_seconds(root: Path, n_generations: int) -> tuple[float, floa
     return average, average * max(0, int(n_generations))
 
 
+def _run_gens_w12_command(args: argparse.Namespace) -> int:
+    """``run-gens --strategy w12``: yeni W12 evrim döngüsünü yürütür.
+
+    Desteklenen bayraklar: ``--n --count --seed --root --max-minutes --resume
+    --workers --cruise-speedup``; ``--layout`` yalnız ``conventional`` (ya da
+    verilmez). ``--no-paired``, ``--init-from``, ``--base-fallback`` w12'de
+    açık hatadır (çıkış 2); ``--no-early-stop`` yok sayılır (w12'de plateau
+    erken duruşu yoktur, bilgi satırı basılır). ``--dry-run`` planı basar,
+    dosya yazmaz.
+    """
+    from orchestrator.w12_loop import (
+        W12_LAYOUT,
+        W12_MAX_GENERATIONS,
+        W12_SYNTH_SEED_BASE,
+        W12_SYNTH_SEED_MAX,
+        W12_SYNTH_SEED_MIN,
+        confirm_seed2_for,
+        confirm_seed_for,
+        eval_seed_for,
+        resolve_synth_workers,
+        run_w12_generations,
+    )
+    from orchestrator.workers import resolve_workers
+
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    n = int(args.n)
+    count = int(args.count)
+    base_seed = int(args.seed)
+    max_minutes = float(args.max_minutes)
+    root = Path(args.root)
+    resume = bool(getattr(args, "resume", False))
+    workers_arg = getattr(args, "workers", None)
+    cruise_speedup = float(getattr(args, "cruise_speedup", 1.0))
+    layout = getattr(args, "layout", None)
+
+    unsupported = []
+    if bool(getattr(args, "no_paired", False)):
+        unsupported.append("--no-paired")
+    if getattr(args, "init_from", None):
+        unsupported.append("--init-from")
+    if bool(getattr(args, "base_fallback", False)):
+        unsupported.append("--base-fallback")
+    if unsupported:
+        print(
+            "Hata: w12 stratejisinde şu bayraklar desteklenmez: "
+            + ", ".join(unsupported)
+            + " (eski yol için --strategy legacy kullanın)"
+        )
+        return EXIT_ERROR
+    if layout is not None and str(layout) != W12_LAYOUT:
+        print(
+            "Hata: w12 stratejisinde yalnız konvansiyonel aile "
+            f"(--layout {W12_LAYOUT}) desteklenir; gelen: {layout!r} "
+            "(diğer aileler D3 kapsamı dışı)"
+        )
+        return EXIT_ERROR
+    if not resume:
+        if n < 1 or n > W12_MAX_GENERATIONS:
+            print(
+                f"Hata: --n 1..{W12_MAX_GENERATIONS} aralığında olmalı (mevcut: {n}; "
+                "onay tohum bandı 5000–5999)"
+            )
+            return EXIT_ERROR
+        if count < 1:
+            print(f"Hata: --count en az 1 olmalı (mevcut: {count})")
+            return EXIT_ERROR
+    try:
+        flight_workers = resolve_workers(workers_arg)
+        synth_workers = resolve_synth_workers()
+    except ValueError as exc:
+        print(f"Hata: {exc}")
+        return EXIT_ERROR
+    early_stop_flag = bool(getattr(args, "no_early_stop", False))
+    unlimited = max_minutes <= 0
+
+    if args.dry_run:
+        eval_seeds = ", ".join(
+            f"gen_{gen:03d}:{eval_seed_for(gen)}" for gen in range(min(n, 6))
+        )
+        confirm_seeds = ", ".join(
+            f"gen_{gen:03d}:{confirm_seed_for(gen)}+"
+            f"{confirm_seed2_for(gen) - confirm_seed_for(gen)}"
+            for gen in range(min(n, 6))
+        )
+        print("W12 evrim koşum planı (koşmaz, dosya yazmaz, olay kaydetmez)")
+        print("Strateji         : w12 (score_version=w12-v1)")
+        print(f"Nesil sayısı     : {n}")
+        print(f"Nesil başına uçuş: {count} senaryo/config × 5 config (4 finalist + şampiyon)")
+        print(
+            "Aday akışı       : 16 aday = 8 CMA-ES + 4 arşiv/elit + 4 çeşitlilik → "
+            "screen → sentez → parça testiyle 4 finalist"
+        )
+        print(
+            f"Sentez tohumları : {W12_SYNTH_SEED_BASE} + ((g·40 + j·3) mod 300) → "
+            f"ayar havuzu {W12_SYNTH_SEED_MIN}–{W12_SYNTH_SEED_MAX}"
+        )
+        print(f"Değerlendirme    : eval_seed = 1500+g ({eval_seeds}{' …' if n > 6 else ''})")
+        print(
+            "Onay havuzu      : confirm_seed = 5000+15g (+7 ikinci 250) "
+            f"({confirm_seeds}{' …' if n > 6 else ''})"
+        )
+        if unlimited:
+            print("Süre bütçesi     : sınırsız (--max-minutes 0)")
+        else:
+            print(f"Süre bütçesi     : {max_minutes:g} dk (nesil sınırında denetlenir)")
+        print(
+            f"İşçiler          : uçuş {flight_workers} · sentez {synth_workers} "
+            "(sentez havuzu en fazla 8; W12_SYNTH_WORKERS/EVO_WORKERS)"
+        )
+        print(
+            "Uçuş bütçesi     : nesil başına 100 (5×20) + atıf 40 + onay 0/500/1000"
+        )
+        if early_stop_flag:
+            print("Not              : w12'de plateau erken duruşu yok; --no-early-stop yok sayılır")
+        if resume:
+            state_file = root / W12_STATE_FILENAME
+            state_note = (
+                str(state_file)
+                if state_file.is_file()
+                else f"{state_file} (YOK — --resume hata verir)"
+            )
+            print(
+                f"Sürdürme         : --resume açık ({state_note}); state parametreleri "
+                "geçerlidir, next_generation'dan devam edilir"
+            )
+        print(
+            "Süre kaydı       : her nesil sonunda <root>/w12_state.json (atomik) ve "
+            "<root>/w12_report.json; olaylar <root>/w12_events.jsonl"
+        )
+        print(
+            "Seçim kuralı     : w12-v1 — güvenlik kapısı (crash/hard_landing/G≤3.0/"
+            "temas≤15kt/hız takibi) → yakıt GA'sı (250 çift, belirsizse 500) → terfi"
+        )
+        print(
+            f"Koşmak için      : python -m orchestrator.cli run-gens --strategy w12 "
+            f"--n {n} --count {count} --seed {base_seed} --root {root}"
+        )
+        return EXIT_OK
+
+    if early_stop_flag:
+        print(
+            "Not: w12 stratejisinde plateau erken duruşu yoktur; "
+            "--no-early-stop yok sayıldı.",
+            file=sys.stderr,
+        )
+    try:
+        report = run_w12_generations(
+            n_generations=n,
+            count=count,
+            base_seed=base_seed,
+            max_minutes=max_minutes,
+            out_root=root,
+            resume=resume,
+            layout=layout,
+            workers=workers_arg,
+            cruise_speedup=cruise_speedup,
+        )
+    except Exception as exc:  # noqa: BLE001 — Türkçe hata + çıkış 2
+        print(f"Hata: {exc}")
+        return EXIT_ERROR
+
+    reason = str(report.get("stopped_reason", ""))
+    champion = report.get("champion") if isinstance(report.get("champion"), dict) else None
+    safety_rate = report.get("safety_pass_rate")
+    print("W12 evrim koşumu tamamlandı (CMA-ES + otopilot sentezi + w12-v1 seçim)")
+    print(
+        f"Strateji         : {report.get('strategy', 'w12')} "
+        f"(score_version={report.get('score_version', '-')})"
+    )
+    print(
+        f"Plan / sonuç     : {report.get('n_planned')} nesil → "
+        f"{report.get('completed')} tamam, {report.get('failed')} hata"
+    )
+    print("Nesil zinciri:")
+    for record in report.get("generations", []):
+        if not isinstance(record, dict):
+            continue
+        decision = "promoted" if record.get("promoted") else (
+            "held" if record.get("status") == "ok" else "error"
+        )
+        champion_flight = (
+            record.get("champion_flight")
+            if isinstance(record.get("champion_flight"), dict)
+            else {}
+        )
+        summary = (
+            champion_flight.get("summary")
+            if isinstance(champion_flight.get("summary"), dict)
+            else {}
+        )
+        counts = record.get("counts") if isinstance(record.get("counts"), dict) else {}
+        print(
+            f"  gen_{int(record.get('generation', 0)):03d}: {decision} · "
+            f"aday {counts.get('sampled', 0)} (sentez {counts.get('synthesized_ok', 0)}, "
+            f"finalist {counts.get('finalists', 0)}, uçan {counts.get('flown', 0)}) · "
+            f"şampiyon full %{100.0 * float(summary.get('full_rate', 0.0)):.1f} · "
+            f"uçuş {record.get('flights', 0)} · {float(record.get('wall_s', 0.0)):.1f} sn"
+        )
+    if champion:
+        print(
+            f"Şampiyon         : gen_{int(champion.get('generation', 0)):03d} "
+            f"(empty_kg={_fmt_optional_num(champion.get('empty_kg'))}, "
+            f"fingerprint={str(champion.get('fingerprint', ''))[:12]})"
+        )
+    else:
+        print("Şampiyon         : yok")
+    print(f"Hata listesi     : {len(report.get('errors') or [])} hata")
+    for item in report.get("errors") or []:
+        print(
+            f"  - gen_{int(item.get('generation', 0)):03d} [{item.get('stage')}]: "
+            f"{item.get('error')}"
+        )
+    print(
+        "Güvenlik geçen   : "
+        + (
+            "-"
+            if safety_rate is None
+            else f"%{100.0 * float(safety_rate):.1f} "
+            f"({report.get('safety_finalists', {}).get('passed')}/"
+            f"{report.get('safety_finalists', {}).get('total')})"
+        )
+    )
+    print(f"Uçan farklı gövde: {report.get('distinct_airframes_flown')}")
+    print(
+        f"Uçuş / bütçe     : {report.get('flights_total')} / {report.get('flight_budget')} "
+        f"(taban {report.get('flight_budget_breakdown', {}).get('base', 0)}, "
+        f"atıf {report.get('flight_budget_breakdown', {}).get('attribution', 0)}, "
+        f"onay {report.get('flight_budget_breakdown', {}).get('confirm', 0)})"
+    )
+    print(f"Durma nedeni     : {reason}")
+    print(f"Toplam süre      : {float(report.get('elapsed_s', 0.0)):.2f} sn")
+    print(f"Durum dosyası    : {report.get('state_path', '-')}")
+    print(f"Rapor dosyası    : {report.get('report_path', '-')}")
+    print(f"Olay günlüğü     : {report.get('events_path', '-')}")
+    return EXIT_ERROR if reason == "base_failed" else EXIT_OK
+
+
 def _run_gens_command(args: argparse.Namespace) -> int:
     """``run-gens`` alt komutunu yürütür: çok-nesilli otomatik koşu sürücüsü.
 
-    ``--dry-run``: planı (tohumlar, bütçe, eşleştirme, W10 karar kuralları,
-    init-from/cruise-speedup, uyarılar, tahmini süre) basar; koşmaz, dosya
-    yazmaz. Gerçek modda ``orchestrator.multigen.run_generations`` çağrılır;
-    ``--resume``/``--init-from``/``--cruise-speedup`` aynen geçirilir.
-    ``--max-minutes <= 0`` sınırsızdır. ``n > 50`` + erken duruş açıkken ve
-    tahmini süre bütçeyi aşarken uyarı stderr'e basılır.
+    ``--strategy w12`` (varsayılan) yeni W12 D3 döngüsünü
+    (``orchestrator.w12_loop.run_w12_generations``) çağırır; ``--strategy
+    legacy`` eski W10 ``orchestrator.multigen.run_generations`` yolunu birebir
+    çağırır. Legacy yolda ``--dry-run``: planı (tohumlar, bütçe, eşleştirme,
+    W10 karar kuralları, init-from/cruise-speedup, uyarılar, tahmini süre)
+    basar; koşmaz, dosya yazmaz. ``--max-minutes <= 0`` sınırsızdır. ``n > 50``
+    + erken duruş açıkken ve tahmini süre bütçeyi aşarken uyarı stderr'e basılır.
 
     Args:
         args: Çözümlenmiş CLI argümanları.
@@ -867,6 +1232,9 @@ def _run_gens_command(args: argparse.Namespace) -> int:
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    if str(getattr(args, "strategy", "w12") or "w12") == "w12":
+        return _run_gens_w12_command(args)
 
     n = int(args.n)
     count = int(args.count)
@@ -1050,6 +1418,7 @@ def _run_gens_command(args: argparse.Namespace) -> int:
             init_from=init_from,
             cruise_speedup=cruise_speedup,
             layout=layout,
+            workers=getattr(args, "workers", None),
         )
     except Exception as exc:  # noqa: BLE001 — Türkçe hata + çıkış 2 (olay yazıldı)
         print(f"Hata: {exc}")

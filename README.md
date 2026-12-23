@@ -244,6 +244,8 @@ python -m orchestrator.cli run-gen0 --count 3          # Gen 0 taban çizgisi
 python -m orchestrator.cli run-gens --n 5 --seed 43    # 5 nesillik evrim zinciri (yeni zincir için ayrı --root)
 python -m orchestrator.cli run-gens --n 30 --count 20 --seed 43 --root artifacts/w9b_chain --max-minutes 180 --no-early-stop  # W9b: 30 epok (paired + tanım varyantı + morf); süreler <root>/epoch_times.json
 python -m orchestrator.cli run-gens --n 500 --resume --root D:\evo\runs\chain --max-minutes 0 --no-early-stop --cruise-speedup 4  # W10: 500 epok (parçalı; state <root>/run_state.json)
+python -m orchestrator.cli run-gens --strategy w12 --n 2 --count 20 --seed 43 --root artifacts/w12_d3 --max-minutes 60  # W12 D3: yeni döngü (CMA-ES + otopilot sentezi + w12-v1; varsayılan strateji w12, eski yol --strategy legacy; durum <root>/w12_state.json)
+python -m orchestrator.cli status --root artifacts/w12_d3   # W12: şampiyon, son nesil kararları, uçuş/bütçe, uçan farklı gövde
 python -m orchestrator.cli status --root artifacts/w10_probe                          # W10: zincir özeti/ETA
 python -m orchestrator.cli run-gens --layout flying_wing --n 3 --count 20 --seed 43 --root artifacts/w11_fw --max-minutes 60  # W11: genom v2 aile tabanı (ekran kapısı + üretilmiş XML varyantı)
 python -c "import json; from airframe.screening import screen_definition; print(screen_definition(json.load(open('tests/data/aircraft_def_v120_sample.json'))))"  # W11: uçurmadan doğrulama kapısı

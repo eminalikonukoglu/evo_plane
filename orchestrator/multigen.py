@@ -100,6 +100,7 @@ from orchestrator.run0 import (
 from orchestrator.selection import (
     G_TARGET,
     HOLD,
+    LEGACY_SCORE_VERSION,
     PROMOTION_MARGIN,
     PromotionDecision,
     classify_promotion,
@@ -110,6 +111,7 @@ from orchestrator.selection import (
     second_highest,
 )
 from orchestrator.state import EVENTS_FILENAME, GEN_SCREENED, append_event
+from orchestrator.workers import resolve_workers
 from snapshots.ledger import (
     GenerationRow,
     PlateauVerdict,
@@ -978,6 +980,7 @@ def _run_slim_generation(
     cruise_speedup: float,
     error_label: str,
     failed_event: str,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """Telemetri/snapshot yazmayan slim ``run_generation`` çağrısı."""
     aircraft_def, autopilot_def, profile = definitions
@@ -997,6 +1000,7 @@ def _run_slim_generation(
         write_telemetry=False,
         write_snapshot=False,
         cruise_speedup=float(cruise_speedup),
+        workers=workers,
     )
 
 
@@ -1010,6 +1014,7 @@ def _confirmation_pool(
     candidate_definitions: tuple[dict[str, Any], dict[str, Any], Any],
     incumbent_definitions: tuple[dict[str, Any], dict[str, Any], Any],
     cruise_speedup: float,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """Gri bölge onay havuzlarından birini (aday + şampiyon, aynı CRN) koşar."""
     from scenarios.mission import gen_mission_scenarios
@@ -1029,6 +1034,7 @@ def _confirmation_pool(
         cruise_speedup=cruise_speedup,
         error_label=CONFIRM_EVAL_ERROR_LABEL,
         failed_event=CONFIRM_EVAL_FAILED_EVENT,
+        workers=workers,
     )
     incumbent_summary = _run_slim_generation(
         out_root=pool_root / "incumbent",
@@ -1040,6 +1046,7 @@ def _confirmation_pool(
         cruise_speedup=cruise_speedup,
         error_label=CONFIRM_EVAL_ERROR_LABEL,
         failed_event=CONFIRM_EVAL_FAILED_EVENT,
+        workers=workers,
     )
     candidate_measure = _measure(candidate_summary["run_dir"], candidate_summary)
     incumbent_measure = _measure(incumbent_summary["run_dir"], incumbent_summary)
@@ -1080,6 +1087,7 @@ def _decide_paired(
     summary: dict[str, Any],
     incumbent: dict[str, Any],
     cruise_speedup: float,
+    workers: int | None = None,
 ) -> tuple[PromotionDecision, dict[str, Any]]:
     """Eşleştirilmiş karar (W10): SE + veto + gri bölgede 2 onay havuzu.
 
@@ -1136,6 +1144,7 @@ def _decide_paired(
                 candidate_definitions=candidate_definitions,
                 incumbent_definitions=incumbent_definitions,
                 cruise_speedup=cruise_speedup,
+                workers=workers,
             )
         except Exception as exc:  # noqa: BLE001 — onay havuzu hatası → onay belirsiz
             run_error = f"onay havuzu {pool_index} koşulamadı ({type(exc).__name__}): {exc}"
@@ -1215,6 +1224,7 @@ def _run_audit(
     base_seed: int,
     root: Path,
     cruise_speedup: float,
+    workers: int | None = None,
 ) -> tuple[float | None, str | None]:
     """PROMOTE sonrası şampiyonu sabit/bağımsız havuzda koşar (out-of-sample).
 
@@ -1234,6 +1244,7 @@ def _run_audit(
             cruise_speedup=cruise_speedup,
             error_label=AUDIT_EVAL_ERROR_LABEL,
             failed_event=AUDIT_EVAL_FAILED_EVENT,
+            workers=workers,
         )
         measure = _measure(audit_summary["run_dir"], audit_summary)
         return float(score(measure.metrics)), None
@@ -1265,6 +1276,7 @@ def _paired_incumbent_summary(
     seed: int,
     root: Path,
     cruise_speedup: float = 1.0,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """İktidardaki şampiyonu adayla AYNI havuzda SLIM koşar (CRN, W10).
 
@@ -1293,6 +1305,7 @@ def _paired_incumbent_summary(
         write_telemetry=False,
         write_snapshot=False,
         cruise_speedup=float(cruise_speedup),
+        workers=workers,
     )
 
 
@@ -1653,6 +1666,7 @@ def run_generations(
     init_from: str | Path | None = None,
     cruise_speedup: float = 1.0,
     layout: str | None = None,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """Çok-nesilli otomatik koşu zincirini yürütür ve sürücü raporunu döndürür.
 
@@ -1684,14 +1698,18 @@ def run_generations(
             kazanır: gen_000 tabanı atlanır, ``layout`` yalnız rapor/olay
             alanı olarak kalır. Bilinmeyen layout açık ``ValueError``.
             ``None`` (varsayılan) → legacy davranış birebir.
+        workers: W12 D3 işçi sayısı (``None`` → ``resolve_workers()``: ``EVO_WORKERS``
+            ya da ``max(1, cpu − 4)``); tüm ``run_generation``/``evolve_generation``
+            çağrılarına geçirilir (açık değer aynen).
 
     Returns:
         Sürücü raporu (nesil zinciri, hatalar, şampiyon, plateau, durma
         nedeni, süre kayıtları, ``init_from``, ``cruise_speedup``, ``layout``,
-        yollar).
+        ``strategy="legacy"``, ``score_version="w10-v1"``, yollar).
     """
     if cruise_speedup <= 0 or math.isnan(float(cruise_speedup)):
         raise ValueError(f"cruise_speedup pozitif olmalı (mevcut: {cruise_speedup})")
+    resolve_workers(workers)  # açık değer doğrulaması (None → ortam/CPU kuralı)
     layout_value: str | None = None
     if not resume:
         if n_generations < 1:
@@ -1897,6 +1915,8 @@ def run_generations(
                 "snapshot_dir": str(incumbent.get("snapshot_dir") or ""),
             }
         return {
+            "strategy": "legacy",
+            "score_version": LEGACY_SCORE_VERSION,
             "n_planned": int(n_generations),
             "count": int(count),
             "base_seed": int(base_seed),
@@ -2016,6 +2036,7 @@ def run_generations(
                     "generation": 0,
                     "use_twin_commands": base_use_twin,
                     "cruise_speedup": float(cruise_speedup),
+                    "workers": workers,
                 }
                 if base_aircraft_def is not None:
                     base_run_kwargs["aircraft_def"] = base_aircraft_def
@@ -2199,6 +2220,7 @@ def run_generations(
                     exploration_round=int(generation) - EXPLORATION_START_GENERATION,
                     morph_round=int(morph_attempt),
                     cruise_speedup=float(cruise_speedup),
+                    workers=workers,
                 )
                 if not summary.get("screened_out"):
                     # W11: screened_out adayda uçuş yok — parmak izi kaydı ve
@@ -2221,6 +2243,7 @@ def run_generations(
                             seed=seed,
                             root=root,
                             cruise_speedup=float(cruise_speedup),
+                            workers=workers,
                         )
             except Exception as exc:  # noqa: BLE001 — zincir şampiyondan sürer
                 fail_wall = round(time.perf_counter() - gen_t0, 3)
@@ -2340,6 +2363,7 @@ def run_generations(
                     summary=summary,
                     incumbent=incumbent,
                     cruise_speedup=float(cruise_speedup),
+                    workers=workers,
                 )
                 incumbent_measure = paired_measure
             else:
@@ -2382,6 +2406,7 @@ def run_generations(
                     base_seed=base_seed,
                     root=root,
                     cruise_speedup=float(cruise_speedup),
+                    workers=workers,
                 )
 
             promotion_block = _promotion_block(

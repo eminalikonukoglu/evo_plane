@@ -206,6 +206,9 @@ def test_run_generation_uses_given_scenarios_and_slim_flags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """W10(d): verilen havuz yeniden üretilmez; slim koşu telemetri/snapshot yazmaz."""
+    # W12 D3: varsayılan işçi resolve_workers() (düşük çekirdekli CI'da 1 olabilir) →
+    # 2 senaryonun 2 işçiyle koşması için ortam açıkça verilir.
+    monkeypatch.setenv("EVO_WORKERS", "8")
     pool = gen_mission_scenarios(2, 123)
     assert len(pool) == 2
     created: list[Any] = []

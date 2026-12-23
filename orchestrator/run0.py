@@ -118,6 +118,7 @@ from metrics.strategy import (
 )
 from orchestrator.gen0 import Gen0Plan, build_plan, to_json, validate_plan
 from orchestrator.state import EVENTS_FILENAME, GEN_SCREENED, append_event
+from orchestrator.workers import resolve_workers
 from px4_twin.evolve import GainApplyResult, apply_gain_actions
 from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF, run_flight
 from runner_jsbsim.runner import Tier1Runner
@@ -162,7 +163,9 @@ GEN0_RUN_DIRNAME = "gen0_run"
 #: Mini koşum paket kökü: ``<out_root>/artifacts/gen0_run/``.
 
 WORKERS_CEILING = 5
-#: plan.md §2 karar 24: 5 çekirdek → en fazla 5 işçi süreci.
+#: Tarihsel sabit (plan.md §2 karar 24; D1/D2 pinleri için korunur). W12 D3'ten
+#: itibaren varsayılan işçi sayısı ``orchestrator.workers.resolve_workers()`` ile
+#: çözülür (EVO_WORKERS ya da ``max(1, cpu − 4)``); bu sabit artık üst sınır değildir.
 
 MINI_GENERATION = 0
 #: Mini koşum her zaman Gen 0 taban çizgisini temsil eder (plan.md §11 Faz 1).
@@ -425,6 +428,7 @@ def run_generation(
     write_snapshot: bool = True,
     cruise_speedup: float = 1.0,
     screen: bool | None = None,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """Uçtan uca tek nesil koşumunu yürütür ve özet sözlük döndürür (çekirdek).
 
@@ -471,6 +475,10 @@ def run_generation(
       özeti + ``GEN_SCREENED`` olayı. ``None`` (varsayılan) → yalnız v2
       (``topology`` bloklu) tanımlarda etkin; ``False`` kapatır. Legacy
       tanımlar (topology yok) varsayılanda etkilenmez.
+    * ``workers`` (W12 D3): işçi (süreç) sayısı; ``None`` (varsayılan) →
+      ``resolve_workers()`` (``EVO_WORKERS`` ya da ``max(1, cpu − 4)``).
+      Açık değer verilirse aynen kullanılır; işçi sayısı yine senaryo sayısını
+      aşmaz (``min(count, workers)``). Eski davranış ``min(count, 5)`` idi.
 
     Args:
         count: Koşulacak senaryo (uçuş) sayısı; en az 1 (``scenarios``
@@ -492,6 +500,8 @@ def run_generation(
         cruise_speedup: SEYIR fizik adımı sıkıştırma çarpanı (W10; ≥ 1.0).
         screen: W11 screen kapısı (``None`` → v2 tanımlarda etkin, ``True``
             zorla aç, ``False`` kapat).
+        workers: İşçi sayısı (``None`` → ``resolve_workers()``; açık değer
+            aynen, ``min(count, workers)``).
 
     Returns:
         Özet sözlüğü: ``generation``, ``success_rate``, ``partial_success_rate``,
@@ -524,7 +534,7 @@ def run_generation(
         else:
             scenario_list = None
         effective_count = int(count) if scenario_list is None else len(scenario_list)
-        workers = min(effective_count, WORKERS_CEILING)
+        workers = min(effective_count, resolve_workers(workers))
         overrides: dict[str, Any] = {
             "scenario_pool_size": effective_count,
             "workers": workers,
@@ -769,7 +779,7 @@ def run_mini_generation(
     """Uçtan uca mini-nesil koşumunu yürütür ve özet sözlük döndürür.
 
     Akış: ``build_plan`` → ``gen_mission_scenarios`` → ``Tier1Runner`` ile
-    GERÇEK JSBSim koşumu (işçi sayısı ``min(count, 5)``) → ``metrics.evaluate``
+    GERÇEK JSBSim koşumu (işçi sayısı ``min(count, resolve_workers())``) → ``metrics.evaluate``
     → şampiyon uçuşun 100 Hz telemetrisi → ``SnapshotWriter`` paketi
     (``gen_000``) → ``gen0_run_complete`` olayı. Hata durumunda olay günlüğüne
     ``gen0_run_failed`` yazılır ve Türkçe ``RuntimeError`` fırlatılır.
@@ -1676,6 +1686,7 @@ def evolve_generation(
     morph_round: int | None = None,
     cruise_speedup: float = 1.0,
     screen: bool | None = None,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """Kaynak neslin gerçek sonuçlarından bir sonraki nesli üretir (evrim turu).
 
@@ -2051,6 +2062,7 @@ def evolve_generation(
         error_label=EVOLVE_ERROR_LABEL,
         cruise_speedup=cruise_speedup,
         screen=screen,
+        workers=workers,
     )
 
     if core.get("screened_out"):

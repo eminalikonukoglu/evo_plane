@@ -68,6 +68,10 @@ def test_parser_traces_every_subcommand() -> None:
     assert bare_gens.root == "."
     assert bare_gens.no_early_stop is False and bare_gens.base_fallback is False
     assert bare_gens.no_paired is False  # W9-B3: eşleştirilmiş değerlendirme varsayılan açık
+    # W12 D3: varsayılan strateji w12; --workers verilmezse None (resolve_workers).
+    assert bare_gens.strategy == "w12" and bare_gens.workers is None
+    legacy_args = parser.parse_args(["run-gens", "--strategy", "legacy", "--workers", "7"])
+    assert legacy_args.strategy == "legacy" and legacy_args.workers == 7
     unpaired = parser.parse_args(["run-gens", "--no-paired"])
     assert unpaired.no_paired is True
     # W10 bayrakları: --resume, --init-from, --cruise-speedup
@@ -160,7 +164,9 @@ def test_run_gens_warns_when_previous_state_exists(
     monkeypatch.setattr(multigen, "run_generations", fake_run_generations)
     (tmp_path / cli.STATE_FILENAME).write_text("{}", encoding="utf-8")
 
-    code = cli.main(["run-gens", "--n", "1", "--count", "1", "--root", str(tmp_path)])
+    code = cli.main(
+        ["run-gens", "--strategy", "legacy", "--n", "1", "--count", "1", "--root", str(tmp_path)]
+    )
 
     captured = capsys.readouterr()
     assert code == cli.EXIT_OK
@@ -171,7 +177,9 @@ def test_run_gens_warns_when_previous_state_exists(
     # Temiz kökte uyarı yok
     clean_root = tmp_path / "temiz"
     clean_root.mkdir()
-    code2 = cli.main(["run-gens", "--n", "1", "--count", "1", "--root", str(clean_root)])
+    code2 = cli.main(
+        ["run-gens", "--strategy", "legacy", "--n", "1", "--count", "1", "--root", str(clean_root)]
+    )
     captured2 = capsys.readouterr()
     assert code2 == cli.EXIT_OK
     assert "Uyarı:" not in captured2.err
@@ -233,7 +241,7 @@ def test_run_gens_passes_early_stop_and_base_twin_flags(
 
     code = cli.main(
         [
-            "run-gens", "--n", "2", "--count", "1", "--root", str(tmp_path),
+            "run-gens", "--strategy", "legacy", "--n", "2", "--count", "1", "--root", str(tmp_path),
             "--no-early-stop", "--base-fallback",
         ]
     )
@@ -253,14 +261,17 @@ def test_run_gens_passes_early_stop_and_base_twin_flags(
     assert "aday 0.5193 vs şampiyon 0.5053" in out
 
     # Bayraksız varsayılan: early_stop=True, base_use_twin=True, paired=True
-    code2 = cli.main(["run-gens", "--n", "2", "--count", "1", "--root", str(tmp_path)])
+    code2 = cli.main(
+        ["run-gens", "--strategy", "legacy", "--n", "2", "--count", "1", "--root", str(tmp_path)]
+    )
     assert code2 == cli.EXIT_OK
     assert calls[1]["early_stop"] is True and calls[1]["base_use_twin"] is True
     assert calls[1]["paired"] is True
 
     # --no-paired: run_generations'a paired=False geçer; özet kapalıyı basar.
     code4 = cli.main(
-        ["run-gens", "--n", "2", "--count", "1", "--root", str(tmp_path), "--no-paired"]
+        ["run-gens", "--strategy", "legacy", "--n", "2", "--count", "1", "--root", str(tmp_path),
+         "--no-paired"]
     )
     out4 = capsys.readouterr().out
     assert code4 == cli.EXIT_OK
@@ -269,7 +280,8 @@ def test_run_gens_passes_early_stop_and_base_twin_flags(
 
     # Kuru koşum bayrakları ve W9-B3 kurallarını gösterir
     code3 = cli.main(
-        ["run-gens", "--n", "3", "--dry-run", "--no-early-stop", "--base-fallback"]
+        ["run-gens", "--strategy", "legacy", "--n", "3", "--dry-run", "--no-early-stop",
+         "--base-fallback"]
     )
     dry_out = capsys.readouterr().out
     assert code3 == cli.EXIT_OK
@@ -282,7 +294,7 @@ def test_run_gens_passes_early_stop_and_base_twin_flags(
     assert "Tekrar tespiti" in dry_out
     assert "SEYIR hız çarpanı: ×1" in dry_out
 
-    code5 = cli.main(["run-gens", "--n", "2", "--dry-run", "--no-paired"])
+    code5 = cli.main(["run-gens", "--strategy", "legacy", "--n", "2", "--dry-run", "--no-paired"])
     dry_out2 = capsys.readouterr().out
     assert code5 == cli.EXIT_OK
     assert "Eşleştirilmiş değ.: kapalı (--no-paired)" in dry_out2
@@ -383,7 +395,7 @@ def test_run_gens_passes_w10_flags(
 
     code = cli.main(
         [
-            "run-gens", "--n", "2", "--count", "1", "--root", str(tmp_path),
+            "run-gens", "--strategy", "legacy", "--n", "2", "--count", "1", "--root", str(tmp_path),
             "--resume", "--init-from", snapshot, "--cruise-speedup", "4.5",
             "--max-minutes", "0",
         ]
@@ -401,7 +413,9 @@ def test_run_gens_passes_w10_flags(
     assert "Durum dosyası" in out
 
     # Bayraksız varsayılanlar: resume/init_from yok, cruise 1.0
-    code2 = cli.main(["run-gens", "--n", "1", "--count", "1", "--root", str(tmp_path)])
+    code2 = cli.main(
+        ["run-gens", "--strategy", "legacy", "--n", "1", "--count", "1", "--root", str(tmp_path)]
+    )
     assert code2 == cli.EXIT_OK
     assert calls[1]["resume"] is False
     assert calls[1]["init_from"] is None
@@ -411,10 +425,13 @@ def test_run_gens_passes_w10_flags(
 def test_run_gens_resume_without_state_is_explicit_error(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """--resume state yoksa açık hata + çıkış 2 (gerçek run_generations yolu)."""
+    """--resume state yoksa açık hata + çıkış 2 (legacy run_generations yolu)."""
     root = tmp_path / "bos"
     root.mkdir()
-    code = cli.main(["run-gens", "--n", "2", "--count", "1", "--root", str(root), "--resume"])
+    code = cli.main(
+        ["run-gens", "--strategy", "legacy", "--n", "2", "--count", "1", "--root", str(root),
+         "--resume"]
+    )
     out = capsys.readouterr().out
     assert code == cli.EXIT_ERROR == 2
     assert "Hata:" in out
@@ -434,7 +451,7 @@ def test_run_gens_dry_run_w10_warnings_and_estimates(
     )
 
     code = cli.main(
-        ["run-gens", "--n", "60", "--count", "1", "--max-minutes", "10",
+        ["run-gens", "--strategy", "legacy", "--n", "60", "--count", "1", "--max-minutes", "10",
          "--root", str(tmp_path), "--dry-run"]
     )
     out = capsys.readouterr().out
@@ -448,7 +465,7 @@ def test_run_gens_dry_run_w10_warnings_and_estimates(
 
     # --no-early-stop: erken duruş uyarısı kalkar; --max-minutes 0 sınırsız.
     code2 = cli.main(
-        ["run-gens", "--n", "60", "--count", "1", "--max-minutes", "0",
+        ["run-gens", "--strategy", "legacy", "--n", "60", "--count", "1", "--max-minutes", "0",
          "--no-early-stop", "--root", str(tmp_path), "--dry-run"]
     )
     out2 = capsys.readouterr().out
@@ -460,8 +477,8 @@ def test_run_gens_dry_run_w10_warnings_and_estimates(
 
     # --init-from + --cruise-speedup + --resume dry-run satırları
     code3 = cli.main(
-        ["run-gens", "--n", "3", "--init-from", "X/gen_000", "--cruise-speedup", "2",
-         "--resume", "--root", str(tmp_path), "--dry-run"]
+        ["run-gens", "--strategy", "legacy", "--n", "3", "--init-from", "X/gen_000",
+         "--cruise-speedup", "2", "--resume", "--root", str(tmp_path), "--dry-run"]
     )
     out3 = capsys.readouterr().out
     assert code3 == cli.EXIT_OK
@@ -494,7 +511,7 @@ def test_run_gens_start_warnings_on_stderr(
     )
 
     code = cli.main(
-        ["run-gens", "--n", "60", "--count", "1", "--max-minutes", "5",
+        ["run-gens", "--strategy", "legacy", "--n", "60", "--count", "1", "--max-minutes", "5",
          "--no-paired", "--root", str(tmp_path)]
     )
     captured = capsys.readouterr()
@@ -506,7 +523,7 @@ def test_run_gens_start_warnings_on_stderr(
 
     # n<=50 ve bütçe yeterli: stderr uyarısı yok
     code2 = cli.main(
-        ["run-gens", "--n", "2", "--count", "1", "--max-minutes", "30",
+        ["run-gens", "--strategy", "legacy", "--n", "2", "--count", "1", "--max-minutes", "30",
          "--root", str(tmp_path / "temiz")]
     )
     captured2 = capsys.readouterr()

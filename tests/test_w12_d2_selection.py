@@ -482,16 +482,28 @@ def test_veto_landing_g_absolute_relative_second_highest_and_max_g_fallback() ->
     check = result["safety"]["checks"][VETO_LANDING_G]
     assert check["abs_violation"] is True and check["candidate_p90"] == pytest.approx(3.25)
     assert check["candidate_source"] == "max_g_land"
+    assert "rel_violation" not in check  # D3 kalibrasyonu: alan kaldırıldı
+    assert check["relative_above"] is True  # 3.25 > şampiyon p90 (bilgi alanı)
+    assert result["thresholds"]["landing_g_relative_is_veto"] is False
+    assert any("relative_above=" in text for text in result["reasons"])
 
-    # Göreli: tüm max_g_land +0.15 (≤ 3.0 ama şampiyonun üstünde).
+    # D3 kalibrasyonu: göreli G artık VETO DEĞİL (yalnız bilgi: relative_above).
+    # Tüm max_g_land +0.15 (≤ 3.0 ama şampiyonun p90'ının üstünde) → veto yok, terfi sürer.
     c = clone(cand)
     for row in c:
         if row["max_g_land"] is not None:
             row["max_g_land"] = row["max_g_land"] + 0.15
-    result = _safety_case(c, inc)
-    assert result["veto_reasons"] == [VETO_LANDING_G]
-    check = result["safety"]["checks"][VETO_LANDING_G]
-    assert check["rel_violation"] is True and check["abs_violation"] is False
+    rel_result = evaluate(c, inc)
+    assert rel_result["veto_reasons"] == []
+    assert rel_result["decision"] == DECISION_PROMOTED
+    rel_check = rel_result["safety"]["checks"][VETO_LANDING_G]
+    assert rel_check["relative_above"] is True
+    assert rel_check["abs_violation"] is False
+    assert "rel_violation" not in rel_check
+    assert rel_check["violated"] is False and rel_check["status"] == "ok"
+    assert rel_result["safety"]["ok"] is True
+    assert rel_result["thresholds"]["landing_g_relative_is_veto"] is False
+    assert rel_result["thresholds"]["speed_track_abs_cap_requires_incumbent_within_cap"] is True
 
     # 2. en yüksek kuralı: tek uç 4.0 p90'ı (2. en yüksek) etkilemez → veto yok.
     # (En yüksek değerli satır 4.0'a çekilir; kalanların 2. en yükseği şampiyonla aynı kalır.)
@@ -603,11 +615,43 @@ def test_veto_speed_track_relative_absolute_cap_and_missing() -> None:
     assert VETO_SPEED_TRACK in safety_cap["vetoes"]
     check_cap = safety_cap["checks"][VETO_SPEED_TRACK]
     assert check_cap["abs_violation"] is True and check_cap["rel_violation"] is False
-    # Şampiyon medyanı yokken yalnız mutlak tavan uygulanır.
+    assert check_cap["abs_cap_applies"] is True
+
+    # D3 kalibrasyonu — KOŞULLU mutlak tavan: gerçek uçuşlarda hız takibi ~100 kt
+    # (şampiyon 107,6 gibi > 25) → tavan devre dışı, yalnız göreli +%10 geçerli.
+    inc_real = _uniform_rows(4, prefix="s", speed_track_rms_kt=107.6)
+    better_fast = evaluate_safety(
+        _uniform_rows(4, prefix="s", speed_track_rms_kt=102.0), inc_real
+    )
+    assert better_fast["vetoes"] == []
+    check_bf = better_fast["checks"][VETO_SPEED_TRACK]
+    assert check_bf["abs_cap_applies"] is False and check_bf["status"] == "ok"
+    assert check_bf["abs_violation"] is False and check_bf["rel_violation"] is False
+    too_slow = evaluate_safety(
+        _uniform_rows(4, prefix="s", speed_track_rms_kt=130.0), inc_real
+    )
+    assert too_slow["vetoes"] == [VETO_SPEED_TRACK]
+    check_ts = too_slow["checks"][VETO_SPEED_TRACK]
+    assert check_ts["abs_cap_applies"] is False
+    assert check_ts["rel_violation"] is True and check_ts["abs_violation"] is False
+
+    # Şampiyon tam 25,0 (tavanı sağlıyor) → tavan uygulanır: aday 25,5 > 25 → abs veto;
+    # göreli sınır 27,5 olduğundan rel_violation False.
+    inc_25 = _uniform_rows(4, prefix="s", speed_track_rms_kt=25.0)
+    cap_25 = evaluate_safety(_uniform_rows(4, prefix="s", speed_track_rms_kt=25.5), inc_25)
+    assert cap_25["vetoes"] == [VETO_SPEED_TRACK]
+    check_25 = cap_25["checks"][VETO_SPEED_TRACK]
+    assert check_25["abs_cap_applies"] is True
+    assert check_25["abs_violation"] is True and check_25["rel_violation"] is False
+    # 25,0 → 25,0 eşitlik: tavan uygulanır ama ihlal yok.
+    equal_25 = evaluate_safety(_uniform_rows(4, prefix="s", speed_track_rms_kt=25.0), inc_25)
+    assert equal_25["vetoes"] == [] and equal_25["checks"][VETO_SPEED_TRACK]["abs_cap_applies"] is True
+
+    # Şampiyon medyanı yokken yalnız mutlak tavan uygulanır (eski davranış).
     inc_none = _uniform_rows(4, prefix="s", speed_track_rms_kt=None)
-    assert VETO_SPEED_TRACK not in evaluate_safety(
-        _uniform_rows(4, prefix="s", speed_track_rms_kt=20.0), inc_none
-    )["vetoes"]
+    none_ok = evaluate_safety(_uniform_rows(4, prefix="s", speed_track_rms_kt=20.0), inc_none)
+    assert VETO_SPEED_TRACK not in none_ok["vetoes"]
+    assert none_ok["checks"][VETO_SPEED_TRACK]["abs_cap_applies"] is True
     assert VETO_SPEED_TRACK in evaluate_safety(
         _uniform_rows(4, prefix="s", speed_track_rms_kt=26.0), inc_none
     )["vetoes"]
@@ -618,7 +662,10 @@ def test_veto_speed_track_relative_absolute_cap_and_missing() -> None:
         row["speed_track_rms_kt"] = row["speed_track_rms_kt"] + 3.0
     result = _safety_case(c, inc_p)
     assert result["veto_reasons"] == [VETO_SPEED_TRACK]
-    assert result["safety"]["checks"][VETO_SPEED_TRACK]["rel_violation"] is True
+    check_rel = result["safety"]["checks"][VETO_SPEED_TRACK]
+    assert check_rel["rel_violation"] is True
+    assert check_rel["abs_cap_applies"] is True
+    assert any("tavan uygulanır=" in text for text in result["reasons"])
 
     # Adayda alan hiç yok → unverified veto.
     cm = _uniform_rows(4, prefix="s", speed_track_rms_kt=None)

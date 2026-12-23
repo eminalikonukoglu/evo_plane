@@ -1053,9 +1053,12 @@ def test_cli_run_gens_layout_passed_help_and_unknown(
         }
 
     monkeypatch.setattr(multigen, "run_generations", fake_run_generations)
+    # W12 D3: varsayılan strateji w12; layout/legacy akışı --strategy legacy ile sınanır.
     code = cli.main(
         [
             "run-gens",
+            "--strategy",
+            "legacy",
             "--n",
             "1",
             "--count",
@@ -1080,6 +1083,8 @@ def test_cli_run_gens_layout_passed_help_and_unknown(
     code_bad = cli.main(
         [
             "run-gens",
+            "--strategy",
+            "legacy",
             "--n",
             "1",
             "--count",
@@ -1097,13 +1102,15 @@ def test_cli_run_gens_layout_passed_help_and_unknown(
     assert len(calls) == 1
 
     code_bad_dry = cli.main(
-        ["run-gens", "--n", "1", "--root", str(tmp_path), "--layout", "ucan_daire", "--dry-run"]
+        ["run-gens", "--strategy", "legacy", "--n", "1", "--root", str(tmp_path),
+         "--layout", "ucan_daire", "--dry-run"]
     )
     assert code_bad_dry == cli.EXIT_ERROR
     assert "bilinmeyen layout" in capsys.readouterr().out
 
     code_dry = cli.main(
-        ["run-gens", "--n", "1", "--root", str(tmp_path), "--layout", "flying_wing", "--dry-run"]
+        ["run-gens", "--strategy", "legacy", "--n", "1", "--root", str(tmp_path),
+         "--layout", "flying_wing", "--dry-run"]
     )
     out_dry = capsys.readouterr().out
     assert code_dry == cli.EXIT_OK

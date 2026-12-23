@@ -31,6 +31,7 @@ from orchestrator.run0 import (
     WORKERS_CEILING,
     _select_champion,
     _telemetry_rows,
+    run_generation,
     run_mini_generation,
 )
 from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
@@ -185,6 +186,9 @@ def test_mini_generation_aggregates_stubbed_layers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Sahte koşumla uçtan uca: oranlar, şampiyon, dosyalar ve olay günlüğü."""
+    # W12 D3: varsayılan işçi resolve_workers()'a bağlı; düşük çekirdekli CI'da da
+    # count=3'ün işçiye dönüşmesi için ortam açıkça verilir.
+    monkeypatch.setenv("EVO_WORKERS", "8")
     runners, flight_calls = _install_stubs(monkeypatch)
     out_root = tmp_path / "run"
 
@@ -253,6 +257,7 @@ def test_mini_generation_persists_plan_scenarios_and_champion_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """plan/scenarios/summaries/result JSON'ları koşumla tutarlı kalmalı."""
+    monkeypatch.setenv("EVO_WORKERS", "8")
     _install_stubs(monkeypatch)
     out_root = tmp_path / "run"
     run_dir = out_root / "artifacts" / GEN0_RUN_DIRNAME
@@ -283,7 +288,13 @@ def test_mini_generation_persists_plan_scenarios_and_champion_result(
 def test_mini_generation_caps_workers_at_ceiling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """count tavanı aşarsa workers WORKERS_CEILING'de kalır (karar 24)."""
+    """count çözümlenen işçiyi aşarsa workers ``min(count, resolve_workers())`` olur.
+
+    W12 D3: eski sabit tavan ``WORKERS_CEILING=5`` yerine işçi sayısı
+    ``orchestrator.workers.resolve_workers()`` ile çözülür (``EVO_WORKERS`` ya da
+    ``max(1, cpu−4)``). ``EVO_WORKERS=5`` ile eski tavan değeri pinlenir.
+    """
+    monkeypatch.setenv("EVO_WORKERS", "5")
     runners, _ = _install_stubs(monkeypatch)
 
     summary = run_mini_generation(count=9, seed=1, out_root=tmp_path)
@@ -291,6 +302,34 @@ def test_mini_generation_caps_workers_at_ceiling(
     assert summary["workers"] == WORKERS_CEILING == 5
     assert summary["count"] == 9
     assert runners[0].workers == 5
+
+
+def test_mini_generation_default_workers_follow_resolve_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W12 D3: varsayılan işçi sayısı ``min(count, resolve_workers())`` — 5 tavanı kalktı."""
+    monkeypatch.setenv("EVO_WORKERS", "9")
+    runners, _ = _install_stubs(monkeypatch)
+
+    summary = run_mini_generation(count=9, seed=1, out_root=tmp_path)
+
+    assert summary["workers"] == 9
+    assert runners[0].workers == 9
+
+
+def test_generation_explicit_workers_kwarg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W12 D3: ``run_generation(..., workers=3)`` açık değeri ortamı yok sayar."""
+    monkeypatch.setenv("EVO_WORKERS", "8")
+    runners, _ = _install_stubs(monkeypatch)
+
+    summary = run_generation(count=9, seed=1, out_root=tmp_path, workers=3)
+
+    assert summary["workers"] == 3
+    assert runners[0].workers == 3
+    plan = _read_json(tmp_path / "artifacts" / GEN0_RUN_DIRNAME / "plan.json")
+    assert plan["workers"] == 3 and plan["scenario_pool_size"] == 9
 
 
 def test_mini_generation_rejects_nonpositive_count(tmp_path: Path) -> None:

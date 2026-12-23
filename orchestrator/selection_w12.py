@@ -34,27 +34,50 @@ Kural özeti (sıra katıdır: önce güvenlik, sonra performans, en son istatis
    ``hard_landing_artisi``     ``failure_reasons`` içinde ``hard_landing``       0 artış
                                taşıyan uçuş sayısı artar (W10 ``_hard_landing_count``)
    ``inis_g_ihlali``           aday ``max_g_land`` p90'ı (2. en yüksek, W10        ≤ 3.0 G
-                               ``second_highest``; geçerli değer yoksa ``max_g``    ve şampiyonun
-                               üzerinden) > 3.0 YA DA şampiyonun p90'ının           üstüne çıkmaz
-                               üstünde (W10 |inis_g_ihlali| mantığı)
+                               ``second_highest``; geçerli değer yoksa ``max_g``    (mutlak;
+                               üzerinden) **> 3.0** — YALNIZ mutlak eşik (W10       göreli fark
+                               kuralı); şampiyonun p90'ının üstünde olmak veto      yalnız bilgi)
+                               nedeni DEĞİLDİR (``incumbent_p90`` /
+                               ``relative_above`` alanlarında bilgi olarak durur)
    ``temas_hizi_hatasi``       aday ``td_speed_error_kt`` medyan **mutlak**       ≤ 15 kt
                                hatası > 15 kt (temas etmeyen / alanı boş satırlar   ve temas oranı
                                medyana girmez) YA DA temas oranı düşer             düşmez
                                (temas = ``td_speed_error_kt`` sonlu; oran =
                                temaslı satır / eşleşmiş satır)
-   ``hiz_takibi_yetersiz``     aday ``speed_track_rms_kt`` medyanı                ≤ 25 kt ve
-                               şampiyonunkinden kötü (tolerans +%10:               ≤ 1.10 ×
-                               ``> 1.10 × şampiyon medyanı``) YA DA mutlak tavan    şampiyon
-                               ``> 25 kt``
+   ``hiz_takibi_yetersiz``     aday ``speed_track_rms_kt`` medyanı                ≤ 1.10 ×
+                               şampiyonunkinden kötü (tolerans +%10:               şampiyon;
+                               ``> 1.10 × şampiyon medyanı``; ikisi de varsa)       mutlak 25 kt
+                               YA DA koşullu mutlak tavan: **yalnız şampiyonun      tavanı yalnız
+                               medyanı da ≤ 25 kt ise** aday > 25 kt (şampiyon      şampiyon da
+                               kendi tabanıyla tavanı aşıyorsa — ör. gerçek        ≤ 25 kt ise
+                               uçuşta ~107 kt — tavan devre dışı kalır, göreli
+                               +%10 koşulu geçerlidir; şampiyonda metrik yoksa
+                               yalnız aday > 25 kt)
    ==========================  ===============================================  =============
 
    Aday tarafında bir güvenlik ölçümü hiç yoksa (ör. hiç temas ölçümü yok,
    ``speed_track_rms_kt`` alanı hiç dolu değil, iniş G'si hiç yok) güvenlik
    kanıtlanamaz → ilgili veto kodu yine verilir (``checks[kod]["status"] =
    "unverified"``; ölçüm var ama eşik aşıldıysa ``"violation"``). Şampiyon
-   tarafında alan yoksa yalnız mutlak eşik uygulanır (göreli kıyas atlanır).
-   Her madde ``evaluate_safety`` dönüşündeki ``checks`` sözlüğünde ayrıntılı
-   değerleriyle raporlanır; herhangi bir veto → karar ``held``.
+   tarafında ``speed_track_rms_kt`` yoksa yalnız mutlak tavan (25 kt) uygulanır;
+   şampiyonda ``max_g_land``/``max_g`` yoksa iniş G'si zaten yalnız mutlak
+   eşiktir. Her madde ``evaluate_safety`` dönüşündeki ``checks`` sözlüğünde
+   ayrıntılı değerleriyle raporlanır; herhangi bir veto → karar ``held``.
+
+   **D3 kalibrasyon notu (``SCORE_VERSION`` ``"w12-v1"`` kaldı):** İlk D2
+   tasarımında ``inis_g_ihlali`` "şampiyonun p90'ının üstünde" göreli koşulunu
+   ve ``hiz_takibi_yetersiz`` mutlak 25 kt tavanını koşulsuz içeriyordu. D3
+   gerçek duman koşusu bunların kalibre edilmemiş olduğunu gösterdi: (a)
+   20 çiftlik değerlendirmede iniş G'si p90'ı (2. en yüksek) örneklem gürültüsüyle
+   şampiyonunkinin ±0,1–0,2 G üstüne çıkabiliyor (ör. aday 2,12 vs şampiyon
+   1,98; ikisi de 3,0'ın çok altında) — plan §5 D2 A4 yalnız "iniş G'si en çok
+   3,0" der ve W10 kuralı da mutlaktır; göreli koşul kaldırıldı. (b) Gerçek A1
+   özetlerinde ``speed_track_rms_kt`` ~98–117 kt (şampiyon tabanı ~107 kt;
+   görev profili hedefleriyle uçulan hız arasındaki fark) olduğundan 25 kt
+   mutlak tavanı şampiyonun kendisi dahil herkesi veto ediyordu; tavan artık
+   yalnız şampiyon da tavanı sağlıyorsa (≤ 25 kt) uygulanır, göreli +%10 koşulu
+   her durumda geçerlidir (ilk kez kalibre edilen kural; sonuç görüldükten sonra
+   gevşetme değil, gerçek veriyle ölçülen yanlış kalibrasyonun düzeltmesi).
 
 2. **Performans — Pareto sıralaması (küçük iyi).** Ölçütler:
    ``fuel_per_nm_kg`` (mil başına yakıt, kg/nm), ``empty_kg`` (boş kütle) ve
@@ -76,11 +99,12 @@ Kural özeti (sıra katıdır: önce güvenlik, sonra performans, en son istatis
    kabul edilir (hız şartı zaten güvenlik kapısındadır).
 
    **Yavaş uçarak yakıt kazanma engeli:** (i) güvenlik kapısındaki temas hızı
-   hatası ≤ 15 kt + hız takibi (≤ 1.10 × şampiyon ve ≤ 25 kt) yavaş/off-speed
-   uçuşu veto eder; (ii) çift başına ``distance_nm`` ±%2 şartı farklı rotayı /
-   profili dışlar; (iii) yakıt çifti kapsamı ``n_fuel_pairs ≥ 0.5 × n_pairs``
-   (ve ≥ 2) olmalıdır — kapsam düşükse yakıt kanıtı yetersizdir (terfi yok;
-   kademeye göre ``need_more``/``held``).
+   hatası ≤ 15 kt + hız takibi (aday ≤ 1.10 × şampiyon; mutlak 25 kt tavanı
+   yalnız şampiyon da ≤ 25 kt ise) yavaş/off-speed uçuşu veto eder; (ii) çift
+   başına ``distance_nm`` ±%2 şartı farklı rotayı / profili dışlar; (iii) yakıt
+   çifti kapsamı ``n_fuel_pairs ≥ 0.5 × n_pairs`` (ve ≥ 2) olmalıdır — kapsam
+   düşükse yakıt kanıtı yetersizdir (terfi yok; kademeye göre
+   ``need_more``/``held``).
 
 4. **Terfi — 250 eşleştirilmiş çift (satır çifti) + %95 güven aralığı.**
    Çift farkı ``d_i = aday_fuel_per_nm_kg − şampiyon_fuel_per_nm_kg`` (negatif =
@@ -203,10 +227,15 @@ MAX_TD_SPEED_ERROR_KT: float = 15.0
 #: Temas hızı hatası (medyan mutlak) üst sınırı: 15 kt (plan §5 D2 A4 / KAPI 2).
 
 SPEED_TRACK_RMS_TOLERANCE_PCT: float = 0.10
-#: Hız takibi göreli toleransı: aday medyanı şampiyon medyanının en çok +%10'u.
+#: Hız takibi göreli toleransı: aday medyanı şampiyon medyanının en çok +%10'u
+#: (iki tarafta da ``speed_track_rms_kt`` varsa; şampiyon medyanı > 0 şartıyla).
 
 MAX_SPEED_TRACK_RMS_KT: float = 25.0
-#: Hız takibi mutlak tavanı: aday medyanı ≤ 25 kt.
+#: Hız takibi mutlak tavanı (25 kt) — KOŞULLU (D3 kalibrasyonu): yalnız
+#: şampiyonun medyanı da tavanı sağlıyorsa (≤ 25 kt) uygulanır; şampiyon kendi
+#: tabanıyla tavanı aşıyorsa (gerçek uçuşta ~107 kt) devre dışı kalır ve göreli
+#: +%10 koşulu geçerlidir. Şampiyonda metrik yoksa (eski davranış) yalnız bu
+#: tavan uygulanır.
 
 MAX_DISTANCE_REL_DIFF: float = 0.02
 #: Aynı senaryoda iki tarafın ``distance_nm`` göreli farkı en çok ±%2 (yakıt çifti şartı).
@@ -233,13 +262,15 @@ VETO_HARD_LANDING: str = "hard_landing_artisi"
 #: Aday ``hard_landing`` sayısı şampiyonunkinden fazla.
 
 VETO_LANDING_G: str = "inis_g_ihlali"
-#: Aday iniş G'si p90'ı > 3.0 ya da şampiyonun p90'ının üstünde.
+#: Aday iniş G'si p90'ı (2. en yüksek) > 3.0 — YALNIZ mutlak eşik (W10 kuralı;
+#: şampiyonun p90'ından yüksek olmak bilgi alanıdır, veto nedeni değildir).
 
 VETO_TD_SPEED: str = "temas_hizi_hatasi"
 #: Aday temas hızı medyan mutlak hatası > 15 kt ya da temas oranı düştü / ölçüm yok.
 
 VETO_SPEED_TRACK: str = "hiz_takibi_yetersiz"
-#: Aday hız takibi medyanı şampiyonunkinden +%10'dan kötü ya da > 25 kt / ölçüm yok.
+#: Aday hız takibi medyanı şampiyonunkinden +%10'dan kötü; ya da şampiyon da
+#: ≤ 25 kt iken (ya da şampiyonda metrik yokken) aday > 25 kt; ya da adayda ölçüm yok.
 
 _SAFETY_ORDER: tuple[str, ...] = (
     VETO_CRASH,
@@ -454,6 +485,8 @@ def _safety_from_pairs(
         "max_td_speed_error_kt": float(MAX_TD_SPEED_ERROR_KT),
         "speed_track_rms_tolerance_pct": float(SPEED_TRACK_RMS_TOLERANCE_PCT),
         "max_speed_track_rms_kt": float(MAX_SPEED_TRACK_RMS_KT),
+        "landing_g_relative_is_veto": False,
+        "speed_track_abs_cap_requires_incumbent_within_cap": True,
     }
     n_rows = len(cand_rows)
     if n_rows == 0:
@@ -491,7 +524,9 @@ def _safety_from_pairs(
         "delta": int(cand_hl - inc_hl),
     }
 
-    # 3) İniş G'si p90'ı (2. en yüksek) ≤ 3.0 ve şampiyonun üstüne çıkmaz.
+    # 3) İniş G'si p90'ı (2. en yüksek) ≤ 3.0 — YALNIZ mutlak eşik (W10 kuralı;
+    #    D3 kalibrasyonu: şampiyonun p90'ından yüksek olmak veto nedeni değildir,
+    #    yalnız ``relative_above`` bilgi alanında raporlanır).
     cand_land_vals = [
         value
         for row in cand_rows
@@ -521,13 +556,13 @@ def _safety_from_pairs(
 
     land_missing = cand_land is None
     land_abs = cand_land is not None and cand_land > MAX_LANDING_G + _EPS
-    land_rel = (
+    relative_above = (
         cand_land is not None
         and inc_land is not None
         and cand_land > inc_land + _EPS
     )
-    land_violated = bool(land_missing or land_abs or land_rel)
-    if land_abs or land_rel:
+    land_violated = bool(land_missing or land_abs)
+    if land_abs:
         land_status = "violation"
     elif land_missing:
         land_status = "unverified"
@@ -542,7 +577,7 @@ def _safety_from_pairs(
         "incumbent_source": inc_land_source,
         "limit_g": float(MAX_LANDING_G),
         "abs_violation": bool(land_abs),
-        "rel_violation": bool(land_rel),
+        "relative_above": bool(relative_above),
         "missing": bool(land_missing),
     }
 
@@ -586,7 +621,9 @@ def _safety_from_pairs(
         "missing": bool(td_missing),
     }
 
-    # 5) Hız takibi: medyan ≤ 1.10 × şampiyon VE ≤ 25 kt mutlak tavan.
+    # 5) Hız takibi: göreli +%10 (iki tarafta da medyan varsa) + KOŞULLU mutlak
+    #    tavan 25 kt (yalnız şampiyon da ≤ 25 kt ise; şampiyonda metrik yoksa
+    #    eski davranış: yalnız aday > 25 kt). D3 kalibrasyonu.
     cand_speed = [
         value
         for row in cand_rows
@@ -600,8 +637,13 @@ def _safety_from_pairs(
     cand_speed_median = float(statistics.median(cand_speed)) if cand_speed else None
     inc_speed_median = float(statistics.median(inc_speed)) if inc_speed else None
     speed_missing = cand_speed_median is None
+    cap_applies = (
+        inc_speed_median is None
+        or inc_speed_median <= MAX_SPEED_TRACK_RMS_KT + _EPS
+    )
     speed_abs = (
         cand_speed_median is not None
+        and cap_applies
         and cand_speed_median > MAX_SPEED_TRACK_RMS_KT + _EPS
     )
     speed_rel = (
@@ -630,6 +672,7 @@ def _safety_from_pairs(
             if inc_speed_median is None
             else float(inc_speed_median * (1.0 + SPEED_TRACK_RMS_TOLERANCE_PCT))
         ),
+        "abs_cap_applies": bool(cap_applies),
         "abs_violation": bool(speed_abs),
         "rel_violation": bool(speed_rel),
         "missing": bool(speed_missing),
@@ -667,11 +710,15 @@ def evaluate_safety(
     * ``vetoes`` — sabit sırayla veto kodları (ihlal ya da doğrulanamayan),
     * ``checks`` — her kod için ayrıntı: tarafların değerleri, eşik, ihlal
       bayrakları (``abs_violation`` / ``rel_violation`` / ``touchdown_drop`` /
-      ``missing``) ve ``status`` (``"ok"`` | ``"violation"`` | ``"unverified"``),
+      ``missing``; iniş G'sinde ``abs_violation`` + bilgi amaçlı
+      ``relative_above``; hız takibinde ``abs_cap_applies``) ve ``status``
+      (``"ok"`` | ``"violation"`` | ``"unverified"``),
     * ``n_rows`` — eşleşmiş çift sayısı, ``thresholds`` — sabit eşikler.
 
-    Veto kodları: ``crash_artisi``, ``hard_landing_artisi``, ``inis_g_ihlali``,
-    ``temas_hizi_hatasi``, ``hiz_takibi_yetersiz``.
+    Veto kodları: ``crash_artisi``, ``hard_landing_artisi``, ``inis_g_ihlali``
+    (YALNIZ mutlak: p90 > 3.0), ``temas_hizi_hatasi``, ``hiz_takibi_yetersiz``
+    (göreli +%10; mutlak 25 kt tavanı yalnız şampiyon da ≤ 25 kt ise / şampiyonda
+    metrik yoksa). Ayrıntı ve D3 kalibrasyon notu modül docstring'indedir.
     """
     match = _match_rows(candidate_rows, incumbent_rows)
     matched = match["matched"]
@@ -1228,7 +1275,8 @@ def _veto_detail_lines(safety: Mapping[str, Any]) -> list[str]:
                 f"{code}: aday p90 {_fmt(check.get('candidate_p90'))} G vs şampiyon "
                 f"{_fmt(check.get('incumbent_p90'))} G "
                 f"(eşik {_fmt(check.get('limit_g'), '.1f')} G; "
-                f"abs={check.get('abs_violation')}, rel={check.get('rel_violation')}, "
+                f"abs={check.get('abs_violation')}, "
+                f"relative_above={check.get('relative_above')}, "
                 f"missing={check.get('missing')}){suffix}"
             )
         elif code == VETO_TD_SPEED:
@@ -1245,7 +1293,8 @@ def _veto_detail_lines(safety: Mapping[str, Any]) -> list[str]:
                 f"vs şampiyon "
                 f"{_fmt(check.get('incumbent_median_kt'), '.2f')} kt (göreli sınır "
                 f"{_fmt(check.get('relative_limit_kt'), '.2f')} kt, mutlak tavan "
-                f"{_fmt(check.get('limit_kt'), '.1f')} kt){suffix}"
+                f"{_fmt(check.get('limit_kt'), '.1f')} kt, tavan uygulanır="
+                f"{check.get('abs_cap_applies')}){suffix}"
             )
         else:
             lines.append(f"{code}: {status}{suffix}")
@@ -1546,6 +1595,8 @@ def evaluate_promotion(
             "max_td_speed_error_kt": float(MAX_TD_SPEED_ERROR_KT),
             "speed_track_rms_tolerance_pct": float(SPEED_TRACK_RMS_TOLERANCE_PCT),
             "max_speed_track_rms_kt": float(MAX_SPEED_TRACK_RMS_KT),
+            "landing_g_relative_is_veto": False,
+            "speed_track_abs_cap_requires_incumbent_within_cap": True,
             "max_distance_rel_diff": float(MAX_DISTANCE_REL_DIFF),
             "min_fuel_coverage": float(MIN_FUEL_COVERAGE),
             "confidence": float(confidence),

@@ -588,6 +588,8 @@ def test_pool_count_and_seed_chain_per_generation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``count`` havuzu nesil başına uygulanır; tohum zinciri ``seed + g``dir."""
+    # W12 D3: workers = min(count, resolve_workers()); düşük çekirdekli CI'da da 4 işçi.
+    monkeypatch.setenv("EVO_WORKERS", "8")
     runners = _install_stubs(
         monkeypatch,
         {
@@ -617,7 +619,7 @@ def test_pool_count_and_seed_chain_per_generation(
     ]
     assert runners[2].calls[0]["name"] == "gen0-baseline"  # eşleştirilmiş taban
     assert runners[2].calls[0]["twin"] is True
-    assert runners[0].calls[0]["workers"] == 4  # min(count, WORKERS_CEILING)
+    assert runners[0].calls[0]["workers"] == 4  # min(count, resolve_workers()=8) (W12 D3)
     assert report["generations"][0]["seed"] == 55
     assert report["generations"][1]["seed"] == 56
 
