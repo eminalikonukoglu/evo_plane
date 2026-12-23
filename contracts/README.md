@@ -12,8 +12,9 @@ sürüm/geriye-uyum makine denetimi `tests/test_contract_compat.py`;
 `aircraft_def` 1.1.0 için `tests/test_schema_aircraft_v110.py`;
 `aircraft_def` 1.2.0 (genom v2) için `tests/test_schema_aircraft_v120.py`;
 `autopilot_def` 1.1.0 için `tests/test_schema_autopilot_v110.py`;
-`scenario` için `tests/test_schema_v110.py` ve `tests/test_schema_scenario_v120.py`;
-`flight_summary` için `tests/test_schema_v120.py`).
+`scenario` için `tests/test_schema_v110.py`, `tests/test_schema_scenario_v120.py` ve
+`tests/test_schema_scenario_v130.py`; `flight_summary` için `tests/test_schema_v120.py` ve
+`tests/test_schema_flight_summary_v130.py`).
 
 ## Sözleşme Listesi
 
@@ -86,6 +87,69 @@ Notlar:
   yeni alanlar `None` iken v1.0.0 örneğiyle bayt-bayt aynı kalır.
 
 ## Sürüm Geçmişi
+
+### `flight_summary` ve `scenario` 1.2.0 → 1.3.0 (geriye-uyumlu; 2026-12-23, W12 D2)
+
+W12 D2 (yapı taşları) dalgasında A5 tarafından yapılan iki **minor** sürüm
+artışı. Her iki şemada da değişiklikler **additive** ve **opsiyoneldir**;
+kök/alt blok `required` listeleri, mevcut alan/enum anlamları ve
+`contracts/examples/*` altındaki donmuş v1.0.0 örnekleri değişmedi.
+`contracts/versions.json` içinde `flight_summary` ve `scenario` →
+`{"current": "1.3.0", "min_accepted": "1.0.0"}` olarak güncellendi (diğer
+kökler değişmedi).
+
+**`flight_summary` 1.3.0 — yeni opsiyonel özet alanları (W12 D2 A1 üretimi; A4 D3 tüketimi):**
+
+Plan §4 ortak alan listesi + A1'in ek `landing_distance_m` alanı (A4 Pareto
+üçüncü ölçütü "iniş mesafesi"). Sekizi de `required` listesine eklenmedi;
+alan yokken eski (v1.0.0–v1.2.0) özetler değişmeden geçerlidir. Tipler
+`["number", "null"]` (ölçüm yoksa `null`; `sink_rate_ms` mevcut hâliyle
+`number` kaldı):
+
+| Alan | Tip / sınır | Anlam (üretici: `runner_jsbsim/flight.py`, `runner.py::summarize`) |
+|---|---|---|
+| `fuel_used_kg` | number ≥ 0 \| null | görev boyunca tüketilen yakıt (kg; başlangıç−bitiş) |
+| `distance_nm` | number ≥ 0 \| null | görev yer mesafesi (deniz mili; lat/lon adım toplamı) |
+| `fuel_per_nm_kg` | number ≥ 0 \| null | mil başına yakıt = `fuel_used_kg / distance_nm` (mesafe ≤ 0 ya da veri yoksa null) |
+| `td_speed_error_kt` | number \| null (işaretli, sınır yok) | `touchdown.vc_kt − 150` kt; temas yoksa null |
+| `speed_track_rms_kt` | number ≥ 0 \| null | hava fazları (1–5) hız takip RMS'i (kt; `vc − plan hız hedefi`) |
+| `alt_track_rms_ft` | number ≥ 0 \| null | hava fazları (1–5) irtifa takip RMS'i (ft; `alt − plan irtifa hedefi`) |
+| `control_saturation_frac` | number 0–1 \| null | kontrol adımlarının doygun kanal (elevator/aileron/rudder \|komut\| ≥ 0.98 ya da gaz ≤ 0.02 / ≥ 0.98) oranı |
+| `landing_distance_m` | number ≥ 0 \| null | temas noktasından rollout sonuna kadar yatay yer mesafesi (m; görev penceresi içinde; temas yoksa null) |
+
+Ayrıca `sink_rate_ms` (1.0.0'dan beri mevcut) anlamı korunur: temas anı
+batışı (m/s); temas yoksa 0.0. `runner.py::summarize` yeni alanları kw-only
+kabul eder, doğrular (negatif/sınır dışı/NaN → Türkçe `ValueError`),
+`fuel_per_nm_kg` ve `td_speed_error_kt`'yi uygun girdilerden türetir;
+`_dropped_summary` (altyapı hatası) yolu yeni alanlarda `null` / 0.0 ile
+geçerlidir.
+
+**`scenario` 1.3.0 — yeni opsiyonel `wind.turbulence` bloğu (W12 D2 A1):**
+
+`wind` altında kapalı (`additionalProperties: false`) opsiyonel nesne:
+
+- `model`: `string`, enum `["dryden"]`, varsayılan `"dryden"` (desteklenen tek
+  model; MIL-F-8785C / MIL-HDBK-1797 Dryden biçimi).
+- `intensity`: `number`, `minimum: 0`, **zorunlu** — dikey rüzgâr
+  bileşeninin standart sapması σ_w (kt); 0 = türbülans yok.
+- `seed`: `integer`, `minimum: 0`, opsiyonel — RNG tohumu; verilmezse
+  senaryonun kök `seed` alanı kullanılır.
+
+Blok yoksa eski sinüs rüzgâr/gust/shear modeli bayt-eşit kalır (v1.0.0–v1.2.0
+üretimleri bu şema altında geçerli). Tüketici
+`runner_jsbsim/turbulence.py::turbulence_from_scenario` bloğu doğrular
+(geçersiz değer Türkçe `ValueError`) ve `DrydenTurbulence` üreteci kurar.
+Üretici (`scenarios/` A3) bloğu bu dalgada varsayılan olarak yazmaz (opt-in).
+
+Kanıt testleri: `tests/test_schema_flight_summary_v130.py` (yeni alanların
+şema şekli, geçerli/geçersiz değerler, türetme senaryoları, v1.0.0 örneği +
+gerçek örnekler + `summarize` çıktısı), `tests/test_schema_scenario_v130.py`
+(turbulence geçerli/geçersiz, kapalı blok, varsayılanlar, v1.0.0/v1.1.0/v1.2.0
+ve `gen_mission_scenarios` uyumu), `tests/test_contract_compat.py`
+(`test_flight_summary_v130_is_additive_and_optional`,
+`test_scenario_v130_is_additive_and_optional`, `required` büyümemesi,
+`x-version` ↔ `versions.json`), `tests/test_w12_d2_summary_fields.py`,
+`tests/test_w12_d2_dryden.py`.
 
 ### `scenario` 1.1.0 → 1.2.0 (geriye-uyumlu; 2026-12-23, W12 D1)
 

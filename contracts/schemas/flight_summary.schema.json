@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "flight_summary.schema.json",
-  "x-version": "1.2.0",
+  "x-version": "1.3.0",
   "title": "flight_summary",
-  "description": "Görev sonucu sözleşmesi: başarı etiketi, iniş G yükü, sink rate, tailstrike, pist sapması, toparlanma süresi. ÖNEMLİ: go-around = partial_success; go-around yapan uçuş tam başarı sayılmaz (plan §2 karar #9), nihai hâlâ iniş zorunludur. Üretici: A4 (JSBSim Koşumcu) ve A6 (PX4 SITL Katmanı). Tüketici: A7 (Metrik & Kök Neden). 1.2.0: failure_reasons enum'una temassız/GA/shear kalıntı etiketleri eklendi (no_touchdown_float, goaround_abort, shear_energy_unmanaged — W4 plan §2f/A4 üretimi) ve opsiyonel touchdown temas bloğu eklendi (a4 doldurur; a9 panel4 ve a7 tüketir). Her iki ekleme de opsiyoneldir; 1.0.0-era özetler değişmeden geçerlidir.",
+  "description": "Görev sonucu sözleşmesi: başarı etiketi, iniş G yükü, sink rate, tailstrike, pist sapması, toparlanma süresi. ÖNEMLİ: go-around = partial_success; go-around yapan uçuş tam başarı sayılmaz (plan §2 karar #9), nihai hâlâ iniş zorunludur. Üretici: A4 (JSBSim Koşumcu) ve A6 (PX4 SITL Katmanı). Tüketici: A7 (Metrik & Kök Neden). 1.2.0: failure_reasons enum'una temassız/GA/shear kalıntı etiketleri eklendi (no_touchdown_float, goaround_abort, shear_energy_unmanaged — W4 plan §2f/A4 üretimi) ve opsiyonel touchdown temas bloğu eklendi (a4 doldurur; a9 panel4 ve a7 tüketir). 1.2.0 eklemeleri opsiyoneldir; 1.0.0-era özetler değişmeden geçerlidir. 1.3.0 (W12 D2, geriye-uyumlu): opsiyonel yakıt/mesafe/izleme/iniş alanları eklendi (fuel_used_kg, distance_nm, fuel_per_nm_kg, td_speed_error_kt, speed_track_rms_kt, alt_track_rms_ft, control_saturation_frac, landing_distance_m; her biri sayı ya da null). Yeni alanlar required listesine eklenmedi; eski özetler (alanlar yokken) 1.3.0 altında da geçerlidir.",
   "type": "object",
   "required": [
     "scenario_id",
@@ -92,6 +92,70 @@
       "type": "number",
       "minimum": 0,
       "description": "Opsiyonel: yaklaşma/iniş anındaki maksimum alçalma hızı (m/s)."
+    },
+    "fuel_used_kg": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Opsiyonel (1.3.0, W12 D2 A1): görev boyunca tüketilen yakıt (kg; başlangıç−bitiş). Ölçüm yoksa null."
+    },
+    "distance_nm": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Opsiyonel (1.3.0, W12 D2 A1): görev boyunca kat edilen yer mesafesi (deniz mili; lat/lon adım toplamı). Ölçüm yoksa null."
+    },
+    "fuel_per_nm_kg": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Opsiyonel (1.3.0, W12 D2 A1): mil başına yakıt (kg/nm) = fuel_used_kg / distance_nm (mesafe > 0 değilse ya da veri yoksa null)."
+    },
+    "td_speed_error_kt": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "Opsiyonel (1.3.0, W12 D2 A1): temas hızı hatası = touchdown vc_kt − 150 kt (işaretli; sınır yok, plan hedefi 150 kt). Temas yoksa null."
+    },
+    "speed_track_rms_kt": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Opsiyonel (1.3.0, W12 D2 A1): hava fazlarında (1–5) hız takip RMS'i (kt; vc − profil hız hedefi). Ölçüm yoksa null."
+    },
+    "alt_track_rms_ft": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Opsiyonel (1.3.0, W12 D2 A1): hava fazlarında (1–5) irtifa takip RMS'i (ft; alt − profil irtifa hedefi). Ölçüm yoksa null."
+    },
+    "control_saturation_frac": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Opsiyonel (1.3.0, W12 D2 A1): kontrol adımlarının herhangi bir ana kanalın doygunlukta olduğu oranı (0–1; sıfır adımda 0.0; null serbest)."
+    },
+    "landing_distance_m": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Opsiyonel (1.3.0, W12 D2 A1): temas noktasından rollout sonuna kadar kat edilen yatay yer mesafesi (m; görev penceresi içinde). Temas yoksa null."
     },
     "tailstrike": {
       "type": "boolean",

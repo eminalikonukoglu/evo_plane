@@ -7,6 +7,7 @@ Simülasyon gerektirmeyen saf yardımcılar (tohum ayrıştırma, işçi hesabı
 
 from __future__ import annotations
 
+import copy
 import json
 import sys
 from pathlib import Path
@@ -94,6 +95,8 @@ def _summary(
             "vc_kt": vc_kt,
             "timestamp": 770.0,
         }
+        # W12 D2 özet alanı (summarize() türetir): temas hızı − 150 kt.
+        data["td_speed_error_kt"] = round(vc_kt - 150.0, 2)
     return data
 
 
@@ -122,7 +125,100 @@ def test_summarize_seed_counts_rates_median_and_failures() -> None:
     empty = bg.summarize_seed(1, [], 1)
     assert empty["full"] == 0 and empty["full_rate"] == 0.0
     assert empty["touchdown_speed_kt_median"] is None
+    assert empty["td_speed_error_abs_median_kt"] is None
+    assert empty["td_speed_error_kt_n"] == 0
     assert empty["max_g"] == {"max": None, "mean": None}
+
+
+def test_summarize_seed_td_speed_error_abs_median() -> None:
+    """KAPI 2 temas hızı: medyan |td_speed_error_kt| (işaret bağımsız; None hariç)."""
+    summaries = [
+        _summary("m44-000000", "full_success", vc_kt=147.0),
+        {**_summary("m44-000001", "full_success", vc_kt=150.0), "td_speed_error_kt": -4.0},
+        {**_summary("m44-000002", "full_success", vc_kt=150.0), "td_speed_error_kt": 12.0},
+        {**_summary("m44-000003", "partial_success", reasons=["no_touchdown_float"], vc_kt=None),
+         "td_speed_error_kt": None},
+        _summary("m44-000004", "failure", 3.4, ["hard_landing"], vc_kt=170.0),
+    ]
+    out = bg.summarize_seed(44, summaries, 5)
+    # |hata| değerleri: [3, 4, 12, 20] → medyan 8.0; alanı olmayanlar (None) girmez.
+    assert out["td_speed_error_kt_n"] == 4
+    assert out["td_speed_error_abs_median_kt"] == pytest.approx(8.0)
+    assert [f["td_speed_error_kt"] for f in out["flights"]] == [-3.0, -4.0, 12.0, None, 20.0]
+    # Alan hiç yoksa (eski özetler) None güvenli.
+    legacy = [{"scenario_id": "x", "outcome": "full_success", "max_g": 2.0}]
+    old = bg.summarize_seed(1, legacy, 1)
+    assert old["td_speed_error_abs_median_kt"] is None and old["td_speed_error_kt_n"] == 0
+    assert old["flights"][0]["td_speed_error_kt"] is None
+
+
+def test_td_abs_values_skips_invalid() -> None:
+    rows = [
+        {"td_speed_error_kt": -3.5},
+        {"td_speed_error_kt": 2},
+        {"td_speed_error_kt": None},
+        {"td_speed_error_kt": True},
+        {"td_speed_error_kt": "4"},
+        {"td_speed_error_kt": float("nan")},
+        {},
+    ]
+    assert bg._td_abs_values(rows) == [3.5, 2.0]
+
+
+def test_synthesis_brief_and_synthesized_autopilot_stub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``synthesized_autopilot`` stub'ı: imza, seed ve özet alanları."""
+    import px4_twin.synthesis as synth_mod
+
+    captured: dict[str, Any] = {}
+
+    def fake_synthesize(aircraft_def: dict[str, Any], base_autopilot: dict[str, Any],
+                        *, weights: Any = None, seed: int = 0) -> dict[str, Any]:
+        captured.update({"aircraft_def": aircraft_def, "base": base_autopilot,
+                         "weights": weights, "seed": seed})
+        out = copy.deepcopy(base_autopilot)
+        out["flare_authority"] = "twin"
+        out["energy_guidance"] = {"mode": "w12"}
+        return {
+            "ok": True,
+            "autopilot_def": out,
+            "method": "structured",
+            "margins": {"ok": True, "worst_gain_margin_db": 100.0,
+                        "worst_phase_margin_deg": 81.2,
+                        "gain_margin_min_db": 6.0, "phase_margin_min_deg": 45.0},
+            "trim_points": [{"alt_ft": 500.0}],
+            "reasons": [],
+            "stage1": {"objective": 12.5, "base_objective": 20.0, "segment_calls": 96,
+                       "improved": ["flare_sink_fps"], "tuning_scenario_seed": 1005,
+                       "tuning_pool": {"seed": 1005}},
+            "stage2": {"attempted": True, "points_ok": 5, "points_total": 5,
+                       "margin_ok": True, "objective": 30.0, "selected": False,
+                       "reason": "LQR geçemedi", "segment_calls": 4, "elapsed_s": 0.1},
+            "objective": {"stage1": 12.5, "stage2": 30.0, "selected": 12.5},
+            "elapsed_s": 1.25,
+        }
+
+    monkeypatch.setattr(synth_mod, "synthesize_autopilot", fake_synthesize)
+    aircraft = bg.aircraft_definition("example")
+    autopilot_def, brief = bg.synthesized_autopilot(aircraft, seed=5)
+    assert captured["seed"] == 5 and captured["weights"] is None
+    assert captured["aircraft_def"] == aircraft
+    assert captured["base"]["name"] == "gen0-baseline"
+    assert autopilot_def["flare_authority"] == "twin"
+    assert autopilot_def["energy_guidance"] == {"mode": "w12"}
+    assert brief["ok"] is True and brief["method"] == "structured"
+    assert brief["margins"]["worst_phase_margin_deg"] == pytest.approx(81.2)
+    assert brief["trim_points"] == 1
+    assert brief["stage1"]["segment_calls"] == 96
+    assert brief["stage2"]["selected"] is False
+    assert brief["elapsed_s"] == pytest.approx(1.25)
+
+    # autopilot_def yoksa RuntimeError.
+    monkeypatch.setattr(synth_mod, "synthesize_autopilot",
+                        lambda *a, **k: {"ok": False, "reasons": ["x"], "autopilot_def": None})
+    with pytest.raises(RuntimeError, match="autopilot_def üretmedi"):
+        bg.synthesized_autopilot(aircraft, seed=0)
 
 
 def test_aggregate_gate_threshold_and_exit_condition() -> None:
@@ -245,9 +341,13 @@ def test_main_gate_writes_json_and_returns_exit_code(
     calls: list[dict[str, Any]] = []
 
     def fake_run_gate(seeds: Any, count: int, min_full: int, aircraft_name: str,
-                      aircraft_def: dict[str, Any], *, workers: Any = None) -> dict[str, Any]:
+                      aircraft_def: dict[str, Any], *, workers: Any = None,
+                      autopilot_def: Any = None, autopilot_mode: str = "default",
+                      synth_seed: Any = None, synthesis: Any = None) -> dict[str, Any]:
         calls.append({"seeds": list(seeds), "count": count, "min_full": min_full,
-                      "aircraft": aircraft_name, "workers": workers})
+                      "aircraft": aircraft_name, "workers": workers,
+                      "autopilot_def": autopilot_def, "autopilot_mode": autopilot_mode,
+                      "synth_seed": synth_seed, "synthesis": synthesis})
         return _fake_gate_payload(passed=True)
 
     monkeypatch.setattr(bg, "run_gate", fake_run_gate)
@@ -261,7 +361,8 @@ def test_main_gate_writes_json_and_returns_exit_code(
     payload = json.loads(out_path.read_text(encoding="utf-8"))
     assert payload["passed"] is True and payload["full"] == 4
     assert calls == [{"seeds": [44, 145], "count": 2, "min_full": 3,
-                      "aircraft": "example", "workers": 2}]
+                      "aircraft": "example", "workers": 2, "autopilot_def": None,
+                      "autopilot_mode": "default", "synth_seed": None, "synthesis": None}]
 
     # Eşik altı: çıkış kodu 1 (sıfırdan farklı) ve JSON yine yazılır.
     monkeypatch.setattr(bg, "run_gate", lambda *a, **k: _fake_gate_payload(passed=False))
@@ -269,6 +370,92 @@ def test_main_gate_writes_json_and_returns_exit_code(
     rc_fail = bg.main(["--mode", "gate", "--json", str(out_fail)])
     assert rc_fail == 1
     assert json.loads(out_fail.read_text(encoding="utf-8"))["passed"] is False
+
+
+def test_main_gate_synthesized_autopilot_uses_synthesis_stub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--autopilot synthesized --synth-seed N``: stub sentez + JSON autopilot alanları."""
+    import runner_jsbsim._lazy as lazy
+
+    monkeypatch.setattr(lazy, "require_jsbsim", lambda: object())
+    import px4_twin.synthesis as synth_mod
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_synthesize(aircraft_def: dict[str, Any], base_autopilot: dict[str, Any],
+                        *, weights: Any = None, seed: int = 0) -> dict[str, Any]:
+        calls.append({"seed": seed, "base_name": base_autopilot["name"],
+                      "aircraft_id": aircraft_def["aircraft_id"]})
+        out = copy.deepcopy(base_autopilot)
+        out["flare_authority"] = "twin"
+        out["energy_guidance"] = {"mode": "w12"}
+        out["gains"]["fw_pitch_alt_kp"] = 0.0005
+        return {
+            "ok": True, "autopilot_def": out, "method": "structured",
+            "margins": {"ok": True, "worst_gain_margin_db": 100.0,
+                        "worst_phase_margin_deg": 81.2},
+            "trim_points": [], "reasons": [],
+            "stage1": {"objective": 1.0, "base_objective": 2.0, "segment_calls": 96},
+            "stage2": {"attempted": True, "points_ok": 5, "points_total": 5,
+                       "margin_ok": True, "selected": False, "reason": None},
+            "objective": {"selected": 1.0}, "elapsed_s": 0.5,
+        }
+
+    monkeypatch.setattr(synth_mod, "synthesize_autopilot", fake_synthesize)
+    captured: list[dict[str, Any]] = []
+
+    def fake_run_gate(seeds: Any, count: int, min_full: int, aircraft_name: str,
+                      aircraft_def: dict[str, Any], *, workers: Any = None,
+                      autopilot_def: Any = None, autopilot_mode: str = "default",
+                      synth_seed: Any = None, synthesis: Any = None) -> dict[str, Any]:
+        captured.append({"autopilot_def": autopilot_def, "autopilot_mode": autopilot_mode,
+                         "synth_seed": synth_seed, "synthesis": synthesis})
+        payload = _fake_gate_payload(passed=True)
+        payload.update({
+            "autopilot": autopilot_mode,
+            "synth_seed": synth_seed,
+            "td_speed_error_abs_median_kt": 3.4,
+            "synthesis": synthesis,
+        })
+        return payload
+
+    monkeypatch.setattr(bg, "run_gate", fake_run_gate)
+    out_path = tmp_path / "synth.json"
+    rc = bg.main([
+        "--mode", "gate", "--autopilot", "synthesized", "--synth-seed", "7",
+        "--seeds", "44,145", "--count", "1", "--min-full", "1", "--workers", "1",
+        "--json", str(out_path),
+    ])
+    assert rc == 0
+    assert calls == [{"seed": 7, "base_name": "gen0-baseline",
+                      "aircraft_id": "jet_f16class_g000"}]
+    assert len(captured) == 1
+    got = captured[0]
+    assert got["autopilot_mode"] == "synthesized" and got["synth_seed"] == 7
+    assert got["autopilot_def"]["flare_authority"] == "twin"
+    assert got["autopilot_def"]["gains"]["fw_pitch_alt_kp"] == 0.0005
+    assert got["autopilot_def"] is not None
+    assert got["synthesis"]["ok"] is True and got["synthesis"]["method"] == "structured"
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    assert payload["autopilot"] == "synthesized" and payload["synth_seed"] == 7
+    assert payload["td_speed_error_abs_median_kt"] == pytest.approx(3.4)
+    assert payload["synthesis"]["margins"]["worst_phase_margin_deg"] == pytest.approx(81.2)
+
+    # Sentez autopilot_def üretmezse çıkış kodu 2 (kullanım hatası) + stderr mesajı.
+    monkeypatch.setattr(synth_mod, "synthesize_autopilot",
+                        lambda *a, **k: {"ok": False, "reasons": ["yok"], "autopilot_def": None})
+    rc_bad = bg.main(["--mode", "gate", "--autopilot", "synthesized",
+                      "--json", str(tmp_path / "bad.json")])
+    assert rc_bad == 2
+    # symmetry/static-thrust otopilot kullanmaz → synthesized kullanım hatası (2).
+    rc_mode = bg.main(["--mode", "symmetry", "--autopilot", "synthesized",
+                       "--json", str(tmp_path / "bad2.json")])
+    assert rc_mode == 2
+    # Negatif synth seed → argparse hatası (2).
+    with pytest.raises(SystemExit) as excinfo:
+        bg.main(["--mode", "gate", "--synth-seed", "-1"])
+    assert excinfo.value.code == 2
 
 
 def test_main_all_aggregates_modes_and_exit_code(

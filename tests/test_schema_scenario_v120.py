@@ -75,11 +75,16 @@ def _scenario_with_failure(failure: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_version_is_1_2_0_and_versions_json_updated(validator: Draft202012Validator) -> None:
-    """Şema x-version 1.2.0; versions.json current 1.2.0, min_accepted 1.0.0."""
+    """W12 D2: şema 1.3.0 (x-version 1.3.0; versions.json current 1.3.0).
+
+    Eski pin 1.2.0 idi; 1.3.0 geriye-uyumlu minor sürümdür (1.2.0'ın
+    engine_scope alanı ve v1.0.0/v1.1.0 üretimleri aynen geçerli) — bkz.
+    ``tests/test_schema_scenario_v130.py``.
+    """
     schema = validator.schema
-    assert schema.get("x-version") == "1.2.0"
+    assert schema.get("x-version") == "1.3.0"
     versions = _load_json(VERSIONS_PATH)
-    assert versions["scenario"] == {"current": "1.2.0", "min_accepted": "1.0.0"}
+    assert versions["scenario"] == {"current": "1.3.0", "min_accepted": "1.0.0"}
 
 
 def test_failure_engine_scope_schema_shape() -> None:

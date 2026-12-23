@@ -169,6 +169,14 @@ def summarize(
     crash_cause: str | None = None,
     infra_failure: bool = False,
     infra_error: str | None = None,
+    fuel_used_kg: float | None = None,
+    distance_nm: float | None = None,
+    fuel_per_nm_kg: float | None = None,
+    td_speed_error_kt: float | None = None,
+    speed_track_rms_kt: float | None = None,
+    alt_track_rms_ft: float | None = None,
+    control_saturation_frac: float = 0.0,
+    landing_distance_m: float | None = None,
 ) -> dict[str, Any]:
     """Bir senaryonun ``flight_summary`` kaydını üretir (A4 → A7 sözleşmesi).
 
@@ -188,6 +196,36 @@ def summarize(
     (``CRASH_CAUSES`` üyesi ya da None), ``infra_failure`` (bool; izole edilmiş
     uçuş istisnası/watchdog düşmesi = True — sözleşme adı ``"infra_failure"``)
     ve yalnız altyapı hatasında ``infra_error`` (kısa istisna metni).
+
+    W12 D2 A1 özet alanları (plan §4; isimler birebir; additive — A4 D3
+    kullanır, A5 şemaya ekler; mevcut alanlar ve outcome mantığı değişmez):
+
+    * ``fuel_used_kg`` — başlangıç−bitiş yakıt (kg; tank enjeksiyonu /
+      ``fuel_end_lbs`` ile aynı kütle muhasebesi). Verilmezse None.
+    * ``distance_nm`` — görev boyunca kat edilen yer mesafesi (deniz mili;
+      ardışık temiz lat/lon adımlarının equirectangular toplamı). None olabilir.
+    * ``fuel_per_nm_kg`` — ``fuel_used_kg / distance_nm`` (kg/nm); mesafe
+      ≤ 0 ya da veri yoksa None. Çağıran vermezse ikisinden türetilir.
+    * ``td_speed_error_kt`` — ``touchdown_speed_kt − 150.0`` (işaretli, kt;
+      plan hedefi 150 kt). Temas yoksa None; ``touchdown`` bloğu verilmiş ve
+      değer açıkça geçilmemişse ``touchdown.vc_kt − 150.0`` olarak türetilir.
+    * ``sink_rate_ms`` — mevcut alan: temas anı batışı (m/s; temas penceresi
+      ortalaması). Geriye uyum ve şema (number, minimum 0) için temas
+      olmayan uçuşta 0.0 kalır (yeni bir alan değildir; ``touchdown``
+      bloğunun yokluğu temas olmadığını gösterir).
+    * ``speed_track_rms_kt`` — hava fazlarında (1–5; kalkış/yer fazı 0 hariç,
+      temas sonrası rollout hariç) ``vc − vc_hedef(profil)`` RMS'i (kt).
+    * ``alt_track_rms_ft`` — aynı fazlarda ``alt − irtifa_hedefi(profil)``
+      RMS'i (ft).
+    * ``control_saturation_frac`` — kontrol adımlarının herhangi bir ana
+      kanalı (elevator/aileron/rudder |komut| ≥ 0.98 ya da gaz ≤ 0.02 /
+      ≥ 0.98) doygunlukta olduğu oran (0–1; sıfır adımda 0.0).
+    * ``landing_distance_m`` — W12 D2 ek alanı (A4 Pareto üçüncü ölçütü
+      "iniş mesafesi"): temas noktasından rollout sonuna (durmaya/pencere
+      sonuna) kadar kat edilen yatay yer mesafesi (m); temas yoksa None.
+
+    Altyapı hatası yolu (``_dropped_summary``) güvenlidir: yeni alanlar
+    None / 0.0 kalır, doğrulama geçer.
     """
     if outcome not in OUTCOMES:
         allowed = ", ".join(OUTCOMES)
@@ -208,6 +246,53 @@ def summarize(
         raise ValueError(
             f"bilinmeyen crash_cause: {crash_cause!r} (izinli: {list(CRASH_CAUSES)})"
         )
+    # W12 D2 yeni özet alanlarının doğrulaması (None serbest; sayı sonlu ve
+    # fiziksel aralıkta olmalı — sessiz maskeleme yok).
+    for label, value, allow_none in (
+        ("fuel_used_kg", fuel_used_kg, True),
+        ("distance_nm", distance_nm, True),
+        ("fuel_per_nm_kg", fuel_per_nm_kg, True),
+        ("td_speed_error_kt", td_speed_error_kt, True),
+        ("speed_track_rms_kt", speed_track_rms_kt, True),
+        ("alt_track_rms_ft", alt_track_rms_ft, True),
+        ("control_saturation_frac", control_saturation_frac, False),
+        ("landing_distance_m", landing_distance_m, True),
+    ):
+        if value is None:
+            if not allow_none:
+                raise ValueError(f"{label} None olamaz")
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{label} sayı olmalı: {value!r}")  # noqa: TRY004
+        if not math.isfinite(float(value)):
+            raise ValueError(f"{label} sonlu olmalı: {value!r}")
+        if label in (
+            "fuel_used_kg",
+            "distance_nm",
+            "speed_track_rms_kt",
+            "alt_track_rms_ft",
+            "landing_distance_m",
+        ) and float(value) < 0.0:
+            raise ValueError(f"{label} negatif olamaz: {value!r}")
+        if label == "fuel_per_nm_kg" and float(value) < 0.0:
+            raise ValueError(f"{label} negatif olamaz: {value!r}")
+        if label == "control_saturation_frac" and not 0.0 <= float(value) <= 1.0:
+            raise ValueError(f"{label} [0, 1] dışında: {value!r}")
+    safe_distance = None if distance_nm is None else float(distance_nm)
+    safe_fuel = None if fuel_used_kg is None else float(fuel_used_kg)
+    if fuel_per_nm_kg is None:
+        if safe_fuel is not None and safe_distance is not None and safe_distance > 0.0:
+            fuel_per_nm_kg = safe_fuel / safe_distance
+    elif safe_distance is not None and safe_distance <= 0.0:
+        fuel_per_nm_kg = None
+    if (
+        td_speed_error_kt is None
+        and isinstance(touchdown, dict)
+        and isinstance(touchdown.get("vc_kt"), (int, float))
+        and not isinstance(touchdown.get("vc_kt"), bool)
+        and math.isfinite(float(touchdown["vc_kt"]))
+    ):
+        td_speed_error_kt = float(touchdown["vc_kt"]) - 150.0
     # W10 sözleşme tutarlılığı: özet max_g = max(100 Hz uçuş max'ı, temas
     # ±0,5 sn 120 Hz iniş G'si) — hard_landing eşiği (land_nz > 3.0) ile
     # özet G aynı ölçüme dayanır. Çağıran yalnız ham uçuş max'ı + iniş G'si
@@ -216,6 +301,10 @@ def summarize(
     effective_max_g = max(
         float(max_g), flight_max_g, 0.0 if max_g_land is None else float(max_g_land)
     )
+
+    def _rounded(value: float | None, digits: int) -> float | None:
+        return None if value is None else round(float(value), digits)
+
     summary: dict[str, Any] = {
         "scenario_id": scenario["scenario_id"],
         "tier": "tier1",
@@ -230,6 +319,20 @@ def summarize(
         "tailstrike": tailstrike,
         "runway_deviation_m": runway_deviation_m,
         "recovery_time_s": recovery_time_s,
+        "fuel_used_kg": _rounded(safe_fuel, 3),
+        "distance_nm": _rounded(safe_distance, 4),
+        "fuel_per_nm_kg": _rounded(fuel_per_nm_kg, 5),
+        "td_speed_error_kt": _rounded(td_speed_error_kt, 2),
+        "speed_track_rms_kt": _rounded(
+            None if speed_track_rms_kt is None else float(speed_track_rms_kt), 3
+        ),
+        "alt_track_rms_ft": _rounded(
+            None if alt_track_rms_ft is None else float(alt_track_rms_ft), 2
+        ),
+        "control_saturation_frac": round(float(control_saturation_frac), 5),
+        "landing_distance_m": _rounded(
+            None if landing_distance_m is None else float(landing_distance_m), 2
+        ),
     }
     if infra_error is not None:
         summary["infra_error"] = infra_error
@@ -510,6 +613,14 @@ def worker_entry(
                     max_g_land=metrics.get("max_g_land"),
                     max_g_flight=metrics.get("max_g_flight"),
                     crash_cause=metrics.get("crash_cause"),
+                    fuel_used_kg=metrics.get("fuel_used_kg"),
+                    distance_nm=metrics.get("distance_nm"),
+                    fuel_per_nm_kg=metrics.get("fuel_per_nm_kg"),
+                    td_speed_error_kt=metrics.get("td_speed_error_kt"),
+                    speed_track_rms_kt=metrics.get("speed_track_rms_kt"),
+                    alt_track_rms_ft=metrics.get("alt_track_rms_ft"),
+                    control_saturation_frac=metrics.get("control_saturation_frac", 0.0),
+                    landing_distance_m=metrics.get("landing_distance_m"),
                 )
                 break
             except Exception as exc:  # noqa: BLE001 — senaryo bazlı izolasyon

@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "scenario.schema.json",
-  "x-version": "1.2.0",
+  "x-version": "1.3.0",
   "title": "scenario",
-  "description": "Senaryo kaydı sözleşmesi: rüzgâr + gust + shear, kütle, CG kayması, arıza enjeksiyonu ve görev faz profili. Üretici: A3 (Senaryo Üretici, grid + Monte Carlo hibrit). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur. v1.1.0 (geriye-uyumlu): opsiyonel payload.margin_kg, failure.onset_phase enum'una 'descent' ve opsiyonel phases görev-faz detay dizisi eklendi. v1.2.0 (geriye-uyumlu, W12 D1): failure.engine_scope enum ['single','all'] (varsayılan 'single' = tek motor kaybı; 'all' = eski toplam itki kaybı) opsiyonel alan olarak eklendi; tüm eklemeler opsiyonel olduğundan v1.0.0/v1.1.0 üretimleri bu şema altında geçerli kalır.",
+  "description": "Senaryo kaydı sözleşmesi: rüzgâr + gust + shear, kütle, CG kayması, arıza enjeksiyonu ve görev faz profili. Üretici: A3 (Senaryo Üretici, grid + Monte Carlo hibrit). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur. v1.1.0 (geriye-uyumlu): opsiyonel payload.margin_kg, failure.onset_phase enum'una 'descent' ve opsiyonel phases görev-faz detay dizisi eklendi. v1.2.0 (geriye-uyumlu, W12 D1): failure.engine_scope enum ['single','all'] (varsayılan 'single' = tek motor kaybı; 'all' = eski toplam itki kaybı) opsiyonel alan olarak eklendi. v1.3.0 (geriye-uyumlu, W12 D2): wind.turbulence opsiyonel bloğu (tohumlu Dryden türbülansı: model enum ['dryden'] varsayılan 'dryden', intensity >= 0 zorunlu, seed tam sayı >= 0 opsiyonel) eklendi; blok yoksa eski sinüs rüzgâr/gust/shear modeli bayt-eşit kalır. Tüm eklemeler opsiyonel olduğundan v1.0.0/v1.1.0/v1.2.0 üretimleri bu şema altında geçerli kalır.",
   "type": "object",
   "required": [
     "scenario_id",
@@ -77,6 +77,34 @@
               "type": "number",
               "minimum": 0,
               "description": "Shear katmanının üst irtifası (metre); altında rüzgâr profili değişir."
+            }
+          }
+        },
+        "turbulence": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Opsiyonel (v1.3.0, W12 D2 A1): tohumlu Dryden türbülansı; ortalama rüzgâr/gust/shear modelinin ÜZERİNE eklenir (tüketici: runner_jsbsim/turbulence.py::turbulence_from_scenario). Blok yoksa eski sinüs modeli bayt-eşit kalır. Örnek: {\"model\": \"dryden\", \"intensity\": 3.0, \"seed\": 12345}.",
+          "required": [
+            "intensity"
+          ],
+          "properties": {
+            "model": {
+              "type": "string",
+              "enum": [
+                "dryden"
+              ],
+              "default": "dryden",
+              "description": "Türbülans modeli; desteklenen tek değer 'dryden' (MIL-F-8785C / MIL-HDBK-1797 biçimi). Varsayılan 'dryden'."
+            },
+            "intensity": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Türbülans şiddeti: dikey rüzgâr bileşeninin standart sapması σ_w (knot; >= 0, zorunlu). 0 = türbülans yok (üreteç sıfır döndürür)."
+            },
+            "seed": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "RNG tohumu (negatif olmayan tam sayı; opsiyonel — verilmezse senaryonun 'seed' alanı kullanılır). Aynı tohum aynı rüzgâr dizisini üretir."
             }
           }
         }

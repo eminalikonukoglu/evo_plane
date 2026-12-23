@@ -18,6 +18,11 @@ sürümlerini taşır. Bu modül README'deki sürüm kuralını makine denetimin
 * ``scenario`` 1.2.0 (W12 D1) additive kalır: ``failure.engine_scope``
   opsiyonel enum ``["single", "all"]`` (varsayılan ``"single"``); ``required``
   kümeleri büyümedi, donmuş v1.0.0 örneği ve v1.1.0 örneği geçerli.
+* ``scenario`` 1.3.0 (W12 D2) additive kalır: ``wind.turbulence`` opsiyonel
+  kapalı nesne (``intensity`` zorunlu ≥ 0; ``model`` enum ``["dryden"]``;
+  ``seed`` tam sayı ≥ 0); ``flight_summary`` 1.3.0 additive kalır: sekiz yeni
+  opsiyonel nullable sayı alanı (``fuel_used_kg`` ... ``landing_distance_m``);
+  ``required`` kümeleri büyümedi.
 
 Kanıt testleri: ``tests/test_contracts.py`` (şema-örnek eşleşmesi),
 ``tests/test_schema_aircraft_v110.py`` (v1.1.0 pinleri),
@@ -342,11 +347,12 @@ def test_aircraft_def_v110_sample_still_valid_under_v120() -> None:
 
 
 def test_scenario_v120_is_additive_and_optional() -> None:
-    """scenario 1.2.0 (W12 D1) additive: failure.engine_scope opsiyonel, required büyümedi."""
-    versions: dict[str, dict[str, str]] = _load_json(VERSIONS_PATH)
-    assert versions["scenario"] == {"current": "1.2.0", "min_accepted": "1.0.0"}
+    """scenario 1.2.0 (W12 D1) kazanımı korunur: failure.engine_scope opsiyonel.
+
+    W12 D2'de scenario 1.3.0'a yükseldi (wind.turbulence additive); 1.2.0'ın
+    required kümeleri ve engine_scope şekli değişmedi.
+    """
     schema: dict[str, Any] = _load_json(_schema_path("scenario"))
-    assert schema.get("x-version") == "1.2.0"
     root = _node_at(schema, "")
     assert root is not None
     assert set(root.get("required", [])) == FROZEN_REQUIRED_V100["scenario"][""]
@@ -360,6 +366,72 @@ def test_scenario_v120_is_additive_and_optional() -> None:
     assert spec["enum"] == ["single", "all"]
     assert spec["default"] == "single"
     assert "engine_scope" not in failure.get("required", [])
+
+
+def test_scenario_v130_is_additive_and_optional() -> None:
+    """scenario 1.3.0 (W12 D2) additive: wind.turbulence opsiyonel, required büyümedi."""
+    versions: dict[str, dict[str, str]] = _load_json(VERSIONS_PATH)
+    assert versions["scenario"] == {"current": "1.3.0", "min_accepted": "1.0.0"}
+    schema: dict[str, Any] = _load_json(_schema_path("scenario"))
+    assert schema.get("x-version") == "1.3.0"
+    root = _node_at(schema, "")
+    wind = _node_at(schema, "properties/wind")
+    assert root is not None and wind is not None
+    assert set(root.get("required", [])) == FROZEN_REQUIRED_V100["scenario"][""]
+    assert set(wind.get("required", [])) == FROZEN_REQUIRED_V100["scenario"][
+        "properties/wind"
+    ]
+    assert "turbulence" in wind["properties"]
+    assert "turbulence" not in wind.get("required", [])
+    turb = wind["properties"]["turbulence"]
+    assert turb["type"] == "object"
+    assert turb.get("additionalProperties") is False
+    assert turb.get("required") == ["intensity"]
+    assert set(turb["properties"]) == {"model", "intensity", "seed"}
+    assert turb["properties"]["model"]["enum"] == ["dryden"]
+    assert turb["properties"]["model"]["default"] == "dryden"
+    assert turb["properties"]["intensity"]["type"] == "number"
+    assert turb["properties"]["intensity"]["minimum"] == 0
+    assert turb["properties"]["seed"]["type"] == "integer"
+    assert turb["properties"]["seed"]["minimum"] == 0
+
+
+def test_flight_summary_v130_is_additive_and_optional() -> None:
+    """flight_summary 1.3.0 (W12 D2) additive: 8 yeni alan opsiyonel/nullable."""
+    versions: dict[str, dict[str, str]] = _load_json(VERSIONS_PATH)
+    assert versions["flight_summary"] == {"current": "1.3.0", "min_accepted": "1.0.0"}
+    schema: dict[str, Any] = _load_json(_schema_path("flight_summary"))
+    assert schema.get("x-version") == "1.3.0"
+    root = _node_at(schema, "")
+    assert root is not None
+    assert set(root.get("required", [])) == FROZEN_REQUIRED_V100["flight_summary"][""]
+    new_fields = (
+        "fuel_used_kg",
+        "distance_nm",
+        "fuel_per_nm_kg",
+        "td_speed_error_kt",
+        "speed_track_rms_kt",
+        "alt_track_rms_ft",
+        "control_saturation_frac",
+        "landing_distance_m",
+    )
+    for field in new_fields:
+        assert field in root["properties"], f"flight_summary.{field} şemada yok"
+        assert field not in root.get("required", []), f"{field} zorunlu olamaz (additive)"
+        spec = root["properties"][field]
+        assert spec["type"] == ["number", "null"], f"{field} nullable number olmalı"
+        assert isinstance(spec.get("description"), str) and spec["description"]
+    assert root["properties"]["td_speed_error_kt"].get("minimum") is None
+    assert root["properties"]["td_speed_error_kt"].get("maximum") is None
+    for field in ("fuel_used_kg", "distance_nm", "fuel_per_nm_kg", "speed_track_rms_kt",
+                  "alt_track_rms_ft", "landing_distance_m"):
+        assert root["properties"][field]["minimum"] == 0, field
+    assert root["properties"]["control_saturation_frac"]["minimum"] == 0
+    assert root["properties"]["control_saturation_frac"]["maximum"] == 1
+    # 1.2.0'dan gelen sink_rate_ms (number >= 0, null değil) ve touchdown bloğu korunur.
+    assert root["properties"]["sink_rate_ms"]["type"] == "number"
+    assert root["properties"]["sink_rate_ms"]["minimum"] == 0
+    assert "touchdown" in root["properties"]
 
 
 def test_examples_directory_is_exactly_the_contract_set() -> None:

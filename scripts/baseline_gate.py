@@ -37,6 +37,19 @@ senaryo başına paralel koşar (varsayılan işçi: ``min(max(1, cpu − 4),
 uçuş sayısı)``; ``--workers`` ile değiştirilir). Varyant havuz başlamadan
 ana süreçte bir kez hazırlanır (önbellek ısınması; işçiler önbellekten okur).
 
+**W12 D2 — ``--autopilot {default,synthesized}`` + ``--synth-seed``:** gate
+(ve continuity) ölçümü taban otopilot ``DEFAULT_AUTOPILOT_DEF`` (``default``,
+varsayılan) yerine KAPI 2 "sentez" ölçümü için
+``px4_twin.synthesis.synthesize_autopilot(aircraft_def, DEFAULT_AUTOPILOT_DEF,
+seed=--synth-seed)`` çıktısının ``autopilot_def``'i ile koşulabilir
+(``synthesized``; varsayılan ``--synth-seed 0``). JSON üst düzeyinde
+``autopilot`` (``"default"`` | ``"synthesized"``), ``synth_seed`` (int | None)
+ve sentezlide ``synthesis`` özeti (ok/method/objective/margins/stage1/stage2/
+elapsed_s) taşınır. Gate özeti ayrıca KAPI 2 "temas hızı" satırı için
+``per_seed[].td_speed_error_abs_median_kt`` ve üst düzey
+``td_speed_error_abs_median_kt`` (tüm uçuşların medyan |td_speed_error_kt|)
+alanlarını raporlar; her uçuş kaydı ``td_speed_error_kt`` taşır.
+
 Çıkış kodları: 0 geçti, 1 eşik altı (kapı başarısız), 2 kullanım hatası ya
 da eksik simülasyon bağımlılığı (``jsbsim``).
 
@@ -45,6 +58,9 @@ Kullanım::
     python scripts/baseline_gate.py --mode gate --seeds 44,145 --count 20 \\
         --min-full 38 --json artifacts/w12_gate1/gate.json
     python scripts/baseline_gate.py --mode all --json artifacts/w12_gate1/gate1.json
+    python scripts/baseline_gate.py --mode gate --autopilot synthesized \\
+        --seeds 44,145 --count 20 --min-full 38 --workers 20 \\
+        --json artifacts/w12_gate2/default_synth_gate.json
 """
 
 from __future__ import annotations
@@ -73,6 +89,9 @@ DEFAULT_COUNT: int = 20
 DEFAULT_MIN_FULL: int = 38
 DEFAULT_MAX_DIFF: int = 1
 DEFAULT_AIRCRAFT: str = "example"
+DEFAULT_AUTOPILOT: str = "default"
+DEFAULT_SYNTH_SEED: int = 0
+AUTOPILOT_MODES: tuple[str, ...] = ("default", "synthesized")
 GATE_RUNS_DEFAULTS: tuple[str, ...] = ("gate", "continuity", "symmetry", "static-thrust", "all")
 
 SYMMETRY_THROTTLE: float = 0.5
@@ -166,6 +185,101 @@ def _median(values: Sequence[float]) -> float | None:
     if len(ordered) % 2:
         return ordered[mid]
     return 0.5 * (ordered[mid - 1] + ordered[mid])
+
+
+def _synthesis_brief(result: Any) -> dict[str, Any]:
+    """``synthesize_autopilot`` dönüşünü JSON'a uygun kısa sentez özetine çevirir."""
+    if not isinstance(result, dict):
+        return {"ok": False, "method": None, "reasons": ["sentez sözlük dönmedi"]}
+    margins_raw = result.get("margins") if isinstance(result.get("margins"), dict) else {}
+    stage1_raw = result.get("stage1") if isinstance(result.get("stage1"), dict) else None
+    stage2_raw = result.get("stage2") if isinstance(result.get("stage2"), dict) else None
+
+    def _num(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value)
+
+    brief: dict[str, Any] = {
+        "ok": bool(result.get("ok", False)),
+        "method": result.get("method"),
+        "reasons": [str(item) for item in (result.get("reasons") or [])],
+        "margins": {
+            "ok": bool(margins_raw.get("ok", False)),
+            "worst_gain_margin_db": _num(margins_raw.get("worst_gain_margin_db")),
+            "worst_phase_margin_deg": _num(margins_raw.get("worst_phase_margin_deg")),
+            "gain_margin_min_db": _num(margins_raw.get("gain_margin_min_db")),
+            "phase_margin_min_deg": _num(margins_raw.get("phase_margin_min_deg")),
+        },
+        "trim_points": len(result.get("trim_points") or []),
+        "objective": (
+            copy.deepcopy(result.get("objective"))
+            if isinstance(result.get("objective"), dict)
+            else None
+        ),
+        "elapsed_s": _num(result.get("elapsed_s")),
+    }
+    if stage1_raw is not None:
+        brief["stage1"] = {
+            "objective": _num(stage1_raw.get("objective")),
+            "base_objective": _num(stage1_raw.get("base_objective")),
+            "segment_calls": stage1_raw.get("segment_calls"),
+            "improved": list(stage1_raw.get("improved") or []),
+            "tuning_scenario_seed": stage1_raw.get("tuning_scenario_seed"),
+            "tuning_pool": copy.deepcopy(stage1_raw.get("tuning_pool")),
+        }
+    if stage2_raw is not None:
+        brief["stage2"] = {
+            "attempted": bool(stage2_raw.get("attempted", False)),
+            "points_ok": stage2_raw.get("points_ok"),
+            "points_total": stage2_raw.get("points_total"),
+            "margin_ok": bool(stage2_raw.get("margin_ok", False)),
+            "objective": _num(stage2_raw.get("objective")),
+            "selected": bool(stage2_raw.get("selected", False)),
+            "reason": stage2_raw.get("reason"),
+            "segment_calls": stage2_raw.get("segment_calls"),
+            "elapsed_s": _num(stage2_raw.get("elapsed_s")),
+        }
+    return brief
+
+
+def synthesized_autopilot(
+    aircraft_def: dict[str, Any], *, seed: int = DEFAULT_SYNTH_SEED
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """KAPI 2 sentez otopilotu: ``synthesize_autopilot(aircraft_def, DEFAULT, seed)``.
+
+    Returns:
+        ``(autopilot_def, synthesis_brief)``. Sentez ``autopilot_def``
+        üretemezse ``RuntimeError`` (çağıran kullanım hatası olarak raporlar).
+    """
+    from px4_twin.synthesis import synthesize_autopilot
+    from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
+
+    result = synthesize_autopilot(
+        copy.deepcopy(dict(aircraft_def)),
+        copy.deepcopy(dict(DEFAULT_AUTOPILOT_DEF)),
+        seed=int(seed),
+    )
+    autopilot_def = result.get("autopilot_def") if isinstance(result, dict) else None
+    if not isinstance(autopilot_def, dict):
+        reasons = result.get("reasons") if isinstance(result, dict) else None
+        # Sözleşme: sentez çıktısı eksikse çağıran kullanım hatası (rc 2) raporlar.
+        raise RuntimeError(f"sentez autopilot_def üretmedi: {reasons}")  # noqa: TRY004
+    return copy.deepcopy(autopilot_def), _synthesis_brief(result)
+
+
+def _td_abs_values(summaries: Sequence[dict[str, Any]]) -> list[float]:
+    """Özetlerdeki temas hızı hatalarının (``td_speed_error_kt``) mutlak değerleri."""
+    values: list[float] = []
+    for summary in summaries:
+        error = summary.get("td_speed_error_kt")
+        if (
+            isinstance(error, (int, float))
+            and not isinstance(error, bool)
+            and math.isfinite(float(error))
+        ):
+            values.append(abs(float(error)))
+    return values
 
 
 def _infra_failure_summary(scenario: dict[str, Any], exc: BaseException) -> dict[str, Any]:
@@ -309,6 +423,7 @@ def summarize_seed(
     reasons: dict[str, int] = {}
     speeds: list[float] = []
     gs: list[float] = []
+    td_abs = _td_abs_values(summaries)
     flights: list[dict[str, Any]] = []
     for summary in summaries:
         outcome = str(summary.get("outcome"))
@@ -331,6 +446,15 @@ def summarize_seed(
             and math.isfinite(float(vc_kt))
         ):
             speeds.append(float(vc_kt))
+        td_error = summary.get("td_speed_error_kt")
+        if (
+            isinstance(td_error, bool)
+            or not isinstance(td_error, (int, float))
+            or not math.isfinite(float(td_error))
+        ):
+            td_error = None
+        else:
+            td_error = float(td_error)
         flights.append(
             {
                 "scenario_id": summary.get("scenario_id"),
@@ -338,6 +462,7 @@ def summarize_seed(
                 "failure_reasons": summary_reasons,
                 "max_g": max_g,
                 "touchdown_vc_kt": vc_kt,
+                "td_speed_error_kt": td_error,
                 "infra_failure": bool(summary.get("infra_failure", False)),
             }
         )
@@ -345,6 +470,7 @@ def summarize_seed(
     partial = outcomes.get("partial_success", 0)
     failure = outcomes.get("failure", 0)
     median_speed = _median(speeds)
+    median_abs_td = _median(td_abs)
     return {
         "seed": int(seed),
         "count": int(count),
@@ -356,6 +482,10 @@ def summarize_seed(
         "failure_reasons": dict(sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0]))),
         "touchdown_speed_kt_median": round(median_speed, 3) if median_speed is not None else None,
         "touchdown_speed_kt_n": len(speeds),
+        "td_speed_error_abs_median_kt": (
+            round(median_abs_td, 3) if median_abs_td is not None else None
+        ),
+        "td_speed_error_kt_n": len(td_abs),
         "max_g": {
             "max": round(max(gs), 4) if gs else None,
             "mean": round(sum(gs) / len(gs), 4) if gs else None,
@@ -393,6 +523,9 @@ def run_gate(
     *,
     workers: int | None = None,
     autopilot_def: dict[str, Any] | None = None,
+    autopilot_mode: str = DEFAULT_AUTOPILOT,
+    synth_seed: int | None = None,
+    synthesis: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """KAPI 1 taban kapısı: tohum başına ``count`` uçuş (gerçek JSBSim)."""
     from scenarios.mission import gen_mission_scenarios
@@ -400,6 +533,7 @@ def run_gate(
     started = time.perf_counter()
     variant = _prewarm_variant(aircraft_def)
     per_seed: list[dict[str, Any]] = []
+    all_summaries: list[dict[str, Any]] = []
     effective = 0
     for seed in seeds:
         scenarios = gen_mission_scenarios(int(count), seed=int(seed))
@@ -407,21 +541,31 @@ def run_gate(
         summaries = run_flights(
             scenarios, aircraft_def, workers=workers, autopilot_def=autopilot_def
         )
+        all_summaries.extend(summaries)
         per_seed.append(summarize_seed(int(seed), summaries, int(count)))
     totals = aggregate_gate(per_seed, min_full=min_full)
-    return {
+    overall_abs_td = _median(_td_abs_values(all_summaries))
+    payload: dict[str, Any] = {
         "mode": "gate",
         "aircraft": aircraft_name,
         "aircraft_id": variant.get("aircraft_id"),
+        "autopilot": autopilot_mode,
+        "synth_seed": None if synth_seed is None else int(synth_seed),
         "variant": variant,
         "seeds": [int(seed) for seed in seeds],
         "count": int(count),
         **totals,
+        "td_speed_error_abs_median_kt": (
+            round(overall_abs_td, 3) if overall_abs_td is not None else None
+        ),
         "per_seed": per_seed,
         "workers": effective,
         "elapsed_s": round(time.perf_counter() - started, 2),
         "generated_at": _utc_now(),
     }
+    if synthesis is not None:
+        payload["synthesis"] = copy.deepcopy(synthesis)
+    return payload
 
 
 # --------------------------------------------------------------------------- continuity
@@ -546,6 +690,9 @@ def run_continuity(
     workers: int | None = None,
     autopilot_def: dict[str, Any] | None = None,
     max_diff: int = DEFAULT_MAX_DIFF,
+    autopilot_mode: str = DEFAULT_AUTOPILOT,
+    synth_seed: int | None = None,
+    synthesis: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Seyir 450 vs 449 kt: aynı ``count`` senaryoda süreklilik ölçümü."""
     from scenarios.mission import gen_mission_scenarios
@@ -567,10 +714,12 @@ def run_continuity(
     evaluation = evaluate_continuity(
         scenarios_a, scenarios_b, summaries_a, summaries_b, max_diff=max_diff
     )
-    return {
+    payload: dict[str, Any] = {
         "mode": "continuity",
         "aircraft": aircraft_name,
         "aircraft_id": variant.get("aircraft_id"),
+        "autopilot": autopilot_mode,
+        "synth_seed": None if synth_seed is None else int(synth_seed),
         "seed": int(seed),
         "count": int(count),
         "flights": len(combined),
@@ -581,6 +730,9 @@ def run_continuity(
         "elapsed_s": round(time.perf_counter() - started, 2),
         "generated_at": _utc_now(),
     }
+    if synthesis is not None:
+        payload["synthesis"] = copy.deepcopy(synthesis)
+    return payload
 
 
 # --------------------------------------------------------------------------- motor probu
@@ -783,8 +935,12 @@ def _print_summary(mode: str, payload: dict[str, Any]) -> None:
         )
         return
     if mode == "gate":
+        autopilot_label = payload.get("autopilot", DEFAULT_AUTOPILOT)
+        if autopilot_label == "synthesized":
+            autopilot_label = f"synthesized (seed={payload.get('synth_seed')})"
         print(
             f"== gate == uçak {payload.get('aircraft')} ({payload.get('aircraft_id')}) · "
+            f"otopilot {autopilot_label} · "
             f"{payload['flights']} uçuş · {payload['workers']} işçi · "
             f"{payload['elapsed_s']} sn"
         )
@@ -793,6 +949,7 @@ def _print_summary(mode: str, payload: dict[str, Any]) -> None:
                 f"  tohum {item['seed']}: full {item['full']}/{item['count']} · "
                 f"partial {item['partial']} · failure {item['failure']} · "
                 f"medyan temas {item['touchdown_speed_kt_median']} kt · "
+                f"medyan |hata| {item.get('td_speed_error_abs_median_kt')} kt · "
                 f"max G {item['max_g']['max']} · "
                 f"sebepler {json.dumps(item['failure_reasons'], ensure_ascii=False)}"
             )
@@ -804,6 +961,7 @@ def _print_summary(mode: str, payload: dict[str, Any]) -> None:
         print(
             f"  TOPLAM: full {payload['full']}/{payload['flights']} "
             f"({100.0 * payload['full_rate']:.1f}%) · eşik {payload['min_full']} · "
+            f"medyan |hata| {payload.get('td_speed_error_abs_median_kt')} kt · "
             f"{'GEÇTİ' if payload['passed'] else 'KALDI'}"
         )
     elif mode == "continuity":
@@ -900,6 +1058,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"continuity için izinli en çok farklı uçuş (varsayılan {DEFAULT_MAX_DIFF})",
     )
     parser.add_argument(
+        "--autopilot",
+        choices=AUTOPILOT_MODES,
+        default=DEFAULT_AUTOPILOT,
+        help=(
+            "gate/continuity otopilotu: default (DEFAULT_AUTOPILOT_DEF) ya da "
+            "synthesized (W12 D2 KAPI 2: synthesize_autopilot(aircraft_def, DEFAULT, "
+            "seed=--synth-seed))"
+        ),
+    )
+    parser.add_argument(
+        "--synth-seed",
+        type=int,
+        default=DEFAULT_SYNTH_SEED,
+        help=f"--autopilot synthesized için sentez tohumu (varsayılan {DEFAULT_SYNTH_SEED})",
+    )
+    parser.add_argument(
         "--json",
         default=None,
         help="JSON çıktı yolu (verilmezse <repo>/artifacts/w12_gate1/<mode>.json)",
@@ -917,11 +1091,24 @@ def _run_mode(
     aircraft_name: str,
     aircraft_def: dict[str, Any],
     max_diff: int,
+    autopilot_def: dict[str, Any] | None = None,
+    autopilot_mode: str = DEFAULT_AUTOPILOT,
+    synth_seed: int | None = None,
+    synthesis: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Tek ölçüm kipini koşar ve JSON sözlüğünü döndürür."""
     if mode == "gate":
         return run_gate(
-            seeds, count, min_full, aircraft_name, aircraft_def, workers=workers
+            seeds,
+            count,
+            min_full,
+            aircraft_name,
+            aircraft_def,
+            workers=workers,
+            autopilot_def=autopilot_def,
+            autopilot_mode=autopilot_mode,
+            synth_seed=synth_seed,
+            synthesis=synthesis,
         )
     if mode == "continuity":
         return run_continuity(
@@ -930,7 +1117,11 @@ def _run_mode(
             aircraft_name,
             aircraft_def,
             workers=workers,
+            autopilot_def=autopilot_def,
             max_diff=max_diff,
+            autopilot_mode=autopilot_mode,
+            synth_seed=synth_seed,
+            synthesis=synthesis,
         )
     if mode in ("symmetry", "static-thrust") and aircraft_name == "example":
         # İki motorlu itki ölçütleri (simetri, 2×76000 N statik itki) W12 D1
@@ -963,6 +1154,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--max-diff negatif olamaz")
     if args.workers is not None and args.workers < 1:
         parser.error("--workers en az 1 olmalı")
+    if args.synth_seed < 0:
+        parser.error("--synth-seed negatif olamaz")
+    if args.autopilot == "synthesized" and args.mode in ("symmetry", "static-thrust"):
+        print(
+            "Hata: --autopilot synthesized yalnız gate, continuity ve all kiplerinde "
+            "kullanılır (symmetry/static-thrust otopilot kullanmaz).",
+            file=sys.stderr,
+        )
+        return 2
     try:
         aircraft_def = aircraft_definition(args.aircraft)
     except ValueError as exc:
@@ -976,6 +1176,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ImportError as exc:
         print(f'Hata: {exc} (pip install -e ".[sim]")', file=sys.stderr)
         return 2
+
+    autopilot_def: dict[str, Any] | None = None
+    synthesis: dict[str, Any] | None = None
+    synth_seed: int | None = None
+    if args.autopilot == "synthesized":
+        synth_seed = int(args.synth_seed)
+        try:
+            autopilot_def, synthesis = synthesized_autopilot(aircraft_def, seed=synth_seed)
+        except Exception as exc:  # noqa: BLE001 — sentez hatası kullanım hatası olarak raporlanır
+            print(
+                f"Hata: otopilot sentezi başarısız: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+        print(
+            f"otopilot sentezi: method={synthesis.get('method')} ok={synthesis.get('ok')} "
+            f"seed={synth_seed} süre={synthesis.get('elapsed_s')} sn"
+        )
 
     started = time.perf_counter()
     mode = args.mode
@@ -992,11 +1210,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     aircraft_name=args.aircraft,
                     aircraft_def=aircraft_def,
                     max_diff=args.max_diff,
+                    autopilot_def=autopilot_def,
+                    autopilot_mode=args.autopilot,
+                    synth_seed=synth_seed if name in ("gate", "continuity") else None,
+                    synthesis=synthesis if name in ("gate", "continuity") else None,
                 )
             payload: dict[str, Any] = {
                 "mode": "all",
                 "aircraft": args.aircraft,
                 "aircraft_id": aircraft_def.get("aircraft_id"),
+                "autopilot": args.autopilot,
+                "synth_seed": synth_seed,
                 "seeds": list(seeds),
                 "count": args.count,
                 "min_full": args.min_full,
@@ -1005,6 +1229,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "elapsed_s": round(time.perf_counter() - started, 2),
                 "generated_at": _utc_now(),
             }
+            if synthesis is not None:
+                payload["synthesis"] = copy.deepcopy(synthesis)
         else:
             payload = _run_mode(
                 mode,
@@ -1015,6 +1241,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 aircraft_name=args.aircraft,
                 aircraft_def=aircraft_def,
                 max_diff=args.max_diff,
+                autopilot_def=autopilot_def,
+                autopilot_mode=args.autopilot,
+                synth_seed=synth_seed,
+                synthesis=synthesis,
             )
     except ImportError as exc:
         print(f'Hata: {exc} (pip install -e ".[sim]")', file=sys.stderr)

@@ -161,9 +161,14 @@ def _assert_invalid(validator: Draft202012Validator, instance: Any, label: str) 
 
 
 def test_version_is_1_2_0(validator: Draft202012Validator) -> None:
-    """Şema sürümü koordinatör onaylı 1.2.0'a yükseltilmiş olmalıdır."""
+    """W12 D2: şema sürümü 1.3.0'a yükseltilmiştir (1.2.0 alanları korunur).
+
+    Eski pin x-version == "1.2.0" idi; 1.3.0 geriye-uyumlu minor sürümdür
+    (v1.2.0 enum/touchdown bloğu ve v1.0.0/v1.1.0 örnekleri aynen geçerli) —
+    bkz. ``tests/test_schema_flight_summary_v130.py``.
+    """
     schema_version: object = validator.schema.get("x-version")
-    assert schema_version == "1.2.0", f"beklenen x-version 1.2.0, bulunan: {schema_version}"
+    assert schema_version == "1.3.0", f"beklenen x-version 1.3.0, bulunan: {schema_version}"
 
 
 # ---------------------------------------------------------------------------

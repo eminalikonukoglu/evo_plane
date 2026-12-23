@@ -22,6 +22,16 @@ yoktu. Bu modül zincire şampiyon (champion) kuralını ekler:
   uçuş-başı skor farkı (``delta_flight_score``), standart hata (``se``) ve tek
   yönlü kesin McNemar ``p_value`` üretir.
 
+W12 D2 A4 ekleri (``orchestrator.selection_w12``; W10 fonksiyonları/imzaları
+DEĞİŞMEDEN yanında durur, bu modülden yeniden dışa açılır): ``SCORE_VERSION =
+"w12-v1"`` güvenlik kapısı (``evaluate_safety``: ``crash_artisi``,
+``hard_landing_artisi``, ``inis_g_ihlali``, ``temas_hizi_hatasi``,
+``hiz_takibi_yetersiz``), Pareto sıralaması (``pareto_rank`` /
+``pareto_dominates``), ortak tamamlanan çiftlerde yakıt seti
+(``collect_fuel_pairs``) ve 250/500 kademeli güven aralıklı terfi kararı
+(``evaluate_promotion``). W10 ``score``/``decide_promotion``/``multigen``
+akışı bu eklerden etkilenmez; D3'te yeni yol ``--strategy`` ile bağlanır.
+
 W10 skor dengesi (``docs/w10_full_analysis.md`` §5 + A4 bulguları):
 
 Eski formül G'yi 3.0 altında ödüllendiriyor, partial'a 0.5 ağırlık veriyor,
@@ -74,18 +84,77 @@ from dataclasses import dataclass
 from typing import Any
 
 from metrics.strategy import MAX_G_LIMIT
+from orchestrator.selection_w12 import (
+    CONFIRM_PAIRS,
+    DECISION_HELD,
+    DECISION_NEED_MORE,
+    DECISION_PROMOTED,
+    ESCALATE_PAIRS,
+    LEGACY_SCORE_VERSION,
+    MAX_DISTANCE_REL_DIFF,
+    MAX_LANDING_G,
+    MAX_SPEED_TRACK_RMS_KT,
+    MAX_TD_SPEED_ERROR_KT,
+    MIN_FUEL_COVERAGE,
+    NEED_MORE,
+    PARETO_CRITERIA,
+    PARETO_OPTIONAL,
+    PARETO_REQUIRED,
+    SCORE_VERSION,
+    SPEED_TRACK_RMS_TOLERANCE_PCT,
+    VETO_CRASH,
+    VETO_HARD_LANDING,
+    VETO_LANDING_G,
+    VETO_SPEED_TRACK,
+    VETO_TD_SPEED,
+    W12_BOOTSTRAP_SAMPLES,
+    W12_BOOTSTRAP_SEED,
+    W12_CONFIDENCE,
+    collect_fuel_pairs,
+    ensure_compatible_score_version,
+    evaluate_promotion,
+    evaluate_safety,
+    pareto_dominates,
+    pareto_rank,
+    score_version_of,
+)
 
 __all__ = [
+    "CONFIRM_PAIRS",
+    "DECISION_HELD",
+    "DECISION_NEED_MORE",
+    "DECISION_PROMOTED",
+    "ESCALATE_PAIRS",
     "GRAY",
     "G_HARD",
     "G_TARGET",
     "HOLD",
+    "LEGACY_SCORE_VERSION",
+    "MAX_DISTANCE_REL_DIFF",
+    "MAX_LANDING_G",
+    "MAX_SPEED_TRACK_RMS_KT",
+    "MAX_TD_SPEED_ERROR_KT",
+    "MIN_FUEL_COVERAGE",
+    "NEED_MORE",
+    "PARETO_CRITERIA",
+    "PARETO_OPTIONAL",
+    "PARETO_REQUIRED",
     "PROMOTE",
     "PROMOTION_MARGIN",
     "PROMOTION_MARGIN_PCT",
     "PROMOTION_Z",
     "ROBUST_G_TOP_N",
+    "SCORE_VERSION",
+    "SPEED_TRACK_RMS_TOLERANCE_PCT",
     "TAILSTRIKE_PENALTY_RATE",
+    "VETO_CRASH",
+    "VETO_HARD_LANDING",
+    "VETO_LANDING_G",
+    "VETO_SPEED_TRACK",
+    "VETO_TD_SPEED",
+    "W12_BOOTSTRAP_SAMPLES",
+    "W12_BOOTSTRAP_SEED",
+    "W12_CONFIDENCE",
     "WEIGHT_MAX_G",
     "WEIGHT_PARTIAL",
     "WEIGHT_SUCCESS",
@@ -94,11 +163,18 @@ __all__ = [
     "CompositeScore",
     "PromotionDecision",
     "classify_promotion",
+    "collect_fuel_pairs",
     "composite_score",
     "decide_promotion",
+    "ensure_compatible_score_version",
+    "evaluate_promotion",
+    "evaluate_safety",
     "paired_outcome_stats",
+    "pareto_dominates",
+    "pareto_rank",
     "robust_max_g",
     "score",
+    "score_version_of",
     "second_highest",
     "tailstrike_component",
 ]

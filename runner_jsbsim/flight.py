@@ -111,6 +111,7 @@ from typing import Any
 from px4_twin.channel_map import F16_CHANNEL_MAP, FcsRole, validate_mapping
 from px4_twin.controller import DEFAULT_GAINS, PX4Twin
 from runner_jsbsim._lazy import require_jsbsim
+from runner_jsbsim.turbulence import turbulence_from_scenario
 from scenarios.mission import FULL_MISSION, mission_total_s
 
 __all__ = [
@@ -202,6 +203,20 @@ HARD_NZ: float = 3.0
 CRASH_SINK_MS: float = 6.0
 RUNWAY_HALF_WIDTH_M: float = 200.0
 TAILSTRIKE_THETA_DEG: float = 12.0
+
+TD_TARGET_SPEED_KT: float = 150.0
+#: W12 D2 plan §9 temas hızı hedefi (kt): ``td_speed_error_kt =
+#: touchdown_speed_kt − 150.0`` (işaretli; plan hedefi 150 kt).
+
+SATURATION_THRESHOLD: float = 0.98
+#: W12 D2 ``control_saturation_frac`` eşiği: elevator/aileron/rudder için
+#: |komut| ≥ 0.98; gaz için ≤ 0.02 (rölanti) ya da ≥ 0.98 (tam).
+
+THROTTLE_IDLE_THRESHOLD: float = 0.02
+#: W12 D2 gaz kanalı alt doygunluk eşiği (``control_saturation_frac``).
+
+METERS_PER_NM: float = 1852.0
+#: W12 D2 ``distance_nm`` birimi (deniz mili = 1852 m).
 
 LANDING_GRACE_S: float = 30.0
 #: İniş ek süresi (sn): görev sim süresi (MISSION_END_S = 760 sn) dolduğunda
@@ -1138,8 +1153,167 @@ def prepare_aircraft_variant(aircraft_def: dict[str, Any]) -> dict[str, Any]:
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
-    """``v`` değerini [lo, hi] aralığına çeker."""
-    return max(lo, min(v, hi))
+    """``v`` değerini [lo, hi] aralığına çeker (sıcak yolda dallanma)."""
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+
+# W12 D2 A1 hız (S11): kanal → (lo, hi) önbelleği; _write sıcak yolda
+# F16_CHANNEL_MAP/rol sorgusu ve _clamp çağrısı yapmaz (davranış birebir).
+_CHANNEL_BOUNDS: dict[str, tuple[float, float]] = {
+    channel.name: (
+        (0.0, 1.0) if channel.role is FcsRole.THROTTLE else (-1.0, 1.0)
+    )
+    for channel in F16_CHANNEL_MAP
+    if channel.drivable
+}
+_THROTTLE_CHANNEL: str = "fcs/throttle-cmd-norm"
+
+
+class _StateReader:
+    """FDM durum okumasını tek seferde yapan önbellekli okuyucu (S11 hız).
+
+    JSBSim ``FGPropertyNode`` tutamaçları bir kez çözülür; sıcak döngüde
+    ``node.get_double_value()`` (``get_property_value``'dan ~10× hızlı)
+    kullanılır. Sahte FDM'lerde (``get_property_manager`` yok) eski
+    ``get_property_value`` yoluna düşer.
+    """
+
+    __slots__ = ("_nodes", "fdm")
+
+    NAMES: tuple[str, ...] = (
+        "simulation/sim-time-sec",
+        "position/h-sl-ft",
+        "position/h-agl-ft",
+        "velocities/vt-fps",
+        "velocities/vc-kts",
+        "velocities/h-dot-fps",
+        "attitude/phi-rad",
+        "attitude/theta-rad",
+        "attitude/psi-rad",
+        "velocities/p-rad_sec",
+        "velocities/q-rad_sec",
+        "velocities/r-rad_sec",
+        "accelerations/n-pilot-z-norm",
+        "position/lat-gc-deg",
+        "position/long-gc-deg",
+        "aero/beta-deg",
+        "aero/alpha-rad",
+        "gear/gear-cmd-norm",
+        "gear/gear-pos-norm",
+    )
+
+    def __init__(self, fdm: Any) -> None:
+        self.fdm = fdm
+        nodes: list[Any] | None = None
+        pm_get = getattr(fdm, "get_property_manager", None)
+        if callable(pm_get):
+            try:
+                pm = pm_get()
+                if pm is not None:
+                    found = [pm.get_node(name, False) for name in self.NAMES]
+                    if all(node is not None for node in found):
+                        nodes = found
+            except Exception:  # noqa: BLE001 — sahte/eksik FDM: eski yola düş
+                nodes = None
+        self._nodes = nodes
+
+    def read(self) -> list[float]:
+        """19 ham durum değerini tek listede döndürür (``NAMES`` sırası)."""
+        nodes = self._nodes
+        if nodes is not None:
+            return [node.get_double_value() for node in nodes]
+        getter = self.fdm.get_property_value
+        return [float(getter(name)) for name in self.NAMES]
+
+
+def _state_from_raw(
+    raw: list[float], failure: dict[str, Any], rng: random.Random
+) -> dict[str, float]:
+    """Ham durumdan ``_read_state`` ile birebir aynı (gürültülü) sözlüğü kurar.
+
+    ``_read_state``'in tek okuma başına düşen gürültü çekiliş sırası AYNEN
+    korunur (hdot, phi, theta, psi, q, beta, alpha, alt, vc) — böylece
+    sensor_noise senaryolarında rastgelelik akışı ve sonuçlar değişmez;
+    yalnız FDM özellik okuması adım başına iki yerine bir kez yapılır.
+    """
+    (
+        sim_t,
+        alt_sl,
+        agl,
+        vt,
+        vc_kts,
+        hdot,
+        phi,
+        theta,
+        psi,
+        p,
+        q,
+        rr,
+        nz,
+        lat,
+        lon,
+        beta,
+        alpha,
+        gear_cmd,
+        gear_pos,
+    ) = raw
+    gear_up = 1.0 if (gear_cmd < 0.5 and gear_pos < 0.5) else 0.0
+    if failure.get("type") != "sensor_noise":
+        # Hızlı yol (gürültü yok): sözlük doğrudan kurulur, gauss çağrılmaz.
+        return {
+            "t": sim_t,
+            "alt": alt_sl,
+            "agl": agl,
+            "vt": vt,
+            "vc": vc_kts * KT2FPS,
+            "hdot": hdot,
+            "phi": phi,
+            "theta": theta,
+            "psi": psi,
+            "p": p,
+            "q": q,
+            "r": rr,
+            "nz": nz,
+            "lat": lat,
+            "lon": lon,
+            "beta": beta,
+            "alpha": alpha,
+            "gear_up": gear_up,
+        }
+    severity = float(failure.get("severity", 0.0))
+
+    def noisy(value: float, scale: float) -> float:
+        if scale <= 0.0:
+            return value
+        return value + rng.gauss(0.0, scale * severity)
+
+    state = {
+        "t": sim_t,
+        "alt": alt_sl,
+        "agl": agl,
+        "vt": vt,
+        "vc": vc_kts * KT2FPS,
+        "hdot": noisy(hdot, 2.0),
+        "phi": noisy(phi, 0.01),
+        "theta": noisy(theta, 0.01),
+        "psi": noisy(psi, 0.008),
+        "p": p,
+        "q": noisy(q, 0.01),
+        "r": rr,
+        "nz": nz,
+        "lat": lat,
+        "lon": lon,
+        "beta": noisy(beta, 0.5),
+        "alpha": noisy(alpha, 0.008),
+        "gear_up": gear_up,
+    }
+    state["alt"] = noisy(alt_sl, NOISE_SCALE_BARO_FT)
+    state["vc"] = noisy(vc_kts, NOISE_SCALE_AIRSPEED_KT) * KT2FPS
+    return state
 
 
 def _wrap_pi(a: float) -> float:
@@ -1194,6 +1368,34 @@ def _apply_twin_commands(
     işleri taban otopilotun ``step``'inde kalır (önce yazılır, ikiz bunların
     ÜZERİNE yazar).
     """
+    if fdm is not ap._fdm_ref:
+        ap._bind_fdm(fdm)
+    write_fast = ap._write_fast
+    if write_fast is not None:
+        # S11 hızlı yol: (düğüm, lo, hi) tablosu doğrudan yazılır (doğrulama
+        # aynı: harita dışı kanal KeyError, sonlu olmayan değer ValueError).
+        for channel, value in cmds.items():
+            entry = write_fast.get(channel)
+            if entry is None:
+                raise KeyError(
+                    f"kanal haritasına göre sürülemez: {channel!r} "
+                    f"(sürülebilir: {list(DRIVABLE_FCS_CHANNELS)})"
+                )
+            value_f = float(value)
+            if not math.isfinite(value_f):
+                raise ValueError(f"ikiz komutu sonlu değil: {channel!r} → {value!r}")
+            node, lo, hi = entry
+            if value_f < lo:
+                value_f = lo
+            elif value_f > hi:
+                value_f = hi
+            if channel == _THROTTLE_CHANNEL and ap.engine_count > 1:
+                # Çok motorlu gaz fan-out'u (skaler + her motor [i]) _write
+                # ortak yolundadır (W12 D1) — hızlı yol bunu atlamaz.
+                ap._write(fdm, channel, value_f)
+                continue
+            node.set_double_value(value_f)
+        return
     for channel, value in cmds.items():
         value_f = float(value)
         if not math.isfinite(value_f):
@@ -1481,6 +1683,60 @@ class _BaselineAutopilot:
         #: ``flap_gear`` gecikmeli uzama rampasının başlangıç sim-süresi.
         self._gear_frozen_cmd: float | None = None
         #: ``flap_gear`` tam kilitlenmede kolun donduğu konum (0..1).
+        # W12 D2 A1 hız (S11) önbellekleri — davranış/sonuç birebir aynı:
+        # arıza alanları adım başına yeniden okunmaz; JSBSim özellik düğümleri
+        # (FGPropertyNode) FDM başına bir kez çözülür; süzgeç alfa katsayıları
+        # dt başına bir kez hesaplanır.
+        self._ftype = str(failure.get("type", "none"))
+        self._sev = float(failure.get("severity", 0.0))
+        self._fdm_ref: Any = None
+        self._write_nodes: dict[str, Any] | None = None
+        self._write_fast: dict[str, tuple[Any, float, float]] | None = None
+        self._alpha_dt: float | None = None
+        self._alpha_e: float = 0.0
+        self._alpha_thr: float = 0.0
+        self._alpha_hdot: float = 0.0
+
+    def _bind_fdm(self, fdm: Any) -> None:
+        """FDM özellik düğümlerini bir kez çözer (yoksa eski yola düşülür)."""
+        self._fdm_ref = fdm
+        self._write_nodes = None
+        self._write_fast = None
+        pm_get = getattr(fdm, "get_property_manager", None)
+        if not callable(pm_get):
+            return
+        try:
+            pm = pm_get()
+            if pm is None:
+                return
+            names = list(DRIVABLE_FCS_CHANNELS) + [
+                "gear/gear-cmd-norm",
+                "fcs/throttle-cmd-norm[0]",
+            ]
+            for index in range(self.engine_count):
+                names.append(f"fcs/throttle-cmd-norm[{index}]")
+                names.append(f"propulsion/engine[{index}]/set-running")
+            table: dict[str, Any] = {}
+            for name in names:
+                node = pm.get_node(name, False)
+                if node is None:
+                    return
+                table[name] = node
+            # fcs/brake-cmd stok katalogda yok (JSBSim'de ilk yazımda
+            # oluşturulur); düğümü varsa hızlı yola eklenir, yoksa o kanal
+            # set_property_value ile yazılır (davranış aynı).
+            brake_node = pm.get_node("fcs/brake-cmd", False)
+            if brake_node is not None:
+                table["fcs/brake-cmd"] = brake_node
+            self._write_nodes = table
+            self._write_fast = {
+                name: (node, *_CHANNEL_BOUNDS[name])
+                for name, node in table.items()
+                if name in _CHANNEL_BOUNDS
+            }
+        except Exception:  # noqa: BLE001 — sahte/eksik FDM: eski yola düş
+            self._write_nodes = None
+            self._write_fast = None
 
     def _flare_gain(self, keys: tuple[str, ...], default: float) -> float:
         """Opsiyonel flare parametresini okur; tanımsız/pozitif değilse sabiti döner.
@@ -1546,28 +1802,49 @@ class _BaselineAutopilot:
         motorlar komut edilen gazda kalır (varsayılan engine[0] tek kayıp;
         ``engine_scope="all"`` tüm motorlar).
         """
-        if channel not in _DRIVABLE_SET:
+        if fdm is not self._fdm_ref:
+            self._bind_fdm(fdm)
+        table = self._write_nodes
+        bounds = _CHANNEL_BOUNDS.get(channel)
+        if bounds is None:
             raise KeyError(
                 f"kanal haritasına göre sürülemez: {channel!r} "
                 f"(sürülebilir: {list(DRIVABLE_FCS_CHANNELS)})"
             )
-        role = F16_CHANNEL_MAP.get(channel).role
-        lo, hi = (0.0, 1.0) if role is FcsRole.THROTTLE else (-1.0, 1.0)
-        clamped = _clamp(value, lo, hi)
-        if channel == "fcs/throttle-cmd-norm" and self.engine_count > 1:
+        lo, hi = bounds
+        if lo <= value <= hi:
+            clamped = value
+        else:
+            clamped = max(lo, min(value, hi))
+        if channel == _THROTTLE_CHANNEL and self.engine_count > 1:
             failed = self._engine_fail_indices
             decay = self._engine_fail_decay
             cmd0 = clamped * decay if 0 in failed else clamped
-            fdm.set_property_value(channel, cmd0)
-            fdm.set_property_value("fcs/throttle-cmd-norm[0]", cmd0)
-            for index in range(1, self.engine_count):
-                cmd_i = clamped * decay if index in failed else clamped
-                fdm.set_property_value(
-                    f"fcs/throttle-cmd-norm[{index}]",
-                    min(ENGINE_THROTTLE_FANOUT_GAIN * cmd_i, ENGINE_THROTTLE_FANOUT_GAIN),
-                )
+            if table is not None:
+                table[channel].set_double_value(cmd0)
+                table["fcs/throttle-cmd-norm[0]"].set_double_value(cmd0)
+                for index in range(1, self.engine_count):
+                    cmd_i = clamped * decay if index in failed else clamped
+                    scaled = ENGINE_THROTTLE_FANOUT_GAIN * cmd_i
+                    scaled = min(scaled, ENGINE_THROTTLE_FANOUT_GAIN)
+                    table[f"fcs/throttle-cmd-norm[{index}]"].set_double_value(scaled)
+            else:
+                fdm.set_property_value(channel, cmd0)
+                fdm.set_property_value("fcs/throttle-cmd-norm[0]", cmd0)
+                for index in range(1, self.engine_count):
+                    cmd_i = clamped * decay if index in failed else clamped
+                    fdm.set_property_value(
+                        f"fcs/throttle-cmd-norm[{index}]",
+                        min(
+                            ENGINE_THROTTLE_FANOUT_GAIN * cmd_i,
+                            ENGINE_THROTTLE_FANOUT_GAIN,
+                        ),
+                    )
             return
-        fdm.set_property_value(channel, clamped)
+        if table is not None:
+            table[channel].set_double_value(clamped)
+        else:
+            fdm.set_property_value(channel, clamped)
 
     def _filt(self, key: str, value: float, tau: float, dt: float) -> float:
         """Komutu 1. derece alçak geçirenden geçirir (tau saniye, dt adım süresi)."""
@@ -1585,8 +1862,8 @@ class _BaselineAutopilot:
         oranlarını korur: adım-başı sabitler ``dt / DT`` oranıyla ölçeklenir
         (``dt == DT`` iken davranış birebir.taban çizgisidir).
         """
-        ftype = str(self.failure.get("type", "none"))
-        sev = float(self.failure.get("severity", 0.0))
+        ftype = self._ftype
+        sev = self._sev
         ft = float(s.get("failure_t", 1e9))
         #: Arıza başlangıç sim-süresi (yoksa 1e9): spool-down/rampa saati.
         phase = int(s["phase"])
@@ -1594,15 +1871,25 @@ class _BaselineAutopilot:
         alt, agl = s["alt"], s["agl"]
         vc, vt, hdot = s["vc"], s["vt"], s["hdot"]
         theta, phi, p, q, r = s["theta"], s["phi"], s["p"], s["q"], s["r"]
+        if dt != self._alpha_dt:
+            # S11: süzgeç alfa katsayıları dt başına bir kez (formüller aynı).
+            self._alpha_dt = dt
+            self._alpha_e = 1.0 - math.exp(-dt / 0.08)
+            self._alpha_thr = 1.0 - math.exp(-dt / 0.25)
+            self._alpha_hdot = 1.0 - math.exp(
+                -max(dt, 0.0) / FLARE_HDOT_FILTER_TAU_S
+            )
         # W10 flare servosu hdot LPF'si (τ = 0,15 sn): ham hdot sensor_noise
         # gürültüsünü doğrudan servo burun komutuna taşıyıp ~5,7 ft hover
         # üretiyordu; yeni _read_state anahtarı EKLENMEDEN burada süzülür.
         if self._hdot_lpf is None:
             self._hdot_lpf = hdot
         else:
-            alpha_hdot = 1.0 - math.exp(-max(dt, 0.0) / FLARE_HDOT_FILTER_TAU_S)
-            self._hdot_lpf += alpha_hdot * (hdot - self._hdot_lpf)
+            self._hdot_lpf += self._alpha_hdot * (hdot - self._hdot_lpf)
         hdot_filt = self._hdot_lpf
+        if fdm is not self._fdm_ref:
+            self._bind_fdm(fdm)
+        table = self._write_nodes
         on_ground = agl < 5.6 and t > 1.0
         td_time = s.get("td_time", -1.0)
         # s["td_time"] MUTLAK temas zamanidir (run_flight m["td_t"] = t atar;
@@ -1627,7 +1914,10 @@ class _BaselineAutopilot:
             # propulsion/engine[i]/set-running = 1 (tek motorda engine[0]
             # yazımı eski davranışla birebir aynı).
             for index in range(self.engine_count):
-                fdm.set_property_value(f"propulsion/engine[{index}]/set-running", 1)
+                if table is not None:
+                    table[f"propulsion/engine[{index}]/set-running"].set_double_value(1)
+                else:
+                    fdm.set_property_value(f"propulsion/engine[{index}]/set-running", 1)
             self.engine_started = True
 
         thr_cap = THR_MIL
@@ -1692,7 +1982,10 @@ class _BaselineAutopilot:
             r_cmd = _clamp(0.4 * psi_err - 0.5 * r, -0.25, 0.25)
             if agl > 150.0:
                 self.gear_state = 0.0
-            fdm.set_property_value("gear/gear-cmd-norm", self.gear_state)
+            if table is not None:
+                table["gear/gear-cmd-norm"].set_double_value(self.gear_state)
+            else:
+                fdm.set_property_value("gear/gear-cmd-norm", self.gear_state)
         else:  # fazlar 1..5 ortak iskelet
             if phase == 1:  # TIRMANIS
                 # Eşik profil TIRMANIS hızı + 30 kt (varsayılan 350 + 30 = 380
@@ -1874,7 +2167,10 @@ class _BaselineAutopilot:
                 gear_cmd = self._gear_ramp(t, sev)
             else:
                 gear_cmd = 1.0
-            fdm.set_property_value("gear/gear-cmd-norm", gear_cmd)
+            if table is not None:
+                table["gear/gear-cmd-norm"].set_double_value(gear_cmd)
+            else:
+                fdm.set_property_value("gear/gear-cmd-norm", gear_cmd)
             fast = vc > (self.spd_targets[phase] + 15.0) * KT2FPS
             sb = 1.0 if (fast and phase >= 4) else 0.0
             self._write(fdm, "fcs/speedbrake-cmd-norm", sb)
@@ -1972,9 +2268,19 @@ class _BaselineAutopilot:
         if on_ground:  # yuvarlanmada burun tekeri yön tutuşu (her fazda)
             steer = _clamp(3.2 * psi_err - 1.0 * r - 0.020 * s["cross"], -0.7, 0.7)
 
-        elev_out = self._filt("e", e_cmd, 0.08, dt)
-        self._write(fdm, "fcs/elevator-cmd-norm", elev_out)
-        thr_out = self._filt("thr", thr, 0.25, dt)
+        last_cmds = self.last_cmds
+        prev = last_cmds.get("e", e_cmd)
+        elev_out = prev + self._alpha_e * (e_cmd - prev)
+        last_cmds["e"] = elev_out
+        if table is not None:
+            table["fcs/elevator-cmd-norm"].set_double_value(
+                -1.0 if elev_out < -1.0 else (min(elev_out, 1.0))
+            )
+        else:
+            self._write(fdm, "fcs/elevator-cmd-norm", elev_out)
+        prev = last_cmds.get("thr", thr)
+        thr_out = prev + self._alpha_thr * (thr - prev)
+        last_cmds["thr"] = thr_out
         if flare_active:
             # Flare penceresi yetki-devri yuvaları (v1.1 flare): filtreli
             # elevator + gaz komutları. run_flight gerçek modda (twin real)
@@ -1989,23 +2295,63 @@ class _BaselineAutopilot:
             # (twin_cmds yok) — davranış birebir taban çizgisi.
             self.flare_servo_cmd = elev_out
             self.flare_thr_cmd = thr_out
-        self._write(fdm, "fcs/throttle-cmd-norm", thr_out)
-        self._write(fdm, "fcs/aileron-cmd-norm", self._filt("a", a_cmd, 0.08, dt))
-        self._write(fdm, "fcs/rudder-cmd-norm", self._filt("r", r_cmd, 0.08, dt))
-        self._write(fdm, "fcs/steer-cmd-norm", steer)
-        if on_ground and s.get("was_airborne"):
-            if td_el >= TD_SB_DELAY_S:
-                self._write(fdm, "fcs/speedbrake-cmd-norm", 1.0)
+        prev = last_cmds.get("a", a_cmd)
+        a_out = prev + self._alpha_e * (a_cmd - prev)
+        last_cmds["a"] = a_out
+        prev = last_cmds.get("r", r_cmd)
+        r_out = prev + self._alpha_e * (r_cmd - prev)
+        last_cmds["r"] = r_out
+        if table is not None:
+            # S11: sıcak yolda _write çağrısı yerine düğüm yazımı (aynı
+            # kırpma aralıkları: gaz [0,1], diğer sürülebilir kanallar [-1,1]).
+            if self.engine_count > 1 and _THROTTLE_CHANNEL in table:
+                self._write(fdm, "fcs/throttle-cmd-norm", thr_out)
             else:
-                # temas anında süruptör AÇILMAZ: kaldırma kaybı yumuşak ilk
-                # temasa ek g yükleyip 3.0 g eşiğini zorlayabilir (TD_SB_DELAY_S).
-                self._write(fdm, "fcs/speedbrake-cmd-norm", 0.0)
-            fdm.set_property_value(
-                "fcs/brake-cmd", 0.9 if td_el > 1.5 else 0.0
+                table["fcs/throttle-cmd-norm"].set_double_value(
+                    0.0 if thr_out < 0.0 else (min(thr_out, 1.0))
+                )
+            table["fcs/aileron-cmd-norm"].set_double_value(
+                -1.0 if a_out < -1.0 else (min(a_out, 1.0))
             )
-        elif not s.get("was_airborne"):
-            self._write(fdm, "fcs/speedbrake-cmd-norm", 0.0)
-            fdm.set_property_value("fcs/brake-cmd", 0.0)
+            table["fcs/rudder-cmd-norm"].set_double_value(
+                -1.0 if r_out < -1.0 else (min(r_out, 1.0))
+            )
+            table["fcs/steer-cmd-norm"].set_double_value(steer)
+            if on_ground and s.get("was_airborne"):
+                table["fcs/speedbrake-cmd-norm"].set_double_value(
+                    1.0 if td_el >= TD_SB_DELAY_S else 0.0
+                )
+                brake_val = 0.9 if td_el > 1.5 else 0.0
+                brake_node = table.get("fcs/brake-cmd")
+                if brake_node is not None:
+                    brake_node.set_double_value(brake_val)
+                else:
+                    fdm.set_property_value("fcs/brake-cmd", brake_val)
+            elif not s.get("was_airborne"):
+                table["fcs/speedbrake-cmd-norm"].set_double_value(0.0)
+                brake_node = table.get("fcs/brake-cmd")
+                if brake_node is not None:
+                    brake_node.set_double_value(0.0)
+                else:
+                    fdm.set_property_value("fcs/brake-cmd", 0.0)
+        else:
+            self._write(fdm, "fcs/throttle-cmd-norm", thr_out)
+            self._write(fdm, "fcs/aileron-cmd-norm", a_out)
+            self._write(fdm, "fcs/rudder-cmd-norm", r_out)
+            self._write(fdm, "fcs/steer-cmd-norm", steer)
+            if on_ground and s.get("was_airborne"):
+                if td_el >= TD_SB_DELAY_S:
+                    self._write(fdm, "fcs/speedbrake-cmd-norm", 1.0)
+                else:
+                    # temas anında süruptör AÇILMAZ: kaldırma kaybı yumuşak ilk
+                    # temasa ek g yükleyip 3.0 g eşiğini zorlayabilir (TD_SB_DELAY_S).
+                    self._write(fdm, "fcs/speedbrake-cmd-norm", 0.0)
+                fdm.set_property_value(
+                    "fcs/brake-cmd", 0.9 if td_el > 1.5 else 0.0
+                )
+            elif not s.get("was_airborne"):
+                self._write(fdm, "fcs/speedbrake-cmd-norm", 0.0)
+                fdm.set_property_value("fcs/brake-cmd", 0.0)
 
 
 def _read_state(fdm: Any, failure: dict[str, Any], rng: random.Random) -> dict[str, float]:
@@ -2269,7 +2615,11 @@ def _resolve_engine_count(
 
 
 def _setup_fdm(
-    jsbsim: Any, scenario: dict[str, Any], variant: dict[str, Any] | None = None
+    jsbsim: Any,
+    scenario: dict[str, Any],
+    variant: dict[str, Any] | None = None,
+    *,
+    ic_overrides: dict[str, float] | None = None,
 ) -> tuple[Any, float, float, float, float, float, dict[str, Any] | None]:
     """FDM'yi kurar: model + IC + yakıt enjeksiyonu + başlangıç durumları.
 
@@ -2309,6 +2659,12 @@ def _setup_fdm(
         fdm.load_ic("reset00", True)  # 2. arg zorunlu; True = stored path
     else:
         _load_variant_model(fdm, jsbsim, variant)
+    if ic_overrides:
+        # W12 D2 parça koşumu (segments.py): başlangıç IC'sini (irtifa/hız/
+        # gamma vb.) run_ic ÖNCESİ yazar; tek run_ic çağrısı korunur (ikinci
+        # run_ic JSBSim iç durumunu kaydırır — bkz. _variant_empty_weight_lbs).
+        for prop, value in ic_overrides.items():
+            fdm.set_property_value(str(prop), float(value))
     _ = _payload_margin_kg(scenario)  # şema 1.1.0: varsa doğrula (nötr tüketim)
     mass_kg = float(scenario["mass_kg"])
     target_lbs = mass_kg * 2.20462
@@ -2567,6 +2923,7 @@ def run_flight(
     use_twin_commands: bool = False,
     cruise_speedup: float = 1.0,
     aircraft_def: dict[str, Any] | None = None,
+    _segment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Tek senaryoyu gerçek JSBSim koşumuyla uçurur; ham metrikleri döndürür.
 
@@ -2719,6 +3076,23 @@ def run_flight(
       güçlü süzülmede kalıp temasa geçemez (ölçüm: m44-000000/2). Yatay
       kanal ve süruptör ikizde kalır (sapma koruması kesilmez);
       go-around penceresinde devir YOKTUR ve flare kapısı GA'da açılmaz.
+      **W12 D2 flare yetkisi bayrağı:** ``autopilot_def["flare_authority"]``
+      (tam dizge, büyük/küçük harf duyarsız) ``"twin"`` ise flare
+      penceresinde taban servo devri YAPILMAZ: ikizin ``_flare_law`` elevator
+      komutu + ikiz gaz yasası FCS'e gider (doygunluk muhasebesi de ikiz
+      komutlarını ölçer; A2 sentezi üretir). Bayrak yoksa/başka değerse
+      yukarıdaki taban servo fallback'i bayt-eşit korunur.
+
+    W12 D2 özet alanları (``result``; ``runner.summarize`` ile özete taşınır):
+    ``fuel_used_kg`` (başlangıç−bitiş yakıt, kg), ``distance_nm`` (görev yer
+    izi, nm; temiz lat/lon adım toplamı), ``fuel_per_nm_kg`` (kg/nm; mesafe ≤0
+    → None), ``td_speed_error_kt`` (temas hızı − 150 kt; temas yoksa None),
+    ``speed_track_rms_kt`` / ``alt_track_rms_ft`` (hava fazları 1–5, temas
+    öncesi; ``phases`` hedeflerine göre RMS), ``control_saturation_frac``
+    (etkin elevator/aileron/rudder |komut| ≥ 0.98 ya da gaz ≤ 0.02 / ≥ 0.98
+    olan kontrol adımı oranı), ``landing_distance_m`` (temas noktasından
+    rollout sonuna yatay mesafe, m; temas yoksa None — A4 Pareto "iniş
+    mesafesi").
 
     Args:
         scenario: scenario sözleşmesi kaydı (wind/mass_kg/failure alanlı).
@@ -2748,10 +3122,23 @@ def run_flight(
             f"gelen: {cruise_speedup!r}"
         )
     definition = dict(autopilot_def) if autopilot_def is not None else dict(DEFAULT_AUTOPILOT_DEF)
+    # W12 D2: flare yetkisi bayrağı (A2 sentezi üretir). Yalnız tam "twin"
+    # dizgesi ikiz flare yasasını devreye alır (px4_twin.controller ile aynı
+    # ayrıştırma); yoksa/başka değerse taban flare servosu fallback'i — tüm
+    # mevcut tanımlar/DEFAULT_AUTOPILOT_DEF için davranış bayt-eşit eski.
+    raw_flare_authority = definition.get("flare_authority")
+    flare_twin = (
+        isinstance(raw_flare_authority, str)
+        and raw_flare_authority.strip().lower() == "twin"
+    )
     plan = _scenario_phase_plan(scenario)
     #: W10 profil bağlama: senaryo ``phases`` alanı FULL_MISSION'dan farklıysa
     #: faz irtifa/hız hedefleri ve süreleri plandan gelir; yoksa/aynıysa modül
     #: sabitleri (davranış bayt-bayt eski).
+    seg = _segment if isinstance(_segment, dict) else None
+    #: W12 D2 A1 parça koşumu (segments.py): verilmişse aynı uçuş döngüsü
+    #: yalnız [start_time_s, ...] penceresini, verilen başlangıç fazı/IC'siyle
+    #: koşar; ``_segment`` None (varsayılan) tam görev davranışı birebir.
     twin_mode = "real" if use_twin_commands else "fallback"
     jsbsim = require_jsbsim()
     variant: dict[str, Any] | None = None
@@ -2760,7 +3147,10 @@ def run_flight(
         variant = prepare_aircraft_variant(aircraft_def)
     t0 = time.perf_counter()
     fdm, psi0, lat0, lon0, mass_real, mass_frac, variant_mass = _setup_fdm(
-        jsbsim, scenario, variant
+        jsbsim,
+        scenario,
+        variant,
+        ic_overrides=(seg.get("ic") if seg is not None else None),
     )
     engine_count = _resolve_engine_count(aircraft_def, variant, fdm)
     #: W12 D1 motor sayısı: varyant manifesti propulsion.count → tanım
@@ -2782,6 +3172,12 @@ def run_flight(
     twin_fault = False
     twin_acc = 0.0
 
+    seg_start_phase = int(seg.get("start_phase", 0)) if seg is not None else 0
+    seg_start_s = float(seg.get("start_time_s", 0.0)) if seg is not None else 0.0
+    seg_end_s = (
+        None if seg is None or seg.get("end_time_s") is None else float(seg["end_time_s"])
+    )
+    seg_stop_on_td = bool(seg is not None and seg.get("stop_on_touchdown", False))
     failure_phase = _ONSET_PHASE_INDEX.get(str(scenario["failure"].get("onset_phase")), 99)
     wind = scenario["wind"]
     w_spd = float(wind["speed_kt"]) * KT2FPS
@@ -2789,6 +3185,9 @@ def run_flight(
     gust = float(wind["gust_kt"]) * KT2FPS
     shear = wind.get("shear", {})
     shear_top = float(shear["top_alt_m"]) if shear.get("enabled") else 1e9
+    # W12 D2 A1: opsiyonel tohumlu Dryden türbülansı (wind.turbulence);
+    # yoksa None → eski sinüs modeli yolu bayt-eşit kalır.
+    turbulence = turbulence_from_scenario(scenario)
 
     m: dict[str, Any] = {
         "max_g": 0.0, "dive_sink": 0.0, "dive_vc_kt": 0.0,
@@ -2797,7 +3196,8 @@ def run_flight(
         "td_sink": 0.0, "td_theta": 0.0, "td_dev": 0.0,
         "td_t": -1.0, "td_agl": 0.0, "td_vc_kt": 0.0, "land_nz": 0.0,
         "phase_times": [0.0] * N_PHASES,
-        "phase_idx": 0, "t_phase_start": 0.0, "gates": [], "cross_max": 0.0,
+        "phase_idx": seg_start_phase, "t_phase_start": seg_start_s,
+        "gates": [], "cross_max": 0.0,
         "h_sum": 0.0, "h_n": 0,
         "go_around": False, "ga_t": -1.0, "ga_reason": None,
     }
@@ -2809,6 +3209,21 @@ def run_flight(
     writer: _TelemetryWriter | None = None
     tele_acc = 0.0
     g_acc = 0.0
+    # W12 D2 A1 uçuş özeti metrikleri (deterministik; mevcut alanları
+    # değiştirmez): yer mesafesi (m; lat/lon adım farklarının toplamı),
+    # hava fazları (1-5, temas öncesi) hız/irtifa takip kareleri toplamı ve
+    # kontrol doygunluk sayacı.
+    dist_m = 0.0
+    prev_dn = 0.0
+    prev_de = 0.0
+    landing_dist_m = 0.0
+    #: W12 D2 ``landing_distance_m``: temas anından (``t > td_t``) pencere
+    #: sonuna (durmaya/rollout sonuna) kadar kat edilen yatay yer mesafesi (m).
+    spd_sq_sum = 0.0
+    alt_sq_sum = 0.0
+    track_n = 0
+    sat_steps = 0
+    ctrl_steps = 0
     #: 100 Hz G ölçüm kafesi birikimcisi — telemetri yazıcısının tele_acc
     #: birikimiyle AYNI kuralda çalışır (telemetri istenmese de her koşumda
     #: etkindir); böylece özet max_g, CSV nz kolonuyla tanım gereği özdeş
@@ -2820,17 +3235,61 @@ def run_flight(
     #: Go-around güvenli tırmanış penceresinin bitişi (tetiklenmezse görev sonu).
     if telemetry_path is not None:
         writer = _TelemetryWriter(telemetry_path)
+    # W12 D2 A1 hız (S11): FDM durumu adım başına TEK kez (node okuyucu)
+    # okunur; kontrol durumu s ve ölçüm durumu s2 aynı ham değerlerden,
+    # aynı gürültü çekiliş sırasıyla türetilir (sonuçlar birebir aynı).
+    reader = _StateReader(fdm)
+    failure_def = scenario["failure"]
+    sensor_noise_mode = failure_def.get("type") == "sensor_noise"
+    cos_lat0 = math.cos(math.radians(lat0))
+    grace_dt: float | None = None
+    grace_alpha = 0.0
+    # S11: döngü sabitleri hoist (aynı double değerler — sonuç birebir).
+    cos_psi0 = math.cos(psi0)
+    sin_psi0 = math.sin(psi0)
+    cos_wdir = math.cos(w_dir)
+    sin_wdir = math.sin(w_dir)
+    two_pi = 2.0 * math.pi
+    # Rüzgâr yazımı için özellik düğümleri (yoksa set_property_value yolu).
+    wind_n_node = wind_e_node = wind_d_node = None
+    pm_get = getattr(fdm, "get_property_manager", None)
+    if callable(pm_get):
+        try:
+            _pm = pm_get()
+            if _pm is not None:
+                wind_n_node = _pm.get_node("atmosphere/wind-north-fps", False)
+                wind_e_node = _pm.get_node("atmosphere/wind-east-fps", False)
+                wind_d_node = _pm.get_node("atmosphere/wind-down-fps", False)
+                if wind_n_node is None or wind_e_node is None or wind_d_node is None:
+                    wind_n_node = wind_e_node = wind_d_node = None
+        except Exception:  # noqa: BLE001 — sahte FDM: eski yola düş
+            wind_n_node = wind_e_node = wind_d_node = None
 
     n_steps = int((plan.mission_end_s + LANDING_GRACE_S + GO_AROUND_DURATION_S) / DT) + 1
     # üst sınır; sıkıştırmada erken tamamlanır, go-around penceresine pay
     # verilir (normal uçusta zamandan erken break: adım dizisi birebir aynı)
     end_t = plan.mission_end_s
     try:
-        t = 0.0
+        t = seg_start_s if seg is not None else 0.0
         cruise_extra = 0.0  # sıkıştırılmış adımların taban-üstü sim süresi
         cur_dt = DT  # fdm dt'si _setup_fdm içinde DT'ye sabitlenmiştir
-        for step_i in range(n_steps):
+        seg_first_step = (
+            round(seg_start_s / DT) if seg is not None and seg_start_s > 0.0 else 0
+        )
+        raw_state = reader.read()
+        s = _state_from_raw(raw_state, failure_def, rng)
+        for step_i in range(seg_first_step, n_steps):
             t = step_i * DT + cruise_extra
+            if seg_stop_on_td and m["touched"] and t >= m["td_t"] + 0.5:
+                # W12 D2 parça koşumu: temas + 0.5 sn iniş-G penceresi tamam
+                # (land_nz ±0.5 sn) — rollout koşulmaz.
+                end_t = t
+                break
+            if seg_end_s is not None and t >= seg_end_s - 1e-9:
+                # W12 D2 parça koşumu: sabit pencere sonu (ör. kalkış+tırmanış
+                # başı): pencere bitişi tam sınırda kapatılır.
+                end_t = t
+                break
             if m["go_around"]:
                 if t >= ga_end_t - 1e-9:
                     end_t = ga_end_t  # go-around penceresi doldu: güvenli bitiş
@@ -2842,16 +3301,20 @@ def run_flight(
                     end_t = t  # iniş ek süresi: faz 5'te kalınır, tempo aynı
                 else:
                     break  # sıkıştırma: görev sim süresi doldu — normal bitiş
-            s = _read_state(fdm, scenario["failure"], rng)
+            # S11: s önceki adımın ham durumundan (veya başlangıçtan) hazır
+            # tutulur — eski kod burada _read_state çağırırdı; aynı FDM durumu.
             dn = (s["lat"] - lat0) * M_PER_DEG_LAT
-            de = (s["lon"] - lon0) * M_PER_DEG_LAT * math.cos(math.radians(lat0))
-            s["cross"] = de * math.cos(psi0) - dn * math.sin(psi0)
+            de = (s["lon"] - lon0) * M_PER_DEG_LAT * cos_lat0
+            s["cross"] = de * cos_psi0 - dn * sin_psi0
             m["cross_max"] = max(m["cross_max"], abs(s["cross"]))
             while (
                 m["phase_idx"] < N_PHASES - 1
                 and not m["go_around"]  # go-around: faz ilerlemez (INIS'te kalınır)
                 and t >= plan.phase_start[m["phase_idx"] + 1]
             ):
+                if m["h_n"]:
+                    # S11: faz ortalaması adım başına değil, kapı öncesi bir kez.
+                    m["h_mean"] = m["h_sum"] / m["h_n"]
                 m["gates"].append(
                     _eval_gate(
                         m["phase_idx"], last_s, m, alt_targets=plan.alt_targets
@@ -2896,9 +3359,34 @@ def run_flight(
                 if alt_m >= shear_top
                 else _clamp(0.35 + 0.65 * (alt_m / shear_top), 0.35, 1.0)
             )
-            sp = w_spd * sh + gust * math.sin(2.0 * math.pi * t / 7.0)
-            fdm.set_property_value("atmosphere/wind-north-fps", -sp * math.cos(w_dir))
-            fdm.set_property_value("atmosphere/wind-east-fps", -sp * math.sin(w_dir))
+            sp = w_spd * sh + gust * math.sin(two_pi * t / 7.0)
+            if turbulence is None:
+                if wind_n_node is not None:
+                    wind_n_node.set_double_value(-sp * cos_wdir)
+                    wind_e_node.set_double_value(-sp * sin_wdir)
+                else:
+                    fdm.set_property_value(
+                        "atmosphere/wind-north-fps", -sp * math.cos(w_dir)
+                    )
+                    fdm.set_property_value(
+                        "atmosphere/wind-east-fps", -sp * math.sin(w_dir)
+                    )
+            else:
+                # W12 D2 A1: Dryden türbülansı ortalama+gust rüzgârın üzerine
+                # NED bileşenleriyle eklenir (tohumlu, deterministik).
+                t_n, t_e, t_d = turbulence.step(s["vt"], s["agl"], s["psi"])
+                if wind_n_node is not None:
+                    wind_n_node.set_double_value(-sp * cos_wdir + t_n)
+                    wind_e_node.set_double_value(-sp * sin_wdir + t_e)
+                    wind_d_node.set_double_value(t_d)
+                else:
+                    fdm.set_property_value(
+                        "atmosphere/wind-north-fps", -sp * math.cos(w_dir) + t_n
+                    )
+                    fdm.set_property_value(
+                        "atmosphere/wind-east-fps", -sp * math.sin(w_dir) + t_e
+                    )
+                    fdm.set_property_value("atmosphere/wind-down-fps", t_d)
 
             # ikiz komut kararı: durum adım-başı s'den okunur. Gerçek modda
             # her fizik adımında çağrılır ve dönüş TÜKETİLİR; fallback
@@ -2907,7 +3395,24 @@ def run_flight(
             if use_twin_commands:
                 if not twin_stub and not twin_fault:
                     try:
-                        twin_cmds = twin.step(_twin_state(t, s), dt_eff)
+                        # S11: _twin_state gövdesi satır içinde (aynı 12 anahtar).
+                        twin_cmds = twin.step(
+                            {
+                                "t": t,
+                                "alt": s["alt"],
+                                "agl": s["agl"],
+                                "vt": s["vt"],
+                                "vc": s["vc"],
+                                "hdot": s["hdot"],
+                                "phi": s["phi"],
+                                "theta": s["theta"],
+                                "psi": s["psi"],
+                                "phase": s["phase"],
+                                "cross_m": s["cross"],
+                                "gear_up": s.get("gear_up", 0.0),
+                            },
+                            dt_eff,
+                        )
                     except NotImplementedError:
                         twin_stub = True  # stub ikiz: Gen-0 tabana kilitle
                     except ValueError:
@@ -2928,7 +3433,12 @@ def run_flight(
                 # go-around penceresinde taban otopilot yetkiyi DEVRALIR
                 # (güvenlik önceliği; ikiz-GA el sıkışması Faz 4'te rafine).
                 _apply_twin_commands(fdm, ap, twin_cmds)
-                if ap.flare_servo_cmd is not None:
+                # W12 D2: ``autopilot_def["flare_authority"] == "twin"`` ise
+                # flare penceresinde yetki ikizdedir (ikizin ``_flare_law``
+                # elevator komutu + ikiz gaz yasası FCS'e gider; taban servo
+                # yazımları ATLANIR). Bayrak yoksa eski davranış bayt-eşit:
+                # taban batış-servosu elevator + rölanti gaz devri.
+                if not flare_twin and ap.flare_servo_cmd is not None:
                     # Flare penceresi (AGl-birincil latch açık, temastan
                     # önce): batış-servosu elevator yetkisini DEVRALIR.
                     # Ölçülen kopukluk: ikiz pitch yasasının batış-hedefli
@@ -2936,7 +3446,7 @@ def run_flight(
                     # temasa oturup hard_landing üretiyordu (gen1_run/gen4_
                     # run üçlüleri).
                     ap._write(fdm, "fcs/elevator-cmd-norm", ap.flare_servo_cmd)
-                if ap.flare_thr_cmd is not None:
+                if not flare_twin and ap.flare_thr_cmd is not None:
                     # Gaz devri: flare enerji yönetimi rölanti gaz ister;
                     # ikiz gaz yasasının flare/rölanti hattı yoktur — yalnız
                     # elevator devriyle uçak takım yüksekliğinde güçlü
@@ -2949,29 +3459,81 @@ def run_flight(
                     # GA'da açılmaz.
                     ap._write(fdm, "fcs/throttle-cmd-norm", ap.flare_thr_cmd)
 
+            # W12 D2 ``control_saturation_frac``: bu kontrol adımında FDM'e
+            # fiilen yazılan dört ana kanaldan (elevator/aileron/rudder/gaz)
+            # herhangi biri doygunluk bandındaysa adım "doygun" sayılır.
+            # Taban otopilotun süzgeçli komutları (``last_cmds``) esastır;
+            # gerçek modda ikiz komutları ve flare yetki devri yazılan son
+            # değerleri ezer (aşağıdaki sırayla aynı öncelik).
+            # Kırpma kararı doygunluk için gereksizdir: eşikler bandın içinde
+            # (0.98 / 0.02) olduğundan ham değer karşılaştırması kırpılmış
+            # değerle aynı sonucu verir (doygunluk göstergesi saf bool).
+            ctrl_steps += 1
+            if twin_cmds and not m["go_around"]:
+                e_eff = float(twin_cmds.get("fcs/elevator-cmd-norm", 0.0))
+                a_eff = float(twin_cmds.get("fcs/aileron-cmd-norm", 0.0))
+                r_eff = float(twin_cmds.get("fcs/rudder-cmd-norm", 0.0))
+                t_eff = float(twin_cmds.get("fcs/throttle-cmd-norm", 0.0))
+                # W12 D2: flare_authority="twin" iken taban servo yazımı
+                # yoktur → etkin komutlar ikiz komutlarıdır (doygunluk ikizi
+                # ölçer); bayrak yoksa taban servo değerleri ezer.
+                if not flare_twin and ap.flare_servo_cmd is not None:
+                    e_eff = ap.flare_servo_cmd
+                if not flare_twin and ap.flare_thr_cmd is not None:
+                    t_eff = ap.flare_thr_cmd
+            else:
+                last_cmds = ap.last_cmds
+                e_eff = last_cmds.get("e", 0.0)
+                a_eff = last_cmds.get("a", 0.0)
+                r_eff = last_cmds.get("r", 0.0)
+                t_eff = last_cmds.get("thr", 0.0)
+            if (
+                e_eff <= -SATURATION_THRESHOLD
+                or e_eff >= SATURATION_THRESHOLD
+                or a_eff <= -SATURATION_THRESHOLD
+                or a_eff >= SATURATION_THRESHOLD
+                or r_eff <= -SATURATION_THRESHOLD
+                or r_eff >= SATURATION_THRESHOLD
+                or t_eff <= THROTTLE_IDLE_THRESHOLD
+                or t_eff >= SATURATION_THRESHOLD
+            ):
+                sat_steps += 1
+
             if not fdm.run():  # False: çözücü durdu (çözemsizlik vb.)
                 m["crashed"] = True
                 m["crash_cause"] = "solver"
                 end_t = t
                 break
 
-            s2 = _read_state(fdm, scenario["failure"], rng)
+            raw_state = reader.read()
+            s2 = _state_from_raw(raw_state, failure_def, rng)
             prev_s = last_s  # bir önceki fizik adımının durumu (temas ΔAGL'i)
             last_s = s2
             if hdot_grace is None:
                 hdot_grace = s2["hdot"]
             else:
-                alpha_grace = 1.0 - math.exp(
-                    -max(dt_eff, 0.0) / LANDING_GRACE_HDOT_TAU_S
-                )
-                hdot_grace += alpha_grace * (s2["hdot"] - hdot_grace)
+                if dt_eff != grace_dt:
+                    grace_dt = dt_eff
+                    grace_alpha = 1.0 - math.exp(
+                        -max(dt_eff, 0.0) / LANDING_GRACE_HDOT_TAU_S
+                    )
+                hdot_grace += grace_alpha * (s2["hdot"] - hdot_grace)
             m["h_sum"] += s2["hdot"]
             m["h_n"] += 1
-            if m["h_n"]:
-                m["h_mean"] = m["h_sum"] / m["h_n"]
             dn2 = (s2["lat"] - lat0) * M_PER_DEG_LAT
-            de2 = (s2["lon"] - lon0) * M_PER_DEG_LAT * math.cos(math.radians(lat0))
-            cross2 = de2 * math.cos(psi0) - dn2 * math.sin(psi0)
+            de2 = (s2["lon"] - lon0) * M_PER_DEG_LAT * cos_lat0
+            cross2 = de2 * cos_psi0 - dn2 * sin_psi0
+            # W12 D2 ``distance_nm``: yer izi mesafesi — ardışık temiz konum
+            # adımlarının (lat/lon; sensor_noise konumu kirletmez) düzlem
+            # yaklaşımıyla (equirectangular) yatay uzunluk toplamı.
+            step_dist_m = math.hypot(dn2 - prev_dn, de2 - prev_de)
+            dist_m += step_dist_m
+            prev_dn, prev_de = dn2, de2
+            if m["touched"] and t > m["td_t"]:
+                # W12 D2 ``landing_distance_m``: temas sonrası (temas adımı
+                # hariç) rollout yatay mesafesi; kaza/roll>25/durdurma bitişi
+                # dâhil pencere sonuna kadar birikir.
+                landing_dist_m += step_dist_m
             nz = abs(s2["nz"])
             agl2 = s2["agl"]
             # G dürüstleşmesi (W4 plan §2a Değişiklik 1): eski "AGL > 100 ft"
@@ -3004,12 +3566,17 @@ def run_flight(
                 m["dive_vc_kt"] = max(m["dive_vc_kt"], s2["vc"] / KT2FPS)
             if agl2 > 30.0:
                 was_airborne = True
-            if was_airborne and not m["touched"] and _touchdown_step(
-                agl2,
-                prev_s["agl"] if prev_s is not None else None,
-                s2["hdot"],
-                td_win[-1] if td_win else None,
-                dt_eff,
+            if (
+                was_airborne
+                and not m["touched"]
+                and agl2 < TD_FLOAT_BAND_TOP_FT
+                and _touchdown_step(
+                    agl2,
+                    prev_s["agl"] if prev_s is not None else None,
+                    s2["hdot"],
+                    td_win[-1] if td_win else None,
+                    dt_eff,
+                )
             ):
                 m["touched"] = True
                 m["td_t"] = t
@@ -3076,6 +3643,18 @@ def run_flight(
                     )
                     ga_end_t = t + GO_AROUND_DURATION_S
                     ap.go_around = True  # otopilot tırmanışa döner (gaz+burun)
+            # W12 D2 ``speed_track_rms_kt`` / ``alt_track_rms_ft``: hava
+            # fazları 1-5 (yer/kalkış fazı 0 hariç), temas anına kadar
+            # (temas sonrası rollout takip kapsamı dışı). Hedefler senaryo
+            # profilinden (plan.spd_targets / plan.alt_targets; phases yoksa
+            # FULL_MISSION). vc/alt ölçülen durumdur (sensor_noise dâhil).
+            if 1 <= m["phase_idx"] <= 5 and not m["touched"] and not m["crashed"]:
+                target_spd = plan.spd_targets[m["phase_idx"]]
+                d_spd = s2["vc"] / KT2FPS - target_spd
+                d_alt = s2["alt"] - plan.alt_targets[m["phase_idx"]]
+                spd_sq_sum += d_spd * d_spd
+                alt_sq_sum += d_alt * d_alt
+                track_n += 1
             td_win.append(-s2["hdot"] * FPS2MS)  # aşağı-pozitif dikey hız (m/s)
 
             if writer is not None:  # 100 Hz düşük-örnekleme (sim zamanı)
@@ -3087,6 +3666,14 @@ def run_flight(
                          s2["vc"] / KT2FPS, s2["vt"], s2["hdot"],
                          s2["theta"], s2["phi"], s2["psi"], s2["nz"], cross2]
                     )
+            # Sonraki adımın kontrol durumu: aynı ham durumdan, eski kodun
+            # bir sonraki iterasyon başındaki çekilişiyle aynı sırada.
+            # Gürültü yoksa s2'nin kopyası birebir aynı değerleri taşır (hızlı
+            # yol); sensor_noise'da ayrı çekiliş dizisi gerekir.
+            if sensor_noise_mode:
+                s = _state_from_raw(raw_state, failure_def, rng)
+            else:
+                s = dict(s2)
     finally:
         if writer is not None:
             writer.finalize(twin_mode, twin_stub, twin_fault)
@@ -3151,6 +3738,16 @@ def run_flight(
     #: W10 özet ``max_g`` = max(100 Hz uçuş max'ı, temas ±0,5 sn 120 Hz
     #: ``land_nz``): hard_landing (land_nz > 3,0) ile özet G tutarlı olur
     #: (eskiden 120 Hz temas zirvesi 100 Hz özetinde kaybolabiliyordu).
+    # W12 D2 A1 özet metrikleri: yakıt tüketimi (başlangıç−bitiş, kg),
+    # yer mesafesi (nm), mil başına yakıt (kg/nm), temas hızı hatası (kt,
+    # işaretli; hedef 150 kt), takip RMS'leri ve kontrol doygunluk oranı.
+    fuel_start_lbs = mass_real / 0.45359237 - fuel_empty_lbs
+    fuel_end_exact_lbs = (
+        float(fdm.get_property_value("inertia/weight-lbs")) - fuel_empty_lbs
+    )
+    fuel_used_kg = max(0.0, fuel_start_lbs - fuel_end_exact_lbs) * 0.45359237
+    distance_nm = dist_m / METERS_PER_NM
+    fuel_per_nm_kg = fuel_used_kg / distance_nm if distance_nm > 0.0 else None
     result: dict[str, Any] = {
         "outcome": outcome,
         "reasons": reasons,
@@ -3159,6 +3756,29 @@ def run_flight(
         "max_g_land": max_g_land,
         "crash_cause": m["crash_cause"],
         "sink_rate_ms": round(m["td_sink"], 3),  # temas anı batışı (şema tanımı)
+        # W12 D2 A1 yeni özet metrikleri (plan §4; mevcut alanlar additive):
+        "fuel_used_kg": round(fuel_used_kg, 3),
+        "distance_nm": round(distance_nm, 4),
+        "fuel_per_nm_kg": (
+            round(fuel_per_nm_kg, 5) if fuel_per_nm_kg is not None else None
+        ),
+        "td_speed_error_kt": (
+            round(m["td_vc_kt"] - TD_TARGET_SPEED_KT, 2) if m["touched"] else None
+        ),
+        "speed_track_rms_kt": (
+            round(math.sqrt(spd_sq_sum / track_n), 3) if track_n else None
+        ),
+        "alt_track_rms_ft": (
+            round(math.sqrt(alt_sq_sum / track_n), 2) if track_n else None
+        ),
+        "control_saturation_frac": (
+            round(sat_steps / ctrl_steps, 5) if ctrl_steps else 0.0
+        ),
+        # W12 D2 ek özet alanı (A4 Pareto "iniş mesafesi"): temas noktasından
+        # rollout sonuna yatay mesafe (m); temas yoksa None.
+        "landing_distance_m": (
+            round(landing_dist_m, 2) if m["touched"] else None
+        ),
         "dive_sink_ms": round(m["dive_sink"], 3),  # izleme: faz-4+ dalış zirvesi
         "dive_vc_kt": round(m["dive_vc_kt"], 1),  # izleme: alçalma hız zirvesi
         "td_theta_deg": round(m["td_theta"], 2),
@@ -3233,6 +3853,14 @@ def run_flight(
             }
     if touchdown_block is not None:
         result["touchdown"] = touchdown_block
+    if seg is not None and last_s is not None:
+        # W12 D2 parça koşumu (segments.py): pencere sonu uçuş durumu.
+        result["segment_end_state"] = {
+            "phase": int(m["phase_idx"]),
+            "alt_ft": round(float(last_s.get("alt", 0.0)), 2),
+            "agl_ft": round(float(last_s.get("agl", 0.0)), 2),
+            "vc_kt": round(float(last_s.get("vc", 0.0)) / KT2FPS, 2),
+        }
     if telemetry_path is not None:
         flight_result: dict[str, Any] = {
             "scenario_id": str(scenario["scenario_id"]),
