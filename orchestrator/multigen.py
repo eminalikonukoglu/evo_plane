@@ -109,7 +109,7 @@ from orchestrator.selection import (
     score,
     second_highest,
 )
-from orchestrator.state import EVENTS_FILENAME, append_event
+from orchestrator.state import EVENTS_FILENAME, GEN_SCREENED, append_event
 from snapshots.ledger import (
     GenerationRow,
     PlateauVerdict,
@@ -213,6 +213,9 @@ VETO_HARD_LANDING = "hard_landing_artisi"
 VETO_CRASH = "crash_artisi"
 VETO_LAND_G = "inis_g_ihlali"
 VETO_FULL_DROP = "tam_basari_dususu"
+VETO_SCREEN = "screen_reddi"
+#: W11 screen kapısı vetosu: aday ``screened_out`` geldi (uçuş yapılmadı,
+#: paired/incumbent/onay koşusu yok, hata sayılmaz, HOLD + morph_attempt+1).
 
 _AIRCRAFT_FP_METADATA: tuple[str, ...] = ("aircraft_id", "generation")
 #: Gövde parmak izinden dışlanan üst veri alanları (aircraft_fp).
@@ -228,15 +231,23 @@ _FINGERPRINT_METADATA: dict[str, tuple[str, ...]] = {
 
 
 def _started_payload(
-    generation: int, seed: int, source: Path | None, count: int
+    generation: int,
+    seed: int,
+    source: Path | None,
+    count: int,
+    *,
+    layout: str | None = None,
 ) -> dict[str, str]:
     """``gen_started`` olay yükünü kurar (değerler metin; JSONL güvenliği)."""
-    return {
+    payload = {
         "generation": f"{generation:03d}",
         "seed": str(seed),
         "count": str(count),
         "source": str(source) if source is not None else "-",
     }
+    if layout is not None:
+        payload["layout"] = str(layout)
+    return payload
 
 
 def _completed_payload(
@@ -245,6 +256,8 @@ def _completed_payload(
     max_g_robust: float | None = None,
     max_g_land_p90: float | None = None,
     maneuver_g90: float | None = None,
+    *,
+    layout: str | None = None,
 ) -> dict[str, str]:
     """``gen_completed`` olay yükünü kurar; evrim turunda aksiyon özeti ekler."""
     payload = {
@@ -255,6 +268,8 @@ def _completed_payload(
         "snapshot": str(summary.get("snapshot_dir") or "-"),
         "plateau": plateau_status,
     }
+    if layout is not None:
+        payload["layout"] = str(layout)
     if max_g_robust is not None:
         payload["max_g_robust"] = f"{float(max_g_robust):.3f}"
     if max_g_land_p90 is not None:
@@ -266,6 +281,10 @@ def _completed_payload(
             f"{int(summary['actions_applied'])} uygulandı / "
             f"{int(summary['actions_skipped'])} atlandı"
         )
+    if summary.get("screened_out"):
+        payload["screened_out"] = "True"
+        reasons = [str(reason) for reason in (summary.get("screen_reasons") or [])]
+        payload["screen_reasons"] = "; ".join(reasons) or "-"
     gradient = summary.get("gradient_optimizer")
     if isinstance(gradient, dict):
         payload["gradient"] = gradient_line(gradient)
@@ -276,6 +295,22 @@ def _completed_payload(
             f"(durgun {int(strategy['stagnant_rounds'])} tur, "
             f"{int(strategy['rescaled_actions'])} ağırlık yeniden ölçeklendi)"
         )
+    return payload
+
+
+def _screened_event_payload(
+    generation: int, summary: dict[str, Any], *, layout: str | None = None
+) -> dict[str, str]:
+    """W11 ``gen_screened`` olay yükü: gerekçeler + ``screening.json`` yolu."""
+    reasons = [str(reason) for reason in (summary.get("screen_reasons") or [])]
+    payload: dict[str, str] = {
+        "generation": f"{int(generation):03d}",
+        "screened_out": "True",
+        "reasons": "; ".join(reasons) or "-",
+        "screening_path": str(summary.get("screening_path", "")),
+    }
+    if layout is not None:
+        payload["layout"] = str(layout)
     return payload
 
 
@@ -318,6 +353,8 @@ def _ok_record(
     incumbent_maneuver_g90: float | None = None,
     audit_score: float | None = None,
     init_from: str | None = None,
+    screened_out: bool | None = None,
+    screen_reasons: list[str] | None = None,
 ) -> dict[str, Any]:
     """Başarılı neslin zincir kaydını üretir (oranlar + G + şampiyon skoru).
 
@@ -325,7 +362,9 @@ def _ok_record(
     ``maneuver_g90`` (aday) ve ``incumbent_max_g_land_p90`` /
     ``incumbent_maneuver_g90`` (şampiyon), ``duplicate_airframe_of``,
     ``aircraft_fingerprint``, ``audit_score``, ``strategy_weights`` (resume
-    geri kurulumu için) ve ``init_from`` (sıcak başlangıç kaydı).
+    geri kurulumu için) ve ``init_from`` (sıcak başlangıç kaydı). W11:
+    ``screened_out=True`` → kayda ``screened_out: True`` + ``screen_reasons``
+    eklenir (uçuş yok, hata değil).
     """
     record: dict[str, Any] = {
         "generation": int(summary["generation"]),
@@ -379,6 +418,11 @@ def _ok_record(
         record["audit_score"] = float(audit_score)
     if init_from is not None:
         record["init_from"] = str(init_from)
+    if screened_out:
+        record["screened_out"] = True
+        record["screen_reasons"] = [
+            str(reason) for reason in (screen_reasons or [])
+        ]
     if record["mode"] == "evolve":
         record.update(
             {
@@ -486,6 +530,8 @@ def _promotion_block(
     confirm_detail: list[dict[str, Any]] | None = None,
     audit_score: float | None = None,
     audit_error: str | None = None,
+    screened_out: bool | None = None,
+    screen_reasons: list[str] | None = None,
 ) -> dict[str, Any]:
     """Promosyon kararının zincir kaydı bloğunu üretir (karar + skorlar).
 
@@ -541,6 +587,10 @@ def _promotion_block(
         block["confirm_detail"] = list(confirm_detail)
     if audit_error is not None:
         block["audit_error"] = audit_error
+    if screened_out is not None:
+        block["screened_out"] = bool(screened_out)
+    if screen_reasons is not None:
+        block["screen_reasons"] = [str(reason) for reason in screen_reasons]
     return block
 
 
@@ -567,6 +617,8 @@ def _promotion_payload(
     max_g_land_p90: float | None = None,
     maneuver_g90: float | None = None,
     audit_score: float | None = None,
+    screened_out: bool | None = None,
+    screen_reasons: list[str] | None = None,
 ) -> dict[str, str]:
     """``promotion`` olay yükünü kurar (değerler metin; JSONL güvenliği)."""
     payload: dict[str, str] = {
@@ -599,6 +651,12 @@ def _promotion_payload(
         payload["duplicate_of"] = f"{int(duplicate_of):03d}"
     if duplicate_airframe_of is not None:
         payload["duplicate_airframe_of"] = f"{int(duplicate_airframe_of):03d}"
+    if screened_out is not None:
+        payload["screened_out"] = "True" if screened_out else "False"
+    if screen_reasons is not None:
+        payload["screen_reasons"] = "; ".join(
+            str(reason) for reason in screen_reasons
+        ) or "-"
     return payload
 
 
@@ -1557,6 +1615,27 @@ def _json_clone(payload: Any) -> Any:
     return json.loads(json.dumps(payload, ensure_ascii=False, default=str))
 
 
+def _validate_layout(layout: str | None) -> str | None:
+    """W11 ``--layout`` aile adını doğrular; ``None`` aynen döner.
+
+    ``airframe.families.FAMILIES`` anahtarları geçerlidir; bilinmeyen ad
+    geçerli aile listesiyle Türkçe ``ValueError`` fırlatır. ``layout=None``
+    iken aile modülü hiç import edilmez (legacy yollar etkilenmez).
+    """
+    if layout is None:
+        return None
+    if not isinstance(layout, str) or not layout.strip():
+        raise ValueError(f"layout boş olmayan bir aile adı olmalı: {layout!r}")
+    from airframe.families import FAMILIES  # tembel: W11-FAMILIES
+
+    known = sorted(str(name) for name in FAMILIES)
+    if layout not in FAMILIES:
+        raise ValueError(
+            f"bilinmeyen layout: {layout!r}; geçerli aileler: {', '.join(known)}"
+        )
+    return layout
+
+
 # --------------------------------------------------------------------- sürücü
 
 
@@ -1573,6 +1652,7 @@ def run_generations(
     resume: bool = False,
     init_from: str | Path | None = None,
     cruise_speedup: float = 1.0,
+    layout: str | None = None,
 ) -> dict[str, Any]:
     """Çok-nesilli otomatik koşu zincirini yürütür ve sürücü raporunu döndürür.
 
@@ -1595,18 +1675,30 @@ def run_generations(
             koşusu atlanır, şampiyon bu tanımdır, ilk evrim gen_001'dir.
         cruise_speedup: SEYIR fazı sim-süre sıkıştırma çarpanı (> 0); tüm
             ``run_generation``/``evolve_generation`` çağrılarına geçirilir.
+        layout: W11 aile adı (``airframe.families.FAMILIES``; ör.
+            ``"flying_wing"``). Verilmişse ve ``init_from`` yoksa gen_000 taban
+            tanımı ``families.family_definition(layout, generation=0)``
+            sözlüğüdür (rapor/olay ``layout`` alanını taşır; state'e yazılır,
+            ``resume=True``'da state'teki ``layout`` bu argümana üstündür).
+            ``--layout`` ile ``--init-from`` birlikte verilirse ``init_from``
+            kazanır: gen_000 tabanı atlanır, ``layout`` yalnız rapor/olay
+            alanı olarak kalır. Bilinmeyen layout açık ``ValueError``.
+            ``None`` (varsayılan) → legacy davranış birebir.
 
     Returns:
         Sürücü raporu (nesil zinciri, hatalar, şampiyon, plateau, durma
-        nedeni, süre kayıtları, ``init_from``, ``cruise_speedup``, yollar).
+        nedeni, süre kayıtları, ``init_from``, ``cruise_speedup``, ``layout``,
+        yollar).
     """
     if cruise_speedup <= 0 or math.isnan(float(cruise_speedup)):
         raise ValueError(f"cruise_speedup pozitif olmalı (mevcut: {cruise_speedup})")
+    layout_value: str | None = None
     if not resume:
         if n_generations < 1:
             raise ValueError(f"n_generations en az 1 olmalı (mevcut: {n_generations})")
         if count < 1:
             raise ValueError(f"count en az 1 olmalı (mevcut: {count})")
+        layout_value = _validate_layout(layout)
 
     root = Path.cwd() if out_root is None else Path(out_root)
     events_path = root / "artifacts" / EVENTS_FILENAME
@@ -1645,6 +1737,7 @@ def run_generations(
         base_use_twin = bool(state["base_use_twin"])
         paired = bool(state["paired"])
         cruise_speedup = float(state["cruise_speedup"])
+        layout_value = _validate_layout(state.get("layout"))
         init_from_value = state.get("init_from")
         generations = _json_clone(list(state["generations"]))
         errors = _json_clone(list(state["errors"]))
@@ -1687,6 +1780,8 @@ def run_generations(
                 continue
             if record.get("init_from"):
                 continue
+            if record.get("screened_out"):
+                continue  # W11: uçuşsuz held — doğrulanacak snapshot paketi yok
             snapshot_dir = record.get("snapshot_dir")
             if not snapshot_dir or not snapshot_intact(snapshot_dir):
                 bad_generation = int(record["generation"])
@@ -1744,6 +1839,7 @@ def run_generations(
             "base_use_twin": bool(base_use_twin),
             "cruise_speedup": float(cruise_speedup),
             "init_from": init_from_value,
+            "layout": layout_value,
             "next_generation": int(next_generation),
             "produced_roots": [str(path) for path in produced_roots],
             "incumbent": _json_clone(incumbent) if incumbent is not None else None,
@@ -1810,6 +1906,7 @@ def run_generations(
             "paired": bool(paired),
             "cruise_speedup": float(cruise_speedup),
             "init_from": init_from_value,
+            "layout": layout_value,
             "resumed": bool(resume),
             "generations": _json_clone(generations),
             "epoch_times": _json_clone(epoch_times),
@@ -1886,6 +1983,7 @@ def run_generations(
                     init_measure.robust,
                     init_measure.land_p90,
                     init_measure.maneuver,
+                    layout=layout_value,
                 ),
             )
             next_generation = 1
@@ -1900,19 +1998,28 @@ def run_generations(
             append_event(
                 events_path,
                 GEN_STARTED_EVENT,
-                _started_payload(0, base_seed, None, count),
+                _started_payload(0, base_seed, None, count, layout=layout_value),
             )
             base_ok = False
             base: dict[str, Any] = {}
+            base_aircraft_def: dict[str, Any] | None = None
+            if layout_value is not None:
+                # W11 --layout: gen_000 tabanı aile presetinden (tüm v2 bloklar).
+                from airframe.families import family_definition  # tembel: W11-FAMILIES
+
+                base_aircraft_def = family_definition(layout_value, generation=0)
             try:
-                base = run_generation(
-                    count=count,
-                    seed=base_seed,
-                    out_root=root,
-                    generation=0,
-                    use_twin_commands=base_use_twin,
-                    cruise_speedup=float(cruise_speedup),
-                )
+                base_run_kwargs: dict[str, Any] = {
+                    "count": count,
+                    "seed": base_seed,
+                    "out_root": root,
+                    "generation": 0,
+                    "use_twin_commands": base_use_twin,
+                    "cruise_speedup": float(cruise_speedup),
+                }
+                if base_aircraft_def is not None:
+                    base_run_kwargs["aircraft_def"] = base_aircraft_def
+                base = run_generation(**base_run_kwargs)
                 base_ok = True
             except Exception as exc:  # noqa: BLE001 — hata rapora yazılır
                 generations.append(
@@ -1933,7 +2040,58 @@ def run_generations(
             if base_ok:
                 base_epoch["run_wall_s"] = float(base.get("wall_s", 0.0))
             _record_epoch(base_epoch)
-            if base_ok:
+            if base_ok and base.get("screened_out"):
+                # W11: v2 taban screen kapısında reddedildi (uçuş yok, snapshot
+                # yok) — kayıt screened_out olarak tutulur, zincir taban
+                # başarısızı olarak kapanır (evrim için şampiyon paketi yok).
+                produced_roots.append(Path(base["run_dir"]))
+                base_measure = _measure(base["run_dir"], base)
+                incumbent = base
+                champion_score = 0.0
+                champion_generation = 0
+                incumbent_chain.append(_IncumbentStep(0, 0.0, Path("")))
+                verdict = plateau_check(_incumbent_rows(incumbent_chain))
+                base_screen_reasons = [
+                    str(reason) for reason in (base.get("screen_reasons") or [])
+                ]
+                generations.append(
+                    _ok_record(
+                        base,
+                        verdict.status,
+                        0.0,
+                        max_g_robust=base_measure.robust,
+                        screened_out=True,
+                        screen_reasons=base_screen_reasons,
+                    )
+                )
+                append_event(
+                    events_path,
+                    GEN_COMPLETED_EVENT,
+                    _completed_payload(base, verdict.status, layout=layout_value),
+                )
+                append_event(
+                    events_path,
+                    GEN_SCREENED,
+                    _screened_event_payload(0, base, layout=layout_value),
+                )
+                base_epoch["score"] = 0.0
+                base_epoch["champion_generation"] = 0
+                base_epoch["screened_out"] = True
+                print(
+                    _epoch_log_line(
+                        generation=0,
+                        wall_s=base_wall,
+                        run_wall_s=float(base.get("wall_s", 0.0)),
+                        paired_wall_s=None,
+                        score_value=0.0,
+                        champion_generation=0,
+                        decision="held(screen)",
+                    ),
+                    flush=True,
+                )
+                stopped_reason = STOP_BASE_FAILED
+                next_generation = 0
+            elif base_ok:
                 produced_roots.append(Path(base["run_dir"]))
                 ledger_rows.extend(build_ledger(Path(base["run_dir"])))
                 base_measure = _measure(base["run_dir"], base)
@@ -1966,6 +2124,7 @@ def run_generations(
                         base_measure.robust,
                         base_measure.land_p90,
                         base_measure.maneuver,
+                        layout=layout_value,
                     ),
                 )
                 base_epoch["score"] = float(champion_score)
@@ -1999,7 +2158,11 @@ def run_generations(
                 next_generation = 0
             _save_all()
 
-    prev_package = Path(incumbent["snapshot_dir"]) if incumbent is not None else None
+    prev_package = (
+        Path(incumbent["snapshot_dir"])
+        if incumbent is not None and incumbent.get("snapshot_dir")
+        else None
+    )
 
     # ---- evrim turları ------------------------------------------------------
     if not already_finished and stopped_reason not in _TERMINAL_STOP_REASONS:
@@ -2016,7 +2179,7 @@ def run_generations(
             append_event(
                 events_path,
                 GEN_STARTED_EVENT,
-                _started_payload(generation, seed, prev_package, count),
+                _started_payload(generation, seed, prev_package, count, layout=layout_value),
             )
             paired_summary: dict[str, Any] | None = None
             fingerprint: str | None = None
@@ -2037,25 +2200,28 @@ def run_generations(
                     morph_round=int(morph_attempt),
                     cruise_speedup=float(cruise_speedup),
                 )
-                fingerprint = _definition_fingerprint(summary["run_dir"])
-                aircraft_fp = _aircraft_fingerprint(summary["run_dir"])
-                duplicate_of = _duplicate_of(
-                    evaluated_fingerprints, period_generation, fingerprint
-                )
-                if duplicate_of is None:
-                    duplicate_airframe_of = _duplicate_of(
-                        evaluated_airframes, period_generation, aircraft_fp
+                if not summary.get("screened_out"):
+                    # W11: screened_out adayda uçuş yok — parmak izi kaydı ve
+                    # paired/incumbent/onay koşusu yapılmaz (aşağıda held).
+                    fingerprint = _definition_fingerprint(summary["run_dir"])
+                    aircraft_fp = _aircraft_fingerprint(summary["run_dir"])
+                    duplicate_of = _duplicate_of(
+                        evaluated_fingerprints, period_generation, fingerprint
                     )
-                if paired and duplicate_of is None and duplicate_airframe_of is None:
-                    assert incumbent is not None
-                    paired_summary = _paired_incumbent_summary(
-                        incumbent,
-                        generation=generation,
-                        count=count,
-                        seed=seed,
-                        root=root,
-                        cruise_speedup=float(cruise_speedup),
-                    )
+                    if duplicate_of is None:
+                        duplicate_airframe_of = _duplicate_of(
+                            evaluated_airframes, period_generation, aircraft_fp
+                        )
+                    if paired and duplicate_of is None and duplicate_airframe_of is None:
+                        assert incumbent is not None
+                        paired_summary = _paired_incumbent_summary(
+                            incumbent,
+                            generation=generation,
+                            count=count,
+                            seed=seed,
+                            root=root,
+                            cruise_speedup=float(cruise_speedup),
+                        )
             except Exception as exc:  # noqa: BLE001 — zincir şampiyondan sürer
                 fail_wall = round(time.perf_counter() - gen_t0, 3)
                 generations.append(_error_record(generation, seed, fail_wall, exc))
@@ -2089,8 +2255,26 @@ def run_generations(
                 continue
 
             assert incumbent is not None
-            candidate_measure = _measure(summary["run_dir"], summary)
-            candidate_score = float(score(candidate_measure.metrics))
+            screened_out = bool(summary.get("screened_out"))
+            screen_reasons = (
+                [str(reason) for reason in (summary.get("screen_reasons") or [])]
+                if screened_out
+                else []
+            )
+            if screened_out:
+                # W11: screen kapısı retti — uçuş metrikleri yok; güvenli
+                # varsayılanlarla (0 skor, boş ölçüm) held kararına gidilir.
+                candidate_measure = _Measurement(
+                    rows=[],
+                    robust=None,
+                    land_p90=None,
+                    maneuver=None,
+                    metrics=dict(summary),
+                )
+                candidate_score = 0.0
+            else:
+                candidate_measure = _measure(summary["run_dir"], summary)
+                candidate_score = float(score(candidate_measure.metrics))
             paired_now = paired_summary is not None
             paired_measure: _Measurement | None = None
             paired_max_g_p99: float | None = None
@@ -2108,7 +2292,24 @@ def run_generations(
                 "combined_se": None,
                 "confirm_detail": [],
             }
-            if duplicate_of is not None:
+            if screened_out:
+                info["veto_reasons"] = [VETO_SCREEN]
+                info["screen_reasons"] = screen_reasons
+                decision = PromotionDecision(
+                    decision=HOLD,
+                    candidate_score=0.0,
+                    incumbent_score=float(champion_score),
+                    margin=-float(champion_score),
+                    threshold=PROMOTION_MARGIN,
+                    note=(
+                        "screen kapısı reddetti: aday uçuş yapılmadan HOLD "
+                        f"({'; '.join(screen_reasons) or '-'}); şampiyon korunur"
+                    ),
+                    se=None,
+                    veto_reasons=(VETO_SCREEN,),
+                    gray=False,
+                )
+            elif duplicate_of is not None:
                 decision = _duplicate_decision(
                     candidate_score, champion_score, duplicate_of, period_generation
                 )
@@ -2210,6 +2411,8 @@ def run_generations(
                 confirm_detail=info.get("confirm_detail"),
                 audit_score=audit_score,
                 audit_error=audit_error,
+                screened_out=True if screened_out else None,
+                screen_reasons=screen_reasons if screened_out else None,
             )
             generations.append(
                 _ok_record(
@@ -2236,6 +2439,8 @@ def run_generations(
                         incumbent_measure.maneuver if incumbent_measure is not None else None
                     ),
                     audit_score=audit_score,
+                    screened_out=True if screened_out else None,
+                    screen_reasons=screen_reasons if screened_out else None,
                 )
             )
             append_event(
@@ -2247,6 +2452,7 @@ def run_generations(
                     candidate_measure.robust,
                     candidate_measure.land_p90,
                     candidate_measure.maneuver,
+                    layout=layout_value,
                 ),
             )
             append_event(
@@ -2274,8 +2480,16 @@ def run_generations(
                     max_g_land_p90=candidate_measure.land_p90,
                     maneuver_g90=candidate_measure.maneuver,
                     audit_score=audit_score,
+                    screened_out=True if screened_out else None,
+                    screen_reasons=screen_reasons if screened_out else None,
                 ),
             )
+            if screened_out:
+                append_event(
+                    events_path,
+                    GEN_SCREENED,
+                    _screened_event_payload(generation, summary, layout=layout_value),
+                )
             strategy_block = summary.get("strategy")
             if isinstance(strategy_block, dict) and strategy_block.get("action_weights"):
                 strategy_weights = {
@@ -2311,6 +2525,8 @@ def run_generations(
                 epoch_record["gradient_wall_s"] = float(gradient_epoch_wall)
             if audit_score is not None:
                 epoch_record["audit_score"] = float(audit_score)
+            if screened_out:
+                epoch_record["screened_out"] = True
             _record_epoch(epoch_record)
             next_generation = int(generation) + 1
             print(
@@ -2363,6 +2579,8 @@ def run_generations(
             "plateau_status": verdict.status,
             "total_wall_s": f"{wall_total:.2f}",
         }
+        if layout_value is not None:
+            complete_payload["layout"] = str(layout_value)
         champion = report.get("champion")
         if isinstance(champion, dict):
             complete_payload["champion_generation"] = f"{int(champion['generation']):03d}"

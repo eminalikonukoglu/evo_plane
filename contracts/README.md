@@ -10,6 +10,7 @@ Güncel sürümler ve kabul edilen en eski sürümler `contracts/versions.json`
 içindedir. Doğrulama: `python -m pytest tests -q` (bkz. `tests/test_contracts.py`;
 sürüm/geriye-uyum makine denetimi `tests/test_contract_compat.py`;
 `aircraft_def` 1.1.0 için `tests/test_schema_aircraft_v110.py`;
+`aircraft_def` 1.2.0 (genom v2) için `tests/test_schema_aircraft_v120.py`;
 `autopilot_def` 1.1.0 için `tests/test_schema_autopilot_v110.py`;
 `scenario` için `tests/test_schema_v110.py`; `flight_summary` için
 `tests/test_schema_v120.py`).
@@ -85,6 +86,103 @@ Notlar:
   yeni alanlar `None` iken v1.0.0 örneğiyle bayt-bayt aynı kalır.
 
 ## Sürüm Geçmişi
+
+### `aircraft_def` 1.1.0 → 1.2.0 (geriye-uyumlu; 2026-12-23, W11)
+
+W11 sözleşme dalgasında (genom v2) yapılan **minor** sürüm artışı.
+Değişikliklerin tamamı **additive**tir: kök ve mevcut alt blokların `required`
+listeleri, mevcut alan/enum anlamları ve `contracts/examples/*` altındaki
+donmuş v1.0.0 örnekleri değişmedi; v1.0.0 ve v1.1.0 biçimindeki belgeler
+1.2.0 şeması altında geçerlidir. `contracts/versions.json` içinde
+`aircraft_def` → `{"current": "1.2.0", "min_accepted": "1.0.0"}` olarak
+güncellendi (diğer kökler değişmedi). Yeni v2 alanlarını gösteren örnek
+`contracts/examples/` altına eklenmedi (donmuş örnek kuralı; küme sabit 9);
+uçan kanat tam v2 örneği `tests/data/aircraft_def_v120_sample.json` altındadır.
+`contracts/examples/*` ve `tests/data/aircraft_def_v110_sample.json`
+**donmuştur, değiştirilmedi**.
+
+**Yeni opsiyonel kök bloklar** (hepsi `additionalProperties: false`, blok
+yoksa eski davranış; `required` kök listesine eklenmedi):
+
+1. **`topology`** — zorunlu `layout`: enum `conventional`, `flying_wing`,
+   `canard`, `tandem`, `v_tail`, `bwb`, `boxwing`, `lifting_body`. Blok
+   açıksa `layout` zorunludur; blok yoksa tanım eski (legacy) yoldadır.
+2. **`control_surfaces`** — dizi; her öğe kapalı nesne, zorunlu `name` (boş
+   olamaz), `kind` (enum `elevator`, `aileron`, `rudder`, `elevon`,
+   `ruddervator`, `canard`, `flaperon`, `speedbrake`, `flap`, `tvc`),
+   `surface` (enum `wing`, `htail`, `vtail`, `canard`, `engine`). Opsiyonel
+   alanlar ve şema varsayılanları: `side` (`both|left|right|center`,
+   varsayılan `both`), `span_frac` (2 sayı, her biri 0–1, varsayılan
+   `[0.55, 1.0]`), `chord_frac` (2 sayı, her biri 0–1, varsayılan
+   `[0.70, 1.0]`), `deflection_max_deg` (1–45, varsayılan 20), `mix` (kapalı
+   nesne; yalnız `elevator`/`aileron`/`rudder`, her biri −2…2). Aralık
+   dizilerinde sıra şemada zorlanmaz (yalnız öğe aralığı denetlenir; tüketici
+   `[başlangıç, bitiş]` bekler).
+3. **`morphing`** — tüm alanlar opsiyonel: `enabled` bool, `axis` (enum
+   `twist`, `camber`, `sweep`, `span`, `dihedral`), `range_deg` 0–45, `mode`
+   (enum `static`, `quasi_static`). W11'de yalnız genom alanıdır; uçuşta
+   dinamik şekil değişimi W12 kapsamındadır.
+4. **`mass_balance`** — tüm alanlar opsiyonel: `cg_fraction` 0–1,
+   `ixx_slug_ft2`/`iyy_slug_ft2`/`izz_slug_ft2` > 0, `ixz_slug_ft2` işaretli
+   sayı, `items[]` (kapalı; zorunlu `name` boş olamaz, `mass_kg` ≥ 0, `x_m`,
+   `y_m`, `z_m` sayı), `wing_kg_m2` > 0, `fixed_systems_kg` ≥ 0.
+
+**Genişletilen v1.1.0 blokları:**
+
+5. **`planform`** — `stations[].airfoil` artık `oneOf` ile ad dizgesi **ya da**
+   kapalı nesne: `{"kind": "naca4", "m": 0–0.09, "p": 0.2–0.6,
+   "t": 0.05–0.2}` (dördü de zorunlu; sadece bu dört anahtar) ya da
+   `{"kind": "kulfan", "upper": [8 sayı], "lower": [8 sayı],
+   "trailing_edge_thickness"?: 0–0.03, "name"?: dizge}` (`upper`/`lower`
+   zorunlu, tam 8'er sayı; yalnız bu anahtarlar). Yeni opsiyonel `winglet`:
+   kapalı nesne, tüm alanlar opsiyonel — `height_m` 0–3, `cant_deg` 0–90,
+   `toe_deg` −15…15, `sweep_deg` −10…60.
+6. **`tails`** — mevcut alanlara ek opsiyonel: `arm_m` ≥ 0, `sweep_deg`,
+   `dihedral_deg`, `taper` 0.1–1.0, `thickness_ratio` 0.03–0.18,
+   `fin_cant_deg` 0–45. Blok kapalı kalır (`additionalProperties: false`).
+7. **`fuselage`** — yeni opsiyonel `sections` dizisi (minItems 2, maxItems 16);
+   her kesit kapalı nesne, zorunlu `x_frac` 0–1 (burundan kuyruğa), `width_m`
+   > 0, `height_m` > 0; opsiyonel `z_offset_m` sayı. Mevcut zarf alanları
+   (`length_m`, `max_width_m`, `max_height_m`) değişmedi.
+8. **`propulsion`** — `units[]` öğelerine opsiyonel `vector_deg` ([pitch_deg,
+   yaw_deg], tam 2 sayı) ve `name` (boş olamaz dizge) eklendi; öğe kapalı
+   kalır (mevcut `position_m`/`thrust_n`/`type`/`count` değişmedi).
+
+**Koordinat kuralı (genom v2, tüketici modüller için):** gövde ekseni x ileri,
+y sağa, z yukarı; `planform.stations[].le_x_m` kök hücum kenarına göre
+(x=0 kök LE; süpürme → uçta negatif `le_x_m`), `y_frac` 0 kök → 1 uç,
+`z_m` yukarı pozitif; `fuselage.sections[].x_frac` burundan kuyruğa 0→1;
+`tails.arm_m` CG'den kuyruk AÇ'ına pozitif mesafe (kuyruk arkada).
+AeroSandbox x-ekseni geriye pozitiftir (`asb_x = −x_ileri`); dönüşüm ilgili
+modülde tek yerde yapılır.
+
+**`airframe/definition.py` — kayıpsız tur:** `AircraftDefinition` alanlarına
+`topology` (dict|None), `control_surfaces` (list|None), `morphing` (dict|None),
+`mass_balance` (dict|None) eklendi; `_OPTIONAL_BLOCKS` ve `_KNOWN_ROOT_KEYS`
+genişledi. `None` olan bloklar `to_dict` çıktısına yazılmaz (hiçbiri yokken
+çıktı v1.0.0 örneğiyle bayt-eşit; `example()` değişmedi). `from_dict` yeni
+blokları derin kopyayla tipli alanlara taşır, `to_dict` geri yazar
+(`from_dict(d.to_dict()) == d`), yeni bloklar `extra` ile çakışmaz (bilinmeyen
+kök anahtarlar yine `extra`'da korunur). Tip doğrulaması: `topology`,
+`morphing`, `mass_balance` sözlük ya da `None` değilse; `control_surfaces`
+liste ya da `None` değilse (ya da öğeleri sözlük değilse) `ValueError`
+(Türkçe mesaj).
+
+**`airframe/limit_box.py`:** `tail_volume_ratio` alt sınırı **0.5 → 0.0**
+yapıldı (üst sınır 1.2 değişmedi); tailless / uçan kanat tanımları
+`validate_limits`'i ihlal etmez. Diğer kutular değişmedi.
+
+Kanıt testleri: `tests/test_schema_aircraft_v120.py` (v1.2.0 şeması: yeni
+blokların geçerli/geçersiz örnekleri, enum/aralık/kapalı blok denetimleri,
+v1.0.0 örneği + v1.1.0 örneğinin 1.2.0 şemasından geçtiği, v1.2.0 örneği,
+`AircraftDefinition` tur/tip testleri), `tests/test_contract_compat.py`
+(sürüm ↔ `versions.json`, `required` büyümemesi, v1.2.0 additive/opsiyonel
+denetimi, v1.2.0 örneği + `AircraftDefinition` turu, v1.1.0 örneğinin 1.2.0
+şemasında geçerliliği, donmuş v1.0.0 örneği). Mevcut
+`tests/test_schema_aircraft_v110.py` dosyasına dokunulmadı; v1.1.0 örnek
+geçerliliği yeşil kalır (bu dosyadaki v1.1.0'a özgü `x-version` ve "yeni kök
+blokları `extra`'da bilinmeyen anahtar" pinleri v1.2.0'nın doğası gereği
+eskimiştir; bkz. W11 entegrasyon notu).
 
 ### `aircraft_def` ve `autopilot_def` 1.0.0 → 1.1.0 (geriye-uyumlu; 2026-12-23, W10)
 

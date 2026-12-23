@@ -291,6 +291,17 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     gens_cmd.add_argument(
+        "--layout",
+        default=None,
+        help=(
+            "W11 aile adı (airframe.families; ör. flying_wing, v_tail, canard): "
+            "gen_000 tabanı family_definition(layout, generation=0) tanımıyla "
+            "koşar; rapor/olay layout alanını taşır. --init-from ile birlikte "
+            "verilirse init_from kazanır (layout yalnız raporda kalır). "
+            "Bilinmeyen layout açık hatadır."
+        ),
+    )
+    gens_cmd.add_argument(
         "--root",
         default=".",
         help="Çıktı kökü; artifacts/genN_run/ ve olay günlüğü bunun altına yazılır.",
@@ -868,6 +879,18 @@ def _run_gens_command(args: argparse.Namespace) -> int:
     resume = bool(getattr(args, "resume", False))
     init_from = getattr(args, "init_from", None)
     cruise_speedup = float(getattr(args, "cruise_speedup", 1.0))
+    layout = getattr(args, "layout", None)
+    if layout is not None:
+        # W11: bilinmeyen layout dry-run'da da açık hata (çıkış 2).
+        try:
+            from airframe.families import FAMILIES
+        except ImportError as exc:
+            print(f"Hata: aile modülü (airframe.families) yüklenemedi: {exc}")
+            return EXIT_ERROR
+        if layout not in FAMILIES:
+            known = ", ".join(sorted(str(name) for name in FAMILIES))
+            print(f"Hata: bilinmeyen layout: {layout!r}; geçerli aileler: {known}")
+            return EXIT_ERROR
     unlimited = max_minutes <= 0
     estimate_avg, estimate_total = _estimate_chain_seconds(root, n)
     early_stop_warning = (
@@ -915,6 +938,17 @@ def _run_gens_command(args: argparse.Namespace) -> int:
                 f"Sıcak başlangıç  : {init_from} — gen_000 taban koşusu atlanır, "
                 "şampiyon bu snapshot tanımıdır, ilk evrim gen_001"
             )
+        if layout is not None:
+            if init_from:
+                print(
+                    f"Aile (layout)    : {layout} — --init-from verildi: init_from "
+                    "kazanır, layout yalnız rapor/olay alanında kalır"
+                )
+            else:
+                print(
+                    f"Aile (layout)    : {layout} — gen_000 tabanı "
+                    f"family_definition({layout!r}, generation=0) tanımıyla koşar"
+                )
         if resume:
             state_file = root / RUN_STATE_FILENAME
             state_note = (
@@ -1015,6 +1049,7 @@ def _run_gens_command(args: argparse.Namespace) -> int:
             resume=resume,
             init_from=init_from,
             cruise_speedup=cruise_speedup,
+            layout=layout,
         )
     except Exception as exc:  # noqa: BLE001 — Türkçe hata + çıkış 2 (olay yazıldı)
         print(f"Hata: {exc}")
@@ -1028,6 +1063,8 @@ def _run_gens_command(args: argparse.Namespace) -> int:
     )
     if report.get("init_from"):
         print(f"Başlangıç paketi : {report['init_from']} (gen_000 atlandı)")
+    if report.get("layout"):
+        print(f"Aile (layout)    : {report['layout']}")
     speedup = report.get("cruise_speedup")
     if isinstance(speedup, (int, float)) and float(speedup) != 1.0:
         print(f"SEYIR hız çarpanı: ×{float(speedup):g}")

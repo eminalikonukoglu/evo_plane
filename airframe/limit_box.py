@@ -35,8 +35,11 @@ class LimitBox:
       sınırı 14→20 m — gradyan 14 m duvarına yapışmaz; span-bending kütle
       terimi ``airframe.optimizer`` içinde optimumu iç bölgede dengeler).
     - ``sweep_deg`` 0–45°: düz kanattan deri süpürmeye kadar.
-    - ``tail_volume_ratio`` 0.5–1.2: kuyruk hacim oranı; rudder doyumu ve
-      pitch kontrol sorunlarına karşı kuyruk büyütme payı.
+    - ``tail_volume_ratio`` 0.0–1.2: kuyruk hacim oranı; 0.0 kuyruksuz
+      (tailless / uçan kanat) tanımlar için geçerlidir (W11: alt sınır
+      0.5 → 0.0; tailless tanımlar ``validate_limits``'i ihlal etmez); üst
+      sınır 1.2, rudder doyumu ve pitch kontrol sorunlarına karşı kuyruk
+      büyütme payıdır.
     - ``gear_height_m`` 1.2–2.6 m: tailstrike riskine karşı iniş takımı boyu.
     - ``cg_fraction`` 0.25–0.40: MAC üzerinde CG konumu (ileri/geri bant).
     - ``control_surface_scale`` 0.6–1.6: kontrol yüzeyi boyut ölçeği.
@@ -45,7 +48,7 @@ class LimitBox:
     wingspan_m: tuple[float, float] = (8.0, 20.0)
     wing_area_m2: tuple[float, float] = (20.0, 40.0)
     sweep_deg: tuple[float, float] = (0.0, 45.0)
-    tail_volume_ratio: tuple[float, float] = (0.5, 1.2)
+    tail_volume_ratio: tuple[float, float] = (0.0, 1.2)
     gear_height_m: tuple[float, float] = (1.2, 2.6)
     cg_fraction: tuple[float, float] = (0.25, 0.40)
     control_surface_scale: tuple[float, float] = (0.6, 1.6)

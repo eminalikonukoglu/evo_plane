@@ -143,8 +143,15 @@ def _with_payload(_validator: Draft202012Validator, **overrides: Any) -> dict[st
 
 
 def test_version_is_1_1_0(validator: Draft202012Validator) -> None:
-    """Şema sürümü 1.1.0'a yükseltilmiş olmalıdır."""
-    assert validator.schema.get("x-version") == "1.1.0"
+    """Şema sürümü sözleşme kaydıyla aynı olmalıdır (v1.1.0 → v1.2.0 additive; W11).
+
+    Dosya v1.1.0 test paketidir; W11'de şema additive olarak 1.2.0'a yükseldiği
+    için pin artık ``contracts/versions.json`` güncel sürümüyle karşılaştırılır
+    (v1.1.0 örnekleri ve blokları geçerli kalır — bkz. ``test_schema_aircraft_v120``).
+    """
+    versions: dict[str, Any] = _load_json(REPO_ROOT / "contracts" / "versions.json")
+    assert validator.schema.get("x-version") == versions["aircraft_def"]["current"]
+    assert validator.schema.get("x-version") == "1.2.0"
 
 
 def test_required_unchanged_from_v100() -> None:
@@ -405,11 +412,22 @@ def test_definition_roundtrip_lossless_with_all_v110_fields(
 ) -> None:
     """Yeni bloklar + spool/sfc + morph_genes + bilinmeyen kök anahtarlar kayıpsız döner."""
     payload = _sample_payload()
+    # W11 (v1.2.0): bu üç blok artık tipli alanlardır; değerler v1.2 şemasına uygun
+    # olmalı (çıktı yine şema doğrulamalı). Bilinmeyen anahtar kaybı ``extra``
+    # testinde ayrıca sınanır.
     payload["control_surfaces"] = [
-        {"id": "elevon_l", "y_frac": 0.8, "chord_frac": 0.25, "type": "elevon"}
+        {
+            "name": "elevon_l",
+            "kind": "elevon",
+            "surface": "wing",
+            "side": "left",
+            "span_frac": [0.55, 0.95],
+            "chord_frac": [0.7, 0.98],
+            "deflection_max_deg": 20,
+        }
     ]
-    payload["topology"] = {"layout": "flying_wing", "notes": ["W11 hazırlığı"]}
-    payload["morphing"] = {"winglet_deg": 15.0}
+    payload["topology"] = {"layout": "flying_wing"}
+    payload["morphing"] = {"enabled": True, "axis": "twist", "range_deg": 3.0}
 
     definition = AircraftDefinition.from_dict(payload)
 
@@ -420,11 +438,11 @@ def test_definition_roundtrip_lossless_with_all_v110_fields(
     assert definition.engine.spool_tau_s == pytest.approx(0.85)
     assert definition.engine.sfc_scale == pytest.approx(1.05)
     assert definition.morph_genes == payload["morph_genes"]
-    assert definition.extra == {
-        "control_surfaces": payload["control_surfaces"],
-        "topology": payload["topology"],
-        "morphing": payload["morphing"],
-    }
+    # W11: v1.2 blokları tipli alanlarda; extra boş kalır.
+    assert definition.control_surfaces == payload["control_surfaces"]
+    assert definition.topology == payload["topology"]
+    assert definition.morphing == payload["morphing"]
+    assert definition.extra == {}
 
     output = definition.to_dict()
     assert output["engine"]["spool_tau_s"] == pytest.approx(0.85)
@@ -574,12 +592,14 @@ def test_definition_extra_rejects_reserved_keys_and_non_dict() -> None:
 def test_definition_extra_preserved_without_mutating_source() -> None:
     """Bilinmeyen kök anahtarlar from_dict'te extra'ya derin kopyalanır; to_dict geri yazar."""
     raw: dict[str, Any] = _load_json(EXAMPLE_PATH)
-    raw["topology"] = {"layout": "canard", "surfaces": [{"id": "canard_l"}]}
+    # W11: "topology" v1.2.0'da tipli alan oldu; bilinmeyen kök anahtar örneği
+    # gelecekteki bir blok adıyla sınanır (extra kayıpsız taşınır).
+    raw["future_block"] = {"layout": "canard", "surfaces": [{"id": "canard_l"}]}
     definition = AircraftDefinition.from_dict(raw)
-    raw["topology"]["surfaces"][0]["id"] = "degisti"
-    assert definition.extra["topology"]["surfaces"][0]["id"] == "canard_l"
+    raw["future_block"]["surfaces"][0]["id"] = "degisti"
+    assert definition.extra["future_block"]["surfaces"][0]["id"] == "canard_l"
     output = definition.to_dict()
-    assert output["topology"] == {"layout": "canard", "surfaces": [{"id": "canard_l"}]}
-    output["topology"]["layout"] = "degisti"
-    assert definition.extra["topology"]["layout"] == "canard"
+    assert output["future_block"] == {"layout": "canard", "surfaces": [{"id": "canard_l"}]}
+    output["future_block"]["layout"] = "degisti"
+    assert definition.extra["future_block"]["layout"] == "canard"
     assert AircraftDefinition.from_dict(definition.to_dict()) == definition

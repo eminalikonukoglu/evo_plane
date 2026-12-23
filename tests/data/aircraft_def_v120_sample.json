@@ -1,0 +1,245 @@
+{
+  "aircraft_id": "jet_flying_wing_v120_sample",
+  "generation": 2,
+  "geometry": {
+    "wingspan_m": 10.8,
+    "wing_area_m2": 32.0,
+    "sweep_deg": 40.0,
+    "tail_volume_ratio": 0.0,
+    "gear_height_m": 2.0,
+    "cg_fraction": 0.25,
+    "control_surface_scale": 1.0
+  },
+  "mass": {
+    "empty_kg": 5600.0,
+    "mtow_kg": 11200.0
+  },
+  "engine": {
+    "type": "turbofan",
+    "count": 1,
+    "max_thrust_n": 76000.0,
+    "spool_tau_s": 0.85,
+    "sfc_scale": 1.0
+  },
+  "morph_genes": {
+    "camber": 0.02,
+    "camber_pos": 0.4,
+    "thickness": 0.11,
+    "taper": 0.6,
+    "tip_twist_deg": -3.0
+  },
+  "planform": {
+    "stations": [
+      {
+        "y_frac": 0.0,
+        "chord_m": 4.2,
+        "le_x_m": 0.0,
+        "z_m": 0.0,
+        "twist_deg": 0.0,
+        "airfoil": {
+          "kind": "naca4",
+          "m": 0.02,
+          "p": 0.4,
+          "t": 0.11
+        }
+      },
+      {
+        "y_frac": 0.5,
+        "chord_m": 3.2,
+        "le_x_m": -1.35,
+        "z_m": 0.12,
+        "twist_deg": -1.5,
+        "airfoil": {
+          "kind": "naca4",
+          "m": 0.02,
+          "p": 0.4,
+          "t": 0.1
+        }
+      },
+      {
+        "y_frac": 1.0,
+        "chord_m": 2.52,
+        "le_x_m": -2.7,
+        "z_m": 0.24,
+        "twist_deg": -3.0,
+        "airfoil": {
+          "kind": "kulfan",
+          "upper": [
+            0.141801,
+            0.142335,
+            0.214554,
+            0.152356,
+            0.187066,
+            0.171579,
+            0.180401,
+            0.184101
+          ],
+          "lower": [
+            -0.147489,
+            -0.110873,
+            -0.074486,
+            -0.060371,
+            -0.08791,
+            -0.038802,
+            -0.06315,
+            -0.048316
+          ],
+          "trailing_edge_thickness": 0.002128,
+          "name": "kulfan_cambered_2"
+        }
+      }
+    ],
+    "dihedral_deg": 2.0,
+    "winglet": {
+      "height_m": 0.6,
+      "cant_deg": 75.0,
+      "toe_deg": 0.0,
+      "sweep_deg": 35.0
+    }
+  },
+  "tails": {
+    "kind": "tailless",
+    "hstab_area_m2": 0.0,
+    "vstab_area_m2": 0.0,
+    "canard_area_m2": 0.0,
+    "span_m": 0.0,
+    "arm_m": 0.0,
+    "sweep_deg": 40.0,
+    "dihedral_deg": 2.0,
+    "taper": 0.6,
+    "thickness_ratio": 0.09,
+    "fin_cant_deg": 0.0
+  },
+  "propulsion": {
+    "layout": "pusher",
+    "units": [
+      {
+        "name": "pusher_0",
+        "position_m": [
+          0.0,
+          0.0,
+          0.1
+        ],
+        "thrust_n": 76000.0,
+        "type": "turbofan",
+        "count": 1,
+        "vector_deg": [
+          0.0,
+          0.0
+        ]
+      }
+    ]
+  },
+  "fuselage": {
+    "length_m": 7.6,
+    "max_width_m": 1.8,
+    "max_height_m": 1.2,
+    "sections": [
+      {
+        "x_frac": 0.0,
+        "width_m": 0.2,
+        "height_m": 0.15,
+        "z_offset_m": 0.0
+      },
+      {
+        "x_frac": 0.25,
+        "width_m": 1.6,
+        "height_m": 1.0,
+        "z_offset_m": 0.05
+      },
+      {
+        "x_frac": 0.6,
+        "width_m": 1.8,
+        "height_m": 1.2,
+        "z_offset_m": 0.0
+      },
+      {
+        "x_frac": 1.0,
+        "width_m": 0.3,
+        "height_m": 0.25,
+        "z_offset_m": 0.1
+      }
+    ]
+  },
+  "topology": {
+    "layout": "flying_wing"
+  },
+  "morphing": {
+    "enabled": true,
+    "axis": "twist",
+    "range_deg": 3.0,
+    "mode": "static"
+  },
+  "mass_balance": {
+    "cg_fraction": 0.25,
+    "ixx_slug_ft2": 5200.0,
+    "iyy_slug_ft2": 9100.0,
+    "izz_slug_ft2": 13200.0,
+    "ixz_slug_ft2": 380.0,
+    "items": [
+      {
+        "name": "wing_structure",
+        "mass_kg": 1540.0,
+        "x_m": 0.35,
+        "y_m": 0.0,
+        "z_m": 0.05
+      },
+      {
+        "name": "avionics",
+        "mass_kg": 420.0,
+        "x_m": 0.15,
+        "y_m": 0.0,
+        "z_m": 0.1
+      },
+      {
+        "name": "engine",
+        "mass_kg": 1750.0,
+        "x_m": 0.2,
+        "y_m": 0.0,
+        "z_m": 0.0
+      }
+    ],
+    "wing_kg_m2": 48.0,
+    "fixed_systems_kg": 950.0
+  },
+  "control_surfaces": [
+    {
+      "name": "elevon_left",
+      "kind": "elevon",
+      "surface": "wing",
+      "side": "left",
+      "span_frac": [
+        0.55,
+        0.95
+      ],
+      "chord_frac": [
+        0.72,
+        0.98
+      ],
+      "deflection_max_deg": 25.0,
+      "mix": {
+        "elevator": 0.6,
+        "aileron": 0.6
+      }
+    },
+    {
+      "name": "elevon_right",
+      "kind": "elevon",
+      "surface": "wing",
+      "side": "right",
+      "span_frac": [
+        0.55,
+        0.95
+      ],
+      "chord_frac": [
+        0.72,
+        0.98
+      ],
+      "deflection_max_deg": 25.0,
+      "mix": {
+        "elevator": 0.6,
+        "aileron": -0.6
+      }
+    }
+  ]
+}

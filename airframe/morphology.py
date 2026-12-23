@@ -79,6 +79,7 @@ __all__ = [
     "MORPH_SCHEMA",
     "MORPH_STEP_METHOD",
     "PLANFORM_BOUNDS",
+    "V2_MORPH_PROPOSAL_CYCLE",
     "MorphGenes",
     "MorphologyReport",
     "PlanformLayout",
@@ -95,6 +96,7 @@ __all__ = [
     "map_panel_cp_to_quads",
     "morph_aero_effects",
     "morph_proposal_for_round",
+    "morph_proposal_for_round_v2",
     "morph_step",
     "naca4_coordinates",
     "optimize_airfoil_round",
@@ -306,6 +308,17 @@ MORPH_PROPOSAL_CYCLE: tuple[str, ...] = ("planform", "planform", "auto")
 #: %100 kalıyordu; döngü planformu öne alır, ``auto`` her 3 turda bir keşif
 #: olarak kalır (durgun tur 0/1 → planform, 2 → auto, 3/4 → planform, ...).
 
+V2_MORPH_PROPOSAL_CYCLE: tuple[str, str, str, str] = (
+    "planform",
+    "airfoil",
+    "topology",
+    "auto",
+)
+#: W11 genom v2 (``topology`` bloklu tanım) morf öneri döngüsü: durgun tur
+#: 0 → planform, 1 → airfoil, 2 → topology (``families.next_family`` ile aile
+#: değişimi), 3 → auto; 4 turda bir tekrarlar. Legacy döngü
+#: (``MORPH_PROPOSAL_CYCLE``) değişmedi.
+
 
 def morph_proposal_for_round(round_index: int) -> str:
     """Durgun tur indeksinden deterministik morf önerisini seçer (W9).
@@ -318,6 +331,20 @@ def morph_proposal_for_round(round_index: int) -> str:
     if round_index < 0:
         raise ValueError(f"morph_proposal_for_round: negatif olamaz: {round_index}")
     return MORPH_PROPOSAL_CYCLE[round_index % len(MORPH_PROPOSAL_CYCLE)]
+
+
+def morph_proposal_for_round_v2(round_index: int) -> str:
+    """Genom v2 tanımlar için deterministik morf önerisini seçer (W11).
+
+    Öneri ``V2_MORPH_PROPOSAL_CYCLE[round_index % 4]``: (planform, airfoil,
+    topology, auto). Tam sayı olmayan/bool → ``TypeError``; negatif indeks
+    Python modulo semantiğiyle döner (``-1 → "auto"``, ``-2 → "topology"``).
+    """
+    if isinstance(round_index, bool) or not isinstance(round_index, int):
+        raise TypeError(
+            f"morph_proposal_for_round_v2: tam sayı olmalı: {round_index!r}"
+        )
+    return V2_MORPH_PROPOSAL_CYCLE[round_index % len(V2_MORPH_PROPOSAL_CYCLE)]
 
 
 def genes_to_plain(genes: MorphGenes) -> dict[str, float]:
@@ -1789,6 +1816,89 @@ def _fallback_morph_nudge(genes: MorphGenes) -> MorphGenes:
     raise ValueError("morph_step: yedek adım üretilemedi (tüm genler sınırda)")
 
 
+def _morph_topology_switch(
+    definition: AircraftDefinition, started: float
+) -> tuple[AircraftDefinition, dict[str, Any]]:
+    """``proposal="topology"``: ``families.next_family`` ile aile değiştirir (W11).
+
+    Tanımda ``topology`` yoksa (legacy) tanım değişmez ve
+    ``{"ran": False, "proposal": "topology", "reason": ...}`` döner. Varsa
+    hedef aile ``next_family(layout)``; yeni tanım ``family_definition(hedef,
+    generation=..., aircraft_id=...)`` ile tüm v2 blokları (``topology``,
+    ``planform``, ``tails``, ``fuselage``, ``control_surfaces``,
+    ``mass_balance``, ``propulsion`` …) yeni preset'ten alır.
+    ``definition.morph_genes`` doluysa korunur (preset'in genleri ezilir);
+    yeni tanım ``AircraftDefinition.from_dict`` ile doğrulanır. Rapor
+    ``ran=True``, ``proposal="topology"``, ``family_switch={"from", "to"}``,
+    ``source="families.next_family"``, ``before``/``after`` taşır.
+    """
+    topology = getattr(definition, "topology", None)
+    if not isinstance(topology, dict):
+        return definition, {
+            "ran": False,
+            "proposal": "topology",
+            "reason": "topology yok (legacy tanım)",
+            "wall_s": round(time.perf_counter() - started, 4),
+        }
+    current_layout = str(topology.get("layout") or "").strip().lower()
+    if not current_layout:
+        return definition, {
+            "ran": False,
+            "proposal": "topology",
+            "reason": "topology.layout yok",
+            "wall_s": round(time.perf_counter() - started, 4),
+        }
+    try:
+        from .families import family_definition, next_family
+    except ImportError as exc:
+        return definition, {
+            "ran": False,
+            "proposal": "topology",
+            "reason": f"aile modülü (airframe.families) yok: {exc}",
+            "wall_s": round(time.perf_counter() - started, 4),
+        }
+    next_layout = str(next_family(current_layout))
+    base_id = str(definition.aircraft_id)
+    if "_fam_" in base_id:
+        base_id = base_id.split("_fam_", 1)[0]
+    new_id = f"{base_id}_fam_{next_layout}"
+    raw = family_definition(
+        next_layout, generation=int(definition.generation), aircraft_id=new_id
+    )
+    if not isinstance(raw, dict):
+        raise TypeError(
+            f"family_definition sözlük döndürmeli: {type(raw).__name__}"
+        )
+    new_def: dict[str, Any] = copy.deepcopy(raw)
+    if definition.morph_genes is not None:
+        new_def["morph_genes"] = dict(definition.morph_genes)
+    from .definition import AircraftDefinition
+
+    validated = AircraftDefinition.from_dict(new_def)
+    report: dict[str, Any] = {
+        "ran": True,
+        "proposal": "topology",
+        "family_switch": {"from": current_layout, "to": next_layout},
+        "source": "families.next_family",
+        "method": (
+            "topology — next_family ile aile değişimi: tüm v2 bloklar yeni "
+            "preset'ten, morph_genes korunur"
+        ),
+        "before": {
+            "layout": current_layout,
+            "aircraft_id": definition.aircraft_id,
+        },
+        "after": {
+            "layout": next_layout,
+            "aircraft_id": validated.aircraft_id,
+        },
+        "morph_genes_preserved": definition.morph_genes is not None,
+        "changed_genes": [],
+        "wall_s": round(time.perf_counter() - started, 4),
+    }
+    return validated, report
+
+
 def morph_step(
     definition: AircraftDefinition,
     *,
@@ -1828,18 +1938,23 @@ def morph_step(
       sabit görev profilinde uçağı süzülmeye zorluyor; yalnız planform adımı
       (taper 0,9 + twist −1,2°) 8 senaryoda 6/8 → 7/8 full veriyor.
     * ``"airfoil"`` — yalnız airfoil; planform genleri sabit kalır.
+    * ``"topology"`` (W11) — yalnız v2 tanımlarda (``topology`` bloklu):
+      ``families.next_family`` ile aile değişir (tüm v2 bloklar yeni preset'ten,
+      ``morph_genes`` korunur, rapor ``family_switch`` taşır). Legacy tanımda
+      ``ran=False`` ("topology yok (legacy tanım)") döner.
 
     Args:
         definition: ``AircraftDefinition`` (``morph_genes`` opsiyonel).
         budget: Aday değerlendirme tavanı (≥ 1).
-        proposal: Morf önerisi (``"auto"`` | ``"planform"`` | ``"airfoil"``).
+        proposal: Morf önerisi (``"auto"`` | ``"planform"`` | ``"airfoil"`` |
+            ``"topology"``).
 
     Returns:
         ``(yeni_tanim, rapor)`` — ``yeni_tanim`` ``dataclasses.replace`` ile
         üretilir (diğer alanlar aynı; ``morph_genes`` kanonik 5-gen sözlüğü).
         Rapor: ``before``, ``after``, ``delta``, ``wall_s``, ``method``,
         ``changed_genes``, ``budget``, ``evaluations``, ``airfoil``, ``planform``,
-        ``proposal``.
+        ``proposal`` (``topology`` dalında ek ``family_switch``/``source``).
 
     Raises:
         TypeError: ``definition`` gerekli alanları taşımıyorsa.
@@ -1848,14 +1963,18 @@ def morph_step(
     """
     if budget is None or isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
         raise ValueError(f"morph_step: budget pozitif tam sayı olmalı: {budget!r}")
-    if not isinstance(proposal, str) or proposal not in MORPH_PROPOSALS:
+    if proposal != "topology" and (
+        not isinstance(proposal, str) or proposal not in MORPH_PROPOSALS
+    ):
         raise ValueError(
             f"morph_step: proposal geçersiz: {proposal!r} "
-            f"(geçerli: {sorted(MORPH_PROPOSALS)})"
+            f"(geçerli: {sorted(MORPH_PROPOSALS | {'topology'})})"
         )
     if not hasattr(definition, "geometry") or not hasattr(definition, "morph_genes"):
         raise TypeError("morph_step: AircraftDefinition bekleniyor")
     started = time.perf_counter()
+    if proposal == "topology":
+        return _morph_topology_switch(definition, started)
     raw_genes = definition.morph_genes
     genes_before = BASE_GENES if raw_genes is None else MorphGenes(**raw_genes)
     geometry = definition.geometry

@@ -1466,33 +1466,37 @@ def _patch_control_and_tail(
 
 
 def export_jsbsim_xml(definition: dict[str, Any], out_path: str | Path) -> None:
-    """Gövde tanımını JSBSim aircraft XML dosyasına yazar.
+    """Gövde tanımını stok şablondan bağımsız JSBSim aircraft XML'ine yazar (W11).
 
-    plan.md §11 Faz 1'de etkinleşir; bugün ``NotImplementedError`` fırlatır.
-    Hedef JSBSim yapı anahattı (``fdm_config`` kök öğesi):
-
-    - ``<metrics>``: ``wingspan_m`` → ``wingspan``, ``wing_area_m2`` →
-      ``wingarea``, kord/iç stratı ve iniş takımı konumları (``gear_height_m``
-      ile); AeroSandbox mesh'inden türetilen referans geometri.
-    - ``<aerodynamics>``: eksen bazlı (lift/lateral/drag/side) türev ve tablo
-      kümesi; AeroSandbox aero modelinin katsayıları buraya serileştirilir
-      (CL_alpha, CD0, e, ok açısına bağlı yan kuvvet türevleri...).
-    - ``<flight_control>``: kanatçık/rotter/elevatör/zayi kanalları;
-      ``control_surface_scale`` etkin yüzey sınırlarını ölçekler.
-    - ``<propulsion>``: ``engine.type``/``count``/``max_thrust_n`` karşılığı
-      turbofan/turbojet/piston motor + thruster tanımı.
-
-    Sıfırdan üretim istenmiyorsa **kullanımdaki yol** ``export_f16_variant``
-    fonksiyonudur: gerçek f16 şablonunu patch'leyip korumalı varyant üretir.
+    ``airframe/aircraft_xml.py::export_jsbsim_aircraft`` gerçek üreticisine
+    delege eder (plan §2.4): tam ``fdm_config`` (``<fileheader>``,
+    ``<metrics>``, ``<mass_balance>``, ``<ground_reactions>``,
+    ``<propulsion>``, ``<flight_control>``, ``<aerodynamics>``) +
+    ``reset_<ad>.xml`` + kopyalanan motor/thruster dosyaları; aero/kütle
+    sözlükleri ``aero_model``/``mass_budget`` modüllerinden tembel import ile
+    alınır (dosyalar yoksa açık Türkçe hata). Çıktı deterministiktir; sıfırdan
+    üretim yapılmayan eski yol ``export_f16_variant`` olarak kalır.
 
     Args:
-        definition: ``aircraft_def.schema.json`` biçiminde gövde sözlüğü.
-        out_path: Yazılacak XML dosyası (ör. ``artifacts/gen_000/aircraft.xml``).
+        definition: ``aircraft_def`` sözlüğü (v2 kök blokları dâhil).
+        out_path: Yazılacak aircraft XML dosyası (ör.
+            ``artifacts/gen_000/aircraft.xml``); model dizini ``out_path``'in
+            üst dizinidir, reset adı dosya gövdesinden türetilir (uygun değilse
+            ``gen_variant``).
 
     Raises:
-        NotImplementedError: Faz 1'e kadar stub.
+        ValueError: Tanım/aero/kütle tutarsızsa (Türkçe mesaj).
+        TypeError: ``definition`` sözlük değilse.
+        RuntimeError: ``aero_model``/``mass_budget`` modülleri yoksa.
     """
-    raise NotImplementedError("Faz 1'de etkinleşir: JSBSim aircraft XML üretimi")
+    from . import aircraft_xml  # tembel import: döngüsel import yok
+
+    target = Path(out_path)
+    stem = target.stem.lower()
+    reset_name = stem if _MODEL_NAME_RE.match(stem) else "gen_variant"
+    aircraft_xml.export_jsbsim_aircraft(
+        definition, target.parent, reset_name=reset_name
+    )
 
 
 def jsbsim_model_name(definition: dict[str, Any]) -> str:
@@ -3628,8 +3632,15 @@ def verify_variant(report: dict[str, Any]) -> bool:
         (Son üç kontrol, bu blokları taşıyan yeni raporlarda çalışır; eski
         raporlarda atlanır.)
 
+    **W11 üretilmiş modeller:** ``report["kind"] == "generated"`` ise (stok
+    şablon kullanılmadan ``aircraft_xml.export_jsbsim_aircraft`` ile üretilen
+    model) doğrulama ``aircraft_xml.verify_generated_variant(report)``
+    fonksiyonuna delege edilir ve erken dönülür; aşağıdaki legacy zincir
+    (``export_f16_variant`` raporları) birebir aynı kalır.
+
     Args:
-        report: ``export_f16_variant`` tarafından döndürülen rapor sözlüğü.
+        report: ``export_f16_variant`` (ya da ``kind="generated"`` için
+            ``export_jsbsim_aircraft``) tarafından döndürülen rapor sözlüğü.
 
     Returns:
         ``True`` — tüm kontroller geçti.
@@ -3638,6 +3649,10 @@ def verify_variant(report: dict[str, Any]) -> bool:
         ValueError: Herhangi bir kontrol başarısız olursa (Türkçe mesaj).
         KeyError: Raporda beklenen anahtar eksikse.
     """
+    if report.get("kind") == "generated":
+        from . import aircraft_xml  # tembel import: döngüsel import yok
+
+        return aircraft_xml.verify_generated_variant(report)
     out_dir_path = Path(report["out_dir"])
     manifest: dict[str, str] = report["sha256"]
     for relative, expected in sorted(manifest.items()):

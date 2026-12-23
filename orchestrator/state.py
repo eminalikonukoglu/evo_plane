@@ -36,6 +36,11 @@ PHASES: tuple[str, ...] = (
 #: günlüğü (``gen_state.json`` ile aynı kök dizinde durur).
 EVENTS_FILENAME = "gen_events.jsonl"
 
+GEN_SCREENED = "gen_screened"
+#: W11 screen kapısı olayı: ``run_generation`` tanımı ``screen_definition``
+#: ile elediğinde (``screened_out=True``, uçuş yok) yazılır; gerekçeler +
+#: ``screening.json`` yolu ve özet taşınır.
+
 
 def _utc_now_iso() -> str:
     """Geçerli UTC zamanını ISO-8601 metni olarak döndürür."""

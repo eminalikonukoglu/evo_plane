@@ -117,7 +117,7 @@ from metrics.strategy import (
     exploration_actions,
 )
 from orchestrator.gen0 import Gen0Plan, build_plan, to_json, validate_plan
-from orchestrator.state import EVENTS_FILENAME, append_event
+from orchestrator.state import EVENTS_FILENAME, GEN_SCREENED, append_event
 from px4_twin.evolve import GainApplyResult, apply_gain_actions
 from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF, run_flight
 from runner_jsbsim.runner import Tier1Runner
@@ -145,6 +145,7 @@ __all__ = [
     "EVOLVE_EVENT",
     "EVOLVE_FAILED_EVENT",
     "GEN0_RUN_DIRNAME",
+    "GEN_SCREENED",
     "GRADIENT_BUDGET_ITERS",
     "GRADIENT_FALLBACK_EVENT",
     "PROFILE_TRACE_FILENAME",
@@ -390,6 +391,21 @@ def _write_json(path: Path, payload: Any) -> None:
     )
 
 
+def _definition_is_v2(definition: Any) -> bool:
+    """Tanım genom-v2 mi (``topology`` bloğu taşıyor mu)?
+
+    ``AircraftDefinition`` (tipli ``topology`` alanı) ya da sözleşme sözlüğü
+    (``topology`` anahtarı; ``extra`` taşıyıcısı dâhil) kabul edilir. Legacy
+    tanımlarda (topology yok) ``False`` döner — W11 öncesi davranış birebir.
+    """
+    if isinstance(definition, dict):
+        return definition.get("topology") is not None
+    if getattr(definition, "topology", None) is not None:
+        return True
+    extra = getattr(definition, "extra", None)
+    return isinstance(extra, dict) and extra.get("topology") is not None
+
+
 def run_generation(
     count: int = 3,
     seed: int = 42,
@@ -408,6 +424,7 @@ def run_generation(
     write_telemetry: bool = True,
     write_snapshot: bool = True,
     cruise_speedup: float = 1.0,
+    screen: bool | None = None,
 ) -> dict[str, Any]:
     """Uçtan uca tek nesil koşumunu yürütür ve özet sözlük döndürür (çekirdek).
 
@@ -449,6 +466,11 @@ def run_generation(
       ``Tier1Runner.run`` ve (``write_telemetry=True`` iken) şampiyon
       ``run_flight`` çağrısına geçirilir (varsayılan 1.0 → eski davranış
       birebir; 1.0 iken stub uyumu için kwarg gönderilmez).
+    * ``screen`` (W11): ``True`` → ``runner.run`` öncesi ``screen_definition``
+      kapısı (``screening.json`` yazılır); ret → uçuş yok, ``screened_out``
+      özeti + ``GEN_SCREENED`` olayı. ``None`` (varsayılan) → yalnız v2
+      (``topology`` bloklu) tanımlarda etkin; ``False`` kapatır. Legacy
+      tanımlar (topology yok) varsayılanda etkilenmez.
 
     Args:
         count: Koşulacak senaryo (uçuş) sayısı; en az 1 (``scenarios``
@@ -468,6 +490,8 @@ def run_generation(
         write_telemetry: Şampiyon telemetri uçuşu/CSV/result yazımı (W10).
         write_snapshot: ``SnapshotWriter`` paket yazımı (W10).
         cruise_speedup: SEYIR fizik adımı sıkıştırma çarpanı (W10; ≥ 1.0).
+        screen: W11 screen kapısı (``None`` → v2 tanımlarda etkin, ``True``
+            zorla aç, ``False`` kapat).
 
     Returns:
         Özet sözlüğü: ``generation``, ``success_rate``, ``partial_success_rate``,
@@ -532,6 +556,81 @@ def run_generation(
         profile_trace_path = run_dir / PROFILE_TRACE_FILENAME
         if profile is not None:
             _write_json(profile_trace_path, _profile_trace(profile))
+
+        # W11 screen kapısı: v2 (topology) tanımlarda varsayılan etkin; legacy
+        # tanımlar etkilenmez. Uçuştan önce hızlı doğrulama; ret → uçuşsuz özet.
+        screening_active = (
+            _definition_is_v2(effective_aircraft_def) if screen is None else bool(screen)
+        )
+        screening_path: Path | None = None
+        if screening_active:
+            from airframe.screening import screen_definition  # tembel: W11-SCREEN
+
+            screen_report = screen_definition(effective_aircraft_def)
+            if not isinstance(screen_report, dict):
+                raise TypeError(
+                    "screen_definition sözlük döndürmeli: "
+                    f"{type(screen_report).__name__}"
+                )
+            screening_path = run_dir / "screening.json"
+            _write_json(screening_path, screen_report)
+            if not bool(screen_report.get("ok")):
+                wall = round(time.perf_counter() - t0, 3)
+                reasons = [
+                    str(reason) for reason in (screen_report.get("reasons") or [])
+                ]
+                screened_summary: dict[str, Any] = {
+                    "generation": generation,
+                    "count": int(effective_count),
+                    "seed": int(seed),
+                    "workers": workers,
+                    "use_twin_commands": bool(use_twin_commands),
+                    "success_rate": 0.0,
+                    "partial_success_rate": 0.0,
+                    "crash_rate": 0.0,
+                    "max_g_p99": 0.0,
+                    "tailstrike_rate": 0.0,
+                    "max_g_peak": 0.0,
+                    "outcomes": {},
+                    "champion_scenario_id": "",
+                    "wall_s": wall,
+                    "run_dir": str(run_dir),
+                    "plan_path": str(plan_path),
+                    "aircraft_def_path": str(aircraft_def_path),
+                    "autopilot_def_path": str(autopilot_def_path),
+                    "scenarios_path": str(run_dir / "scenarios.json"),
+                    "flight_summaries_path": "",
+                    "champion_csv_path": "",
+                    "champion_result_path": "",
+                    "profile_trace_path": (
+                        str(profile_trace_path) if profile is not None else ""
+                    ),
+                    "snapshot_dir": None,
+                    "manifest_path": "",
+                    "metrics_path": "",
+                    "manifest_sha256": "",
+                    "events_path": str(events_path),
+                    "screened_out": True,
+                    "screen_reasons": reasons,
+                    "screening_path": str(screening_path),
+                    "screened": screen_report.get("checks", {}),
+                    "screen_summary": str(screen_report.get("summary", "")),
+                    "screen_metrics": screen_report.get("metrics", {}),
+                }
+                append_event(
+                    events_path,
+                    GEN_SCREENED,
+                    {
+                        "generation": generation,
+                        "seed": seed,
+                        "count": effective_count,
+                        "reasons": "; ".join(reasons) or "-",
+                        "screening_path": str(screening_path),
+                        "summary": str(screen_report.get("summary", "")),
+                        "wall_s": f"{wall:.2f}",
+                    },
+                )
+                return screened_summary
 
         runner = Tier1Runner(workers=workers)
         # W9-B2 + B1: evrilmiş aircraft_def (morph_genes dâhil) Tier-1 koşumuna
@@ -625,6 +724,8 @@ def run_generation(
             ),
             "events_path": str(events_path),
         }
+        if screening_path is not None:
+            summary["screening_path"] = str(screening_path)
         if complete_event is not None:
             append_event(
                 events_path,
@@ -1237,11 +1338,16 @@ def _morph_leg(
     ``morph_proposal_for_round`` → ``proposal`` (planform/planform/auto).
     W10: ``evolve_generation(morph_round=...)`` bu ``round_index``'i açıkça
     verebilir (varsayılan ``target_generation−1``); adaylar iki yönlüdür.
-    Eski imzalı (``proposal`` kabul etmeyen) ``morph_step`` varsa varsayılan
-    çağrıya düşülür (geriye uyum).
+    W11: tanım v2 (``topology`` bloklu) ise ``morph_proposal_for_round_v2``
+    döngüsü kullanılır (planform/airfoil/topology/auto); ``topology`` önerisi
+    ``families.next_family`` ile aile değiştirir (``report["family_switch"]``).
+    Legacy tanımlarda döngü ve davranış birebir aynıdır. Eski imzalı
+    (``proposal`` kabul etmeyen) ``morph_step`` varsa varsayılan çağrıya
+    düşülür (geriye uyum).
     """
     proposal = "auto"
-    morph_proposal_for_round: Any = None
+    proposal_fn: Any = None
+    is_v2 = _definition_is_v2(definition)
     try:
         from airframe.morphology import morph_proposal_for_round, morph_step
     except ImportError:
@@ -1251,9 +1357,17 @@ def _morph_leg(
             return definition, {"ran": False, "reason": "morph_step yok"}
     if not callable(morph_step):
         return definition, {"ran": False, "reason": "morph_step yok"}
-    if callable(morph_proposal_for_round):
+    if is_v2:
         try:
-            proposal = str(morph_proposal_for_round(int(round_index)))
+            from airframe.morphology import morph_proposal_for_round_v2
+        except ImportError:
+            morph_proposal_for_round_v2 = None
+        proposal_fn = morph_proposal_for_round_v2 or morph_proposal_for_round
+    else:
+        proposal_fn = morph_proposal_for_round
+    if callable(proposal_fn):
+        try:
+            proposal = str(proposal_fn(int(round_index)))
         except (TypeError, ValueError):
             proposal = "auto"
     t0 = time.perf_counter()
@@ -1557,6 +1671,7 @@ def evolve_generation(
     exploration_round: int | None = None,
     morph_round: int | None = None,
     cruise_speedup: float = 1.0,
+    screen: bool | None = None,
 ) -> dict[str, Any]:
     """Kaynak neslin gerçek sonuçlarından bir sonraki nesli üretir (evrim turu).
 
@@ -1645,6 +1760,10 @@ def evolve_generation(
         cruise_speedup: W10 — SEYIR fazı sim-süre sıkıştırma çarpanı; kendi
             ``run_generation`` çağrısına aynen geçirilir (varsayılan 1.0 →
             eski davranış birebir).
+        screen: W11 — ``run_generation`` screen kapısı ayarı (``None`` → v2
+            tanımlarda etkin, ``True`` zorla aç, ``False`` kapat); aynen
+            geçirilir. Aday screen'de ret alırsa ``screened_out`` özeti
+            (uçuşsuz) döner; ledger/diff metrik hesabı yapılmaz.
 
     Returns:
         Evrim turu özeti: aksiyon sayıları (``actions_applied`` /
@@ -1927,7 +2046,61 @@ def evolve_generation(
         failed_event=EVOLVE_FAILED_EVENT,
         error_label=EVOLVE_ERROR_LABEL,
         cruise_speedup=cruise_speedup,
+        screen=screen,
     )
+
+    if core.get("screened_out"):
+        # W11: screen kapısı adayı eledi (uçuş yok, snapshot/metrics yok) —
+        # ledger/diff metrik okuması yapılmaz; karar multigen tarafında
+        # uçuşsuz "held" (veto_reasons=["screen_reddi"]) olarak kaydedilir.
+        screened_applied = sum(
+            1 for r in fates if r["fate"] in {"applied", "clamped", "applied_gradient"}
+        )
+        screened_clamped = sum(1 for r in fates if r["fate"] == "clamped")
+        screened_gradient = sum(1 for r in fates if r["fate"] == "applied_gradient")
+        screened_skipped = sum(1 for r in fates if r["fate"] == "skipped")
+        screened_changed = sorted(
+            {
+                str(getattr(item, "field_path", ""))
+                for item in (*air_result.applied, *air_result.clamped)
+                if getattr(item, "field_path", "")
+            }
+            | gradient_changed_fields
+        )
+        wall_total = round(time.perf_counter() - t0, 3)
+        screened_summary: dict[str, Any] = dict(core)
+        screened_summary.update(
+            {
+                "run_wall_s": core.get("wall_s", 0.0),
+                "wall_s": wall_total,
+                "mode": "evolve",
+                "source_run_dir": str(source),
+                "source_generation": source_generation,
+                "target_generation": target_generation,
+                "aircraft_id": evolved_aircraft.aircraft_id,
+                "autopilot_name": str(evolved_autopilot["name"]),
+                "actions_total": len(fates),
+                "actions_applied": screened_applied,
+                "actions_clamped": screened_clamped,
+                "actions_gradient": screened_gradient,
+                "actions_skipped": screened_skipped,
+                "actions": fates,
+                "airframe_changed_fields": screened_changed,
+                "evolution_base": evolution_base,
+                "morph_optimizer": morph_report,
+                "screened_out": True,
+                "screen_reasons": list(core.get("screen_reasons") or []),
+                "screening_path": str(core.get("screening_path", "")),
+            }
+        )
+        if gradient_block is not None:
+            screened_summary["gradient_optimizer"] = gradient_block
+            screened_summary["gradient_wall_s"] = gradient_wall_s
+        if strategy_block is not None:
+            screened_summary["strategy"] = strategy_block
+        if isinstance(morph_report, dict) and morph_report.get("family_switch"):
+            screened_summary["family_switch"] = morph_report["family_switch"]
+        return screened_summary
 
     try:
         target_root = Path(core["run_dir"])
@@ -2089,6 +2262,8 @@ def evolve_generation(
             summary["gradient_wall_s"] = gradient_wall_s
         if strategy_block is not None:
             summary["strategy"] = strategy_block
+        if isinstance(morph_report, dict) and morph_report.get("family_switch"):
+            summary["family_switch"] = morph_report["family_switch"]
         event_payload: dict[str, Any] = {
             "source": str(source),
             "target_package": str(core["snapshot_dir"]),

@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "aircraft_def.schema.json",
-  "x-version": "1.1.0",
+  "x-version": "1.2.0",
   "title": "aircraft_def",
-  "description": "Parametrik gövde tanımı sözleşmesi. Üretici: A2 (Gövde / AeroSandbox). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur. v1.1.0: geriye uyumlu opsiyonel morph_genes, planform, tails, propulsion ve fuselage blokları eklendi; tail_volume_ratio minimum 0 oldu (tailless); required listesi değişmedi.",
+  "description": "Parametrik gövde tanımı sözleşmesi. Üretici: A2 (Gövde / AeroSandbox). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur. v1.1.0: geriye uyumlu opsiyonel morph_genes, planform, tails, propulsion ve fuselage blokları eklendi; tail_volume_ratio minimum 0 oldu (tailless); required listesi değişmedi. v1.2.0 (genom v2, additive): opsiyonel topology, control_surfaces, morphing, mass_balance kök blokları; planform.stations[].airfoil nesnesi (naca4/kulfan CST) + planform.winglet; tails ek alanları (arm_m, sweep_deg, dihedral_deg, taper, thickness_ratio, fin_cant_deg); fuselage.sections; propulsion.units[].vector_deg/name. required listeleri ve v1.0/v1.1 örnekleri değişmedi.",
   "type": "object",
   "required": [
     "aircraft_id",
@@ -167,7 +167,7 @@
     },
     "planform": {
       "type": "object",
-      "description": "Opsiyonel (v1.1.0): kanat planformu — istasyon bazlı kord/konum/burulma ve dihedral (W11 genom v2 hazırlığı). Blok yoksa uçak eski tek-kord temsiliyle tanımlanır.",
+      "description": "Opsiyonel (v1.1.0): kanat planformu — istasyon bazlı kord/konum/burulma ve dihedral (W11 genom v2 hazırlığı). Blok yoksa uçak eski tek-kord temsiliyle tanımlanır. v1.2.0: stations[].airfoil artık ad dizgesi ya da yapısal nesne (naca4/kulfan); winglet opsiyonel eklendi.",
       "additionalProperties": false,
       "properties": {
         "stations": {
@@ -190,19 +190,101 @@
               },
               "le_x_m": {
                 "type": "number",
-                "description": "Hücum kenarı x konumu (metre)."
+                "description": "Hücum kenarı x konumu (metre); x ileri pozitiftir, 0 = kök LE."
               },
               "z_m": {
                 "type": "number",
-                "description": "Dikey konum (metre)."
+                "description": "Dikey konum (metre; yukarı pozitif)."
               },
               "twist_deg": {
                 "type": "number",
                 "description": "Yerel burulma (derece)."
               },
               "airfoil": {
-                "type": "string",
-                "description": "Kesit profili (ör. 'naca0012', 'NACA 2412' ya da Kulfan adı)."
+                "description": "Kesit profili: ad dizgesi (ör. 'naca0012', 'NACA 2412' ya da Kulfan adı) ya da yapısal nesne (v1.2.0: naca4 | kulfan CST 8+8).",
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "kind",
+                      "m",
+                      "p",
+                      "t"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "naca4",
+                        "description": "NACA 4-haneli parametrik profil türü."
+                      },
+                      "m": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 0.09,
+                        "description": "Maksimum kamber oranı (0–0.09)."
+                      },
+                      "p": {
+                        "type": "number",
+                        "minimum": 0.2,
+                        "maximum": 0.6,
+                        "description": "Maksimum kamber konumu (kord kesri; 0.20–0.60)."
+                      },
+                      "t": {
+                        "type": "number",
+                        "minimum": 0.05,
+                        "maximum": 0.2,
+                        "description": "Maksimum kalınlık oranı (kord kesri; 0.05–0.20)."
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "kind",
+                      "upper",
+                      "lower"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "const": "kulfan",
+                        "description": "Kulfan CST (Class-Shape Transformation) profil türü."
+                      },
+                      "upper": {
+                        "type": "array",
+                        "minItems": 8,
+                        "maxItems": 8,
+                        "items": {
+                          "type": "number"
+                        },
+                        "description": "Üst yüzey CST katsayıları (tam 8 sayı)."
+                      },
+                      "lower": {
+                        "type": "array",
+                        "minItems": 8,
+                        "maxItems": 8,
+                        "items": {
+                          "type": "number"
+                        },
+                        "description": "Alt yüzey CST katsayıları (tam 8 sayı)."
+                      },
+                      "trailing_edge_thickness": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 0.03,
+                        "description": "Arka kenar kalınlığı oranı (0–0.03; opsiyonel)."
+                      },
+                      "name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Opsiyonel profil etiketi."
+                      }
+                    }
+                  }
+                ]
               }
             }
           }
@@ -210,12 +292,43 @@
         "dihedral_deg": {
           "type": "number",
           "description": "Kanat dihedral açısı (derece; yukarı pozitif)."
+        },
+        "winglet": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Opsiyonel (v1.2.0): kanat ucu winglet geometrisi (tüm alanlar opsiyonel).",
+          "properties": {
+            "height_m": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3,
+              "description": "Winglet yüksekliği (metre; 0–3)."
+            },
+            "cant_deg": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 90,
+              "description": "Winglet yatma açısı (derece; 0–90)."
+            },
+            "toe_deg": {
+              "type": "number",
+              "minimum": -15,
+              "maximum": 15,
+              "description": "Winglet burun içe/dışa açısı (derece; −15…15)."
+            },
+            "sweep_deg": {
+              "type": "number",
+              "minimum": -10,
+              "maximum": 60,
+              "description": "Winglet ok açısı (derece; −10…60)."
+            }
+          }
         }
       }
     },
     "tails": {
       "type": "object",
-      "description": "Opsiyonel (v1.1.0): kuyruk/canard konfigürasyonu. kind 'tailless' iken alanlar 0 olabilir; kuyruksuz uçakta geometry.tail_volume_ratio=0 ile birlikte kullanılır.",
+      "description": "Opsiyonel (v1.1.0): kuyruk/canard konfigürasyonu. kind 'tailless' iken alanlar 0 olabilir; kuyruksuz uçakta geometry.tail_volume_ratio=0 ile birlikte kullanılır. v1.2.0: arm_m, sweep_deg, dihedral_deg, taper, thickness_ratio, fin_cant_deg opsiyonel eklendi.",
       "additionalProperties": false,
       "properties": {
         "kind": {
@@ -249,12 +362,43 @@
           "type": "number",
           "minimum": 0,
           "description": "Kuyruk/canard açıklığı (metre; 0 = yok)."
+        },
+        "arm_m": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Opsiyonel (v1.2.0): CG'den kuyruk aerodinamik merkezine pozitif mesafe (metre; kuyruk arkada)."
+        },
+        "sweep_deg": {
+          "type": "number",
+          "description": "Opsiyonel (v1.2.0): kuyruk/canard ok açısı (derece)."
+        },
+        "dihedral_deg": {
+          "type": "number",
+          "description": "Opsiyonel (v1.2.0): kuyruk dihedral açısı (derece; yukarı pozitif)."
+        },
+        "taper": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 1.0,
+          "description": "Opsiyonel (v1.2.0): kuyruk uç/kök kord oranı (0.1–1.0)."
+        },
+        "thickness_ratio": {
+          "type": "number",
+          "minimum": 0.03,
+          "maximum": 0.18,
+          "description": "Opsiyonel (v1.2.0): kuyruk kalınlık oranı (0.03–0.18)."
+        },
+        "fin_cant_deg": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 45,
+          "description": "Opsiyonel (v1.2.0): dikey stabilize yatma açısı (derece; 0–45; V-kuyruk için > 0)."
         }
       }
     },
     "propulsion": {
       "type": "object",
-      "description": "Opsiyonel (v1.1.0): itki grubu yerleşimi (W11 çok-motor / TVC hazırlığı); engine bloğundan bağımsız ek yerleşim detayıdır.",
+      "description": "Opsiyonel (v1.1.0): itki grubu yerleşimi (W11 çok-motor / TVC hazırlığı); engine bloğundan bağımsız ek yerleşim detayıdır. v1.2.0: units[].name ve units[].vector_deg opsiyonel eklendi.",
       "additionalProperties": false,
       "properties": {
         "layout": {
@@ -291,6 +435,20 @@
                 "type": "integer",
                 "minimum": 1,
                 "description": "Bu birimden adet."
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Opsiyonel (v1.2.0): itki birimi adı (ör. 'engine_0')."
+              },
+              "vector_deg": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "type": "number"
+                },
+                "description": "Opsiyonel (v1.2.0): itki vektörü [pitch_deg, yaw_deg] (derece; TVC)."
               }
             }
           }
@@ -299,7 +457,7 @@
     },
     "fuselage": {
       "type": "object",
-      "description": "Opsiyonel (v1.1.0): gövde zarf ölçüleri (W11 gövde modeli hazırlığı).",
+      "description": "Opsiyonel (v1.1.0): gövde zarf ölçüleri (W11 gövde modeli hazırlığı). v1.2.0: sections kesit dizisi opsiyonel eklendi.",
       "additionalProperties": false,
       "properties": {
         "length_m": {
@@ -316,6 +474,304 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "description": "En büyük yükseklik (metre)."
+        },
+        "sections": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 16,
+          "description": "Opsiyonel (v1.2.0): gövde kesitleri (burundan kuyruğa x_frac 0→1; en az 2, en çok 16 kesit).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "x_frac",
+              "width_m",
+              "height_m"
+            ],
+            "properties": {
+              "x_frac": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "Burundan kuyruğa kesit konumu (0–1)."
+              },
+              "width_m": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "Kesit genişliği (metre; > 0)."
+              },
+              "height_m": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "Kesit yüksekliği (metre; > 0)."
+              },
+              "z_offset_m": {
+                "type": "number",
+                "description": "Opsiyonel: kesit dikey kayması (metre; yukarı pozitif)."
+              }
+            }
+          }
+        }
+      }
+    },
+    "topology": {
+      "type": "object",
+      "description": "Opsiyonel (v1.2.0): konfigürasyon topolojisi (genom v2). Zorunlu alan: layout; bilinmeyen anahtar reddedilir.",
+      "additionalProperties": false,
+      "required": [
+        "layout"
+      ],
+      "properties": {
+        "layout": {
+          "type": "string",
+          "enum": [
+            "conventional",
+            "flying_wing",
+            "canard",
+            "tandem",
+            "v_tail",
+            "bwb",
+            "boxwing",
+            "lifting_body"
+          ],
+          "description": "Konfigürasyon düzeni."
+        }
+      }
+    },
+    "control_surfaces": {
+      "type": "array",
+      "description": "Opsiyonel (v1.2.0): fiziksel kontrol yüzeyleri ve kanal karışım ağırlıkları (mix). Yoksa tüketici topology.layout'a göre varsayılan yüzey seti türetir.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "kind",
+          "surface"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Yüzey adı (ör. 'elevon_left')."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "elevator",
+              "aileron",
+              "rudder",
+              "elevon",
+              "ruddervator",
+              "canard",
+              "flaperon",
+              "speedbrake",
+              "flap",
+              "tvc"
+            ],
+            "description": "Kontrol yüzeyi türü."
+          },
+          "surface": {
+            "type": "string",
+            "enum": [
+              "wing",
+              "htail",
+              "vtail",
+              "canard",
+              "engine"
+            ],
+            "description": "Yüzeyin monte edildiği fiziksel bileşen."
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "both",
+              "left",
+              "right",
+              "center"
+            ],
+            "default": "both",
+            "description": "Yan seçimi (varsayılan 'both')."
+          },
+          "span_frac": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "default": [
+              0.55,
+              1.0
+            ],
+            "description": "Açıklık kesri aralığı [başlangıç, bitiş] (0–1; varsayılan [0.55, 1.0]). Sıralama şemada zorlanmaz; tüketici küçük→büyük bekler."
+          },
+          "chord_frac": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "default": [
+              0.7,
+              1.0
+            ],
+            "description": "Kord kesri aralığı [başlangıç, bitiş] (0–1; varsayılan [0.70, 1.0]). Sıralama şemada zorlanmaz; tüketici küçük→büyük bekler."
+          },
+          "deflection_max_deg": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 45,
+            "default": 20,
+            "description": "Maksimum sapma açısı (derece; 1–45; varsayılan 20)."
+          },
+          "mix": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Kanal karışım ağırlıkları (elevator/aileron/rudder; her biri −2…2; yalnız bu üç anahtar).",
+            "properties": {
+              "elevator": {
+                "type": "number",
+                "minimum": -2,
+                "maximum": 2,
+                "description": "Elevator kanalına karışım ağırlığı (−2…2)."
+              },
+              "aileron": {
+                "type": "number",
+                "minimum": -2,
+                "maximum": 2,
+                "description": "Aileron kanalına karışım ağırlığı (−2…2)."
+              },
+              "rudder": {
+                "type": "number",
+                "minimum": -2,
+                "maximum": 2,
+                "description": "Rudder kanalına karışım ağırlığı (−2…2)."
+              }
+            }
+          }
+        }
+      }
+    },
+    "morphing": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opsiyonel (v1.2.0): morfing genom alanı (W11'de yalnız genom alanı; uçuşta dinamik şekil değişimi W12 kapsamındadır). Tüm alanlar opsiyoneldir.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Morfing bu tanımda etkin mi?"
+        },
+        "axis": {
+          "type": "string",
+          "enum": [
+            "twist",
+            "camber",
+            "sweep",
+            "span",
+            "dihedral"
+          ],
+          "description": "Morfing ekseni."
+        },
+        "range_deg": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 45,
+          "description": "Morfing açı aralığı (derece; 0–45)."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "static",
+            "quasi_static"
+          ],
+          "description": "Morfing kipi."
+        }
+      }
+    },
+    "mass_balance": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opsiyonel (v1.2.0): kütle/atalet bütçesi bloğu (tüm alanlar opsiyonel); atalet birimleri slug·ft².",
+      "properties": {
+        "cg_fraction": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "MAC üzerindeki CG konumu (0–1)."
+        },
+        "ixx_slug_ft2": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "X ekseni atalet momenti (slug·ft²; > 0)."
+        },
+        "iyy_slug_ft2": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Y ekseni atalet momenti (slug·ft²; > 0)."
+        },
+        "izz_slug_ft2": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Z ekseni atalet momenti (slug·ft²; > 0)."
+        },
+        "ixz_slug_ft2": {
+          "type": "number",
+          "description": "XZ ürün ataleti (slug·ft²; işaretli sayı)."
+        },
+        "items": {
+          "type": "array",
+          "description": "Kütle kalemleri (bileşen nokta kütleleri; ad, kütle ve konum zorunlu).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "mass_kg",
+              "x_m",
+              "y_m",
+              "z_m"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Kalem adı (ör. 'wing_structure')."
+              },
+              "mass_kg": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Kalem kütlesi (kg; ≥ 0)."
+              },
+              "x_m": {
+                "type": "number",
+                "description": "X konumu (metre; ileri pozitif)."
+              },
+              "y_m": {
+                "type": "number",
+                "description": "Y konumu (metre; sağa pozitif)."
+              },
+              "z_m": {
+                "type": "number",
+                "description": "Z konumu (metre; yukarı pozitif)."
+              }
+            }
+          }
+        },
+        "wing_kg_m2": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Kanat alan yoğunluğu (kg/m²; > 0)."
+        },
+        "fixed_systems_kg": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Sabit sistemler (aviyonik + donanım) kütlesi (kg; ≥ 0)."
         }
       }
     }

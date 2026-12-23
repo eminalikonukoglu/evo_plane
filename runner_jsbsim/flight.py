@@ -553,33 +553,87 @@ def _exporter_signature() -> str:
     return hashlib.sha256(Path(xml_export.__file__).read_bytes()).hexdigest()
 
 
+def _generated_exporter_signature() -> str:
+    """W11 generated export hattı (``aircraft_xml`` + ``xml_export`` + aero/kütle) imzası.
+
+    Yalnız ``export_kind="generated"`` anahtarlarında kullanılır; modüller
+    import edilmeden dosya içerikleri sha256'ya beslenir (tembel import
+    ağırlığı yok). Eksik modül olursa atlanır; bu durumda yine de
+    ``aircraft_xml`` + ``xml_export`` imzası anahtarı tazeler.
+    """
+    from airframe import aircraft_xml, xml_export
+
+    airframe_dir = Path(__file__).resolve().parents[1] / "airframe"
+    paths = [
+        Path(xml_export.__file__),
+        Path(aircraft_xml.__file__),
+    ]
+    for name in ("aero_model.py", "mass_budget.py", "fcs_mixer.py", "definition.py"):
+        candidate = airframe_dir / name
+        if candidate.is_file():
+            paths.append(candidate)
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(path.name.encode("utf-8"))
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
 def variant_cache_key(
-    aircraft_def: dict[str, Any], *, engine_patch: bool = True
+    aircraft_def: dict[str, Any],
+    *,
+    engine_patch: bool = True,
+    export_kind: str = "legacy",
 ) -> str:
     """``aircraft_def`` için kanonik sha256 önbellek anahtarı üretir.
 
-    Anahtar bileşenleri: şema sürümü, TAM ``aircraft_def`` sözlüğü (kanonik
-    JSON: anahtar sıralı, sık, UTF-8 — sözleşme dışı ama ``from_dict``'in
-    okuduğu ``engine.spool_tau_s``/``engine.sfc_scale`` alanları dâhil), etkin
-    export seçenekleri (``aero_scaling=True``, ``engine_patch``) ve
+    Anahtar bileşenleri (``export_kind="legacy"``, varsayılan — eski davranış
+    bayt-eşit): şema sürümü, TAM ``aircraft_def`` sözlüğü (kanonik JSON:
+    anahtar sıralı, sık, UTF-8 — sözleşme dışı ama ``from_dict``'in okuduğu
+    ``engine.spool_tau_s``/``engine.sfc_scale`` alanları dâhil), etkin export
+    seçenekleri (``aero_scaling=True``, ``engine_patch``) ve
     ``airframe/xml_export.py`` dosya imzası. Aynı tanım + aynı export kodu →
     her zaman aynı anahtar; farklı tanım → farklı anahtar.
 
+    ``export_kind="generated"`` (W11: ``topology`` bloklu v2 tanımlar,
+    ``aircraft_xml.export_jsbsim_aircraft``) ise kanonik payload'a
+    ``"export_kind": "generated"`` + ``"generated_export_schema": 1`` eklenir
+    ve imza generated export hattının (``aircraft_xml`` + ``aero_model`` +
+    ``mass_budget`` + ``xml_export``) içerik özetidir; böylece legacy
+    anahtarlarla çakışmaz.
+
     Raises:
-        ValueError: ``aircraft_def`` boş olmayan sözlük değilse ya da JSON'a
-            çevrilemiyorsa (Türkçe mesaj).
+        ValueError: ``aircraft_def`` boş olmayan sözlük değilse, JSON'a
+            çevrilemiyorsa ya da ``export_kind`` bilinmiyorsa (Türkçe mesaj).
     """
     if not isinstance(aircraft_def, dict) or not aircraft_def:
         raise ValueError("aircraft_def boş olmayan bir sözlük olmalı")
-    payload = {
-        "cache_schema": VARIANT_CACHE_SCHEMA,
-        "export": {
-            "aero_scaling": _VARIANT_AERO_SCALING,
-            "engine_patch": bool(engine_patch),
-        },
-        "exporter_sha256": _exporter_signature(),
-        "aircraft_def": aircraft_def,
-    }
+    if export_kind not in ("legacy", "generated"):
+        raise ValueError(
+            f"export_kind 'legacy' ya da 'generated' olmalı: {export_kind!r}"
+        )
+    if export_kind == "generated":
+        payload: dict[str, Any] = {
+            "cache_schema": VARIANT_CACHE_SCHEMA,
+            "export_kind": "generated",
+            "generated_export_schema": 1,
+            "export": {
+                "aero_scaling": _VARIANT_AERO_SCALING,
+                "engine_patch": False,
+            },
+            "exporter_sha256": _generated_exporter_signature(),
+            "aircraft_def": aircraft_def,
+        }
+    else:
+        payload = {
+            "cache_schema": VARIANT_CACHE_SCHEMA,
+            "export": {
+                "aero_scaling": _VARIANT_AERO_SCALING,
+                "engine_patch": bool(engine_patch),
+            },
+            "exporter_sha256": _exporter_signature(),
+            "aircraft_def": aircraft_def,
+        }
     try:
         canonical = json.dumps(
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
@@ -726,11 +780,124 @@ def _publish_variant_dir(tmp_dir: Path, cache_dir: Path, model: str) -> bool:
     )
 
 
+def _prepare_generated_aircraft_variant(
+    definition: Any,
+    aircraft_def: dict[str, Any],
+    model: str,
+    xml_export: Any,
+) -> dict[str, Any]:
+    """W11: ``topology`` bloklu v2 tanım için üretilmiş JSBSim varyantı (önbellekli).
+
+    Akış: ``variant_cache_key(..., export_kind="generated")`` → önbellek
+    isabeti (manifest + model + reset hazırsa export YOK) → ıskada geçici
+    dizine ``aircraft_xml.export_jsbsim_aircraft`` (stok şablondan bağımsız
+    tam ``fdm_config``) + ``verify_variant`` self-check → raporun
+    ``out_dir``/``paths`` alanları yayınlanacak ``cache_dir``'e göre
+    güncellenir, ``variant_cache`` bloğu (``export_kind="generated"``,
+    motor yaması yok) ve ``manifest.json`` yazılır → atomik rename ile yayın.
+
+    Returns:
+        ``prepare_aircraft_variant`` sözleşmesi + ``variant_cache`` bloğu ve
+        ``race_lost`` (bu çağrı yayın yarışını kaybettiyse ``True``).
+    """
+    key = variant_cache_key(
+        aircraft_def, engine_patch=False, export_kind="generated"
+    )
+    root = variant_cache_root()
+    cache_dir = root / key
+    cached = _variant_from_cache(cache_dir, key, definition.aircraft_id, model)
+    if cached is not None:
+        cached["empty_mass_kg"] = float(definition.mass.empty_kg)
+        manifest = cached.get("manifest")
+        if isinstance(manifest, dict) and isinstance(
+            manifest.get("variant_cache"), dict
+        ):
+            cached["variant_cache"] = dict(manifest["variant_cache"])
+        cached["race_lost"] = False
+        return cached
+
+    started = time.perf_counter()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp-{key[:12]}-", dir=str(root)))
+    except OSError as exc:
+        raise RuntimeError(
+            f"varyant önbellek dizini oluşturulamadı ({root}): {exc}"
+        ) from exc
+    try:
+        try:
+            from airframe import aircraft_xml  # tembel: generated export hattı
+
+            report = aircraft_xml.export_jsbsim_aircraft(
+                definition, tmp_dir, reset_name=model
+            )
+            xml_export.verify_variant(report)
+        except Exception as exc:  # açık Türkçe RuntimeError'a sarılır
+            raise RuntimeError(
+                f"aircraft_def '{definition.aircraft_id}' için JSBSim varyantı "
+                f"üretilemedi: {type(exc).__name__}: {exc}"
+            ) from exc
+        if not isinstance(report, dict):  # pragma: no cover — sözleşme dışı export
+            raise RuntimeError(  # noqa: TRY004 — sözleşme: dış hata RuntimeError
+                f"aircraft_def '{definition.aircraft_id}' generated export raporu "
+                f"sözlük değil: {type(report).__name__}"
+            )
+        # manifest'i yayınlanacak son dizine göre düzelt (tmp yolu sızmasın)
+        report["out_dir"] = str(cache_dir.resolve())
+        report["paths"] = {
+            "aircraft": str((cache_dir / f"{model}.xml").resolve()),
+            "reset": str((cache_dir / f"reset_{model}.xml").resolve()),
+        }
+        report["genome_version"] = 2
+        variant_cache_block: dict[str, Any] = {
+            "key": key,
+            "schema": VARIANT_CACHE_SCHEMA,
+            "aircraft_def_hash": key,
+            "export_kind": "generated",
+            "engine_patch_requested": False,
+            "engine_patch_applied": False,
+            "engine_patch_skip_reason": None,
+            "genome_version": 2,
+        }
+        report["variant_cache"] = variant_cache_block
+        try:
+            (tmp_dir / "manifest.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8"
+            )
+        except OSError as exc:
+            raise RuntimeError(
+                f"varyant manifesti yazılamadı ({tmp_dir}): {exc}"
+            ) from exc
+        published = _publish_variant_dir(tmp_dir, cache_dir, model)
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    elapsed = time.perf_counter() - started
+    entry = _variant_from_cache(cache_dir, key, definition.aircraft_id, model)
+    if entry is None:  # pragma: no cover — yayın sonrası dizin daima geçerli
+        raise RuntimeError(
+            f"varyant önbellek girdisi yayın sonrası okunamadı: {cache_dir}"
+        )
+    entry["from_cache"] = False
+    entry["export_s"] = round(elapsed, 3)
+    entry["race_lost"] = not published
+    entry["empty_mass_kg"] = float(definition.mass.empty_kg)
+    entry["variant_cache"] = dict(variant_cache_block)
+    return entry
+
+
 def prepare_aircraft_variant(aircraft_def: dict[str, Any]) -> dict[str, Any]:
     """``aircraft_def`` için parametrik JSBSim varyantını hazırlar (önbellekli).
 
-    Akış: ``AircraftDefinition.from_dict`` (şema doğrulaması) → motor yaması
-    uygulanabilirlik ön kontrolü (bant dışı motor → yama atlanır, neden
+    Varyant seçici (W11): ``definition.topology is not None`` ise **üretilmiş
+    (generated) yol** — ``aircraft_xml.export_jsbsim_aircraft`` ile stok
+    şablondan bağımsız tam ``fdm_config`` (``kind="generated"``,
+    ``genome_version=2``, ``variant_cache.export_kind="generated"``); motor
+    yaması bu yolda yoktur. ``topology`` yoksa **eski (legacy) yol** bayt-eşit
+    kalır: ``export_f16_variant`` (``aero_scaling=True``, ``engine_patch``).
+
+    Legacy akış: ``AircraftDefinition.from_dict`` (şema doğrulaması) → motor
+    yaması uygulanabilirlik ön kontrolü (bant dışı motor → yama atlanır, neden
     kayda geçer) → önbellek anahtarı → önbellek isabeti (manifest + model +
     reset dosyaları hazırsa export YOK, ``from_cache=True``, ``export_s≈0``)
     → ıskada geçici dizine ``export_f16_variant`` (``aero_scaling=True``,
@@ -747,6 +914,7 @@ def prepare_aircraft_variant(aircraft_def: dict[str, Any]) -> dict[str, Any]:
         ölçekleme/motor yaması kanıtı), ``empty_mass_kg`` (tanımın boş
         kütlesi; JSBSim boş ağırlığıyla çapraz kontrol için) ve motor yaması
         atlandıysa ``engine_patch`` (``False``) + ``engine_patch_skip_reason``.
+        Generated yolda ek olarak ``variant_cache`` bloğu ve ``race_lost``.
 
     Raises:
         ValueError: ``aircraft_def`` sözlük değilse ya da şema dışıysa.
@@ -764,6 +932,10 @@ def prepare_aircraft_variant(aircraft_def: dict[str, Any]) -> dict[str, Any]:
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"aircraft_def şema dışı: {exc}") from exc
     model = xml_export.jsbsim_model_name({"aircraft_id": definition.aircraft_id})
+    if definition.topology is not None:
+        return _prepare_generated_aircraft_variant(
+            definition, aircraft_def, model, xml_export
+        )
     skip_reason = _engine_patch_blocker(definition)
     engine_patch = skip_reason is None
     key = variant_cache_key(aircraft_def, engine_patch=engine_patch)

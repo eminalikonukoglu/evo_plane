@@ -10,11 +10,16 @@ sürümlerini taşır. Bu modül README'deki sürüm kuralını makine denetimin
 * ``contracts/examples/`` altındaki donmuş örneklerin tamamı güncel şemalarda
   geçerlidir ve örnek kümesi 9 sözleşmeyle birebirdir,
 * ``batch_row`` şeması kapalı (``additionalProperties: false``) ve 18 kolonun
-  tamamı zorunlu kalır.
+  tamamı zorunlu kalır,
+* ``aircraft_def`` 1.2.0 (genom v2, W11) additive kalır: yeni kök bloklar
+  (``topology``, ``control_surfaces``, ``morphing``, ``mass_balance``) opsiyoneldir,
+  v1.2.0 örneği güncel şemadan geçer ve ``AircraftDefinition`` turu kayıpsızdır;
+  v1.1.0 örneği 1.2.0 şemasında geçerli kalır.
 
 Kanıt testleri: ``tests/test_contracts.py`` (şema-örnek eşleşmesi),
-``tests/test_schema_aircraft_v110.py`` ve ``tests/test_schema_autopilot_v110.py``
-(v1.1.0 alanları ve geriye-uyum).
+``tests/test_schema_aircraft_v110.py`` (v1.1.0 pinleri),
+``tests/test_schema_aircraft_v120.py`` (v1.2.0 genom v2),
+``tests/test_schema_autopilot_v110.py`` (v1.1.0 alanları ve geriye-uyum).
 """
 
 from __future__ import annotations
@@ -27,11 +32,15 @@ from typing import Any
 import pytest
 from jsonschema import Draft202012Validator
 
+from airframe.definition import AircraftDefinition
+
 REPO_ROOT: Path = Path(__file__).resolve().parents[1]
 CONTRACTS_DIR: Path = REPO_ROOT / "contracts"
 SCHEMA_DIR: Path = CONTRACTS_DIR / "schemas"
 EXAMPLE_DIR: Path = CONTRACTS_DIR / "examples"
 VERSIONS_PATH: Path = CONTRACTS_DIR / "versions.json"
+AIRCRAFT_V110_SAMPLE_PATH: Path = REPO_ROOT / "tests" / "data" / "aircraft_def_v110_sample.json"
+AIRCRAFT_V120_SAMPLE_PATH: Path = REPO_ROOT / "tests" / "data" / "aircraft_def_v120_sample.json"
 
 #: 9 donmuş sözleşme kökü (7 çekirdek + 2 W6.3 yardımcı biçimi).
 EXPECTED_STEMS: frozenset[str] = frozenset(
@@ -263,6 +272,70 @@ def test_required_sets_do_not_grow_since_v100(stem: str) -> None:
         assert not added, (
             f"{stem} [{path or '<root>'}]: v1.0.0'a göre required büyümüş; eklenen: {added}"
         )
+
+
+def test_aircraft_def_v120_is_additive_and_optional() -> None:
+    """aircraft_def 1.2.0 (genom v2) additive: yeni kök bloklar opsiyonel, required büyümedi."""
+    versions: dict[str, dict[str, str]] = _load_json(VERSIONS_PATH)
+    assert versions["aircraft_def"] == {"current": "1.2.0", "min_accepted": "1.0.0"}
+    schema: dict[str, Any] = _load_json(_schema_path("aircraft_def"))
+    assert schema.get("x-version") == "1.2.0"
+    root = _node_at(schema, "")
+    assert root is not None
+    frozen_required = FROZEN_REQUIRED_V100["aircraft_def"][""]
+    assert set(root.get("required", [])) == frozen_required
+    for block in ("topology", "control_surfaces", "morphing", "mass_balance"):
+        assert block in root.get("properties", {}), f"aircraft_def.{block} şemada yok"
+        assert block not in frozen_required, f"{block} v1.2.0'da zorunlu olamaz (additive)"
+    properties = root["properties"]
+    assert properties["topology"].get("additionalProperties") is False
+    assert properties["topology"].get("required") == ["layout"]
+    assert properties["control_surfaces"]["items"].get("additionalProperties") is False
+    assert set(properties["control_surfaces"]["items"].get("required", [])) == {
+        "name",
+        "kind",
+        "surface",
+    }
+    assert properties["morphing"].get("additionalProperties") is False
+    assert properties["mass_balance"].get("additionalProperties") is False
+
+
+def test_aircraft_def_v120_sample_valid_and_definition_roundtrip() -> None:
+    """v1.2.0 örneği güncel şemadan geçer; AircraftDefinition turu kayıpsızdır."""
+    schema: dict[str, Any] = _load_json(_schema_path("aircraft_def"))
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+    sample: dict[str, Any] = _load_json(AIRCRAFT_V120_SAMPLE_PATH)
+    errors = sorted(validator.iter_errors(sample), key=lambda err: list(err.path))
+    problem_lines = [
+        f"{'/'.join(map(str, err.path)) or '<root>'}: {err.message}" for err in errors
+    ]
+    assert not errors, "v1.2.0 örneği şemaya uymuyor:\n" + "\n".join(problem_lines)
+
+    definition = AircraftDefinition.from_dict(sample)
+    assert definition.extra == {}
+    assert definition.topology == sample["topology"]
+    assert definition.control_surfaces == sample["control_surfaces"]
+    assert definition.morphing == sample["morphing"]
+    assert definition.mass_balance == sample["mass_balance"]
+    output = definition.to_dict()
+    assert output == sample
+    roundtrip = AircraftDefinition.from_dict(output)
+    assert roundtrip == definition
+    assert roundtrip.to_dict() == output
+
+
+def test_aircraft_def_v110_sample_still_valid_under_v120() -> None:
+    """v1.1.0 örneği 1.2.0 şemasında geçerli kalır (additive sürüm kanıtı)."""
+    schema: dict[str, Any] = _load_json(_schema_path("aircraft_def"))
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+    sample: dict[str, Any] = _load_json(AIRCRAFT_V110_SAMPLE_PATH)
+    errors = sorted(validator.iter_errors(sample), key=lambda err: list(err.path))
+    problem_lines = [
+        f"{'/'.join(map(str, err.path)) or '<root>'}: {err.message}" for err in errors
+    ]
+    assert not errors, "v1.1.0 örneği 1.2.0 şemasına uymuyor:\n" + "\n".join(problem_lines)
 
 
 def test_examples_directory_is_exactly_the_contract_set() -> None:

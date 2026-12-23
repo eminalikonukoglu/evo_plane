@@ -27,9 +27,23 @@ __all__ = ["AircraftDefinition", "Engine", "Geometry", "Mass"]
 _ENGINE_TYPES: tuple[str, ...] = ("turbofan", "turbojet", "piston")
 # Şema enum'u ile birebir: aircraft_def.schema.json → engine.type.
 
-#: aircraft_def v1.1.0 opsiyonel üst düzey blokları (``AircraftDefinition``
-#: alanı olarak taşınır; ``None`` iken ``to_dict`` çıktısına yazılmaz).
-_OPTIONAL_BLOCKS: tuple[str, ...] = ("planform", "tails", "propulsion", "fuselage")
+#: aircraft_def v1.1.0/v1.2.0 opsiyonel üst düzey sözlük blokları
+#: (``AircraftDefinition`` alanı olarak taşınır; ``None`` iken ``to_dict``
+#: çıktısına yazılmaz). v1.2.0 (genom v2): ``topology``, ``morphing``,
+#: ``mass_balance`` eklendi.
+_OPTIONAL_BLOCKS: tuple[str, ...] = (
+    "planform",
+    "tails",
+    "propulsion",
+    "fuselage",
+    "topology",
+    "morphing",
+    "mass_balance",
+)
+
+#: aircraft_def v1.2.0 opsiyonel liste blokları: öğeleri sözlük olan dizi
+#: (``control_surfaces``); ``None`` iken ``to_dict`` çıktısına yazılmaz.
+_OPTIONAL_LIST_BLOCKS: tuple[str, ...] = ("control_surfaces",)
 
 #: ``from_dict`` tarafından tipli alana/opsiyonel bloğa çözülen kök anahtarlar.
 #: Bunların dışındaki kök anahtarlar ``extra`` taşıyıcısında kayıpsız korunur.
@@ -43,6 +57,7 @@ _KNOWN_ROOT_KEYS: frozenset[str] = frozenset(
         "base_model",
         "morph_genes",
         *_OPTIONAL_BLOCKS,
+        *_OPTIONAL_LIST_BLOCKS,
     }
 )
 
@@ -219,9 +234,14 @@ class AircraftDefinition:
 
     v1.1.0 opsiyonel blokları ``planform``, ``tails``, ``propulsion``,
     ``fuselage`` ayrı alanlarda taşınır; ``None`` iken ``to_dict`` çıktısına
-    yazılmaz. Tanınmayan diğer kök anahtarlar ``extra`` sözlüğünde korunur ve
-    ``to_dict`` çıktısına geri yazılır (``from_dict(d.to_dict()) == d``
-    kayıpsız tur; bloklar ``dict`` değilse ``ValueError``).
+    yazılmaz. v1.2.0 (genom v2) opsiyonel blokları ``topology``, ``morphing``,
+    ``mass_balance`` (dict) ve ``control_surfaces`` (dict listesi) aynı
+    kuralla taşınır: ``None`` iken yazılmaz, tip yanlışsa (dict beklenen
+    yerde dict değil, ``control_surfaces`` liste değil ya da öğeleri sözlük
+    değil) ``ValueError`` fırlatılır. Tanınmayan diğer kök anahtarlar
+    ``extra`` sözlüğünde korunur ve ``to_dict`` çıktısına geri yazılır
+    (``from_dict(d.to_dict()) == d`` kayıpsız tur; yeni bloklar ``extra``
+    ile çakışmaz).
 
     Raises:
         ValueError: Alanlar şema koşullarını (pozitiflik, enum, empty ≤ MTOW),
@@ -240,6 +260,10 @@ class AircraftDefinition:
     tails: dict[str, Any] | None = None
     propulsion: dict[str, Any] | None = None
     fuselage: dict[str, Any] | None = None
+    topology: dict[str, Any] | None = None
+    control_surfaces: list[dict[str, Any]] | None = None
+    morphing: dict[str, Any] | None = None
+    mass_balance: dict[str, Any] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -258,6 +282,20 @@ class AircraftDefinition:
                 raise ValueError(  # noqa: TRY004 — sözleşme: geçersiz blok → ValueError
                     f"{name} sözlük ya da None olmalı; gelen: {type(value).__name__}"
                 )
+            setattr(self, name, copy.deepcopy(value))
+        for name in _OPTIONAL_LIST_BLOCKS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if not isinstance(value, list):
+                raise ValueError(  # noqa: TRY004 — sözleşme: geçersiz blok → ValueError
+                    f"{name} liste ya da None olmalı; gelen: {type(value).__name__}"
+                )
+            for index, item in enumerate(value):
+                if not isinstance(item, dict):
+                    raise ValueError(  # noqa: TRY004 — sözleşme: geçersiz öğe → ValueError
+                        f"{name}[{index}] sözlük olmalı; gelen: {type(item).__name__}"
+                    )
             setattr(self, name, copy.deepcopy(value))
         if self.extra is None:
             self.extra = {}
@@ -305,9 +343,11 @@ class AircraftDefinition:
         ``morph_genes`` yalnız ``None`` değilken (kanonik 5-gen kopyası olarak)
         yazılır. ``engine.spool_tau_s`` / ``engine.sfc_scale`` yalnız set
         edilmişlerse motor bloğuna yazılır. v1.1.0 opsiyonel blokları
-        (``planform``, ``tails``, ``propulsion``, ``fuselage``) ve ``extra``
-        taşıyıcısındaki tanınmayan kök anahtarlar yalnız doluysa yazılır —
-        hiçbiri yokken çıktı v1.0.0 örneğiyle bayt-bayt aynıdır.
+        (``planform``, ``tails``, ``propulsion``, ``fuselage``), v1.2.0
+        opsiyonel blokları (``topology``, ``morphing``, ``mass_balance``,
+        ``control_surfaces``) ve ``extra`` taşıyıcısındaki tanınmayan kök
+        anahtarlar yalnız doluysa yazılır — hiçbiri yokken çıktı v1.0.0
+        örneğiyle bayt-bayt aynıdır.
         """
         engine_payload: dict[str, Any] = {
             "type": self.engine.type,
@@ -337,6 +377,10 @@ class AircraftDefinition:
         if self.morph_genes is not None:
             payload["morph_genes"] = dict(self.morph_genes)
         for name in _OPTIONAL_BLOCKS:
+            value = getattr(self, name)
+            if value is not None:
+                payload[name] = copy.deepcopy(value)
+        for name in _OPTIONAL_LIST_BLOCKS:
             value = getattr(self, name)
             if value is not None:
                 payload[name] = copy.deepcopy(value)
@@ -416,6 +460,11 @@ class AircraftDefinition:
             tails=data.get("tails"),
             propulsion=data.get("propulsion"),
             fuselage=data.get("fuselage"),
+            # v1.2.0 (genom v2) opsiyonel blokları: None iken çıktıya yazılmaz.
+            topology=data.get("topology"),
+            control_surfaces=data.get("control_surfaces"),
+            morphing=data.get("morphing"),
+            mass_balance=data.get("mass_balance"),
             # Tanınmayan diğer kök anahtarlar kayıpsız tur için extra'da korunur.
             extra=extra,
         )
