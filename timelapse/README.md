@@ -11,14 +11,29 @@ tarafında yalnız vanilla JS + Canvas/SVG + **Mermaid 11 CDN** kullanılır.
 CDN yüklenmezse (offline) 2. panel `.mmd` metnini `<pre>` içinde gösterir —
 oynatıcı çevrimdışı çalışır.
 
-## Dört panel (plan.md §9 eşleşmesi)
+## Sekiz panel — 4 sütun × 2 satır (W10)
 
-| Panel | Konum | İçerik | Veri kaynağı |
-|---|---|---|---|
-| 1 · 3D Jet Morfolojisi | üst sol | Dolgulu 3B uçak yüzeyi (gövde, kanat, stabilize, kokpit camı): perspektif projeksiyon, ışıklandırma, zemin ızgarası + gölge, ince tel kafes overlay; önceki nesil hayalet; sürükle-döndür + otomatik turntable | `aircraft_mesh.json` (+ `wing`/`meta`/`morph_genes` türetimi) |
-| 2 · Otopilot Mimari Evrimi | üst sağ | Aktif neslin Mermaid blok şeması; CDN yoksa ham metin | `autopilot_graph.mmd` |
-| 3 · Temsili Görev Karşılaştırması | alt sol | X=mesafe, Y=irtifa; aktif nesil turuncu, tüm nesiller gri | `champion_flight.jsonl` (`.parquet`: Faz 1) |
-| 4 · Performans ve Risk Eğrisi | alt sağ | X=nesil; yeşil tam başarı, kırmızı max G p99 (ters eksen), dikey imleç | `metrics.json` |
+Ana ızgara geniş ekranda **4 sütun × 2 satır = 8 panel**dir; tüm paneller eşit
+yüksekliktedir (`grid-auto-rows: 1fr`). Kırılım: **<1400px → 2 sütun (4 satır)**,
+**<800px → 1 sütun (8 satır)**. Mevcut 4 panel (1–4) korunur; 5–8. paneller
+gerçek koşum verisiyle doludur, veri yoksa nazik boş durum / metrik-mesh
+fallback'i gösterir. Gen kaydırıcı, Oynat ve hız seçici 8 paneli senkron
+günceller.
+
+| # | Panel (id) | Konum (geniş) | İçerik | Veri kaynağı |
+|---|---|---|---|---|
+| 1 | 3D Jet Morfolojisi (`#panel-mesh`) | üst 1 | Dolgulu 3B uçak yüzeyi (gövde, kanat, stabilize, kokpit camı): perspektif projeksiyon, ışıklandırma, zemin ızgarası + gölge, ince tel kafes overlay; önceki nesil hayalet; sürükle-döndür + otomatik turntable | `aircraft_mesh.json` (+ `wing`/`meta`/`morph_genes` türetimi) |
+| 2 | Otopilot Mimari Evrimi (`#panel-graph`) | üst 2 | Aktif neslin Mermaid blok şeması; CDN yoksa ham metin | `autopilot_graph.mmd` |
+| 3 | Temsili Görev Karşılaştırması (`#panel-flight`) | üst 3 | X=mesafe, Y=irtifa; aktif nesil turuncu, tüm nesiller gri | `champion_flight.jsonl` (`.parquet`: Faz 1) |
+| 4 | Performans ve Risk Eğrisi (`#panel-perf`) | üst 4 | X=nesil; yeşil tam başarı, kırmızı max G p99 (ters eksen), dikey imleç | `metrics.json` |
+| 5 | Morfoloji Genomu (`#panel-genome`) | alt 1 | Çok çizgili grafik: açıklık (m), kanat alanı (m²), taper, uç burulma (°), kamber (%); her çizgi kendi min–maks aralığına ölçekli, gen 0'a göre değer `#genome-info`'da; şampiyon nesli altın kesikli çizgi + ♛ | `aircraft_def.json` (`geometry` + `morph_genes`) → yoksa mesh `meta`/`wing`/`morph_genes` |
+| 6 | Otopilot Kazançları (`#panel-gains`) | alt 2 | Gen 0'a göre en çok değişen 4 kazancın % değişim çizgileri (`fw_throttle_kp`, `fw_approach_speed_kt`, ...), lejantta aktif değer; altında aktif neslin `evolution_diff.json` aksiyonları + kader rozetleri (uygulandı/gradyan/atlandı), eklenen blok ve profil değişimi | `autopilot_def.json` (`gains`), `evolution_diff.json` (`actions`, `blocks_added`, `profile_changes`) |
+| 7 | Seçim & Skor (`#panel-selection`) | alt 3 | Yeşil bar = tam başarı %, sarı çizgi = aday skoru, mavi kesik = eşleştirilmiş şampiyon skoru, ★ = terfi (`promoted`); aktif nesil terfi kararı/marjı `#selection-info`'da; rapor yoksa aday skoru metrikten tahmin (işaretli) | `run_generations_report.json` `generations[]` (`score`, `paired_incumbent_score`, `success_rate`, `promotion`) → yoksa `metrics.json` |
+| 8 | Nedenler & Uçuş Kalitesi (`#panel-outcomes`) | alt 4 | Nesil başına yığılmış sonuç barı (yeşil tam · sarı kısmi · kırmızı başarısız) + aktif neslin `failure_reasons` çipleri (Türkçe açıklamalı: `no_touchdown_float`, `goaround_abort`, `shear_energy_unmanaged`, `crash`, `hard_landing`); dosya yoksa `metrics.json` oranları + `rca` etiketleri ("metrikten" notuyla) | `flight_summaries.json` → yoksa `metrics.json` |
+
+Çizimler hafiftir: 500 nesil hedefi için çizgiler `sampleIdx` ile en fazla ~160
+noktaya, barlar en fazla ~160 örneğe seyreltilir; tüm paneller tek `setIndex`
+çağrısında senkron yenilenir.
 
 **Nesil süresi (W8):** kök zincirinde `epoch_times.json` (veya
 `run_generations_report.json`) varsa her neslin duvar süresi oynatıcıya gömülür ve
@@ -26,8 +41,79 @@ slider etiketi `Gen 5 · 6/30 · süre 71,2 sn` biçiminde gösterilir; dosya yo
 oynatıcı süre olmadan çalışır.
 
 Alttaki **Generation Slider** (`input[type=range]`) ve **Oynat/Duraklat**
-düğmesi (`setInterval`, ~1.2 s) dört paneli senkron sürer; ok tuşları da
-nesil değiştirir.
+düğmesi (`setInterval`) sekiz paneli senkron sürer; ok tuşları da nesil
+değiştirir (form kontrollerine odaklıyken ok tuşları kontrolü kullanır).
+
+### Oynatma hızı seçici (W10)
+
+Alt çubuktaki **Hız** (`<label for="speed-select">`, `#speed-select`,
+`#speed-box`): **0.5× / 1× / 2× / 4×**. Taban süreler 1×'te ana oynatma
+`PERIOD_MS = 1200` ms/nesil, panel 1 3B morf `MESH_PERIOD_MS = 600` ms/nesildir;
+etkin süre `periodFor(hız)` / `meshPeriodFor(hız)` ile `taban / hız` (en az
+30 ms) hesaplanır → 2,4 / 1,2 / 0,6 / 0,3 sn (ana) ve 1,2 / 0,6 / 0,3 / 0,15 sn
+(3B morf). Hız hem ana **Oynat** hem 3B **▶ Oynat** için geçerlidir; oynatma
+sırasında hız değişirse zamanlayıcı yeni hızla yeniden başlar. `#speed-note`
+etkin süreleri gösterir ("1× · ana 1,2 sn/nesil · 3B 0,6 sn/nesil"), 3B düğme
+metni etkin süreyi taşır ("▶ Oynat (0,15 sn/nesil)"). Seçim `localStorage`
+anahtarı `kovan_timelapse_speed` ile hatırlanır (erişim yoksa sessizce 1×).
+Tek nesilde (`N === 1`) `#speed-box` gizlenir ve `<select>` pasifleşir.
+`prefers-reduced-motion: reduce` iken otomatik turntable kapalıdır, geçişler
+kapatılır, oynatma yalnız elle başlar; hız seçici kullanılabilir kalır.
+
+### 🏆 ŞAMPİYON bölümü (sayfanın en altı, W10)
+
+Tüm paneller ve oynatıcı çubuğundan **sonra**, tam genişlikte `#champion`
+bölümü gelir (grid dışı). Başlık `🏆 ŞAMPİYON` + `Gen N — Şampiyon` (rapor yoksa
+`Gen N — Şampiyon (tahmini)`). İçerik:
+
+* **İstatistik karoları:** şampiyon skoru (rapor `champion.score`; nesil kaydı
+  farklıysa not), tam başarı % (+ kısmi/kaza), max G p99 / sağlam G
+  (`max_g_robust`) / zirve, değerlendirme (uçuş sayısı, tohum, aksiyon,
+  koşu süresi). Terfi kararı notu (`promotion`) başlık altında.
+* **Tanım özeti:** kanat açıklığı, kanat alanı, taper, uç burulma, kamber
+  (konum), kalınlık, süpürme ve `morph_genes` satırı (`_derive_genome`;
+  `aircraft_def.json` öncelikli, yoksa mesh `meta`/`wing`).
+* **Otopilot değişimi:** `autopilot_def.json` (ad, aile, bloklar), `evolution_diff.json`
+  (`gains_delta`: önce → sonra, `actions[]` kader rozetli liste, eklenen
+  bloklar, gövde alanları, profil değişiklikleri).
+* **Tabana kıyas (Gen 0 → Gen N):** tam başarı puanı, kanat açıklığı/alanı,
+  skor ve max G p99 için taban → şampiyon → fark tablosu (yeşil iyileşme,
+  kırmızı gerileme).
+* **Şampiyonun 3B uçağı (`#champion-canvas`):** panel 1'in 3B renderer'ı
+  (`buildScene3DFor` + `paint3D` + `makeCamera` + `bindOrbit3D`) şampiyonun
+  kendi tek nesillik sahnesiyle **ikinci canvas'ta** aynı stilde çalışır:
+  sürükle-döndür, tekerlek zoom, çift tık sıfırla, boştayken otomatik dönüş
+  (`prefers-reduced-motion` saygılı), `IntersectionObserver` ile ekran dışıyken
+  dönüşü duraklatma. Yüzey `evo-data` içindeki aynı `generation` girdisinin
+  `surf` alanından alınır; şampiyon nesli verilen kökler arasında değilse
+  Python `derive_surface` ile şampiyonun mesh'inden türetip `champion.surf`
+  olarak gömer. Yüzey yoksa aynı stilde boş tuval notu çizilir. Otomasyon
+  kancası: `window.Champion3D` (`setView`, `getView`, `setAuto`, `redraw`,
+  `getState`).
+
+**Şampiyon verisi nereden gelir?** `--from-run` kökleri
+`<zincir_kökü>/artifacts/genN_run` biçimindedir; zincir kökünde
+`run_generations_report.json` aranır (`run_dir.parent.parent`, sonra
+`run_dir.parent`, sonra `run_dir`). Rapor varsa `champion: {generation, score,
+snapshot_dir}` + `generations[]` içindeki eşleşen nesil kaydı (`promotion`,
+`score`, `success_rate`, `max_g_p99`, `max_g_robust`, ...) kullanılır;
+`evolution_diff.json` / `autopilot_def.json` şampiyonun koşum kökünden
+(`genN_run`), tanım `aircraft_def.json` + mesh'ten okunur. **Rapor yoksa**
+(demo, tek nesil, eski çıktı) her payload'ın `metrics` alanından bileşik skor
+tahmini (`orchestrator.selection.CompositeScore` ağırlıklarıyla aynı formül:
+tam ×1.0 + yarı ×0.5 + G ×0.2 − tailstrike) hesaplanır, en iyi nesne
+`estimated: true` ve "Şampiyon (tahmini)" etiketiyle gösterilir; taban skoru da
+tahmini işaretlenir. Ne rapor ne ölçülebilir metrik varsa bölüm `hidden`
+işaretlenir (başlık DOM'da kalır, JS/çökme olmaz).
+
+`collect_from_run` / `collect_from_runs` payload'larına `champion` alanı eklenir
+(rapor yoksa `estimated: true` sözlük; hiç ölçüm yoksa `None`); `build_from_runs`
+çıktısındaki payload'larda bu alan dolu gelir. `_render_and_write` şampiyonu
+`<script id="evo-champion" type="application/json">` bloğuna, 5–8. panel
+verilerini (`genome`, `autopilot`, `actions`, `blocks_added`, `profile_changes`,
+`selection`, `outcomes`) `evo-data` girdilerine gömer. Mevcut `evo-data`
+girdileri (`generation`, `metrics`, `mesh`, `flight`, `mode`, `real`, `surf`,
+`wall_s`, rozet bayrakları) değişmez.
 
 ## Veri akışı
 
@@ -135,10 +221,11 @@ python -m timelapse.build \
   kanat alanı Y m² · taper T · uç burulma B° · kamber … · morf geni: … ·
   tel kafes P nokta/E kesim" (`wing_span_m`, `wing_area_m2`, `taper_ratio`,
   `twist_tip_deg`, `morph_genes`; alan yoksa "—").
-* Çoklu nesilde alt genel Oynat düğmesi 1.2 sn/nesil hızını korur; panel1
-  düğmesi 0.6 sn/nesildir — iki hızdan biri çalışırken diğeri basılırsa
-  o hızda yeniden başlar. Tek nesilde panel1 çipleri/oynatıcısı görünmez
-  (3B sahne + bilgi satırı yine çizilir).
+* Çoklu nesilde alt genel Oynat düğmesi 1×'te 1,2 sn/nesil, panel1 düğmesi
+  1×'te 0,6 sn/nesildir; hız seçici (0.5×/1×/2×/4×) ikisini de ölçekler
+  (W10). İki kaynaktan biri çalışırken diğerinin düğmesine basmak o kaynağı
+  kendi hızında başlatır. Tek nesilde panel1 çipleri/oynatıcısı ve hız
+  seçici görünmez (3B sahne + bilgi satırı yine çizilir).
 
 ### Rozet matrisi (gerçek vs yer tutucu)
 
@@ -214,7 +301,8 @@ gösterir; harici CDN/kütüphane yoktur (offline tek HTML, vanilla JS + Canvas 
   gizliyken (ör. W5 stüdyosu `#panel-mesh`'i gizler) çizim döngüsü duraklar.
   Otomasyon kancası: `window.Mesh3D` (`setView`, `getView`, `setAuto`,
   `redraw`, `getState`).
-* **Morfoloji vurgusu:** nesil çipleri + "Oynat (0.6 sn/nesil)" + önceki nesil
+* **Morfoloji vurgusu:** nesil çipleri + "Oynat (0,6 sn/nesil)" (hız seçiciyle
+  ölçeklenir: 0.5× → 1,2 · 2× → 0,3 · 4× → 0,15 sn/nesil) + önceki nesil
   hayaleti korunur; taper/twist/kamber/kalınlık değişimi yüzeyde görünür,
   `#mesh-info` satırı `wing_span_m`, `wing_area_m2`, `taper_ratio`,
   `twist_tip_deg` ve `morph_genes` özetini (yoksa "morf geni yok") Türkçe
@@ -274,6 +362,15 @@ API özeti: `PlayerBuilder(snapshots_root=Path("evolution_snapshots"))`;
 ve `build_from_run(run_dir, out_path) -> tuple[Path, list[dict]]`; çoklu
 kök için `collect_from_runs([run_dir, ...]) -> list[dict]` ve
 `build_from_runs([run_dir, ...], out_path) -> tuple[Path, list[dict]]`.
+
+W10'dan itibaren `collect_from_run`/`collect_from_runs` payload'larına
+`champion` (rapor şampiyonu; rapor yoksa `estimated: True` tahmini sözlük;
+ölçüm yoksa `None`) ve 5–8. paneller için `genome`, `autopilot`, `actions`,
+`blocks_added`, `profile_changes`, `selection`, `outcomes` alanları eklenir.
+`_render_and_write` bunları `evo-data` girdilerine + `#evo-champion` bloğuna
+gömer. Testler: `tests/test_timelapse_champion.py` (şampiyon, hız seçici,
+8 panel/4×2 grid, fallback'ler); mevcut `tests/test_timelapse_build.py` ve
+`tests/test_timelapse_mesh3d.py` korunur.
 
 ## W5 — 3B Morfoloji Stüdyosu (`showcase.py`, v0.11.0)
 

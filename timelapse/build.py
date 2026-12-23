@@ -81,6 +81,21 @@ _GRAPH_NAME: str = "autopilot_graph.mmd"
 _FLIGHT_JSONL_NAME: str = "champion_flight.jsonl"
 _FLIGHT_PARQUET_NAME: str = "champion_flight.parquet"
 
+# ---- Koşum kökü yan dosyaları (şampiyon + 5-8. paneller) -------------------
+_REPORT_NAME: str = "run_generations_report.json"
+_AIRCRAFT_DEF_NAME: str = "aircraft_def.json"
+_AUTOPILOT_DEF_NAME: str = "autopilot_def.json"
+_DIFF_NAME: str = "evolution_diff.json"
+_FLIGHT_SUMMARIES_NAME: str = "flight_summaries.json"
+
+#: Şampiyon kartındaki kader etiketleri (evolution_diff actions[].fate).
+_FATE_TR: dict[str, str] = {
+    "applied": "uygulandı",
+    "applied_gradient": "gradyan",
+    "skipped": "atlandı",
+    "pending": "bekliyor",
+}
+
 # Demo sabitleri (plan.md §5 evrim hikâyesini anımsatan uydurma değerler).
 _DEMO_DIR: str = "artifacts/preview_a9"
 _DEMO_GENERATIONS: int = 3
@@ -178,17 +193,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   header h1 { margin: 0; font-size: 20px; }
   header .sub { margin: 3px 0 0; color: #8fa3bd; font-size: 13px; }
   header .stamp { margin: 3px 0 0; color: #5d7290; font-size: 11px; }
-  main { display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
-         padding: 12px 20px; }
+  main { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+         grid-auto-rows: 1fr; gap: 12px; padding: 12px 20px;
+         align-items: stretch; }
   .panel { background: #141c2b; border: 1px solid #26324a; border-radius: 10px;
-           padding: 10px 12px; min-height: 340px; }
+           padding: 10px 12px; min-height: 340px; min-width: 0;
+           display: flex; flex-direction: column; }
   .panel h2 { margin: 0 0 8px; font-size: 14px; font-weight: 600;
               color: #9fb4d0; }
   .panel .where { float: right; font-size: 11px; color: #5d7290; }
-  #mesh-canvas { width: 100%; height: auto; aspect-ratio: 560 / 330;
-                 display: block; background: #0b111c; border-radius: 6px;
-                 cursor: grab; touch-action: none; }
-  #mesh-canvas.dragging { cursor: grabbing; }
+  .panel > svg { width: 100%; height: auto; display: block; }
+  .panel > .mermaid-view, .panel > .actions-list { flex: 1; }
+  .panel .info { min-height: 16px; }
+  .panel-info { line-height: 1.35; }
+  #mesh-canvas, #champion-canvas { width: 100%; height: auto;
+                 aspect-ratio: 560 / 330; display: block; background: #0b111c;
+                 border-radius: 6px; cursor: grab; touch-action: none; }
+  #mesh-canvas.dragging, #champion-canvas.dragging { cursor: grabbing; }
   #mesh-svg { display: none; width: 100%; aspect-ratio: 560 / 300;
               background: #0b111c; border-radius: 6px; }
   .mesh-gens { display: flex; align-items: center; gap: 8px; margin: 6px 0 0;
@@ -255,7 +276,106 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   #gen-slider { flex: 1; accent-color: #ffd166; }
   #gen-label { font-variant-numeric: tabular-nums; color: #ffd166;
                font-size: 13px; min-width: 150px; text-align: right; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .speed-box { display: inline-flex; align-items: center; gap: 6px;
+               font-size: 12px; color: #9fb4d0; white-space: nowrap; }
+  .speed-box[hidden] { display: none; }
+  .speed-box label { color: #9fb4d0; font-size: 12px; }
+  #speed-select { background: #101827; color: #ffd166;
+                  border: 1px solid #33415e; border-radius: 6px;
+                  padding: 4px 6px; font-size: 12px; cursor: pointer; }
+  #speed-select:disabled { opacity: 0.5; cursor: default; }
+  #speed-note { color: #8fa3bd; font-size: 11px; font-variant-numeric: tabular-nums; }
+  #btn-play:focus-visible, #btn-play-mesh:focus-visible, #speed-select:focus-visible,
+  .mesh-chip:focus-visible { outline: 2px solid #ffd166; outline-offset: 2px; }
+  /* 5-8. paneller: ortak bilgi/lejant/aksiyon/çip satırları */
+  .legend-row { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 4px 0 2px;
+                font-size: 11px; color: #9fb4d0; font-variant-numeric: tabular-nums; }
+  .lg-item { display: inline-flex; align-items: center; gap: 4px; }
+  .lg-item i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; }
+  .actions-list { margin-top: 4px; font-size: 11px; color: #b9c7db;
+                  overflow-y: auto; max-height: 150px; line-height: 1.45; }
+  .act { padding: 1px 0; border-top: 1px solid #1e2940; }
+  .act:first-child { border-top: 0; }
+  .act code { color: #dbe4f0; font-size: 10px; }
+  .fate { display: inline-block; font-size: 9px; padding: 0 5px; border-radius: 999px;
+          border: 1px solid #33415e; margin-right: 4px; vertical-align: middle; }
+  .fate-applied, .fate-applied_gradient { color: #34d399; border-color: #1f5a48; }
+  .fate-skipped { color: #8fa3bd; }
+  .fate-pending { color: #ffd166; border-color: #5a4a1e; }
+  .reason-chips { display: flex; flex-wrap: wrap; gap: 4px 6px; margin-top: 4px; }
+  .reason-chip { font-size: 10px; padding: 2px 7px; border-radius: 999px;
+                 background: #2a1a1a; border: 1px solid #5a2a2a; color: #fca5a5;
+                 font-variant-numeric: tabular-nums; }
+  .reason-chip.rca { background: #101827; border-color: #33415e; color: #9fb4d0; }
+  .reason-chip b { color: #ffffff; font-weight: 600; }
+  .chips-empty { font-size: 11px; color: #6f83a0; }
+  /* ---- 🏆 ŞAMPİYON bölümü (sayfanın en altı, tam genişlik) ---- */
+  .champion { margin: 6px 20px 28px; padding: 16px 18px; border-radius: 12px;
+              background: linear-gradient(135deg, #1a2438 0%, #141c2b 55%, #1c1a10 100%);
+              border: 1px solid #6b5820; box-shadow: 0 8px 26px rgba(0, 0, 0, 0.35); }
+  .champion[hidden] { display: none; }
+  .champion h2 { margin: 0 0 6px; font-size: 21px; color: #ffd166;
+                 display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; }
+  .champion-tag { font-size: 16px; color: #ffffff; font-weight: 600; }
+  .champion-src { font-size: 11px; color: #8fa3bd; font-weight: 400; }
+  .champion-note { margin: 2px 0 10px; font-size: 12px; color: #c9b57a; }
+  .champion-empty { margin: 4px 0 0; font-size: 12px; color: #8fa3bd; }
+  .champion-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+                   gap: 16px; align-items: start; }
+  .champion-canvas-wrap { min-width: 0; }
+  .champion-right { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+  .champion-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+                    gap: 8px; }
+  .c-tile { background: #0f1727; border: 1px solid #26324a; border-radius: 8px;
+            padding: 8px 10px; min-width: 0; }
+  .c-lab { display: block; font-size: 10px; text-transform: uppercase;
+           letter-spacing: 0.04em; color: #8fa3bd; }
+  .c-val { display: block; font-size: 19px; color: #ffd166; margin: 2px 0;
+           font-variant-numeric: tabular-nums; }
+  .c-sub { display: block; font-size: 10px; color: #7f93ae; line-height: 1.3; }
+  .champion-block { background: #101827; border: 1px solid #26324a;
+                    border-radius: 8px; padding: 8px 10px; }
+  .champion-block h3 { margin: 0 0 6px; font-size: 12px; font-weight: 600;
+                       color: #9fb4d0; text-transform: uppercase;
+                       letter-spacing: 0.04em; }
+  .champion-kv { list-style: none; margin: 0 0 6px; padding: 0;
+                 display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+                 gap: 2px 12px; font-size: 12px; }
+  .champion-kv li { display: flex; justify-content: space-between; gap: 8px;
+                    border-bottom: 1px dashed #1e2940; padding: 1px 0; }
+  .champion-kv span { color: #8fa3bd; }
+  .champion-kv b { color: #dbe4f0; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .champion-line { margin: 4px 0 0; font-size: 11px; color: #a9b9cf;
+                   line-height: 1.4; }
+  .champion-gains { list-style: none; margin: 4px 0; padding: 0;
+                    display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; }
+  .champion-gains code, .champion-actions code { color: #dbe4f0; font-size: 10px; }
+  .champion-gains b { color: #34d399; }
+  .champion-actions { list-style: none; margin: 4px 0 0; padding: 0;
+                      font-size: 11px; color: #b9c7db; line-height: 1.5; }
+  .champion-actions li { padding: 1px 0; }
+  .champion-cmp { width: 100%; border-collapse: collapse; font-size: 11px;
+                  font-variant-numeric: tabular-nums; }
+  .champion-cmp th { text-align: left; color: #8fa3bd; font-weight: 600;
+                     padding: 2px 4px; border-bottom: 1px solid #26324a; }
+  .champion-cmp td { padding: 2px 4px; border-bottom: 1px dashed #1e2940;
+                     color: #dbe4f0; }
+  .champion-cmp td.delta { font-weight: 600; color: #9fb4d0; }
+  .champion-cmp td.delta.up { color: #34d399; }
+  .champion-cmp td.delta.down { color: #f87171; }
+  @media (max-width: 1399px) { main { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 1099px) {
+    .champion-grid { grid-template-columns: 1fr; }
+    .champion-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 799px) {
+    main { grid-template-columns: 1fr; }
+    .champion-tiles { grid-template-columns: 1fr; }
+    .champion-kv { grid-template-columns: 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .mesh-chip, .mesh-node, .mesh-edge { transition: none; }
+  }
 </style>
 </head>
 <body>
@@ -268,7 +388,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 </header>
 <main>
   <section class="panel" id="panel-mesh">
-    <h2>1 · 3D Jet Morfolojisi <span class="where">üst sol</span><span
+    <h2>1 · 3D Jet Morfolojisi <span class="where">üst 1</span><span
         class="ph-badge" id="badge-mesh" hidden>yer tutucu — A2/A5 devrede
         olunca gerçek</span></h2>
     <canvas id="mesh-canvas" width="560" height="330"
@@ -280,7 +400,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <g id="mesh-nodes"></g>
     </svg>
     <div id="mesh-gens" hidden class="mesh-gens">
-      <button id="btn-play-mesh" type="button">▶ Oynat (0.6 sn/nesil)</button>
+      <button id="btn-play-mesh" type="button">▶ Oynat (0,6 sn/nesil)</button>
       <span id="mesh-chips">%%MESH_CHIPS%%</span>
     </div>
     <div class="legend"><span class="sw current"></span>Aktif nesil (3B yüzey)
@@ -288,21 +408,47 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div id="mesh-info" class="info"></div>
   </section>
   <section class="panel" id="panel-graph">
-    <h2>2 · Otopilot Mimari Evrimi <span class="where">üst sağ</span><span
+    <h2>2 · Otopilot Mimari Evrimi <span class="where">üst 2</span><span
         class="ph-badge" id="badge-graph" hidden>yer tutucu — A2/A5 devrede
         olunca gerçek</span></h2>
     <div id="mermaid-view" class="mermaid-view"></div>
     <div id="mmd-store" hidden>%%MMD_ATTRS%%</div>
   </section>
   <section class="panel" id="panel-flight">
-    <h2>3 · Temsili Görev Karşılaştırması <span class="where">alt sol</span></h2>
+    <h2>3 · Temsili Görev Karşılaştırması <span class="where">üst 3</span></h2>
     <svg id="flight-svg" viewBox="0 0 460 280" role="img"
          aria-label="Şampiyon iniş eğrileri"></svg>
   </section>
   <section class="panel" id="panel-perf">
-    <h2>4 · Performans ve Risk Eğrisi <span class="where">alt sağ</span></h2>
+    <h2>4 · Performans ve Risk Eğrisi <span class="where">üst 4</span></h2>
     <svg id="perf-svg" viewBox="0 0 460 280" role="img"
          aria-label="Başarı ve max G eğrileri"></svg>
+  </section>
+  <section class="panel" id="panel-genome">
+    <h2>5 · Morfoloji Genomu <span class="where">alt 1</span></h2>
+    <svg id="genome-svg" viewBox="0 0 360 230" role="img"
+         aria-label="Morfoloji genleri: açıklık, alan, taper, uç burulma, kamber"></svg>
+    <div id="genome-info" class="info panel-info"></div>
+  </section>
+  <section class="panel" id="panel-gains">
+    <h2>6 · Otopilot Kazançları <span class="where">alt 2</span></h2>
+    <svg id="gains-svg" viewBox="0 0 360 190" role="img"
+         aria-label="Otopilot kazanç değişimi (gen 0'a göre %)"></svg>
+    <div id="gains-legend" class="legend-row"></div>
+    <div id="gains-actions" class="actions-list"></div>
+  </section>
+  <section class="panel" id="panel-selection">
+    <h2>7 · Seçim &amp; Skor <span class="where">alt 3</span></h2>
+    <svg id="selection-svg" viewBox="0 0 360 230" role="img"
+         aria-label="Aday skoru, eşleştirilmiş şampiyon skoru ve tam başarı"></svg>
+    <div id="selection-info" class="info panel-info"></div>
+  </section>
+  <section class="panel" id="panel-outcomes">
+    <h2>8 · Nedenler &amp; Uçuş Kalitesi <span class="where">alt 4</span></h2>
+    <svg id="outcomes-svg" viewBox="0 0 360 220" role="img"
+         aria-label="Nesil başına sonuç dağılımı (tam, kısmi, başarısız)"></svg>
+    <div id="outcomes-info" class="info panel-info"></div>
+    <div id="outcomes-reasons" class="reason-chips"></div>
   </section>
 </main>
 <footer class="controls">
@@ -311,8 +457,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <input id="gen-slider" type="range" min="0" max="%%GEN_MAX%%" step="1"
          value="0">
   <span id="gen-label">Gen —</span>
+  <span id="speed-box" class="speed-box" hidden>
+    <label for="speed-select">Hız</label>
+    <select id="speed-select" aria-label="Oynatma hızı" disabled>
+      <option value="0.5">0.5×</option>
+      <option value="1" selected>1×</option>
+      <option value="2">2×</option>
+      <option value="4">4×</option>
+    </select>
+    <span id="speed-note" class="speed-note"></span>
+  </span>
 </footer>
+%%CHAMPION_SECTION%%
 <script id="evo-data" type="application/json">%%EVO_DATA%%</script>
+<script id="evo-champion" type="application/json">%%CHAMPION_DATA%%</script>
 <script>
 %%APP_JS%%
 </script>
@@ -333,6 +491,18 @@ APP_JS = r"""(function () {
     document.getElementById("gen-label").textContent = "veri yok";
     return;
   }
+  /* Şampiyon bilgisi (Python tarafından gömülür; yoksa null — bölüm gizli
+     ya da "tahmini" işaretli gelir; JS her durumda çökmeden devam eder). */
+  var CHAMP = null;
+  try {
+    var champDataEl = document.getElementById("evo-champion");
+    if (champDataEl) CHAMP = JSON.parse(champDataEl.textContent || "null");
+  } catch (err) { CHAMP = null; }
+  var prefersReduced = false;
+  try {
+    prefersReduced = !!(window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  } catch (err) { prefersReduced = false; }
 
   var MMD = {};
   document.querySelectorAll("#mmd-store .mmd-src").forEach(function (el) {
@@ -666,11 +836,6 @@ APP_JS = r"""(function () {
   var DEFAULT_YAW = 0.84, DEFAULT_PITCH = 0.36;
   var view3D = { yaw: DEFAULT_YAW, pitch: DEFAULT_PITCH, zoom: 1 };
   var scene3D = null;
-  var prefersReduced = false;
-  try {
-    prefersReduced = !!(window.matchMedia &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-  } catch (err) { prefersReduced = false; }
   var meshAnim = {
     dragging: false, active: false, last: 0, idleUntil: 0,
     auto: !prefersReduced
@@ -685,12 +850,13 @@ APP_JS = r"""(function () {
   }
 
   /* Surf verilerini bir kez hazırla: düz köşe dizisi + dünya normali/merkezli
-     yüzler + tüm nesiller için ortak sahne sınırları (tek ölçek, zıplama yok). */
-  function buildScene3D() {
-    if (scene3D) return scene3D;
+     yüzler + tüm nesiller için ortak sahne sınırları (tek ölçek, zıplama yok).
+     buildScene3DFor kaynak nesil listesini parametre alır (şampiyon tuvali
+     tek nesillik kendi sahnesini aynı fonksiyonla kurar). */
+  function buildScene3DFor(sourceGens) {
     var minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, minZ = 1e9, maxZ = -1e9;
     var gens = [];
-    GEN.forEach(function (g) {
+    (sourceGens || []).forEach(function (g) {
       var surf = g && g.surf;
       if (!surf || !surf.v || !surf.v.length) { gens.push(null); return; }
       var src = surf.v;
@@ -727,7 +893,7 @@ APP_JS = r"""(function () {
       (surf.t || []).forEach(addFace);
       gens.push({ v: flat, faces: faces });
     });
-    if (minX > maxX) { scene3D = { gens: gens, bounds: null }; return scene3D; }
+    if (minX > maxX) return { gens: gens, bounds: null };
     var cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, cz = (minZ + maxZ) / 2;
     var radius = 1e-6;
     gens.forEach(function (b) {
@@ -738,21 +904,27 @@ APP_JS = r"""(function () {
         if (d > radius) radius = d;
       }
     });
-    scene3D = {
+    return {
       gens: gens, bounds: {
         cx: cx, cy: cy, cz: cz, radius: radius, minZ: minZ, maxZ: maxZ,
         ground: minZ - 0.10 * radius
       }
     };
+  }
+  function buildScene3D() {
+    if (scene3D) return scene3D;
+    scene3D = buildScene3DFor(GEN);
     return scene3D;
   }
 
   /* Perspektif kamera: hedef sahne merkezi, yaw/pitch yörüngesi, sabit FOV. */
-  function makeCamera(W, H) {
-    var b = scene3D.bounds;
-    var cp = Math.cos(view3D.pitch), sp = Math.sin(view3D.pitch);
-    var dist = b.radius * 1.90 / (view3D.zoom || 1);
-    var ox = Math.cos(view3D.yaw) * cp, oy = Math.sin(view3D.yaw) * cp, oz = sp;
+  function makeCamera(W, H, scene, view) {
+    scene = scene || scene3D;
+    view = view || view3D;
+    var b = scene.bounds;
+    var cp = Math.cos(view.pitch), sp = Math.sin(view.pitch);
+    var dist = b.radius * 1.90 / (view.zoom || 1);
+    var ox = Math.cos(view.yaw) * cp, oy = Math.sin(view.yaw) * cp, oz = sp;
     var cx = b.cx + ox * dist, cy = b.cy + oy * dist, cz = b.cz + oz * dist;
     var fx = -ox, fy = -oy, fz = -oz;               /* ileri: kameradan hedefe */
     var rx = fy, ry = -fx, rz = 0;                  /* sağ = normalize(ileri × yukarı) */
@@ -788,8 +960,8 @@ APP_JS = r"""(function () {
   }
 
   /* Zemin: perspektif ızgara (uçak altında, ince + ana çizgiler). */
-  function drawGround(ctx, cam) {
-    var b = scene3D.bounds;
+  function drawGround(ctx, cam, scene) {
+    var b = (scene || scene3D).bounds;
     var gz = b.ground;
     var step = niceStep(b.radius / 5.5);
     var count = Math.max(3, Math.min(11, Math.floor(1.85 * b.radius / step)));
@@ -822,8 +994,8 @@ APP_JS = r"""(function () {
 
   /* Zemin ışık halesi: ızgaranın altına yumuşak aydınlık disk; koyu gölgenin
      üzerinde okunabilmesini sağlar (koyu zeminde gölge kaybolmasın). */
-  function drawFloorGlow(ctx, cam, W) {
-    var b = scene3D.bounds;
+  function drawFloorGlow(ctx, cam, W, scene) {
+    var b = (scene || scene3D).bounds;
     var p = cam.at(b.cx, b.cy, b.ground);
     var rad = W * 0.46;
     var g = ctx.createRadialGradient(p[0], p[1], rad * 0.04, p[0], p[1], rad);
@@ -840,8 +1012,8 @@ APP_JS = r"""(function () {
 
   /* Eğik gölge: tüm yüz köşeleri zemin düzlemine izdüşürülür, tek birleşik
      yol olarak (alfa yığılması olmadan) bulanık koyu dolgu. */
-  function drawShadow(ctx, cam, built) {
-    var b = built.v, gz = scene3D.bounds.ground;
+  function drawShadow(ctx, cam, built, scene) {
+    var b = built.v, gz = (scene || scene3D).bounds.ground;
     var path = new Path2D();
     var any = false, fi, k;
     for (fi = 0; fi < built.faces.length; fi += 1) {
@@ -944,29 +1116,31 @@ APP_JS = r"""(function () {
     ctx.restore();
   }
 
-  function sizeMeshCanvas() {
-    if (!ctx2d || !canvas) return;
+  function sizeCanvasFor(cv) {
+    if (!cv) return;
     var dpr = Math.min(window.devicePixelRatio || 1, 2);
-    var cssW = canvas.clientWidth || MESH_W;
-    var cssH = canvas.clientHeight || Math.round(cssW * MESH_H / MESH_W);
+    var cssW = cv.clientWidth || MESH_W;
+    var cssH = cv.clientHeight || Math.round(cssW * MESH_H / MESH_W);
     var bw = Math.max(1, Math.round(cssW * dpr));
     var bh = Math.max(1, Math.round(cssH * dpr));
-    if (canvas.width !== bw || canvas.height !== bh) {
-      canvas.width = bw;
-      canvas.height = bh;
+    if (cv.width !== bw || cv.height !== bh) {
+      cv.width = bw;
+      cv.height = bh;
     }
-    canvas._meshW = cssW;
-    canvas._meshH = cssH;
-    canvas._meshDpr = dpr;
+    cv._meshW = cssW;
+    cv._meshH = cssH;
+    cv._meshDpr = dpr;
+  }
+  function sizeMeshCanvas() {
+    if (!ctx2d || !canvas) return;
+    sizeCanvasFor(canvas);
   }
 
-  /* Sahnenin tamamını çizen ana 3B render fonksiyonu. */
-  function render3D() {
-    if (!ctx2d) return;
-    var W = canvas._meshW || MESH_W, H = canvas._meshH || MESH_H;
-    var dpr = canvas._meshDpr || 1;
-    var ctx = ctx2d;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  /* Sahnenin tamamını çizen ana 3B render fonksiyonu (panel 1 ve şampiyon
+     tuvali ortak kullanır: sahne, görünüm, nesil listesi, aktif sıra ve
+     bilgi öğesi parametredir). */
+  function paint3D(ctx, W, H, gens, scene, view, genIndex, multiGenView,
+      info, anim) {
     ctx.clearRect(0, 0, W, H);
     var bg = ctx.createLinearGradient(0, 0, 0, H);
     bg.addColorStop(0, "#0c1626");
@@ -982,55 +1156,54 @@ APP_JS = r"""(function () {
     ctx.fillStyle = halo;
     ctx.fillRect(0, 0, W, H);
 
-    var curGen = GEN[idx];
+    var curGen = gens[genIndex];
     var curMesh = curGen.mesh || {};
     var curPts = meshPts(curMesh);
     var curEdges = meshEdgeList(curMesh);
-    var info = document.getElementById("mesh-info");
-    var scene = buildScene3D();
-    var built = scene.gens[idx];
-    if (!scene.bounds) {
-      meshAnim.active = false;
-      info.textContent = "Bu nesil için tel kafes verisi yok.";
+    var built = scene.gens[genIndex];
+    var sceneBounds = scene.bounds;
+    if (!sceneBounds) {
+      anim.active = false;
+      if (info) info.textContent = "Bu nesil için tel kafes verisi yok.";
       drawCenterNote(ctx, W, H, "Bu nesil için 3B yüzey verisi yok",
         "aircraft_mesh.json eksik veya yer tutucu");
       return;
     }
-    var cam = makeCamera(W, H);
+    var cam = makeCamera(W, H, scene, view);
     var map = function (p) {
       var q = cam.at(p[0], p[1], p[2]);
       return [q[0], q[1]];
     };
-    drawFloorGlow(ctx, cam, W);
-    drawGround(ctx, cam);
+    drawFloorGlow(ctx, cam, W, scene);
+    drawGround(ctx, cam, scene);
     if (!built) {
       /* Yüzey türetilemedi (ör. eski/yer tutucu stub): kamerayla tel kafes. */
-      meshAnim.active = false;
+      anim.active = false;
       drawWire(ctx, curMesh, map, "#4fd1c5", 0.95, false, 1.5);
       drawDots(ctx, curMesh, map, "#ffd166", 2.0);
       drawAxes(ctx, W, H, cam);
       drawHint(ctx, W, H, "yüzey türetilemedi — tel kafes");
       if (!curPts.length) {
-        info.textContent = "Bu nesil için tel kafes verisi yok.";
+        if (info) info.textContent = "Bu nesil için tel kafes verisi yok.";
         drawCenterNote(ctx, W, H, "Bu nesil için 3B yüzey verisi yok",
           "aircraft_mesh.json eksik veya yer tutucu");
-      } else {
+      } else if (info) {
         info.textContent = "Gen " + curGen.generation + " · " +
           meshInfoText(curMesh, curPts.length, curEdges.length);
       }
       return;
     }
-    meshAnim.active = true;
-    var hasPrevGen = multiGen && idx > 0;
-    var prevBuilt = hasPrevGen ? scene.gens[idx - 1] : null;
-    drawShadow(ctx, cam, built);
+    anim.active = true;
+    var hasPrevGen = multiGenView && genIndex > 0;
+    var prevBuilt = hasPrevGen ? scene.gens[genIndex - 1] : null;
+    drawShadow(ctx, cam, built, scene);
     if (prevBuilt) drawGhostSurface(ctx, cam, prevBuilt);
 
     /* Görünür yüzler: arka yüz eleme + köşe projeksiyonu + gölgeleme. */
     var visible = [], fi, k;
     /* Kokpit camı gövde sırtının üstündedir; painter sıralamasında gövde
        dörtgenlerinin camı örtmemesi için kameraya hafif öncelik verilir. */
-    var canopyBias = 0.055 * scene.bounds.radius;
+    var canopyBias = 0.055 * sceneBounds.radius;
     for (fi = 0; fi < built.faces.length; fi += 1) {
       var f = built.faces[fi];
       var nv = cam.dir(f.nx, f.ny, f.nz);
@@ -1077,7 +1250,7 @@ APP_JS = r"""(function () {
     }
     /* Önceki nesil hayalet: gri kesikli iskelet + yüzey (soluk) üstte. */
     if (hasPrevGen) {
-      var prevMesh = GEN[idx - 1].mesh || {};
+      var prevMesh = gens[genIndex - 1].mesh || {};
       if (meshPts(prevMesh).length) {
         drawWire(ctx, prevMesh, map, "#9fb4d0", 0.34, true, 1.1);
       }
@@ -1087,8 +1260,20 @@ APP_JS = r"""(function () {
     drawDots(ctx, curMesh, map, "#ffd166", 1.6);
     drawAxes(ctx, W, H, cam);
     drawHint(ctx, W, H, "sürükle: döndür · tekerlek: zoom · çift tık: sıfırla");
-    info.textContent = "Gen " + curGen.generation + " · " +
-      meshInfoText(curMesh, curPts.length, curEdges.length);
+    if (info) {
+      info.textContent = "Gen " + curGen.generation + " · " +
+        meshInfoText(curMesh, curPts.length, curEdges.length);
+    }
+  }
+
+  /* Panel 1 tuvali: ortak paint3D'yi tüm nesillerin ortak sahnesiyle çizer. */
+  function render3D() {
+    if (!ctx2d) return;
+    var W = canvas._meshW || MESH_W, H = canvas._meshH || MESH_H;
+    var dpr = canvas._meshDpr || 1;
+    ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+    paint3D(ctx2d, W, H, GEN, buildScene3D(), view3D, idx, multiGen,
+      document.getElementById("mesh-info"), meshAnim);
   }
 
   function drawMesh3D() {
@@ -1105,81 +1290,86 @@ APP_JS = r"""(function () {
     drawMesh3D();
   }
 
-  if (!svgMode && canvas) {
-    /* Orbit (sürükle-döndür), tekerlek zoom, çift tık sıfırla. */
+  /* Orbit (sürükle-döndür), tekerlek zoom, çift tık sıfırla + boşta yavaş
+     turntable. Panel 1 ve şampiyon tuvali aynı bağlayıcıyı kullanır. */
+  function bindOrbit3D(cv, view, anim, render, resizeCb) {
     var dragState = null;
-    canvas.addEventListener("pointerdown", function (ev) {
+    cv.addEventListener("pointerdown", function (ev) {
       if (ev.button !== undefined && ev.button !== 0) return;
       dragState = { x: ev.clientX, y: ev.clientY };
-      meshAnim.dragging = true;
-      if (canvas.setPointerCapture && ev.pointerId !== undefined) {
-        try { canvas.setPointerCapture(ev.pointerId); } catch (err) { /* yok */ }
+      anim.dragging = true;
+      if (cv.setPointerCapture && ev.pointerId !== undefined) {
+        try { cv.setPointerCapture(ev.pointerId); } catch (err) { /* yok */ }
       }
-      canvas.className = "dragging";
+      cv.className = "dragging";
       if (ev.preventDefault) ev.preventDefault();
     });
-    canvas.addEventListener("pointermove", function (ev) {
-      if (!dragState || !meshAnim.dragging) return;
+    cv.addEventListener("pointermove", function (ev) {
+      if (!dragState || !anim.dragging) return;
       var dx = ev.clientX - dragState.x, dy = ev.clientY - dragState.y;
       dragState.x = ev.clientX;
       dragState.y = ev.clientY;
-      view3D.yaw -= dx * 0.0075;
-      view3D.pitch = Math.max(0.06, Math.min(1.35,
-        view3D.pitch + dy * 0.006));
-      render3D();
+      view.yaw -= dx * 0.0075;
+      view.pitch = Math.max(0.06, Math.min(1.35, view.pitch + dy * 0.006));
+      render();
     });
     function endDrag(ev) {
       if (!dragState) return;
       dragState = null;
-      meshAnim.dragging = false;
-      canvas.className = "";
+      anim.dragging = false;
+      cv.className = "";
       var nowMs = (window.performance && performance.now) ?
         performance.now() : Date.now();
-      meshAnim.idleUntil = nowMs + 1800;
-      if (ev && canvas.releasePointerCapture && ev.pointerId !== undefined) {
-        try { canvas.releasePointerCapture(ev.pointerId); } catch (err) { /* yok */ }
+      anim.idleUntil = nowMs + 1800;
+      if (ev && cv.releasePointerCapture && ev.pointerId !== undefined) {
+        try { cv.releasePointerCapture(ev.pointerId); } catch (err) { /* yok */ }
       }
     }
-    canvas.addEventListener("pointerup", endDrag);
-    canvas.addEventListener("pointercancel", endDrag);
-    canvas.addEventListener("wheel", function (ev) {
+    cv.addEventListener("pointerup", endDrag);
+    cv.addEventListener("pointercancel", endDrag);
+    cv.addEventListener("wheel", function (ev) {
       if (ev.preventDefault) ev.preventDefault();
       var factor = ev.deltaY > 0 ? 0.92 : 1.08;
-      view3D.zoom = Math.max(0.55, Math.min(2.2, view3D.zoom * factor));
-      render3D();
+      view.zoom = Math.max(0.55, Math.min(2.2, view.zoom * factor));
+      render();
     }, { passive: false });
-    canvas.addEventListener("dblclick", function () {
-      view3D.yaw = DEFAULT_YAW;
-      view3D.pitch = DEFAULT_PITCH;
-      view3D.zoom = 1;
-      render3D();
+    cv.addEventListener("dblclick", function () {
+      view.yaw = DEFAULT_YAW;
+      view.pitch = DEFAULT_PITCH;
+      view.zoom = 1;
+      render();
     });
     window.addEventListener("resize", function () {
-      sizeMeshCanvas();
-      if (meshAnim.active) render3D();
+      if (resizeCb) resizeCb();
     });
     if (typeof ResizeObserver !== "undefined") {
       try {
         new ResizeObserver(function () {
-          sizeMeshCanvas();
-          if (meshAnim.active) render3D();
-        }).observe(canvas);
+          if (resizeCb) resizeCb();
+        }).observe(cv);
       } catch (err) { /* yok */ }
     }
     /* Boştayken yavaş turntable (sürükleme/etkileşimde durur). */
     function tick(now) {
       window.requestAnimationFrame(tick);
-      var prevT = meshAnim.last || now;
+      var prevT = anim.last || now;
       var dt = Math.min(0.06, Math.max(0, (now - prevT) / 1000));
-      meshAnim.last = now;
-      if (!meshAnim.active || meshAnim.dragging) return;
-      if (!canvas.clientWidth) return;   /* panel gizli (ör. W5): boşuna çizme */
-      if (meshAnim.auto && now >= meshAnim.idleUntil) {
-        view3D.yaw += 0.16 * dt;
-        render3D();
+      anim.last = now;
+      if (!anim.active || anim.dragging) return;
+      if (!cv.clientWidth) return;   /* panel gizli (ör. W5): boşuna çizme */
+      if (anim.inView === false) return;   /* şampiyon bölümü ekran dışı */
+      if (anim.auto && now >= anim.idleUntil) {
+        view.yaw += 0.16 * dt;
+        render();
       }
     }
     if (window.requestAnimationFrame) window.requestAnimationFrame(tick);
+  }
+  if (!svgMode && canvas) {
+    bindOrbit3D(canvas, view3D, meshAnim, render3D, function () {
+      sizeMeshCanvas();
+      if (meshAnim.active) render3D();
+    });
   }
   /* Test/görsel doğrulama kancası: window.Mesh3D (jump/setView/state). */
   window.Mesh3D = {
@@ -1215,6 +1405,122 @@ APP_JS = r"""(function () {
       chipEls.push(b);
     });
   }
+
+  /* ---- 🏆 Şampiyon bölümü: şampiyonun 3B uçağı (ikinci canvas) --------
+     Panel 1'in 3B renderer'ı (buildScene3DFor + paint3D + makeCamera +
+     bindOrbit3D) aynı stille şampiyonun kendi tek nesillik sahnesinde
+     yeniden kullanılır; sürükle-döndür/zoom/otomatik turntable panel 1 ile
+     aynıdır. Şampiyon yüzeyi önce evo-data'daki nesil girdisinden (aynı
+     generation) alınır; nesil listede yoksa gömülü champ.surf kullanılır;
+     hiçbiri yoksa boş tuval notu çizilir (çökme yok). */
+  var champSection = document.getElementById("champion");
+  var champCanvas = document.getElementById("champion-canvas");
+  var champInfoEl = document.getElementById("champion-mesh-info");
+  var champView = { yaw: DEFAULT_YAW, pitch: DEFAULT_PITCH, zoom: 1 };
+  var champAnim = {
+    dragging: false, active: false, last: 0, idleUntil: 0,
+    auto: !prefersReduced, inView: true
+  };
+  var champGens = null;
+  var champScene = null;
+  var champCtx = null;
+
+  function resolveChampionEntry() {
+    if (!CHAMP || typeof CHAMP !== "object") return null;
+    var cg = CHAMP.generation;
+    if (typeof cg === "number" && isFinite(cg)) {
+      for (var i = 0; i < GEN.length; i += 1) {
+        if (Number(GEN[i].generation) === cg) {
+          var g = GEN[i];
+          if (g && g.surf && g.surf.v && g.surf.v.length) return g;
+        }
+      }
+    }
+    if (CHAMP.surf && CHAMP.surf.v && CHAMP.surf.v.length) {
+      return { generation: cg, mesh: CHAMP.mesh || {}, surf: CHAMP.surf };
+    }
+    return null;
+  }
+  function renderChampion3D() {
+    if (!champCtx || !champGens || !champScene) return;
+    var W = champCanvas._meshW || MESH_W;
+    var H = champCanvas._meshH || MESH_H;
+    var dpr = champCanvas._meshDpr || 1;
+    champCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    paint3D(champCtx, W, H, champGens, champScene, champView, 0, false,
+      champInfoEl, champAnim);
+  }
+  function initChampion3D() {
+    if (!champSection || champSection.hidden || !champCanvas) return;
+    try {
+      champCtx = champCanvas.getContext ? champCanvas.getContext("2d") : null;
+    } catch (err) { champCtx = null; }
+    if (!champCtx) {
+      if (champInfoEl) {
+        champInfoEl.textContent =
+          "3B tuval (canvas 2D) bu tarayıcıda yok — şampiyon uçağı çizilemedi.";
+      }
+      return;
+    }
+    var entry = resolveChampionEntry();
+    if (entry) {
+      champGens = [entry];
+    } else {
+      /* Yüzey yok: paint3D aynı stilde boş tuval notunu çizer. */
+      champGens = [{
+        generation: (CHAMP && CHAMP.generation !== undefined) ?
+          CHAMP.generation : null,
+        mesh: (CHAMP && CHAMP.mesh) || {},
+        surf: null
+      }];
+    }
+    champScene = buildScene3DFor(champGens);
+    sizeCanvasFor(champCanvas);
+    renderChampion3D();
+    bindOrbit3D(champCanvas, champView, champAnim, renderChampion3D,
+      function () {
+        sizeCanvasFor(champCanvas);
+        if (champAnim.active) renderChampion3D();
+      });
+    if (typeof IntersectionObserver !== "undefined") {
+      try {
+        new IntersectionObserver(function (entries) {
+          entries.forEach(function (en) {
+            champAnim.inView = !!en.isIntersecting;
+          });
+        }).observe(champSection);
+      } catch (err) { champAnim.inView = true; }
+    }
+    /* Test/görsel doğrulama kancası: window.Champion3D. */
+    window.Champion3D = {
+      setView: function (yaw, pitch, zoom) {
+        if (num(yaw)) champView.yaw = yaw;
+        if (num(pitch)) champView.pitch = Math.max(0.06, Math.min(1.35, pitch));
+        if (num(zoom)) champView.zoom = Math.max(0.55, Math.min(2.2, zoom));
+        renderChampion3D();
+      },
+      getView: function () {
+        return { yaw: champView.yaw, pitch: champView.pitch, zoom: champView.zoom };
+      },
+      setAuto: function (on) { champAnim.auto = !!on; },
+      redraw: function () {
+        sizeCanvasFor(champCanvas);
+        renderChampion3D();
+      },
+      getState: function () {
+        var built = champScene && champScene.gens ? champScene.gens[0] : null;
+        return {
+          is3D: !!champCtx, active: champAnim.active,
+          generation: champGens ? champGens[0].generation : null,
+          surface: !!built, faces: built ? built.faces.length : 0,
+          verts: built ? built.v.length / 3 : 0,
+          auto: champAnim.auto, inView: champAnim.inView,
+          hidden: !!(champSection && champSection.hidden)
+        };
+      }
+    };
+  }
+  initChampion3D();
 
   /* ---- 2. panel: Mermaid blok şeması (CDN yoksa <pre> fallback) ---- */
   function preFallback(title, text) {
@@ -1659,7 +1965,647 @@ APP_JS = r"""(function () {
     drawPerfLegacy();
   }
 
-  /* ---- senkronizasyon: slider + Oynat/Duraklat (setInterval) ---- */
+  /* ---- 5-8. paneller: ortak yardımcılar -------------------------------- */
+  function fmtSignedTr(v, digits, unit) {
+    if (!num(v)) return "—";
+    var a = Math.abs(v);
+    if (a < 0.5 * Math.pow(10, -digits)) return fmtNum(0, digits) + (unit || "");
+    return (v > 0 ? "+" : "-") + fmtNum(a, digits) + (unit || "");
+  }
+  function sampleIdx(n, maxPts) {
+    var step = Math.max(1, Math.ceil(n / Math.max(1, maxPts)));
+    var out = [];
+    for (var i = 0; i < n; i += step) out.push(i);
+    if (n > 0 && out[out.length - 1] !== n - 1) out.push(n - 1);
+    return out;
+  }
+  function maxPointsFor(n) { return Math.min(180, Math.max(2, n)); }
+  function champIdx() {
+    if (!CHAMP || typeof CHAMP !== "object") return -1;
+    var cg = Number(CHAMP.generation);
+    if (!isFinite(cg)) return -1;
+    for (var i = 0; i < N; i += 1) {
+      if (Number(GEN[i].generation) === cg) return i;
+    }
+    return -1;
+  }
+  function xAt(i, n, x0, x1) {
+    return n <= 1 ? (x0 + x1) / 2 : x0 + (i / (n - 1)) * (x1 - x0);
+  }
+  function svgText(svg, attrs, text) { return svgEl("text", attrs, svg, text); }
+  function genAxisTicks(svg, y, x0, x1) {
+    [0, Math.floor((N - 1) / 2), N - 1].forEach(function (i, k) {
+      if (N <= 1 || (k === 1 && (i === 0 || i === N - 1))) return;
+      svgText(svg, {
+        x: xAt(i, N, x0, x1).toFixed(1), y: y,
+        "text-anchor": k === 0 ? "start" : (k === 2 ? "end" : "middle"),
+        "class": "axis-note", "font-size": 9
+      }, "Gen " + GEN[i].generation);
+    });
+  }
+  function champMarker(svg, x0, x1, yTop, yBot, labelY, W) {
+    var ci = champIdx();
+    if (ci < 0) return;
+    var cx = xAt(ci, N, x0, x1);
+    svgEl("line", { x1: cx.toFixed(1), y1: yTop, x2: cx.toFixed(1), y2: yBot,
+      stroke: "#ffd166", "stroke-width": 1.2, "stroke-dasharray": "3 2",
+      opacity: 0.85 }, svg);
+    svgText(svg, {
+      x: Math.max(26, Math.min(W - 26, cx)).toFixed(1), y: labelY,
+      "text-anchor": "middle", "class": "warn-note", "font-size": 10
+    }, "♛ Gen " + GEN[ci].generation);
+  }
+  function emptyChart(svg, W, H, l1, l2) {
+    svgText(svg, { x: W / 2, y: H / 2 - 6, "text-anchor": "middle",
+      "class": "axis-note" }, l1);
+    svgText(svg, { x: W / 2, y: H / 2 + 10, "text-anchor": "middle",
+      "class": "axis-note", "font-size": 10 }, l2);
+  }
+  function seriesLine(svg, N, x0, x1, yBase, yTop, lo, hi, idxs, valsFn, color, dash) {
+    var pts = [];
+    idxs.forEach(function (i) {
+      var v = valsFn(i);
+      if (!num(v)) return;
+      var yy = yBase - ((v - lo) / (hi - lo)) * (yBase - yTop);
+      pts.push(xAt(i, N, x0, x1).toFixed(1) + "," + yy.toFixed(1));
+    });
+    if (pts.length > 1) {
+      var attrs = { points: pts.join(" "), fill: "none", stroke: color,
+        "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" };
+      if (dash) attrs["stroke-dasharray"] = dash;
+      svgEl("polyline", attrs, svg);
+    } else if (pts.length === 1) {
+      var xy = pts[0].split(",");
+      svgEl("circle", { cx: xy[0], cy: xy[1], r: 2.6, fill: color }, svg);
+    }
+  }
+
+  /* ---- 5. panel: Morfoloji Genomu --------------------------------------
+     Nesil başına açıklık (m), kanat alanı (m²), taper, uç burulma (°) ve
+     kamber (%); her seri kendi min–maks aralığına ölçeklenir, şampiyon
+     nesli altın kesikli çizgi + ♛ ile işaretlenir. */
+  var GENOME_SERIES = [
+    { key: "wing_span_m", short: "açıklık", color: "#4fd1c5", camber: false },
+    { key: "wing_area_m2", short: "alan", color: "#ffd166", camber: false },
+    { key: "taper", short: "taper", color: "#f472b6", camber: false },
+    { key: "tip_twist_deg", short: "burulma", color: "#60a5fa", camber: false },
+    { key: "camber", short: "kamber", color: "#34d399", camber: true }
+  ];
+  function genomeVal(g, s) {
+    var gen = g && g.genome;
+    if (!gen || typeof gen !== "object") return null;
+    var v = gen[s.key];
+    if (!num(v)) return null;
+    return s.camber ? v * 100 : v;
+  }
+  function drawGenome() {
+    var svg = document.getElementById("genome-svg");
+    var info = document.getElementById("genome-info");
+    if (!svg) return;
+    var W = 360, H = 230;
+    svg.textContent = "";
+    var series = [];
+    GENOME_SERIES.forEach(function (s) {
+      var vals = GEN.map(function (g) { return genomeVal(g, s); });
+      var lo = null, hi = null, any = false;
+      vals.forEach(function (v) {
+        if (!num(v)) return;
+        any = true;
+        if (lo === null || v < lo) lo = v;
+        if (hi === null || v > hi) hi = v;
+      });
+      if (any) series.push({ def: s, vals: vals, lo: lo, hi: hi });
+    });
+    var g = GEN[idx];
+    if (!series.length) {
+      emptyChart(svg, W, H, "Morfoloji genom verisi yok",
+        "(aircraft_def.json / mesh meta eksik)");
+      if (info) info.textContent = "Gen " + g.generation + " · genom verisi yok";
+      return;
+    }
+    var x0 = 10, x1 = W - 10, y0 = 38, y1 = 192;
+    var slotW = (x1 - x0) / series.length;
+    series.forEach(function (ser, k) {
+      var lx = x0 + 2 + k * slotW;
+      svgEl("line", { x1: lx, y1: 13, x2: lx + 10, y2: 13, stroke: ser.def.color,
+        "stroke-width": 2.4, "stroke-linecap": "round" }, svg);
+      svgText(svg, { x: lx + 13, y: 16, "class": "axis-note", "font-size": 9.5 },
+        ser.def.short);
+    });
+    [0, 0.5, 1].forEach(function (f) {
+      var yy = (y1 - f * (y1 - y0)).toFixed(1);
+      svgEl("line", { x1: x0, y1: yy, x2: x1, y2: yy, stroke: "#33415e",
+        "stroke-width": 1, opacity: f === 0 ? 1 : 0.45 }, svg);
+    });
+    svgText(svg, {
+      x: x0 + 2, y: H - 6, "class": "axis-note", "font-size": 9
+    }, "her çizgi kendi min–maks aralığına ölçekli · Gen " +
+      GEN[0].generation + " → " + GEN[N - 1].generation);
+    champMarker(svg, x0, x1, y0 - 6, y1, y0 - 8, W);
+    var idxs = sampleIdx(N, maxPointsFor(N));
+    series.forEach(function (ser) {
+      var span = ser.hi - ser.lo;
+      var pts = [];
+      idxs.forEach(function (i) {
+        var v = ser.vals[i];
+        if (!num(v)) return;
+        var norm = span > 1e-12 ? (v - ser.lo) / span : 0.5;
+        pts.push(xAt(i, N, x0, x1).toFixed(1) + "," +
+          (y1 - norm * (y1 - y0)).toFixed(1));
+      });
+      if (pts.length > 1) {
+        svgEl("polyline", { points: pts.join(" "), fill: "none",
+          stroke: ser.def.color, "stroke-width": 2, "stroke-linejoin": "round",
+          "stroke-linecap": "round" }, svg);
+      } else if (pts.length === 1) {
+        var xy = pts[0].split(",");
+        svgEl("circle", { cx: xy[0], cy: xy[1], r: 2.6, fill: ser.def.color }, svg);
+      }
+    });
+    var ax = xAt(idx, N, x0, x1);
+    svgEl("line", { x1: ax.toFixed(1), y1: y0 - 2, x2: ax.toFixed(1), y2: y1,
+      "class": "cursor" }, svg);
+    series.forEach(function (ser) {
+      var v = ser.vals[idx];
+      if (!num(v)) return;
+      var span = ser.hi - ser.lo;
+      var norm = span > 1e-12 ? (v - ser.lo) / span : 0.5;
+      svgEl("circle", { cx: ax.toFixed(1), cy: (y1 - norm * (y1 - y0)).toFixed(1),
+        r: 3.2, fill: ser.def.color, stroke: "#ffffff", "stroke-width": 1.3 }, svg);
+    });
+    genAxisTicks(svg, y1 + 13, x0, x1);
+    if (info) {
+      var parts = [];
+      GENOME_SERIES.forEach(function (s) {
+        var v = genomeVal(g, s);
+        if (!num(v)) return;
+        if (s.key === "camber") parts.push("kamber %" + fmtNum(v, 1));
+        else if (s.key === "tip_twist_deg") parts.push("uç burulma " + fmtNum(v, 1) + "°");
+        else if (s.key === "wing_span_m") parts.push("açıklık " + fmtNum(v, 2) + " m");
+        else if (s.key === "wing_area_m2") parts.push("alan " + fmtNum(v, 2) + " m²");
+        else parts.push(s.short + " " + fmtNum(v, 2));
+      });
+      if (g && g.genome && num(g.genome.thickness)) {
+        parts.push("kalınlık %" + fmtNum(100 * g.genome.thickness, 0));
+      }
+      info.textContent = "Gen " + g.generation + " · " +
+        (parts.length ? parts.join(" · ") : "genom verisi yok");
+    }
+  }
+
+  /* ---- 6. panel: Otopilot Kazançları -----------------------------------
+     autopilot_def.json gains: gen 0'a göre % değişim (en çok değişen 4
+     anahtar); altında aktif neslin evolution_diff aksiyonları + kaderleri. */
+  var GAIN_COLORS = ["#ffd166", "#4fd1c5", "#f472b6", "#60a5fa"];
+  var FATE_TR = {
+    applied: "uygulandı", applied_gradient: "gradyan", skipped: "atlandı",
+    pending: "bekliyor"
+  };
+  function gainsOf(g) {
+    var ap = g && g.autopilot;
+    return (ap && ap.gains && typeof ap.gains === "object") ? ap.gains : null;
+  }
+  function gainSeries() {
+    var keys = [], seen = {};
+    GEN.forEach(function (g) {
+      var gains = gainsOf(g);
+      if (!gains) return;
+      Object.keys(gains).forEach(function (k) {
+        if (!seen[k] && num(gains[k])) { seen[k] = true; keys.push(k); }
+      });
+    });
+    keys.sort();
+    var out = [];
+    keys.forEach(function (key) {
+      var base = null, lo = null, hi = null, vals = [], pct = [];
+      GEN.forEach(function (g) {
+        var gains = gainsOf(g);
+        var v = gains && num(gains[key]) ? gains[key] : null;
+        vals.push(v);
+        if (v !== null && base === null) base = v;
+      });
+      if (base === null) return;
+      vals.forEach(function (v) {
+        var p = (v === null || Math.abs(base) < 1e-12) ? null :
+          ((v - base) / base) * 100;
+        pct.push(p);
+        if (!num(p)) return;
+        if (lo === null || p < lo) lo = p;
+        if (hi === null || p > hi) hi = p;
+      });
+      if (lo === null) return;
+      out.push({ key: key, vals: vals, pct: pct, lo: lo, hi: hi, range: hi - lo });
+    });
+    out.sort(function (a, b) {
+      if (Math.abs(b.range - a.range) > 1e-9) return b.range - a.range;
+      return a.key < b.key ? -1 : 1;
+    });
+    return out;
+  }
+  function fmtGain(v) {
+    if (!num(v)) return "—";
+    var a = Math.abs(v);
+    var d = a >= 100 ? 1 : (a >= 1 ? 2 : 3);
+    var txt = v.toFixed(d);
+    if (txt.indexOf(".") >= 0) txt = txt.replace(/0+$/, "").replace(/\.$/, "");
+    return txt.replace(".", ",");
+  }
+  function drawGains() {
+    var svg = document.getElementById("gains-svg");
+    var legend = document.getElementById("gains-legend");
+    var box = document.getElementById("gains-actions");
+    if (!svg) return;
+    var W = 360, H = 190;
+    svg.textContent = "";
+    if (legend) legend.innerHTML = "";
+    var all = gainSeries();
+    var varied = all.filter(function (s) { return s.range > 1e-9; });
+    var shown = (varied.length ? varied : all).slice(0, 4);
+    var g = GEN[idx];
+    if (!all.length) {
+      emptyChart(svg, W, H, "Otopilot kazanç verisi yok", "(autopilot_def.json yok)");
+    } else if (!varied.length) {
+      emptyChart(svg, W, H, "Kazançlar gen 0 ile aynı — değişim yok",
+        "(" + all.length + " kazanç anahtarı sabit)");
+    } else {
+      var x0 = 38, x1 = W - 10, y0 = 32, y1 = 158;
+      var lo = 0, hi = 0;
+      shown.forEach(function (s) {
+        s.pct.forEach(function (p) {
+          if (!num(p)) return;
+          if (p < lo) lo = p;
+          if (p > hi) hi = p;
+        });
+      });
+      var pad = Math.max(2, (hi - lo) * 0.12);
+      lo -= pad;
+      hi += pad;
+      function yAt(p) { return y1 - ((p - lo) / (hi - lo)) * (y1 - y0); }
+      [lo, 0, hi].forEach(function (t) {
+        var yy = yAt(t).toFixed(1);
+        svgEl("line", { x1: x0, y1: yy, x2: x1, y2: yy,
+          "class": t === 0 ? "zero-line" : "axis" }, svg);
+        svgText(svg, {
+          x: x0 - 4, y: (Number(yy) + 3).toFixed(1),
+          "text-anchor": "end", "class": "axis-note", "font-size": 9
+        }, fmtSignedTr(t, 0, "%"));
+      });
+      svgText(svg, { x: x0 + 2, y: 11, "class": "axis-note", "font-size": 9 },
+        "gen 0'a göre kazanç değişimi (%)");
+      champMarker(svg, x0, x1, y0 - 8, y1, y0 - 10, W);
+      var idxs = sampleIdx(N, maxPointsFor(N));
+      shown.forEach(function (s, k) {
+        s.color = GAIN_COLORS[k % GAIN_COLORS.length];
+        seriesLine(svg, N, x0, x1, y1, y0, lo, hi, idxs, function (i) {
+          return s.pct[i];
+        }, s.color, null);
+      });
+      var ax = xAt(idx, N, x0, x1);
+      svgEl("line", { x1: ax.toFixed(1), y1: y0 - 2, x2: ax.toFixed(1), y2: y1,
+        "class": "cursor" }, svg);
+      shown.forEach(function (s) {
+        var p = s.pct[idx];
+        if (!num(p)) return;
+        svgEl("circle", { cx: ax.toFixed(1), cy: yAt(p).toFixed(1), r: 3.2,
+          fill: s.color, stroke: "#ffffff", "stroke-width": 1.3 }, svg);
+      });
+      genAxisTicks(svg, y1 + 12, x0, x1);
+      if (legend) {
+        shown.forEach(function (s) {
+          var wrap = document.createElement("span");
+          wrap.className = "lg-item";
+          var sw = document.createElement("i");
+          sw.style.background = s.color;
+          wrap.appendChild(sw);
+          var p = s.pct[idx];
+          var v = s.vals[idx];
+          wrap.appendChild(document.createTextNode(
+            s.key + " " + (num(v) ? fmtGain(v) : "—") +
+            (num(p) ? " (" + fmtSignedTr(p, 1, "%") + ")" : "")));
+          legend.appendChild(wrap);
+        });
+      }
+    }
+    drawGainsActions(box, g);
+  }
+  function drawGainsActions(box, g) {
+    if (!box) return;
+    box.innerHTML = "";
+    var actions = (g && g.actions) || [];
+    var blocks = (g && g.blocks_added) || [];
+    var prof = (g && g.profile_changes) || [];
+    var ap = g && g.autopilot;
+    var head = document.createElement("div");
+    head.className = "act";
+    if (actions.length) {
+      var applied = actions.filter(function (a) {
+        return a.fate === "applied" || a.fate === "applied_gradient";
+      }).length;
+      head.textContent = "Gen " + g.generation + " aksiyonları: " + applied + "/" +
+        actions.length + " uygulandı";
+    } else if (idx === 0) {
+      head.textContent = "Gen " + g.generation + " (taban): evrim aksiyonu yok";
+    } else {
+      head.textContent = "Gen " + g.generation + " · aksiyon kaydı yok";
+    }
+    box.appendChild(head);
+    actions.slice(0, 5).forEach(function (a) {
+      var row = document.createElement("div");
+      row.className = "act";
+      var fate = document.createElement("span");
+      var fkey = String(a.fate || "kayit").toLowerCase()
+        .replace(/[^a-z0-9_]+/g, "_");
+      fate.className = "fate fate-" + fkey;
+      fate.textContent = FATE_TR[fkey] || a.fate || "—";
+      row.appendChild(fate);
+      if (a.target_param) {
+        var code = document.createElement("code");
+        code.textContent = a.target_param;
+        row.appendChild(code);
+        row.appendChild(document.createTextNode(" "));
+      }
+      if (a.detail) {
+        row.appendChild(document.createTextNode("— " + a.detail));
+        row.title = a.detail;
+      }
+      box.appendChild(row);
+    });
+    if (actions.length > 5) {
+      var more = document.createElement("div");
+      more.className = "act";
+      more.textContent = "+" + (actions.length - 5) + " aksiyon daha…";
+      box.appendChild(more);
+    }
+    var extras = [];
+    if (blocks.length) extras.push("eklenen blok: " + blocks.join(", "));
+    prof.forEach(function (p) {
+      if (!p || !p.phase) return;
+      extras.push("profil " + p.phase + " " +
+        (num(p.before_kt) ? fmtNum(p.before_kt, 1) : "—") + " → " +
+        (num(p.after_kt) ? fmtNum(p.after_kt, 1) : "—") + " kt");
+    });
+    if (ap && ap.name && extras.length) extras.unshift("otopilot " + ap.name);
+    if (extras.length) {
+      var ex = document.createElement("div");
+      ex.className = "act";
+      ex.textContent = extras.join(" · ");
+      box.appendChild(ex);
+    }
+  }
+
+  /* ---- 7. panel: Seçim & Skor ------------------------------------------
+     run_generations_report.json generations[]: aday skoru (sarı çizgi),
+     eşleştirilmiş şampiyon skoru (mavi kesik), tam başarı (yeşil bar);
+     ★ promoted işaretleri; rapor yoksa aday metriklerinden tahmini skor. */
+  function drawSelection() {
+    var svg = document.getElementById("selection-svg");
+    var info = document.getElementById("selection-info");
+    if (!svg) return;
+    var W = 360, H = 230;
+    svg.textContent = "";
+    var sel = GEN.map(function (g) {
+      return (g && g.selection && typeof g.selection === "object") ? g.selection : null;
+    });
+    var hasScore = sel.some(function (s) { return s && num(s.score); });
+    var hasPaired = sel.some(function (s) { return s && num(s.paired_incumbent_score); });
+    var hasSucc = sel.some(function (s) { return s && num(s.success_rate); });
+    var g = GEN[idx];
+    if (!hasScore && !hasPaired && !hasSucc) {
+      emptyChart(svg, W, H, "Seçim/skor verisi yok",
+        "(run_generations_report.json ve metrik yok)");
+      if (info) info.textContent = "Gen " + g.generation + " · seçim verisi yok";
+      return;
+    }
+    var x0 = 30, x1 = W - 10, y0 = 36, y1 = 190;
+    function yAt(v) { return y1 - Math.max(0, Math.min(1, v)) * (y1 - y0); }
+    [0, 0.5, 1].forEach(function (f) {
+      var yy = yAt(f).toFixed(1);
+      svgEl("line", { x1: x0, y1: yy, x2: x1, y2: yy,
+        "class": f === 0 ? "axis" : "zero-line", opacity: f === 0 ? 1 : 0.5 }, svg);
+      svgText(svg, { x: x0 - 4, y: (Number(yy) + 3).toFixed(1), "text-anchor": "end",
+        "class": "axis-note", "font-size": 9 }, fmtNum(f, 1));
+    });
+    svgText(svg, { x: x0 + 2, y: 11, "class": "axis-note", "font-size": 9 },
+      "bar: tam başarı % · sarı: aday skoru · mavi kesik: eşleş. şampiyon · ★ terfi");
+    var idxs = sampleIdx(N, Math.min(160, Math.max(2, N)));
+    var slot = (x1 - x0) / Math.max(1, N);
+    var bw = Math.max(1.2, Math.min(12, slot * 0.6));
+    idxs.forEach(function (i) {
+      var s = sel[i];
+      if (!s || !num(s.success_rate)) return;
+      var x = xAt(i, N, x0, x1) - bw / 2;
+      var yy = yAt(s.success_rate);
+      svgEl("rect", { x: x.toFixed(1), y: yy.toFixed(1), width: bw.toFixed(1),
+        height: Math.max(0, y1 - yy).toFixed(1), rx: 1.2,
+        fill: i === idx ? "rgba(52, 211, 153, 0.62)" : "rgba(52, 211, 153, 0.26)" }, svg);
+    });
+    champMarker(svg, x0, x1, y0 - 6, y1, y0 - 9, W);
+    function lineFor(getter, color, dash) {
+      var pts = [];
+      idxs.forEach(function (i) {
+        var s = sel[i];
+        var v = s ? getter(s) : null;
+        if (!num(v)) return;
+        pts.push(xAt(i, N, x0, x1).toFixed(1) + "," + yAt(v).toFixed(1));
+      });
+      if (pts.length > 1) {
+        var attrs = { points: pts.join(" "), fill: "none", stroke: color,
+          "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" };
+        if (dash) attrs["stroke-dasharray"] = dash;
+        svgEl("polyline", attrs, svg);
+      }
+    }
+    if (hasPaired) {
+      lineFor(function (s) { return s.paired_incumbent_score; }, "#60a5fa", "4 3");
+    }
+    if (hasScore) {
+      lineFor(function (s) { return s.score; }, "#ffd166", null);
+    }
+    idxs.forEach(function (i) {
+      var s = sel[i];
+      if (!s || s.promotion !== "promoted") return;
+      svgText(svg, { x: xAt(i, N, x0, x1).toFixed(1), y: y0 + 8,
+        "text-anchor": "middle", fill: "#34d399", "font-size": 11,
+        "font-weight": 700 }, "★");
+    });
+    var ax = xAt(idx, N, x0, x1);
+    svgEl("line", { x1: ax.toFixed(1), y1: y0 - 2, x2: ax.toFixed(1), y2: y1,
+      "class": "cursor" }, svg);
+    var cur = sel[idx];
+    [["paired_incumbent_score", "#60a5fa"], ["score", "#ffd166"]].forEach(function (p) {
+      if (!cur || !num(cur[p[0]])) return;
+      svgEl("circle", { cx: ax.toFixed(1), cy: yAt(cur[p[0]]).toFixed(1), r: 3.2,
+        fill: p[1], stroke: "#ffffff", "stroke-width": 1.3 }, svg);
+    });
+    genAxisTicks(svg, y1 + 14, x0, x1);
+    if (info) {
+      var parts = [];
+      if (cur && num(cur.score)) {
+        parts.push("aday skoru " + fmtNum(cur.score, 4) +
+          (cur.score_estimated ? " (tahmini)" : ""));
+      }
+      if (cur && num(cur.paired_incumbent_score)) {
+        parts.push("eşleş. şampiyon " + fmtNum(cur.paired_incumbent_score, 4));
+      }
+      if (cur && num(cur.success_rate)) {
+        parts.push("tam başarı %" + fmtNum(100 * cur.success_rate, 1));
+      }
+      if (cur && cur.promotion) {
+        var tr = cur.promotion === "promoted" ? "★ promoted" :
+          (cur.promotion === "held" ? "held (korundu)" : cur.promotion);
+        if (num(cur.margin)) tr += " (" + fmtSignedTr(cur.margin, 4) + ")";
+        parts.push(tr);
+      } else if (idx === 0 && !cur) {
+        parts.push("seçim kaydı yok");
+      } else if (cur && cur.promotion === undefined && idx === 0) {
+        parts.push("taban koşum");
+      }
+      info.textContent = "Gen " + g.generation + " · " +
+        (parts.length ? parts.join(" · ") : "seçim verisi yok");
+    }
+  }
+
+  /* ---- 8. panel: Nedenler & Uçuş Kalitesi ------------------------------
+     flight_summaries.json: nesil başına yığılmış sonuç barı (tam/kısmi/
+     başarısız) + aktif neslin failure_reasons çipleri. Dosya yoksa
+     metrics.json oranları + rca listesi (rozet "metrikten"). */
+  var REASON_TR = {
+    no_touchdown_float: "temas yok (süzülme)",
+    goaround_abort: "pas geçme iptali",
+    shear_energy_unmanaged: "rüzgâr kayması — enerji yönetilemedi",
+    crash: "kaza",
+    hard_landing: "sert iniş",
+    tailstrike: "kuyruk vuruşu"
+  };
+  function outcomeRates(g) {
+    var o = g && g.outcomes;
+    if (!o || typeof o !== "object") return null;
+    var full = 0, partial = 0, failure = 0;
+    if (num(o.total) && o.total > 0) {
+      full = num(o.full) ? o.full / o.total : 0;
+      partial = num(o.partial) ? o.partial / o.total : 0;
+      failure = num(o.failure) ? o.failure / o.total : 0;
+    } else if (o.rates && typeof o.rates === "object") {
+      full = num(o.rates.full) ? o.rates.full : 0;
+      partial = num(o.rates.partial) ? o.rates.partial : 0;
+      failure = num(o.rates.failure) ? o.rates.failure : 0;
+    } else {
+      return null;
+    }
+    return { full: Math.max(0, full), partial: Math.max(0, partial),
+      failure: Math.max(0, failure) };
+  }
+  function drawOutcomes() {
+    var svg = document.getElementById("outcomes-svg");
+    var info = document.getElementById("outcomes-info");
+    var chips = document.getElementById("outcomes-reasons");
+    if (!svg) return;
+    var W = 360, H = 220;
+    svg.textContent = "";
+    if (chips) chips.innerHTML = "";
+    var g = GEN[idx];
+    var rates = GEN.map(outcomeRates);
+    var any = rates.some(function (r) { return !!r; });
+    if (!any) {
+      emptyChart(svg, W, H, "Sonuç/neden verisi yok",
+        "(flight_summaries.json ve metrik özeti eksik)");
+      if (info) info.textContent = "Gen " + g.generation + " · uçuş kalitesi verisi yok";
+      return;
+    }
+    var x0 = 30, x1 = W - 10, y0 = 34, y1 = 182;
+    [0, 0.5, 1].forEach(function (f) {
+      var yy = (y1 - f * (y1 - y0)).toFixed(1);
+      svgEl("line", { x1: x0, y1: yy, x2: x1, y2: yy,
+        "class": f === 0 ? "axis" : "zero-line", opacity: f === 0 ? 1 : 0.5 }, svg);
+      svgText(svg, { x: x0 - 4, y: (Number(yy) + 3).toFixed(1), "text-anchor": "end",
+        "class": "axis-note", "font-size": 9 }, "%" + Math.round(100 * f));
+    });
+    svgText(svg, { x: x0 + 2, y: 11, "class": "axis-note", "font-size": 9 },
+      "yığılmış bar: yeşil tam · sarı kısmi · kırmızı başarısız");
+    var idxs = sampleIdx(N, Math.min(160, Math.max(2, N)));
+    var slot = (x1 - x0) / Math.max(1, N);
+    var bw = Math.max(1.2, Math.min(12, slot * 0.62));
+    idxs.forEach(function (i) {
+      var r = rates[i];
+      if (!r) return;
+      var cx = xAt(i, N, x0, x1);
+      var sum = r.full + r.partial + r.failure;
+      var scale = Math.min(1, sum) / Math.max(0.0001, sum);
+      var segs = [
+        ["#34d399", r.full * scale * (y1 - y0)],
+        ["#fbbf24", r.partial * scale * (y1 - y0)],
+        ["#f87171", r.failure * scale * (y1 - y0)]
+      ];
+      var yy = y1;
+      segs.forEach(function (seg) {
+        if (seg[1] <= 0.01) return;
+        yy -= seg[1];
+        var attrs = { x: (cx - bw / 2).toFixed(1), y: yy.toFixed(1),
+          width: bw.toFixed(1), height: Math.max(0.4, seg[1]).toFixed(1),
+          fill: seg[0], opacity: i === idx ? 1 : 0.72 };
+        if (i === idx) { attrs.stroke = "#ffffff"; attrs["stroke-width"] = 0.8; }
+        svgEl("rect", attrs, svg);
+      });
+    });
+    champMarker(svg, x0, x1, y0 - 6, y1, y0 - 8, W);
+    var ax = xAt(idx, N, x0, x1);
+    svgEl("line", { x1: ax.toFixed(1), y1: y0 - 2, x2: ax.toFixed(1), y2: y1,
+      "class": "cursor", opacity: 0.8 }, svg);
+    genAxisTicks(svg, y1 + 13, x0, x1);
+    var o = g.outcomes || {};
+    var r = rates[idx];
+    var srcNote = o.source === "metrics" ? " (metrikten — flight_summaries.json yok)" : "";
+    if (info) {
+      if (r) {
+        var line = "Gen " + g.generation;
+        if (num(o.total) && o.total > 0) {
+          line += " · " + o.total + " uçuş: " + (o.full || 0) + " tam (%" +
+            fmtNum(100 * r.full, 1) + ") · " + (o.partial || 0) + " kısmi (%" +
+            fmtNum(100 * r.partial, 1) + ") · " + (o.failure || 0) + " başarısız (%" +
+            fmtNum(100 * r.failure, 1) + ")";
+        } else {
+          line += " · tam %" + fmtNum(100 * r.full, 1) + " · kısmi %" +
+            fmtNum(100 * r.partial, 1) + " · başarısız %" + fmtNum(100 * r.failure, 1);
+        }
+        info.textContent = line + srcNote;
+      } else {
+        info.textContent = "Gen " + g.generation + " · sonuç verisi yok";
+      }
+    }
+    if (chips) {
+      var reasons = (o.reasons && typeof o.reasons === "object") ? o.reasons : {};
+      var keys = Object.keys(reasons).filter(function (k) {
+        return num(reasons[k]) && reasons[k] > 0;
+      }).sort(function (a, b) {
+        if (reasons[b] !== reasons[a]) return reasons[b] - reasons[a];
+        return a < b ? -1 : 1;
+      });
+      if (!keys.length) {
+        var none = document.createElement("span");
+        none.className = "chips-empty";
+        none.textContent = "Bu nesilde başarısızlık / RCA nedeni kaydı yok.";
+        chips.appendChild(none);
+      } else {
+        var lab = document.createElement("span");
+        lab.className = "chips-empty";
+        lab.textContent = "Nedenler:";
+        chips.appendChild(lab);
+        keys.slice(0, 10).forEach(function (k) {
+          var chip = document.createElement("span");
+          chip.className = "reason-chip" + (o.source === "metrics" ? " rca" : "");
+          chip.title = REASON_TR[k] || k;
+          var b = document.createElement("b");
+          b.textContent = k;
+          chip.appendChild(b);
+          chip.appendChild(document.createTextNode(" ×" + reasons[k] +
+            (REASON_TR[k] ? " · " + REASON_TR[k] : "")));
+          chips.appendChild(chip);
+        });
+      }
+    }
+  }
+
+  /* ---- senkronizasyon: slider + Oynat/Duraklat (setInterval) + hız ---- */
   function setIndex(i) {
     idx = Math.max(0, Math.min(N - 1, i));
     slider.value = String(idx);
@@ -1679,40 +2625,143 @@ APP_JS = r"""(function () {
     drawMesh();
     drawFlight();
     drawPerf();
+    drawGenome();
+    drawGains();
+    drawSelection();
+    drawOutcomes();
     renderGraph();
   }
-  var playPeriod = PERIOD_MS;
+
+  /* ---- oynatma hızı: 0.5× / 1× / 2× / 4× (ana + 3B morf) --------------
+     Taban: ana oynatma 1×'te 1.2 sn/nesil (PERIOD_MS), 3B morf 1×'te
+     0.6 sn/nesil (MESH_PERIOD_MS); etkin süre = taban / hız (en az 30 ms).
+     Seçim localStorage'da hatırlanır; tek nesilde (N === 1) kontrol gizlenir
+     ve pasifleşir. */
+  var speedBox = document.getElementById("speed-box");
+  var speedSelect = document.getElementById("speed-select");
+  var speedNote = document.getElementById("speed-note");
+  var SPEEDS = [0.5, 1, 2, 4];
+  var SPEED_STORAGE_KEY = "kovan_timelapse_speed";
+  var playSpeed = 1;
+  var activePlay = null;
+  function speedIsValid(v) {
+    return SPEEDS.indexOf(v) >= 0;
+  }
+  function fmtSec(ms) {
+    var s = ms / 1000;
+    return String(Math.round(s * 100) / 100).replace(".", ",");
+  }
+  function periodFor(speed) {
+    return Math.max(30, Math.round(PERIOD_MS / speed));
+  }
+  function meshPeriodFor(speed) {
+    return Math.max(30, Math.round(MESH_PERIOD_MS / speed));
+  }
+  function loadStoredSpeed() {
+    try {
+      var raw = window.localStorage ?
+        window.localStorage.getItem(SPEED_STORAGE_KEY) : null;
+      if (raw === null || raw === undefined || raw === "") return null;
+      var v = Number(raw);
+      if (speedIsValid(v)) return v;
+    } catch (err) { /* localStorage yok/engelli */ }
+    return null;
+  }
+  function saveStoredSpeed(v) {
+    try {
+      if (window.localStorage) {
+        window.localStorage.setItem(SPEED_STORAGE_KEY, String(v));
+      }
+    } catch (err) { /* yoksay */ }
+  }
+  function meshPlayLabel() {
+    return "▶ Oynat (" + fmtSec(meshPeriodFor(playSpeed)) + " sn/nesil)";
+  }
+  function updateSpeedUi() {
+    if (speedBox) speedBox.hidden = !multiGen;
+    if (speedSelect) {
+      speedSelect.disabled = !multiGen;
+      speedSelect.value = String(playSpeed);
+    }
+    if (speedNote) {
+      speedNote.textContent = multiGen ? (
+        String(playSpeed) + "× · ana " + fmtSec(periodFor(playSpeed)) +
+        " sn/nesil · 3B " + fmtSec(meshPeriodFor(playSpeed)) + " sn/nesil") : "";
+    }
+    if (btnMesh && activePlay !== "mesh") btnMesh.textContent = meshPlayLabel();
+    if (btn && activePlay !== "main") btn.textContent = "Oynat";
+  }
+  function restartIfPlaying() {
+    if (!timer || !activePlay) return;
+    var kind = activePlay;
+    var period = kind === "mesh" ? meshPeriodFor(playSpeed) : periodFor(playSpeed);
+    clearInterval(timer);
+    timer = setInterval(function () { setIndex((idx + 1) % N); }, period);
+  }
+  function setSpeed(v, persist) {
+    var numVal = Number(v);
+    if (!speedIsValid(numVal)) return;
+    playSpeed = numVal;
+    if (persist !== false) saveStoredSpeed(playSpeed);
+    updateSpeedUi();
+    restartIfPlaying();
+  }
+  function initSpeed() {
+    var stored = loadStoredSpeed();
+    playSpeed = stored !== null ? stored : 1;
+    updateSpeedUi();
+    if (speedSelect) {
+      speedSelect.addEventListener("change", function () {
+        setSpeed(speedSelect.value, true);
+      });
+    }
+    if (prefersReduced && speedBox) {
+      speedBox.title =
+        "Hareket azaltma açık: otomatik dönüş kapalı, oynatma yalnız elle başlar.";
+    }
+  }
   function stopPlay() {
     if (timer) { clearInterval(timer); timer = null; }
+    activePlay = null;
     btn.textContent = "Oynat";
-    if (btnMesh) btnMesh.textContent = "▶ Oynat (0.6 sn/nesil)";
+    if (btnMesh) btnMesh.textContent = meshPlayLabel();
   }
-  function startPlay(period) {
+  function startPlay(kind) {
     stopPlay();
-    playPeriod = period;
+    activePlay = kind;
+    var period = kind === "mesh" ? meshPeriodFor(playSpeed) : periodFor(playSpeed);
     timer = setInterval(function () { setIndex((idx + 1) % N); }, period);
-    btn.textContent = "Duraklat";
-    if (btnMesh) btnMesh.textContent = "⏸ Duraklat";
+    if (kind === "mesh") {
+      if (btnMesh) btnMesh.textContent = "⏸ Duraklat";
+    } else {
+      btn.textContent = "Duraklat";
+    }
   }
-  /* İki oynatma hızı: altta genel 1.2 sn/nesil; panel1'de 0.6 sn/nesil
-     (çoklu-nesil morf). Farklı hızda düğmeye basmak o hızda yeniden başlatır. */
-  function togglePlay(period) {
-    if (timer && playPeriod === period) { stopPlay(); return; }
-    startPlay(period);
+  /* İki oynatma kaynağı: altta genel (1×: 1.2 sn/nesil); panel1'de 3B morf
+     (1×: 0.6 sn/nesil). Etkin süre seçili hızla ölçeklenir; farklı kaynakta
+     düğmeye basmak o kaynağı kendi hızında başlatır. */
+  function togglePlay(kind) {
+    if (timer && activePlay === kind) { stopPlay(); return; }
+    startPlay(kind);
   }
   slider.addEventListener("input", function () {
     setIndex(Number(slider.value));
   });
-  btn.addEventListener("click", function () { togglePlay(PERIOD_MS); });
+  btn.addEventListener("click", function () { togglePlay("main"); });
   if (btnMesh) {
     btnMesh.addEventListener("click", function () {
-      togglePlay(MESH_PERIOD_MS);
+      togglePlay("mesh");
     });
   }
   document.addEventListener("keydown", function (ev) {
+    var tag = (ev.target && ev.target.tagName) ?
+      ev.target.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "select" || tag === "textarea" ||
+      tag === "button") return;
     if (ev.key === "ArrowRight") setIndex(idx + 1);
     if (ev.key === "ArrowLeft") setIndex(idx - 1);
   });
+  initSpeed();
   setIndex(0);
 })();
 """
@@ -1881,6 +2930,28 @@ class PlayerBuilder:
                 seen.add(gen)
                 merged.append(payload)
         merged.sort(key=lambda p: (int(p["generation"]), str(p["directory"])))
+        # Şampiyon: köklerin raporlarından gelen adaylar arasından render
+        # edilen nesillerde bulunan rapor şampiyonu kazanır; yalnız tahmini
+        # adaylar varsa tüm birleşik liste üzerinden tekrar hesaplanır.
+        champs: list[dict[str, Any]] = []
+        for payload in merged:
+            champ = payload.get("champion")
+            if isinstance(champ, dict) and champ not in champs:
+                champs.append(champ)
+        gens_in = {_payload_generation(p) for p in merged}
+        chosen: dict[str, Any] | None = None
+        non_estimated = [ch for ch in champs if not ch.get("estimated")]
+        if non_estimated:
+            for champ in non_estimated:
+                if _int_or_none(champ.get("generation")) in gens_in:
+                    chosen = champ
+                    break
+            if chosen is None:
+                chosen = non_estimated[0]
+        elif any(ch.get("estimated") for ch in champs):
+            chosen = _estimate_champion(merged)
+        for payload in merged:
+            payload["champion"] = chosen
         return merged
 
     def build_from_runs(
@@ -1959,9 +3030,42 @@ class PlayerBuilder:
                 and math.isfinite(float(wall))
             ):
                 entry["wall_s"] = float(wall)
+            # 5-8. paneller: gerçek koşum kökünün yan dosyaları payload'dan
+            # gelir (aircraft_def / autopilot_def / evolution_diff /
+            # flight_summaries); yoksa (demo/eski çıktı) mesh + metriklerden
+            # dürüst fallback türetilir.
+            genome = p.get("genome")
+            if not isinstance(genome, dict):
+                genome = _derive_genome(None, p.get("mesh"))
+            if isinstance(genome, dict) and genome:
+                entry["genome"] = genome
+            selection = p.get("selection")
+            if not isinstance(selection, dict):
+                selection = _summarize_selection(None, p.get("metrics"))
+            if isinstance(selection, dict) and selection:
+                entry["selection"] = selection
+            outcomes = p.get("outcomes")
+            if not isinstance(outcomes, dict):
+                outcomes = _summarize_outcomes(None, p.get("metrics"))
+            if isinstance(outcomes, dict) and outcomes:
+                entry["outcomes"] = outcomes
+            autopilot = p.get("autopilot")
+            if isinstance(autopilot, dict) and autopilot:
+                entry["autopilot"] = autopilot
+            for list_key in ("actions", "blocks_added", "profile_changes"):
+                value = p.get(list_key)
+                if isinstance(value, list) and value:
+                    entry[list_key] = value
             data.append(entry)
         # "</" kaçışı: JSON'un <script> bloğunu erken kapatmasını engeller.
         data_json = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+
+        # 🏆 Şampiyon bölümü (sayfanın en altı): veri payload'lardaki
+        # "champion" alanından; yoksa (demo/eski çıktı) en iyi skorlu nesne
+        # "tahmini" olarak seçilir; ölçülebilir metrik yoksa bölüm hidden.
+        champion = _champion_for_render(_resolve_champion(payloads), payloads)
+        champion_html = _render_champion_section(champion)
+        champion_data = _champion_json(champion)
 
         attrs: list[str] = []
         for p in payloads:
@@ -1992,6 +3096,8 @@ class PlayerBuilder:
             .replace("%%GEN_MAX%%", str(len(payloads) - 1))
             .replace("%%MESH_CHIPS%%", "".join(chips))
             .replace("%%MMD_ATTRS%%", "\n".join(attrs))
+            .replace("%%CHAMPION_SECTION%%", champion_html)
+            .replace("%%CHAMPION_DATA%%", champion_data)
             .replace("%%APP_JS%%", APP_JS.rstrip())
             .replace("%%EVO_DATA%%", data_json)
         )
@@ -2124,6 +3230,15 @@ class PlayerBuilder:
                 f"Koşum kök dizini bulunamadı: {run_dir.resolve()}"
             )
         payloads: list[dict[str, Any]] = []
+        # Zincir kökü raporu (şampiyon + seçim/skor) ve koşum kökü yan
+        # dosyaları (otopilot tanımı + evrim farkı) bu kök için bir kez okunur.
+        chain_report, chain_root = _find_run_report(run_dir)
+        report_entries = _report_generations(chain_report)
+        autopilot = _summarize_autopilot(run_dir)
+        diff = _summarize_diff_file(run_dir / _DIFF_NAME)
+        diff_actions = diff["actions"] if diff else []
+        diff_blocks = diff["blocks_added"] if diff else []
+        diff_profile = diff["profile_changes"] if diff else []
         gen_dirs = sorted(
             p for p in run_dir.iterdir()
             if p.is_dir() and p.name.startswith("gen_")
@@ -2183,6 +3298,17 @@ class PlayerBuilder:
                     "real": real,
                     "mesh_placeholder": mesh_placeholder,
                     "graph_placeholder": graph_placeholder,
+                    # 5-8. paneller + şampiyon kartı verisi (koşum kökü yan
+                    # dosyaları; yoksa mesh/metrikten nazik fallback).
+                    "genome": _derive_genome(run_dir, mesh),
+                    "autopilot": autopilot,
+                    "actions": diff_actions,
+                    "blocks_added": diff_blocks,
+                    "profile_changes": diff_profile,
+                    "selection": _summarize_selection(
+                        report_entries.get(int(manifest["generation"])), metrics
+                    ),
+                    "outcomes": _summarize_outcomes(run_dir, metrics),
                 }
             )
         wall_times = _load_epoch_wall_times(run_dir)
@@ -2191,6 +3317,15 @@ class PlayerBuilder:
                 wall = wall_times.get(int(payload["generation"]))
                 if wall is not None:
                     payload["wall_s"] = float(wall)
+        champion: dict[str, Any] | None = None
+        if chain_report is not None:
+            champion = _champion_from_report(
+                chain_report, run_dir, chain_root, payloads
+            )
+        if champion is None:
+            champion = _estimate_champion(payloads, chain_report)
+        for payload in payloads:
+            payload["champion"] = champion
         return payloads
 
     def _read_run_metrics(
@@ -2311,6 +3446,1329 @@ def _load_epoch_wall_times(run_dir: Path) -> dict[int, float]:
             if out:
                 return out
     return {}
+
+
+# ------------------------------------------- 5-8. paneller + şampiyon yardımcıları
+
+
+def _finite_num(value: Any) -> float | None:
+    """Sonlu sayıysa ``float`` döndürür; bool/NaN/inf/eksik değer → ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _first_num(*values: Any) -> float | None:
+    """Verilen değerlerden ilk sonlu sayıyı döndürür (yoksa ``None``)."""
+    for value in values:
+        number = _finite_num(value)
+        if number is not None:
+            return number
+    return None
+
+
+def _int_or_none(value: Any) -> int | None:
+    """``bool`` olmayan tam sayıysa ``int`` döndürür; değilse ``None``."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _payload_generation(payload: Any) -> int | None:
+    """Payload sözlüğündeki nesil numarası (tam sayı değilse ``None``)."""
+    if not isinstance(payload, dict):
+        return None
+    gen = payload.get("generation")
+    if isinstance(gen, bool):
+        return None
+    if isinstance(gen, int):
+        return gen
+    if isinstance(gen, float) and math.isfinite(gen) and gen.is_integer():
+        return int(gen)
+    return None
+
+
+def _g_component(max_g: float) -> float:
+    """G değerini G Ceza ölçeğiyle [-1, 1] aralığına ters normalize eder.
+
+    ``orchestrator.selection._g_component`` ile aynı formül (stdlib kopyası):
+    ``g <= 1.0`` → 1.0; ``1.0 < g <= 3.0`` → 1.0'dan 0.0'a lineer; ``g > 3.0``
+    → 0.0'dan -1.0'a lineer. Yalnız rapor yokken tahmini skor içindir.
+    """
+    if max_g <= 1.0:
+        return 1.0
+    if max_g <= 3.0:
+        return (3.0 - max_g) / 2.0
+    return max(-1.0, -(max_g - 3.0))
+
+
+def _estimate_composite_score(metrics: Any) -> float | None:
+    """``metrics.json`` sözlüğünden bileşik skoru tahmin eder (rapor yoksa).
+
+    Ağırlıklar ``orchestrator.selection.CompositeScore`` ile aynıdır: tam
+    başarı ×1.0 + yarı başarı ×0.5 + G (ters; ``max_g_robust`` varsa o, yoksa
+    ``max_g_p99``) ×0.2 − tailstrike cezası (yalnız > 0 iken ×0.2); ölçülebilir
+    bileşen ağırlığına normalize edilir. Hiçbir bileşen ölçülemezse ``None``.
+    """
+    if not isinstance(metrics, dict):
+        return None
+
+    def rate(value: Any) -> float | None:
+        number = _finite_num(value)
+        return None if number is None else min(1.0, max(0.0, number))
+
+    success = rate(metrics.get("success_rate"))
+    if success is None:
+        success = rate(metrics.get("full_success_rate"))
+    partial = rate(metrics.get("partial_success_rate"))
+    tail = rate(metrics.get("tailstrike_rate"))
+    g_val = _finite_num(metrics.get("max_g_robust"))
+    if g_val is None:
+        g_val = _finite_num(metrics.get("max_g_p99"))
+    parts: list[float] = []
+    active = 0.0
+    if success is not None:
+        parts.append(1.0 * success)
+        active += 1.0
+    if partial is not None:
+        parts.append(0.5 * partial)
+        active += 0.5
+    if g_val is not None:
+        parts.append(0.2 * _g_component(max(0.0, g_val)))
+        active += 0.2
+    if tail is not None and tail > 0.0:
+        parts.append(0.2 * (-tail))
+        active += 0.2
+    if active <= 0.0:
+        return None
+    return min(1.0, max(0.0, sum(parts) / active))
+
+
+def _derive_genome(
+    run_dir: Path | None, mesh: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Nesil genomu: açıklık/alan/taper/uç burulma/kamber (+ kalınlık).
+
+    Öncelik: ``<run_dir>/aircraft_def.json`` (``geometry`` + ``morph_genes``),
+    yoksa mesh ``meta``/``wing``/``morph_genes`` alanları. Yalnız sonlu
+    sayılar gömülür; hiç alan yoksa ``None``.
+    """
+    geom: dict[str, Any] = {}
+    genes: dict[str, Any] = {}
+    if run_dir is not None:
+        adef = _safe_json(run_dir / _AIRCRAFT_DEF_NAME)
+        if isinstance(adef, dict):
+            if isinstance(adef.get("geometry"), dict):
+                geom = adef["geometry"]
+            if isinstance(adef.get("morph_genes"), dict):
+                genes = adef["morph_genes"]
+    m = mesh if isinstance(mesh, dict) else {}
+    meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+    wing = m.get("wing") if isinstance(m.get("wing"), dict) else {}
+    mgenes: dict[str, Any] = {}
+    if isinstance(meta.get("morph_genes"), dict):
+        mgenes = meta["morph_genes"]
+    elif isinstance(m.get("morph_genes"), dict):
+        mgenes = m["morph_genes"]
+    raw = {
+        "wing_span_m": _first_num(
+            geom.get("wingspan_m"), meta.get("wing_span_m"), m.get("wing_span_m")
+        ),
+        "wing_area_m2": _first_num(
+            geom.get("wing_area_m2"), meta.get("wing_area_m2"), m.get("wing_area_m2")
+        ),
+        "sweep_deg": _first_num(
+            geom.get("sweep_deg"), meta.get("sweep_deg"), wing.get("sweep_deg")
+        ),
+        "taper": _first_num(
+            genes.get("taper"),
+            mgenes.get("taper"),
+            meta.get("taper_ratio"),
+            wing.get("taper_ratio"),
+        ),
+        "tip_twist_deg": _first_num(
+            genes.get("tip_twist_deg"),
+            mgenes.get("tip_twist_deg"),
+            meta.get("twist_tip_deg"),
+            wing.get("twist_tip_deg"),
+        ),
+        "camber": _first_num(genes.get("camber"), mgenes.get("camber")),
+        "camber_pos": _first_num(genes.get("camber_pos"), mgenes.get("camber_pos")),
+        "thickness": _first_num(genes.get("thickness"), mgenes.get("thickness")),
+    }
+    out = {key: value for key, value in raw.items() if value is not None}
+    return out or None
+
+
+def _summarize_autopilot_file(path: Path | None) -> dict[str, Any] | None:
+    """``autopilot_def.json`` → kazançlar + bloklar + ad/kategori özeti."""
+    if path is None:
+        return None
+    data = _safe_json(path)
+    if not isinstance(data, dict):
+        return None
+    raw_gains = data.get("gains") if isinstance(data.get("gains"), dict) else {}
+    gains: dict[str, float] = {}
+    for key, value in raw_gains.items():
+        number = _finite_num(value)
+        if number is not None:
+            gains[str(key)] = number
+    structure = data.get("structure") if isinstance(data.get("structure"), dict) else {}
+    raw_blocks = (
+        structure.get("blocks") if isinstance(structure.get("blocks"), list) else []
+    )
+    blocks = [str(block) for block in raw_blocks if isinstance(block, str)]
+    out: dict[str, Any] = {"gains": gains, "blocks": blocks}
+    for key in ("name", "family", "source"):
+        if isinstance(data.get(key), str) and data[key]:
+            out[key] = data[key]
+    if not gains and not blocks:
+        return None
+    return out
+
+
+def _summarize_autopilot(run_dir: Path | None) -> dict[str, Any] | None:
+    """Koşum kökündeki ``autopilot_def.json`` özeti (yoksa ``None``)."""
+    if run_dir is None:
+        return None
+    return _summarize_autopilot_file(run_dir / _AUTOPILOT_DEF_NAME)
+
+
+def _summarize_diff(data: Any) -> dict[str, Any] | None:
+    """``evolution_diff.json`` → aksiyonlar, kazanç farkları, blok/profil izi.
+
+    Yalnız panel 6 ve şampiyon kartının ihtiyaç duyduğu hafif alanlar tutulur
+    (ham dosya 5-10 KB; gömülen özet ≈ 1 KB).
+    """
+    if not isinstance(data, dict):
+        return None
+    actions: list[dict[str, Any]] = []
+    raw_actions = data.get("actions")
+    if isinstance(raw_actions, list):
+        for action in raw_actions[:12]:
+            if not isinstance(action, dict):
+                continue
+            item: dict[str, Any] = {}
+            for key in ("target_param", "action_type", "direction", "fate", "detail"):
+                value = action.get(key)
+                if isinstance(value, str) and value:
+                    item[key] = value
+            if item:
+                actions.append(item)
+    gains_delta: dict[str, dict[str, float | None]] = {}
+    raw_delta = data.get("gains_delta")
+    if isinstance(raw_delta, dict):
+        for key, value in raw_delta.items():
+            if not isinstance(value, dict):
+                continue
+            before = _finite_num(value.get("before"))
+            after = _finite_num(value.get("after"))
+            if before is not None or after is not None:
+                gains_delta[str(key)] = {"before": before, "after": after}
+    raw_blocks = data.get("blocks_added")
+    blocks_added = (
+        [block for block in raw_blocks if isinstance(block, str)]
+        if isinstance(raw_blocks, list)
+        else []
+    )
+    raw_airframe = data.get("airframe_changed_fields")
+    airframe = (
+        [field for field in raw_airframe if isinstance(field, str)]
+        if isinstance(raw_airframe, list)
+        else []
+    )
+    profile_changes: list[dict[str, Any]] = []
+    profile = data.get("profile_changes")
+    if isinstance(profile, dict) and isinstance(profile.get("changed_phases"), list):
+        for change in profile["changed_phases"][:6]:
+            if not isinstance(change, dict):
+                continue
+            phase = change.get("phase")
+            if not isinstance(phase, str) or not phase:
+                continue
+            item = {"phase": phase}
+            for key in ("before_kt", "after_kt"):
+                number = _finite_num(change.get(key))
+                if number is not None:
+                    item[key] = number
+            if len(item) > 1:
+                profile_changes.append(item)
+    out: dict[str, Any] = {
+        "actions": actions,
+        "gains_delta": gains_delta,
+        "blocks_added": blocks_added,
+        "airframe_changed_fields": airframe,
+        "profile_changes": profile_changes,
+    }
+    if isinstance(data.get("mode"), str) and data["mode"]:
+        out["mode"] = data["mode"]
+    return out
+
+
+def _summarize_diff_file(path: Path | None) -> dict[str, Any] | None:
+    """Dosyadan ``_summarize_diff`` (yok/bozuksa ``None``)."""
+    if path is None:
+        return None
+    return _summarize_diff(_safe_json(path))
+
+
+def _summarize_selection(
+    gen_entry: dict[str, Any] | None, metrics: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Panel 7 verisi: aday skoru, eşleş. şampiyon skoru, tam başarı, terfi.
+
+    Rapor ``generations[]`` kaydı varsa oradan; yoksa ``metrics`` üzerinden
+    tahmini bileşik skor (``score_estimated: True``).
+    """
+    entry = gen_entry if isinstance(gen_entry, dict) else {}
+    met = metrics if isinstance(metrics, dict) else {}
+    out: dict[str, Any] = {}
+    score = _finite_num(entry.get("score"))
+    if score is not None:
+        out["score"] = score
+    else:
+        estimated = _estimate_composite_score(met)
+        if estimated is not None:
+            out["score"] = estimated
+            out["score_estimated"] = True
+    paired = _finite_num(entry.get("paired_incumbent_score"))
+    if paired is not None:
+        out["paired_incumbent_score"] = paired
+    success = _first_num(entry.get("success_rate"), met.get("full_success_rate"))
+    if success is not None:
+        out["success_rate"] = success
+    promo = entry.get("promotion")
+    if isinstance(promo, dict):
+        decision = promo.get("decision")
+        if isinstance(decision, str) and decision:
+            out["promotion"] = decision
+        margin = _finite_num(promo.get("margin"))
+        if margin is not None:
+            out["margin"] = margin
+        champ_gen = _int_or_none(promo.get("champion_generation"))
+        if champ_gen is not None:
+            out["champion_generation"] = champ_gen
+    return out or None
+
+
+def _summarize_outcomes(run_dir: Path | None, metrics: Any) -> dict[str, Any] | None:
+    """Panel 8 verisi: ``flight_summaries.json`` sayımları; yoksa metrik oranı.
+
+    ``flight_summaries.json`` varsa gerçek uçuş başına ``outcome`` ve
+    ``failure_reasons`` sayılır (``source: "flight_summaries"``). Yoksa
+    ``metrics.json`` oranları (tam/kısmi/başarısız) + ``rca`` etiketleri
+    ``source: "metrics"`` ile dürüstçe işaretlenir.
+    """
+    if run_dir is not None:
+        raw = _safe_json(run_dir / _FLIGHT_SUMMARIES_NAME)
+        if isinstance(raw, list) and raw:
+            full = partial = failure = 0
+            reasons: dict[str, int] = {}
+            counted = 0
+            for row in raw:
+                if not isinstance(row, dict):
+                    continue
+                outcome = str(row.get("outcome") or "").lower()
+                if outcome == "full_success":
+                    full += 1
+                elif outcome == "partial_success":
+                    partial += 1
+                elif outcome == "failure":
+                    failure += 1
+                else:
+                    continue
+                counted += 1
+                row_reasons = row.get("failure_reasons")
+                if isinstance(row_reasons, list):
+                    for reason in row_reasons:
+                        if isinstance(reason, str) and reason:
+                            reasons[reason] = reasons.get(reason, 0) + 1
+            if counted > 0:
+                return {
+                    "total": counted,
+                    "full": full,
+                    "partial": partial,
+                    "failure": failure,
+                    "reasons": reasons,
+                    "source": "flight_summaries",
+                }
+    return _outcomes_from_metrics(metrics)
+
+
+def _outcomes_from_metrics(metrics: Any) -> dict[str, Any] | None:
+    """``metrics.json`` oranlarından yığılmış bar verisi (fallback)."""
+    if not isinstance(metrics, dict):
+        return None
+    full = _finite_num(metrics.get("full_success_rate"))
+    partial = _finite_num(metrics.get("partial_success_rate"))
+    crash = _finite_num(metrics.get("crash_rate"))
+    if full is None and partial is None and crash is None:
+        return None
+    f = max(0.0, full or 0.0)
+    p = max(0.0, partial or 0.0)
+    failure = min(1.0, max(0.0, 1.0 - f - p))
+    reasons: dict[str, int] = {}
+    rca = metrics.get("rca")
+    if isinstance(rca, dict):
+        for group in ("physical", "control"):
+            labels = rca.get(group)
+            if isinstance(labels, list):
+                for label in labels:
+                    if isinstance(label, str) and label:
+                        reasons[label] = reasons.get(label, 0) + 1
+    return {
+        "total": None,
+        "rates": {"full": round(f, 6), "partial": round(p, 6),
+                  "failure": round(failure, 6)},
+        "reasons": reasons,
+        "source": "metrics",
+    }
+
+
+# ----------------------------------------------------- şampiyon (rapor + yedek)
+
+
+def _find_run_report(run_dir: Path) -> tuple[dict[str, Any] | None, Path | None]:
+    """Zincir kökündeki ``run_generations_report.json``'u bulur (yoksa None).
+
+    ``--from-run`` kökü ``<zincir>/artifacts/genN_run`` biçimindedir; zincir
+    kökü ``run_dir.parent.parent``'dır. Geriye uyum için ``run_dir.parent`` ve
+    ``run_dir`` da denenir (``_load_epoch_wall_times`` ile aynı sıra).
+    """
+    for base in (run_dir.parent.parent, run_dir.parent, run_dir):
+        path = base / _REPORT_NAME
+        if not path.is_file():
+            continue
+        data = _safe_json(path)
+        if isinstance(data, dict):
+            return data, base
+    return None, None
+
+
+def _report_generations(report: Any) -> dict[int, dict[str, Any]]:
+    """Rapor ``generations[]`` listesini ``nesil → kayıt`` sözlüğüne çevirir."""
+    out: dict[int, dict[str, Any]] = {}
+    if not isinstance(report, dict):
+        return out
+    entries = report.get("generations")
+    if not isinstance(entries, list):
+        return out
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        gen = _int_or_none(item.get("generation"))
+        if gen is not None:
+            out[gen] = item
+    return out
+
+
+def _load_snapshot_mesh(
+    run_dir: Path | None,
+    chain_root: Path | None,
+    generation: int,
+    snapshot_dir: Any = None,
+) -> dict[str, Any] | None:
+    """Şampiyon/taban neslin ``aircraft_mesh.json``'unu diskten bulur."""
+    if run_dir is None:
+        return None
+    name = f"gen_{generation:03d}"
+    cands: list[Path] = [run_dir / name]
+    if run_dir.name == f"gen{generation}_run":
+        cands.append(run_dir)
+    cands.append(run_dir.parent / f"gen{generation}_run" / name)
+    if chain_root is not None:
+        cands.append(chain_root / "artifacts" / f"gen{generation}_run" / name)
+    if isinstance(snapshot_dir, str) and snapshot_dir.strip():
+        snap = Path(snapshot_dir.replace("\\", "/"))
+        cands.append(snap)
+        if chain_root is not None:
+            parts = snap.parts
+            for i in range(len(parts)):
+                cands.append(chain_root.joinpath(*parts[i:]))
+    seen: set[Path] = set()
+    for cand in cands:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        loaded = _safe_json(cand / _MESH_NAME)
+        if isinstance(loaded, dict):
+            return loaded
+    return None
+
+
+def _find_run_dir_for_generation(
+    run_dir: Path | None,
+    chain_root: Path | None,
+    generation: int,
+    snapshot_dir: Any = None,
+) -> Path | None:
+    """Neslin koşum kökünü (``genN_run`` — autopilot_def/evolution_diff) bulur."""
+    if run_dir is None:
+        return None
+    names = (f"gen{generation}_run", f"gen_{generation:03d}_run")
+    cands: list[Path] = []
+    if run_dir.name in names:
+        cands.append(run_dir)
+    for name in names:
+        cands.append(run_dir.parent / name)
+    if chain_root is not None:
+        for name in names:
+            cands.append(chain_root / "artifacts" / name)
+    if isinstance(snapshot_dir, str) and snapshot_dir.strip():
+        snap = Path(snapshot_dir.replace("\\", "/"))
+        cands.append(snap.parent)
+        if chain_root is not None:
+            parts = snap.parts
+            for i in range(len(parts)):
+                cands.append(chain_root.joinpath(*parts[i:]).parent)
+    seen: set[Path] = set()
+    for cand in cands:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if cand.is_dir() and (
+            (cand / _DIFF_NAME).is_file() or (cand / _AUTOPILOT_DEF_NAME).is_file()
+        ):
+            return cand
+    return None
+
+
+def _champion_metrics(
+    entry: dict[str, Any], metrics: dict[str, Any]
+) -> dict[str, Any]:
+    """Şampiyonun sayısal özeti: rapor nesil kaydı öncelikli, yoksa metrics."""
+    def pick(*keys: str) -> float | None:
+        for key in keys:
+            for source in (entry, metrics):
+                number = _finite_num(source.get(key))
+                if number is not None:
+                    return number
+        return None
+
+    out: dict[str, Any] = {}
+    values = {
+        "full_success_rate": pick("success_rate", "full_success_rate"),
+        "partial_success_rate": pick("partial_success_rate"),
+        "crash_rate": pick("crash_rate"),
+        "max_g_p99": pick("max_g_p99"),
+        "max_g_robust": _first_num(entry.get("max_g_robust")),
+        "max_g_peak": pick("max_g_peak"),
+        "tailstrike_rate": pick("tailstrike_rate"),
+        "wall_s": _first_num(entry.get("wall_s")),
+        "score": _first_num(entry.get("score")),
+    }
+    for key, value in values.items():
+        if value is not None:
+            out[key] = value
+    for key in (
+        "count",
+        "seed",
+        "actions_total",
+        "actions_applied",
+        "actions_skipped",
+        "source_generation",
+    ):
+        int_val = _int_or_none(entry.get(key))
+        if int_val is not None:
+            out[key] = int_val
+    for key in ("mode", "status"):
+        if isinstance(entry.get(key), str) and entry[key]:
+            out[key] = entry[key]
+    return out
+
+
+def _champion_promotion(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """Rapor nesil kaydındaki ``promotion`` bloğunun hafif kopyası."""
+    promo = entry.get("promotion")
+    if not isinstance(promo, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in ("decision", "note"):
+        if isinstance(promo.get(key), str) and promo[key]:
+            out[key] = promo[key]
+    for key in ("candidate_score", "incumbent_score", "margin", "threshold"):
+        number = _finite_num(promo.get(key))
+        if number is not None:
+            out[key] = number
+    champ_gen = _int_or_none(promo.get("champion_generation"))
+    if champ_gen is not None:
+        out["champion_generation"] = champ_gen
+    return out or None
+
+
+def _baseline_summary(
+    run_dir: Path | None,
+    chain_root: Path | None,
+    report: dict[str, Any] | None,
+    payloads: list[dict[str, Any]],
+    champion_generation: int | None,
+) -> dict[str, Any] | None:
+    """Tabana (gen 0; yoksa en küçük nesil) kıyas için özet."""
+    by_gen: dict[int, dict[str, Any]] = {}
+    for payload in payloads:
+        gen = _payload_generation(payload)
+        if gen is not None and gen not in by_gen:
+            by_gen[gen] = payload
+    entries = _report_generations(report)
+    base_gen: int | None = None
+    if 0 in by_gen or 0 in entries:
+        base_gen = 0
+    elif by_gen:
+        base_gen = min(by_gen)
+    elif entries:
+        base_gen = min(entries)
+    elif champion_generation is not None:
+        base_gen = 0
+    if base_gen is None:
+        return None
+    payload = by_gen.get(base_gen)
+    entry = entries.get(base_gen, {})
+    metrics = (
+        payload.get("metrics")
+        if isinstance(payload, dict) and isinstance(payload.get("metrics"), dict)
+        else {}
+    )
+    mesh: dict[str, Any] | None = None
+    if isinstance(payload, dict) and isinstance(payload.get("mesh"), dict):
+        candidate = payload["mesh"]
+        if candidate.get("points") or candidate.get("nodes"):
+            mesh = candidate
+    snapshot_dir = entry.get("snapshot_dir")
+    if mesh is None:
+        mesh = _load_snapshot_mesh(run_dir, chain_root, base_gen, snapshot_dir)
+    base_run = _find_run_dir_for_generation(run_dir, chain_root, base_gen, snapshot_dir)
+    genome = _derive_genome(base_run, mesh) or {}
+    score = _finite_num(entry.get("score"))
+    estimated = False
+    if score is None:
+        score = _estimate_composite_score(metrics)
+        estimated = score is not None
+    out: dict[str, Any] = {"generation": base_gen}
+    if score is not None:
+        out["score"] = score
+        out["score_estimated"] = estimated
+    full = _first_num(entry.get("success_rate"), metrics.get("full_success_rate"))
+    partial = _first_num(
+        entry.get("partial_success_rate"), metrics.get("partial_success_rate")
+    )
+    crash = _first_num(entry.get("crash_rate"), metrics.get("crash_rate"))
+    g_p99 = _first_num(entry.get("max_g_p99"), metrics.get("max_g_p99"))
+    g_rob = _first_num(entry.get("max_g_robust"), metrics.get("max_g_robust"))
+    for key, value in (
+        ("full_success_rate", full),
+        ("partial_success_rate", partial),
+        ("crash_rate", crash),
+        ("max_g_p99", g_p99),
+        ("max_g_robust", g_rob),
+    ):
+        if value is not None:
+            out[key] = value
+    for key in ("wing_span_m", "wing_area_m2", "taper", "tip_twist_deg"):
+        value = genome.get(key)
+        if value is not None:
+            out[key] = value
+    return out
+
+
+def _champion_from_report(
+    report: dict[str, Any],
+    run_dir: Path,
+    chain_root: Path | None,
+    payloads: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """``run_generations_report.json`` → şampiyon sözlüğü (rapor yoksa None)."""
+    raw = report.get("champion")
+    if not isinstance(raw, dict):
+        return None
+    generation = _int_or_none(raw.get("generation"))
+    if generation is None or generation < 0:
+        return None
+    entries = _report_generations(report)
+    entry = entries.get(generation, {})
+    payload = next(
+        (p for p in payloads if _payload_generation(p) == generation), None
+    )
+    payload_metrics = (
+        payload.get("metrics")
+        if isinstance(payload, dict) and isinstance(payload.get("metrics"), dict)
+        else {}
+    )
+    score = _finite_num(raw.get("score"))
+    if score is None:
+        score = _finite_num(entry.get("score"))
+    snapshot_dir = raw.get("snapshot_dir")
+    if not isinstance(snapshot_dir, str) or not snapshot_dir:
+        snapshot_dir = entry.get("snapshot_dir")
+    mesh: dict[str, Any] | None = None
+    if isinstance(payload, dict) and isinstance(payload.get("mesh"), dict):
+        candidate = payload["mesh"]
+        if candidate.get("points") or candidate.get("nodes"):
+            mesh = candidate
+    if mesh is None:
+        mesh = _load_snapshot_mesh(run_dir, chain_root, generation, snapshot_dir)
+    champ_run = _find_run_dir_for_generation(
+        run_dir, chain_root, generation, snapshot_dir
+    )
+    champion: dict[str, Any] = {
+        "generation": generation,
+        "score": score,
+        "estimated": False,
+        "source": _REPORT_NAME,
+        "snapshot_dir": snapshot_dir if isinstance(snapshot_dir, str) else None,
+        "generation_score": _finite_num(entry.get("score")),
+        "promotion": _champion_promotion(entry),
+        "metrics": _champion_metrics(entry, payload_metrics),
+        "definition": _derive_genome(champ_run or run_dir, mesh),
+        "autopilot": _summarize_autopilot(champ_run or run_dir),
+        "diff": _summarize_diff_file(
+            (champ_run or run_dir) / _DIFF_NAME
+        ),
+        "baseline": _baseline_summary(
+            run_dir, chain_root, report, payloads, generation
+        ),
+    }
+    gens_in = {_payload_generation(p) for p in payloads}
+    if generation not in gens_in and isinstance(mesh, dict):
+        # Şampiyon nesli render edilen kökler arasında değilse (kısmi seçim)
+        # 3B yüzeyi şampiyon kartı için ayrıca gömülür.
+        surf = derive_surface(mesh)
+        if surf is not None:
+            champion["surf"] = surf
+            champion["mesh"] = {
+                "points": mesh.get("points") or mesh.get("nodes") or [],
+                "edges": mesh.get("edges") or mesh.get("segments") or [],
+            }
+    return champion
+
+
+def _estimate_champion(
+    payloads: list[dict[str, Any]], report: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Rapor yoksa en iyi skorlu (bileşik skor tahmini) nesneyi şampiyon seçer.
+
+    Sonuç ``estimated: True`` ile işaretlenir; HTML'de "Şampiyon (tahmini)"
+    olarak görünür. Hiçbir nesnede ölçülebilir metrik yoksa ``None``.
+    """
+    entries = _report_generations(report)
+    best_idx: int | None = None
+    best_score: float | None = None
+    for index, payload in enumerate(payloads):
+        if not isinstance(payload, dict):
+            continue
+        metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+        gen = _payload_generation(payload)
+        entry = entries.get(gen, {}) if gen is not None else {}
+        score = _finite_num(entry.get("score"))
+        if score is None:
+            score = _estimate_composite_score(metrics)
+        if score is None:
+            continue
+        if best_score is None or score > best_score + 1e-12:
+            best_score, best_idx = score, index
+    if best_idx is None or best_score is None:
+        return None
+    payload = payloads[best_idx]
+    gen = _payload_generation(payload)
+    entry = entries.get(gen, {}) if gen is not None else {}
+    metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+    mesh = payload.get("mesh") if isinstance(payload.get("mesh"), dict) else None
+    actions = payload.get("actions") if isinstance(payload.get("actions"), list) else []
+    blocks = (
+        payload.get("blocks_added")
+        if isinstance(payload.get("blocks_added"), list)
+        else []
+    )
+    profile = (
+        payload.get("profile_changes")
+        if isinstance(payload.get("profile_changes"), list)
+        else []
+    )
+    diff: dict[str, Any] | None = None
+    if actions or blocks or profile:
+        diff = {
+            "actions": actions,
+            "gains_delta": {},
+            "blocks_added": blocks,
+            "airframe_changed_fields": [],
+            "profile_changes": profile,
+        }
+    autopilot = payload.get("autopilot")
+    champion: dict[str, Any] = {
+        "generation": gen,
+        "score": best_score,
+        "estimated": True,
+        "source": "tahmini — rapor yok, en iyi skorlu nesne",
+        "snapshot_dir": (
+            entry.get("snapshot_dir")
+            if isinstance(entry.get("snapshot_dir"), str)
+            else None
+        ),
+        "generation_score": _finite_num(entry.get("score")),
+        "promotion": _champion_promotion(entry),
+        "metrics": _champion_metrics(entry, metrics),
+        "definition": _derive_genome(None, mesh),
+        "autopilot": autopilot if isinstance(autopilot, dict) else None,
+        "diff": diff,
+        "baseline": _baseline_summary(None, None, report, payloads, gen),
+    }
+    return champion
+
+
+def _resolve_champion(
+    payloads: list[dict[str, Any]], report: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Payload'lardan şampiyon sözlüğünü seçer (yoksa tahmini/en iyi)."""
+    gens_in = {
+        gen for p in payloads if (gen := _payload_generation(p)) is not None
+    }
+    champs: list[dict[str, Any]] = []
+    for payload in payloads:
+        if not isinstance(payload, dict):
+            continue
+        champ = payload.get("champion")
+        if isinstance(champ, dict) and champ not in champs:
+            champs.append(champ)
+    non_estimated = [ch for ch in champs if not ch.get("estimated")]
+    if non_estimated:
+        for champ in non_estimated:
+            if _int_or_none(champ.get("generation")) in gens_in:
+                return champ
+        return non_estimated[0]
+    return _estimate_champion(payloads, report)
+
+
+def _champion_for_render(
+    champion: dict[str, Any] | None, payloads: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Gömülecek şampiyon kopyası: nesil evo-data'da varsa surf tekrarı atılır."""
+    if not isinstance(champion, dict):
+        return None
+    out = dict(champion)
+    gens_in = {_payload_generation(p) for p in payloads}
+    if _int_or_none(out.get("generation")) in gens_in:
+        out.pop("surf", None)
+        out.pop("mesh", None)
+    cleaned = _json_clean(out)
+    return cleaned if isinstance(cleaned, dict) else None
+
+
+def _json_clean(value: Any) -> Any:
+    """JSON-güvenli kopya: sonlu olmayan float'lar ``None``'a çevrilir."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, bool) or value is None or isinstance(value, (str, int)):
+        return value
+    if isinstance(value, dict):
+        return {str(key): _json_clean(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_clean(item) for item in value]
+    return str(value)
+
+
+def _champion_json(champion: dict[str, Any] | None) -> str:
+    """``<script id="evo-champion">`` gövdesi: JSON ya da ``null``."""
+    if not isinstance(champion, dict):
+        return "null"
+    cleaned = _json_clean(champion)
+    return json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")).replace(
+        "</", "<\\/"
+    )
+
+
+def _fmt_tr(value: Any, digits: int = 2) -> str:
+    """Türkçe ondalık virgüllü sayı; eksik/geçersiz değer "—"."""
+    number = _finite_num(value)
+    if number is None:
+        return "—"
+    return f"{number:.{digits}f}".replace(".", ",")
+
+
+def _fmt_pct(rate: Any, digits: int = 1) -> str:
+    """Oranı (0..1) yüzde metnine çevirir: 0.9 → "%90,0"."""
+    number = _finite_num(rate)
+    if number is None:
+        return "—"
+    return "%" + _fmt_tr(100.0 * number, digits)
+
+
+def _fmt_signed(value: Any, digits: int, unit: str = "") -> str:
+    """İşaretli fark metni: +15,0 puan / -0,154 g / 0,000."""
+    number = _finite_num(value)
+    if number is None:
+        return "—"
+    if abs(number) < 0.5 * 10 ** (-digits):
+        return _fmt_tr(0.0, digits) + unit
+    sign = "+" if number > 0 else "-"
+    return sign + _fmt_tr(abs(number), digits) + unit
+
+
+def _fmt_gain(value: Any) -> str:
+    """Kazanç değeri: gereksiz sıfırlar atılır (0.48 → "0,48"; 150.0 → "150")."""
+    number = _finite_num(value)
+    if number is None:
+        return "—"
+    magnitude = abs(number)
+    digits = 1 if magnitude >= 100 else (2 if magnitude >= 1 else 3)
+    text = f"{number:.{digits}f}"
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text.replace(".", ",")
+
+
+def _champion_cmp_row(
+    label: str, base_txt: str, champ_txt: str, delta_cls: str, delta_txt: str
+) -> str:
+    """Taban→şampiyon kıyas tablosunun tek satırı."""
+    cls = ("delta " + delta_cls).strip()
+    return (
+        "<tr>"
+        f"<td>{escape(label)}</td>"
+        f"<td>{escape(base_txt)}</td>"
+        f"<td>{escape(champ_txt)}</td>"
+        f'<td class="{escape(cls, quote=True)}">{escape(delta_txt)}</td>'
+        "</tr>"
+    )
+
+
+def _render_champion_section(champion: dict[str, Any] | None) -> str:
+    """Sayfanın en altındaki "🏆 ŞAMPİYON" bölümünü statik HTML olarak üretir.
+
+    Metinler Python'da üretilir (JS kapalıyken de okunur); JS yalnız
+    ``#champion-canvas`` 3B sahnesini çizer. Şampiyon bilgisi yoksa bölüm
+    ``hidden`` işaretlenir. Eksik her alan "—" ya da nazik boş notla karşılanır.
+    """
+    if (
+        not isinstance(champion, dict)
+        or _int_or_none(champion.get("generation")) is None
+    ):
+        return (
+            '<section id="champion" class="champion" hidden '
+            'aria-labelledby="champion-title">\n'
+            '  <h2 id="champion-title">🏆 ŞAMPİYON</h2>\n'
+            '  <p class="champion-empty">Şampiyon bilgisi yok (rapor ve '
+            "ölçülebilir metrik bulunamadı) — bölüm gizlendi.</p>\n"
+            "</section>"
+        )
+    gen = int(_int_or_none(champion.get("generation")) or 0)
+    estimated = bool(champion.get("estimated"))
+    tag = f"Gen {gen} — Şampiyon" + (" (tahmini)" if estimated else "")
+    source_note = str(champion.get("source") or _REPORT_NAME)
+    metrics = (
+        champion.get("metrics") if isinstance(champion.get("metrics"), dict) else {}
+    )
+    definition = (
+        champion.get("definition")
+        if isinstance(champion.get("definition"), dict)
+        else {}
+    )
+    autopilot = (
+        champion.get("autopilot")
+        if isinstance(champion.get("autopilot"), dict)
+        else None
+    )
+    diff = champion.get("diff") if isinstance(champion.get("diff"), dict) else None
+    baseline = (
+        champion.get("baseline")
+        if isinstance(champion.get("baseline"), dict)
+        else None
+    )
+    promotion = (
+        champion.get("promotion")
+        if isinstance(champion.get("promotion"), dict)
+        else None
+    )
+
+    parts: list[str] = []
+    parts.append(
+        '<section id="champion" class="champion" aria-labelledby="champion-title" '
+        f'data-champion-gen="{gen}" '
+        f'data-champion-estimated="{1 if estimated else 0}">'
+    )
+    parts.append(
+        '  <h2 id="champion-title">🏆 ŞAMPİYON <span class="champion-tag">'
+        f'{escape(tag)}</span> <span class="champion-src">kaynak: '
+        f"{escape(source_note)}</span></h2>"
+    )
+    if promotion and isinstance(promotion.get("note"), str) and promotion["note"]:
+        decision = promotion.get("decision")
+        parts.append(
+            '  <p class="champion-note">Terfi kararı: '
+            f'<b>{escape(str(decision or "—"))}</b> — '
+            f'{escape(promotion["note"])}</p>'
+        )
+    parts.append('  <div class="champion-grid">')
+    parts.append('    <div class="champion-canvas-wrap">')
+    parts.append(
+        '      <canvas id="champion-canvas" width="560" height="330" '
+        f'aria-label="Şampiyon 3B uçağı (Gen {gen}) — sürükle: döndür"></canvas>'
+    )
+    est_note = " · tahmini" if estimated else ""
+    parts.append(
+        '      <div class="legend"><span class="sw current"></span>Şampiyon 3B '
+        f"yüzeyi (Gen {gen}{est_note}) — sürükle: döndür · tekerlek: zoom · "
+        "çift tık: sıfırla</div>"
+    )
+    parts.append('      <div id="champion-mesh-info" class="info"></div>')
+    parts.append("    </div>")
+    parts.append('    <div class="champion-right">')
+
+    # ---- istatistik kutuları
+    score = _finite_num(champion.get("score"))
+    gen_score = _finite_num(champion.get("generation_score"))
+    if score is not None:
+        score_txt = ("≈" if estimated else "") + _fmt_tr(score, 4)
+    else:
+        score_txt = "—"
+    if estimated:
+        score_sub = "rapor yok — metrikten bileşik skor (tahmini)"
+    elif (
+        gen_score is not None
+        and score is not None
+        and abs(gen_score - score) > 1e-9
+    ):
+        score_sub = "rapor şampiyon skoru · nesil kaydı " + _fmt_tr(gen_score, 4)
+    else:
+        score_sub = "rapor şampiyon skoru"
+    full = _finite_num(metrics.get("full_success_rate"))
+    partial = _finite_num(metrics.get("partial_success_rate"))
+    crash = _finite_num(metrics.get("crash_rate"))
+    g99 = _finite_num(metrics.get("max_g_p99"))
+    grob = _finite_num(metrics.get("max_g_robust"))
+    gpeak = _finite_num(metrics.get("max_g_peak"))
+    count = _int_or_none(metrics.get("count"))
+    seed = _int_or_none(metrics.get("seed"))
+    a_total = _int_or_none(metrics.get("actions_total"))
+    a_applied = _int_or_none(metrics.get("actions_applied"))
+    wall = _finite_num(metrics.get("wall_s"))
+    full_sub = (
+        f"kısmi {_fmt_pct(partial)} · kaza {_fmt_pct(crash)}"
+        if partial is not None or crash is not None
+        else "—"
+    )
+    g99_sub_parts: list[str] = []
+    if grob is not None:
+        g99_sub_parts.append("sağlam G " + _fmt_tr(grob, 3) + " g")
+    else:
+        g99_sub_parts.append("sağlam G —")
+    if gpeak is not None:
+        g99_sub_parts.append("zirve " + _fmt_tr(gpeak, 3) + " g")
+    eval_sub_parts: list[str] = []
+    if seed is not None:
+        eval_sub_parts.append(f"tohum {seed}")
+    if a_total is not None:
+        eval_sub_parts.append(f"aksiyon {a_applied or 0}/{a_total}")
+    if wall is not None:
+        eval_sub_parts.append("koşu " + _fmt_tr(wall, 1) + " sn")
+    tiles = [
+        ("Şampiyon skoru", score_txt, score_sub),
+        ("Tam başarı", _fmt_pct(full), full_sub),
+        (
+            "max G p99",
+            (f"{_fmt_tr(g99, 3)} g" if g99 is not None else "—"),
+            " · ".join(g99_sub_parts),
+        ),
+        (
+            "Değerlendirme",
+            (f"{count} uçuş" if count else "—"),
+            " · ".join(eval_sub_parts) if eval_sub_parts else "—",
+        ),
+    ]
+    parts.append('      <div class="champion-tiles">')
+    for label, value, sub in tiles:
+        parts.append(
+            '        <div class="c-tile">'
+            f'<span class="c-lab">{escape(label)}</span>'
+            f'<b class="c-val">{escape(value)}</b>'
+            f'<span class="c-sub">{escape(sub)}</span></div>'
+        )
+    parts.append("      </div>")
+
+    # ---- tanım özeti
+    span = _finite_num(definition.get("wing_span_m"))
+    area = _finite_num(definition.get("wing_area_m2"))
+    taper = _finite_num(definition.get("taper"))
+    twist = _finite_num(definition.get("tip_twist_deg"))
+    sweep = _finite_num(definition.get("sweep_deg"))
+    camber = _finite_num(definition.get("camber"))
+    camber_pos = _finite_num(definition.get("camber_pos"))
+    thickness = _finite_num(definition.get("thickness"))
+    def_rows: list[tuple[str, str]] = []
+    if span is not None:
+        def_rows.append(("Kanat açıklığı", _fmt_tr(span, 2) + " m"))
+    if area is not None:
+        def_rows.append(("Kanat alanı", _fmt_tr(area, 2) + " m²"))
+    if taper is not None:
+        def_rows.append(("Taper", _fmt_tr(taper, 2)))
+    if twist is not None:
+        def_rows.append(("Uç burulma", _fmt_tr(twist, 1) + "°"))
+    if camber is not None:
+        camber_txt = "%" + _fmt_tr(100.0 * camber, 1)
+        if camber_pos is not None:
+            camber_txt += " (x" + _fmt_tr(camber_pos, 2) + ")"
+        def_rows.append(("Kamber", camber_txt))
+    if thickness is not None:
+        def_rows.append(("Kalınlık", "%" + _fmt_tr(100.0 * thickness, 0)))
+    if sweep is not None:
+        def_rows.append(("Süpürme", _fmt_tr(sweep, 1) + "°"))
+    morph_line = ""
+    if camber is not None or camber_pos is not None or thickness is not None:
+        gene_parts: list[str] = []
+        if camber is not None or camber_pos is not None:
+            camber_txt = "kamber " + (
+                "%" + _fmt_tr(100.0 * camber, 1) if camber is not None else "—"
+            )
+            if camber_pos is not None:
+                camber_txt += " (x" + _fmt_tr(camber_pos, 2) + ")"
+            gene_parts.append(camber_txt)
+        if thickness is not None:
+            gene_parts.append("kalınlık %" + _fmt_tr(100.0 * thickness, 0))
+        if taper is not None:
+            gene_parts.append("taper " + _fmt_tr(taper, 2))
+        if twist is not None:
+            gene_parts.append("uç burulma " + _fmt_tr(twist, 1) + "°")
+        morph_line = "morph_genes: " + " · ".join(gene_parts)
+    elif def_rows:
+        morph_line = (
+            "morph_genes kaydı yok (taban geometri — taper/uç burulma mesh "
+            "meta'dan)"
+        )
+    parts.append('      <div class="champion-block">')
+    parts.append("        <h3>Tanım özeti</h3>")
+    if def_rows:
+        kv = "".join(
+            f"<li><span>{escape(label)}</span><b>{escape(value)}</b></li>"
+            for label, value in def_rows
+        )
+        parts.append(f'        <ul class="champion-kv">{kv}</ul>')
+        if morph_line:
+            parts.append(
+                f'        <p class="champion-line">{escape(morph_line)}</p>'
+            )
+    else:
+        parts.append(
+            '        <p class="champion-line">Tanım verisi yok '
+            "(aircraft_def.json / mesh meta bulunamadı).</p>"
+        )
+    parts.append("      </div>")
+
+    # ---- otopilot değişimi
+    auto_lines: list[str] = []
+    ap_parts: list[str] = []
+    if autopilot:
+        if isinstance(autopilot.get("name"), str) and autopilot["name"]:
+            extra: list[str] = []
+            if isinstance(autopilot.get("family"), str) and autopilot["family"]:
+                extra.append(autopilot["family"])
+            if isinstance(autopilot.get("source"), str) and autopilot["source"]:
+                extra.append(autopilot["source"])
+            ap_parts.append(
+                autopilot["name"] + (f" ({' · '.join(extra)})" if extra else "")
+            )
+        blocks = (
+            autopilot.get("blocks")
+            if isinstance(autopilot.get("blocks"), list)
+            else []
+        )
+        if blocks:
+            ap_parts.append("bloklar: " + " → ".join(str(b) for b in blocks))
+    if ap_parts:
+        auto_lines.append(
+            f'<p class="champion-line">{escape(" · ".join(ap_parts))}</p>'
+        )
+    gains_delta = (
+        diff.get("gains_delta")
+        if isinstance(diff, dict) and isinstance(diff.get("gains_delta"), dict)
+        else {}
+    )
+    if gains_delta:
+        gain_items: list[str] = []
+        for key, val in gains_delta.items():
+            if not isinstance(val, dict):
+                continue
+            gain_items.append(
+                f"<li><code>{escape(str(key))}</code> "
+                f'{escape(_fmt_gain(val.get("before")))} → '
+                f'<b>{escape(_fmt_gain(val.get("after")))}</b></li>'
+            )
+        if gain_items:
+            auto_lines.append(
+                '<ul class="champion-gains">' + "".join(gain_items) + "</ul>"
+            )
+    elif autopilot and isinstance(autopilot.get("gains"), dict) and autopilot["gains"]:
+        gains_txt = " · ".join(
+            f"{escape(str(k))} {escape(_fmt_gain(v))}"
+            for k, v in autopilot["gains"].items()
+        )
+        auto_lines.append(
+            f'<p class="champion-line">kazançlar: {gains_txt}</p>'
+        )
+    actions = (
+        diff.get("actions")
+        if isinstance(diff, dict) and isinstance(diff.get("actions"), list)
+        else []
+    )
+    if actions:
+        action_items: list[str] = []
+        for action in actions[:10]:
+            if not isinstance(action, dict):
+                continue
+            fate = str(action.get("fate") or "kayit")
+            fcls = "".join(
+                ch if (ch.isalnum() or ch == "_") else "_" for ch in fate.lower()
+            )
+            ftxt = _FATE_TR.get(fate.lower(), fate)
+            action_items.append(
+                f'<li><span class="fate fate-{escape(fcls, quote=True)}">'
+                f"{escape(ftxt)}</span> "
+                f'<code>{escape(str(action.get("target_param") or ""))}</code> — '
+                f'{escape(str(action.get("detail") or ""))}</li>'
+            )
+        if action_items:
+            auto_lines.append(
+                '<ul class="champion-actions">' + "".join(action_items) + "</ul>"
+            )
+    extra_parts: list[str] = []
+    if isinstance(diff, dict):
+        blocks_added = (
+            diff.get("blocks_added")
+            if isinstance(diff.get("blocks_added"), list)
+            else []
+        )
+        if blocks_added:
+            extra_parts.append(
+                "eklenen blok: " + ", ".join(str(b) for b in blocks_added)
+            )
+        airframe = (
+            diff.get("airframe_changed_fields")
+            if isinstance(diff.get("airframe_changed_fields"), list)
+            else []
+        )
+        if airframe:
+            extra_parts.append(
+                "gövde alanları: " + ", ".join(str(x) for x in airframe)
+            )
+        profile = (
+            diff.get("profile_changes")
+            if isinstance(diff.get("profile_changes"), list)
+            else []
+        )
+        prof_parts: list[str] = []
+        for change in profile[:4]:
+            if isinstance(change, dict) and change.get("phase"):
+                prof_parts.append(
+                    f"{change['phase']} {_fmt_gain(change.get('before_kt'))} → "
+                    f"{_fmt_gain(change.get('after_kt'))} kt"
+                )
+        if prof_parts:
+            extra_parts.append("profil: " + " · ".join(prof_parts))
+    if extra_parts:
+        auto_lines.append(
+            f'<p class="champion-line">{escape(" · ".join(extra_parts))}</p>'
+        )
+    parts.append('      <div class="champion-block">')
+    parts.append("        <h3>Otopilot değişimi</h3>")
+    if auto_lines:
+        parts.extend("        " + line for line in auto_lines)
+    else:
+        parts.append(
+            '        <p class="champion-line">Otopilot değişim kaydı yok '
+            "(evolution_diff.json / autopilot_def.json bulunamadı).</p>"
+        )
+    parts.append("      </div>")
+
+    # ---- tabana kıyas (gen 0 → şampiyon)
+    base_gen = _int_or_none(baseline.get("generation")) if baseline else None
+    heading = (
+        f"Tabana kıyas (Gen {base_gen} → Gen {gen})"
+        if base_gen is not None
+        else "Tabana kıyas"
+    )
+    parts.append('      <div class="champion-block">')
+    parts.append(f"        <h3>{escape(heading)}</h3>")
+    rows_html: list[str] = []
+    base_notes: list[str] = []
+    if baseline and base_gen is not None:
+        b_full = _finite_num(baseline.get("full_success_rate"))
+        if b_full is not None and full is not None:
+            delta = (full - b_full) * 100.0
+            cls = "up" if delta > 0.05 else ("down" if delta < -0.05 else "")
+            rows_html.append(
+                _champion_cmp_row(
+                    "Tam başarı", _fmt_pct(b_full), _fmt_pct(full), cls,
+                    _fmt_signed(delta, 1, " puan"),
+                )
+            )
+        b_span = _finite_num(baseline.get("wing_span_m"))
+        if b_span is not None and span is not None:
+            rows_html.append(
+                _champion_cmp_row(
+                    "Kanat açıklığı", _fmt_tr(b_span, 2) + " m",
+                    _fmt_tr(span, 2) + " m", "",
+                    _fmt_signed(span - b_span, 2, " m"),
+                )
+            )
+        b_area = _finite_num(baseline.get("wing_area_m2"))
+        if b_area is not None and area is not None:
+            rows_html.append(
+                _champion_cmp_row(
+                    "Kanat alanı", _fmt_tr(b_area, 2) + " m²",
+                    _fmt_tr(area, 2) + " m²", "",
+                    _fmt_signed(area - b_area, 2, " m²"),
+                )
+            )
+        b_score = _finite_num(baseline.get("score"))
+        if b_score is not None and score is not None:
+            delta_score = score - b_score
+            cls = (
+                "up" if delta_score > 1e-9
+                else ("down" if delta_score < -1e-9 else "")
+            )
+            label = "Skor" + (" (tahmini)" if baseline.get("score_estimated") else "")
+            rows_html.append(
+                _champion_cmp_row(
+                    label, _fmt_tr(b_score, 4),
+                    ("≈" if estimated else "") + _fmt_tr(score, 4),
+                    cls, _fmt_signed(delta_score, 4),
+                )
+            )
+        b_g = _finite_num(baseline.get("max_g_p99"))
+        if b_g is not None and g99 is not None:
+            delta_g = g99 - b_g
+            cls = (
+                "up" if delta_g < -0.0005
+                else ("down" if delta_g > 0.0005 else "")
+            )
+            rows_html.append(
+                _champion_cmp_row(
+                    "max G p99", _fmt_tr(b_g, 3) + " g",
+                    _fmt_tr(g99, 3) + " g", cls,
+                    _fmt_signed(delta_g, 3, " g"),
+                )
+            )
+        if baseline.get("score_estimated"):
+            base_notes.append("taban skoru metrikten tahminidir (rapor kaydı yok)")
+        if base_gen == gen:
+            base_notes.append("şampiyon taban neslin kendisi")
+        if not rows_html:
+            base_notes.append("ortak kıyaslanabilir ölçüt bulunamadı")
+    else:
+        base_notes.append("Taban (Gen 0) verisi bulunamadı.")
+    if rows_html:
+        parts.append(
+            '        <table class="champion-cmp"><thead><tr><th>Ölçüt</th>'
+            f"<th>Taban (Gen {base_gen})</th><th>Şampiyon (Gen {gen})</th>"
+            "<th>Fark</th></tr></thead><tbody>"
+            + "".join(rows_html)
+            + "</tbody></table>"
+        )
+    for note in base_notes:
+        parts.append(f'        <p class="champion-line">{escape(note)}</p>')
+    parts.append("      </div>")
+    parts.append("    </div>")
+    parts.append("  </div>")
+    parts.append("</section>")
+    return "\n".join(parts)
 
 
 def _dir_number(gen_dir: Path) -> int:
