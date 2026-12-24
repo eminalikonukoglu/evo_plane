@@ -204,7 +204,15 @@ def test_legacy_unchanged_by_inert_extra_fields_and_inactive_new_fields() -> Non
 
 
 def test_parse_energy_guidance_defaults_and_invalid_fields_ignored() -> None:
-    assert len(_EG_DEFAULTS) == 31
+    # W12.1: 4 yeni flare ayarı (flare_td_sink_fps, flare_sched_agl_ft,
+    # flare_sched_agl_lo_ft, flare_hold_agl_ft) → 31 → 35 anahtar.
+    assert len(_EG_DEFAULTS) == 35
+    assert _EG_DEFAULTS["p5_speed_margin_kt"] == pytest.approx(20.0)
+    assert _EG_DEFAULTS["flare_sink_fps"] == pytest.approx(7.0)
+    assert _EG_DEFAULTS["flare_td_sink_fps"] == pytest.approx(2.0)
+    assert _EG_DEFAULTS["flare_sched_agl_ft"] == pytest.approx(90.0)
+    assert _EG_DEFAULTS["flare_sched_agl_lo_ft"] == pytest.approx(30.0)
+    assert _EG_DEFAULTS["flare_hold_agl_ft"] == pytest.approx(0.0)
     assert _parse_energy_guidance(None) is None
     assert _parse_energy_guidance("w12") is None
     assert _parse_energy_guidance({"mode": "eski"}) is None
@@ -241,7 +249,9 @@ def test_eg_vmax_kt_phase_margins_and_agl_blend() -> None:
     assert twin._eg_vmax_kt(4, 4750.0, 150.0) == pytest.approx(342.5)  # tam orta
     assert twin._eg_vmax_kt(4, 8000.0, 150.0) == pytest.approx(365.0)
     assert twin._eg_vmax_kt(4, 20000.0, 150.0) == pytest.approx(365.0)
-    assert twin._eg_vmax_kt(5, 500.0, 150.0) == pytest.approx(160.0)  # 150 + 10
+    # W12.1: faz 5 marjı 10 → 20 kt (p5_speed_margin_kt): 150 + 20 = 170.
+    assert twin._eg_vmax_kt(5, 500.0, 150.0) == pytest.approx(170.0)
+    assert twin._eg_vmax_kt(5, 20.0, 150.0) == pytest.approx(170.0)  # AGL'den bağımsız
     for phase in (0, 1, 2, 6):
         assert twin._eg_vmax_kt(phase, 1000.0, 150.0) is None
     # Yaklaşma hedefi değişince tavan ona göre kayar (faz 4: 160 + 180,3846).
@@ -283,7 +293,9 @@ def test_speed_cap_raises_pitch_and_respects_speed_cap_max_rad() -> None:
 
 def test_phase5_flat_blend_by_agl() -> None:
     eg = _twin(energy_guidance={"mode": "w12"})
-    vc = 160.0 * KT2FPS  # v_max(5) = 160 kt → hız tavanı düzeltmesi yok; stall kırpması yok
+    # W12.1: v_max(5) = 150 + 20 = 170 kt → 160 kt tavanın altında: hız tavanı
+    # düzeltmesi yok; stall kırpması yok (eski 160 kt sınırdaydı).
+    vc = 160.0 * KT2FPS
     # Yüksek irtifada raw çok negatif → alt kırpım p5_theta_min = -0.30.
     assert eg._pitch_setpoint(5, 3000.0, 2000.0, vc, 0.0, False, False) == pytest.approx(-0.30)
     assert eg._pitch_setpoint(5, 3000.0, 1100.0, vc, 0.0, False, False) == pytest.approx(-0.30)
@@ -329,15 +341,20 @@ def test_speedbrake_thresholds_and_rollout() -> None:
     assert eg._speedbrake_target_w12(4, 3000.0, (vmax + 5.0) * KT2FPS, False) == pytest.approx(0.5)
     assert eg._speedbrake_target_w12(4, 3000.0, (vmax + 10.0) * KT2FPS, False) == pytest.approx(1.0)
     assert eg._speedbrake_target_w12(4, 3000.0, 500.0 * KT2FPS, False) == 1.0
-    # Faz 5: eşik = max(150 + 10, 160) = 160 kt.
-    assert eg._speedbrake_target_w12(5, 500.0, 155.0 * KT2FPS, False) == 0.0
-    assert eg._speedbrake_target_w12(5, 500.0, 165.0 * KT2FPS, False) == pytest.approx(0.5)
-    # sb_margin_kt eşiği yukarı kaydırır; sb_off_kt altında her zaman 0.
+    # W12.1: Faz 5: v_max(5) = 150 + 20 = 170 → eşik = max(170 + 0, 160) = 170 kt.
+    assert eg._speedbrake_target_w12(5, 500.0, 160.0 * KT2FPS, False) == 0.0
+    assert eg._speedbrake_target_w12(5, 500.0, 170.0 * KT2FPS, False) == 0.0
+    assert eg._speedbrake_target_w12(5, 500.0, 175.0 * KT2FPS, False) == pytest.approx(0.5)
+    assert eg._speedbrake_target_w12(5, 500.0, 180.0 * KT2FPS, False) == pytest.approx(1.0)
+    # sb_margin_kt eşiği yukarı kaydırır (170 + 20 = 190); sb_off_kt altında her zaman 0.
     custom = _twin(energy_guidance={"mode": "w12", "sb_margin_kt": 20.0})
     assert custom._speedbrake_target_w12(5, 500.0, 165.0 * KT2FPS, False) == 0.0
-    assert custom._speedbrake_target_w12(5, 500.0, 185.0 * KT2FPS, False) == pytest.approx(0.5)
+    assert custom._speedbrake_target_w12(5, 500.0, 190.0 * KT2FPS, False) == 0.0
+    assert custom._speedbrake_target_w12(5, 500.0, 195.0 * KT2FPS, False) == pytest.approx(0.5)
     high_off = _twin(energy_guidance={"mode": "w12", "sb_off_kt": 200.0})
     assert high_off._speedbrake_target_w12(5, 500.0, 190.0 * KT2FPS, False) == 0.0
+    assert high_off._speedbrake_target_w12(5, 500.0, 200.0 * KT2FPS, False) == 0.0
+    assert high_off._speedbrake_target_w12(5, 500.0, 205.0 * KT2FPS, False) == pytest.approx(0.5)
     # Havada olmuş uçak yerdeyken (rollout) tam fren; hiç havalanmamışsa faz dışı 0.
     assert eg._speedbrake_target_w12(5, 0.0, 50.0 * KT2FPS, True) == 0.0
     eg._was_airborne = True
@@ -358,18 +375,19 @@ def test_flare_law_w12_holdoff_pi_latch_and_reset() -> None:
     # err = 8 − 0,5 = 7,5 → 0,012×7,5 + 0,004×7,5×0,01 = 0,0903
     assert theta_hold == pytest.approx(0.0903)
     assert hold._flare_int == pytest.approx(0.0003)
-    # Normal mod (vc = 200 ≤ 250): batış hedefi 5,75 → err = 2,25 → 0,02709.
+    # Normal mod (vc = 200 ≤ 250): AGL 150 ≥ flare_sched_agl_ft (90) → frac=1 →
+    # batış hedefi flare_sink_fps = 7,0 (W12.1) → err = 1,0 → 0,012·1 + 0,004·1·0,01 = 0,01204.
     normal = _twin(flare_authority="twin", energy_guidance={"mode": "w12"})
     active_n, theta_normal = normal._flare_law(5, 150.0, -8.0, False, False, 0.01, 200.0 * KT2FPS)
-    assert active_n is True and theta_normal == pytest.approx(0.02709)
+    assert active_n is True and theta_normal == pytest.approx(0.01204)
     assert theta_hold > theta_normal
-    # PI integrali adım adım birikir.
+    # PI integrali adım adım birikir: 50 ek çağrı → int = 51×0,00004 = 0,00204 → 0,01404.
     prior_int = normal._flare_int
     for _ in range(50):
         active_n, theta_later = normal._flare_law(5, 150.0, -8.0, False, False, 0.01, 200.0 * KT2FPS)
     assert normal._flare_int > prior_int
     assert theta_later > theta_normal
-    assert theta_later == pytest.approx(0.03159, abs=1e-6)
+    assert theta_later == pytest.approx(0.01404, abs=1e-6)
     # Hold-off üst kırpımı flare_hold_theta_max_rad (0,24); normal üst kırpım 0,30.
     hold_cap = _twin(flare_authority="twin", energy_guidance={"mode": "w12"})
     for _ in range(500):
@@ -400,6 +418,42 @@ def test_flare_law_w12_holdoff_pi_latch_and_reset() -> None:
     # Gear-up (takım yukarı) kapısı flare'i açmaz.
     gear_up = _twin(flare_authority="twin", energy_guidance={"mode": "w12"})
     assert gear_up._flare_law(5, 100.0, -10.0, False, True, 0.01, 200.0 * KT2FPS) == (False, 0.0)
+
+
+def test_flare_law_agl_scheduled_sink_profile_and_hold_agl_band() -> None:
+    """W12.1: AGL zamanlı batış profili (7,0 → 2,0 ft/s; 90→30 ft) + hold AGL bandı."""
+    def first_theta(eg_overrides: dict[str, Any], *, agl: float, vc_kt: float) -> float:
+        twin = _twin(
+            flare_authority="twin", energy_guidance={"mode": "w12", **eg_overrides}
+        )
+        active, theta = twin._flare_law(5, agl, -8.0, False, False, 0.01, vc_kt * KT2FPS)
+        assert active is True
+        return theta
+
+    # agl ≥ 90: frac = 1 → hedef flare_sink_fps = 7,0 → err = 1,0 → 0,01204.
+    assert first_theta({}, agl=150.0, vc_kt=200.0) == pytest.approx(0.01204)
+    assert first_theta({}, agl=90.0, vc_kt=200.0) == pytest.approx(0.01204)
+    # agl 60 (30..90 arası orta): frac = 0,5 → hedef 2 + 0,5·5 = 4,5 → err 3,5 → 0,04214.
+    assert first_theta({}, agl=60.0, vc_kt=200.0) == pytest.approx(0.04214)
+    # agl ≤ 30: frac = 0 → temas batışı 2,0 → err 6,0 → 0,072 + 0,00024 = 0,07224.
+    assert first_theta({}, agl=30.0, vc_kt=200.0) == pytest.approx(0.07224)
+    assert first_theta({}, agl=10.0, vc_kt=200.0) == pytest.approx(0.07224)
+    # Profil kapatma (üst == alt == 0): sabit flare_sink_fps (7,0) her AGL'de.
+    off = {"flare_sched_agl_ft": 0.0, "flare_sched_agl_lo_ft": 0.0}
+    assert first_theta(off, agl=15.0, vc_kt=200.0) == pytest.approx(0.01204)
+    # Özel uçlar: sink 6,0 / td 1,0 → agl 60 → hedef 3,5 → err 4,5 → 0,05418.
+    custom = {"flare_sink_fps": 6.0, "flare_td_sink_fps": 1.0}
+    assert first_theta(custom, agl=60.0, vc_kt=200.0) == pytest.approx(0.05418)
+    # Hold-off (vc 300 > 250): varsayılan flare_hold_agl_ft=0 → her AGL'de etkin (0,0903);
+    # flare_hold_agl_ft=50 → yalnız agl ≤ 50'de hold (0,0903), üstünde normal profil (0,01204).
+    assert first_theta({}, agl=40.0, vc_kt=300.0) == pytest.approx(0.0903)
+    band = {"flare_hold_agl_ft": 50.0}
+    assert first_theta(band, agl=150.0, vc_kt=300.0) == pytest.approx(0.01204)
+    assert first_theta(band, agl=40.0, vc_kt=300.0) == pytest.approx(0.0903)
+    # Temas batışına inen profilde hız düşükse (vc 200) hold yok; hedef agl 30'da 2,0.
+    # (0,07224 yukarıda zaten sınandı; burada hold-off'un yalnız hız koşuluna bağlı
+    # olduğunu doğrula: agl 30 + vc 200 → hold YOK.)
+    assert first_theta({}, agl=30.0, vc_kt=200.0) == pytest.approx(0.07224)
 
 
 def test_flare_law_without_eg_uses_base_gains_and_single_shot_rearm() -> None:

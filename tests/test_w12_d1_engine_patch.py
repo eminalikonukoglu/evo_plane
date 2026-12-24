@@ -10,7 +10,10 @@ Kapsam:
   eşit; 2 ``<engine>``; FCS ``throttle_gain`` 2.0 (stok f16 sözleşmesi:
   0.5 = askerî güç, 1.0 = tam art-yakıcı); ``verify_variant`` True; iki
   dizine export bayt-eşit.
-* Bant dışı (conventional 1×76000 = 0.589; flying_wing 1×12000 = 0.093):
+* W12.1: bant 0.30–1.60 (toplam 38 700–206 400 N) → ``conventional``
+  1×76000 N (0.589) artık bant İÇİdir: ``applied=True``, motor-başı 0.589147,
+  ``values`` yamalı. Bant dışı örnekler: sentetik ``single_20k``
+  (1×20000 N = 0.155) ve ``flying_wing`` (1×12000 N = 0.093):
   ``applied=False``, ``identity=True``, açık ``skip_reason``, motor dosyası
   stok şablonun bayt-eşit kopyası, ``verify_variant`` True.
 * ``spool_tau_s=2.0, sfc_scale=1.2`` (tandem): ``bypassratio=0.885714``,
@@ -81,13 +84,18 @@ def _disk_values(report: dict[str, Any]) -> dict[str, float]:
 
 @pytest.fixture(scope="module")
 def generated(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict[str, Any]]:
-    """Örnek + tandem (bant içi) + conventional (bant dışı) generated export."""
+    """Örnek + tandem + conventional (bant İÇİ) + single_20k (bant dışı) export."""
     _require_export_deps()
     root = tmp_path_factory.mktemp("w12_engine_patch")
+    single_20k = AircraftDefinition.example().to_dict()
+    single_20k["aircraft_id"] = "jet_single_20000"
+    # W12.1: bant dışı örnek için sentetik tek motor 20000 N (0.155).
+    single_20k["engine"] = {**single_20k["engine"], "count": 1, "max_thrust_n": 20000.0}
     definitions = {
         "example": AircraftDefinition.example().to_dict(),
         "tandem": family_definition("tandem", generation=0),
         "conventional": family_definition("conventional", generation=0),
+        "single_20k": single_20k,
     }
     reports: dict[str, dict[str, Any]] = {}
     for name, definition in definitions.items():
@@ -198,24 +206,48 @@ def test_generated_export_two_dirs_byte_equal(tmp_path: Path) -> None:
 # ------------------------------------------- 2) bant dışı: stok kopya + skip
 
 
-def test_generated_conventional_out_of_band_skips_with_stock_copy(
+def test_generated_conventional_single_76000_now_in_band_applied(
     generated: dict[str, dict[str, Any]],
 ) -> None:
-    """Conventional 1×76000 = 0.589 bant dışı: yama atlanır, stok kopya kalır."""
+    """W12.1: conventional 1×76000 N = 0.589 artık bant İÇİ (0.30–1.60) → yama uygulanır."""
     report = generated["conventional"]
+    ep = report["engine_patch"]
+    assert report["propulsion"]["count"] == 1
+    assert report["propulsion"]["total_thrust_n"] == pytest.approx(76000.0)
+    assert ep["applied"] is True
+    assert ep["skip_reason"] is None
+    assert ep["identity"] is False
+    assert ep["count"] == 1
+    assert ep["max_thrust_n"] == pytest.approx(76000.0)
+    assert ep["thrust_scale"] == pytest.approx(76000.0 / 129000.0, abs=1e-9)
+    assert ep["per_engine_thrust_scale"] == pytest.approx(76000.0 / 129000.0, abs=1e-9)
+    assert ep["total_thrust_n"] == pytest.approx(76000.0)
+    assert ep["values"] == pytest.approx(PATCHED_VALUES)
+    assert _disk_values(report) == pytest.approx(PATCHED_VALUES)
+    assert report["verification"]["ok"] is True
+    assert report["verification"]["engine_patch"]["applied"] is True
+    assert xml_export.verify_variant(report) is True
+    assert aircraft_xml.verify_generated_variant(report) is True
+
+
+def test_generated_single_20000_out_of_band_skips_with_stock_copy(
+    generated: dict[str, dict[str, Any]],
+) -> None:
+    """Bant dışı örnek (W12.1): tek motor 20000 N = 0.155 → yama atlanır, stok kopya kalır."""
+    report = generated["single_20k"]
     stock = _stock_bytes()
     ep = report["engine_patch"]
     assert ep["applied"] is False
     assert ep["identity"] is True
     assert isinstance(ep["skip_reason"], str)
     assert "thrust_scale bant dışı" in ep["skip_reason"]
-    assert "toplam=1×76000.0 N" in ep["skip_reason"]
+    assert "toplam=1×20000.0 N" in ep["skip_reason"]
     assert ep["changes"] == {}
     assert ep["count"] == 1
-    assert ep["max_thrust_n"] == pytest.approx(76000.0)
-    assert ep["thrust_scale"] == pytest.approx(76000.0 / 129000.0, abs=1e-9)
-    assert ep["per_engine_thrust_scale"] == pytest.approx(76000.0 / 129000.0, abs=1e-9)
-    assert ep["total_thrust_n"] == pytest.approx(76000.0)
+    assert ep["max_thrust_n"] == pytest.approx(20000.0)
+    assert ep["thrust_scale"] == pytest.approx(20000.0 / 129000.0, abs=1e-9)
+    assert ep["per_engine_thrust_scale"] == pytest.approx(20000.0 / 129000.0, abs=1e-9)
+    assert ep["total_thrust_n"] == pytest.approx(20000.0)
     assert ep["values"] == pytest.approx(STOCK_VALUES)
     assert ep["requested"] == {"spool_tau_s": None, "sfc_scale": None}
     # Diskte motor dosyası stok şablonun bayt-eşit kopyası; imzalar stok.

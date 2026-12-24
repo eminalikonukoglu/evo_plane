@@ -88,6 +88,30 @@ Notlar:
 
 ## Sürüm Geçmişi
 
+### W12.1 (2026-12-24) — `speed_track_rms_kt` tanım netleştirmesi (sürüm DEĞİŞMEDİ: 1.3.0)
+
+W12.1 düzeltme dalgasında `flight_summary` şemasının **sürümü ve `required`
+listesi değişmedi** (`x-version` 1.3.0, `versions.json` aynı); yalnız
+`speed_track_rms_kt` alanının `description` metni gerçek ölçüme göre
+güncellendi:
+
+- Ölçülen hız **TAS** (`vt`; `vt_fps / KT2FPS`) — eski tanımdaki `vc` (CAS)
+  seyirde CAS/TAS ≈ 0,74 farkından ~80 kt sabit hata veriyordu; otopilot faz
+  hız hedeflerini TAS olarak uygular.
+- Hedef, faz hedeflerinin basamağı değil **sürekli faz rampasıdır**:
+  `hedef_k(t) = spd[k−1] + (spd[k] − spd[k−1]) · clamp((t − phase_start[k]) / süre_k, 0, 1)`
+  (k = 1..5; rampa başlangıcı önceki fazın hedefi; kalkışta gerçek kalkış hızı
+  180 kt).
+
+Alan tipi/sınırı (`number ≥ 0 | null`), diğer tüm alanlar ve `alt_track_rms_ft`
+(irtifa sabit hedefi) değişmedi. Üretici: `runner_jsbsim/flight.py::run_flight`
+(`ramp_spd_kt`, `s2["vt"]`); tüketici: `orchestrator/selection_w12.py`
+(`hiz_takibi_yetersiz`: göreli +%10 + koşullu 25 kt tavanı — W12.1 ölçümlerinde
+25 kt mutlak tavanını karşılayan aday hâlâ yok). Kanıt:
+`tests/test_w10_flight.py`
+(`test_real_flight_wow_touchdown_grace_rollout_and_tas_speed_track`),
+`tests/test_w12_d2_summary_fields.py`, `tests/test_schema_flight_summary_v130.py`.
+
 ### `flight_summary` ve `scenario` 1.2.0 → 1.3.0 (geriye-uyumlu; 2026-12-23, W12 D2)
 
 W12 D2 (yapı taşları) dalgasında A5 tarafından yapılan iki **minor** sürüm

@@ -983,16 +983,21 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
     dosya yazmaz.
     """
     from orchestrator.w12_loop import (
+        CONFIRM_SEED_OFFSET_STRIDE,
+        EVAL_SEED_OFFSET_STRIDE,
+        SYNTH_SEED_OFFSET_STRIDE,
         W12_LAYOUT,
-        W12_MAX_GENERATIONS,
+        W12_SEED_OFFSET_MOD,
         W12_SYNTH_SEED_BASE,
         W12_SYNTH_SEED_MAX,
         W12_SYNTH_SEED_MIN,
         confirm_seed2_for,
         confirm_seed_for,
         eval_seed_for,
+        max_generations_for_seed,
         resolve_synth_workers,
         run_w12_generations,
+        seed_offset_for,
     )
     from orchestrator.workers import resolve_workers
 
@@ -1031,9 +1036,14 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
         )
         return EXIT_ERROR
     if not resume:
-        if n < 1 or n > W12_MAX_GENERATIONS:
+        if base_seed < 0:
+            print(f"Hata: --seed negatif olmayan tamsayı olmalı (mevcut: {base_seed})")
+            return EXIT_ERROR
+        seed_limit = max_generations_for_seed(base_seed)
+        if n < 1 or n > seed_limit:
             print(
-                f"Hata: --n 1..{W12_MAX_GENERATIONS} aralığında olmalı (mevcut: {n}; "
+                f"Hata: --n 1..{seed_limit} aralığında olmalı (mevcut: {n}; "
+                f"base_seed={base_seed} → ofset {seed_offset_for(base_seed)}; "
                 "onay tohum bandı 5000–5999)"
             )
             return EXIT_ERROR
@@ -1050,34 +1060,55 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
     unlimited = max_minutes <= 0
 
     if args.dry_run:
+        seed_offset = seed_offset_for(base_seed)
         eval_seeds = ", ".join(
-            f"gen_{gen:03d}:{eval_seed_for(gen)}" for gen in range(min(n, 6))
+            f"gen_{gen:03d}:{eval_seed_for(gen, base_seed)}"
+            for gen in range(min(n, 6))
         )
         confirm_seeds = ", ".join(
-            f"gen_{gen:03d}:{confirm_seed_for(gen)}+"
-            f"{confirm_seed2_for(gen) - confirm_seed_for(gen)}"
+            f"gen_{gen:03d}:{confirm_seed_for(gen, base_seed)}+"
+            f"{confirm_seed2_for(gen, base_seed) - confirm_seed_for(gen, base_seed)}"
             for gen in range(min(n, 6))
         )
         print("W12 evrim koşum planı (koşmaz, dosya yazmaz, olay kaydetmez)")
         print("Strateji         : w12 (score_version=w12-v1)")
         print(f"Nesil sayısı     : {n}")
-        print(f"Nesil başına uçuş: {count} senaryo/config × 5 config (4 finalist + şampiyon)")
+        print(
+            f"Nesil başına uçuş: {count} senaryo/config × 5 config (4 finalist + şampiyon)"
+            " + adil taban 4×count (şampiyon gövde + aday AP)"
+        )
         print(
             "Aday akışı       : 16 aday = 8 CMA-ES + 4 arşiv/elit + 4 çeşitlilik → "
             "screen → sentez (ortak havuz) → uçuş ön elemesi (ilk 4 senaryo) → 4 finalist"
         )
         print(
-            f"Sentez tohumları : {W12_SYNTH_SEED_BASE} + g (nesil içi TÜM adaylar aynı "
-            f"ayar havuzu) → {W12_SYNTH_SEED_MIN}–{W12_SYNTH_SEED_MAX} bandı"
+            f"Tohum ofseti     : offset = base_seed mod {W12_SEED_OFFSET_MOD} = "
+            f"{base_seed} mod {W12_SEED_OFFSET_MOD} = {seed_offset}"
+        )
+        print(
+            f"Sentez tohumları : {W12_SYNTH_SEED_BASE} + g + "
+            f"{SYNTH_SEED_OFFSET_STRIDE}·offset (= {W12_SYNTH_SEED_BASE + seed_offset * SYNTH_SEED_OFFSET_STRIDE} + g; "
+            "nesil içi TÜM adaylar aynı ayar havuzu) → "
+            f"{W12_SYNTH_SEED_MIN}–{W12_SYNTH_SEED_MAX} bandı"
         )
         print(
             "Ön eleme         : finalist sırası = (kaza+sert iniş az, 4/4 full, "
             "ortak-havuz objective, aday sırası); bütçe n_ok×4 ≤ 64 uçuş/nesil"
         )
-        print(f"Değerlendirme    : eval_seed = 1500+g ({eval_seeds}{' …' if n > 6 else ''})")
         print(
-            "Onay havuzu      : confirm_seed = 5000+15g (+7 ikinci 250) "
-            f"({confirm_seeds}{' …' if n > 6 else ''})"
+            f"Değerlendirme    : eval_seed = 1500 + g + {EVAL_SEED_OFFSET_STRIDE}·offset "
+            f"(= {1500 + seed_offset * EVAL_SEED_OFFSET_STRIDE} + g) "
+            f"({eval_seeds}{' …' if n > 6 else ''})"
+        )
+        print(
+            "Adil kıyas       : fair_incumbent = şampiyon gövde + adayın sentezli AP'si "
+            "(aynı otopilot; 4×count uçuş); onayda şampiyon tarafı da şampiyon gövde + "
+            "aday AP'si"
+        )
+        print(
+            "Onay havuzu      : confirm_seed = 5000 + 15g + "
+            f"{CONFIRM_SEED_OFFSET_STRIDE}·offset (= {5000 + seed_offset * CONFIRM_SEED_OFFSET_STRIDE} + 15g; "
+            f"+7 ikinci 250) ({confirm_seeds}{' …' if n > 6 else ''})"
         )
         if unlimited:
             print("Süre bütçesi     : sınırsız (--max-minutes 0)")
@@ -1088,8 +1119,9 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
             "(sentez havuzu en fazla 8; W12_SYNTH_WORKERS/EVO_WORKERS)"
         )
         print(
-            "Uçuş bütçesi     : nesil başına 100 (5×20) + atıf 40 + ön eleme ≤ 64 "
-            "(n_ok×4) + onay 0/500/1000"
+            "Uçuş bütçesi     : nesil başına 100 (5×20: şampiyon + 4 finalist) + "
+            "adil taban 80 (4×20 fair_incumbent) + atıf 20 (airframe_only) + "
+            "ön eleme ≤ 64 (n_ok×4) + onay 0/500/1000"
         )
         if early_stop_flag:
             print("Not              : w12'de plateau erken duruşu yok; --no-early-stop yok sayılır")
@@ -1109,8 +1141,9 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
             "<root>/w12_report.json; olaylar <root>/w12_events.jsonl"
         )
         print(
-            "Seçim kuralı     : w12-v1 — güvenlik kapısı (crash/hard_landing/G≤3.0/"
-            "temas≤15kt/hız takibi) → yakıt GA'sı (250 çift, belirsizse 500) → terfi"
+            "Seçim kuralı     : w12-v1 — güvenlik kapısı (crash/hard_landing %1 "
+            "toleranslı/G≤3.0/temas≤15kt/hız takibi) → yakıt GA'sı (250 çift, "
+            "belirsizse 500) → terfi"
         )
         print(
             f"Koşmak için      : python -m orchestrator.cli run-gens --strategy w12 "
@@ -1202,12 +1235,18 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
         )
     )
     print(f"Uçan farklı gövde: {report.get('distinct_airframes_flown')}")
+    breakdown = (
+        report.get("flight_budget_breakdown")
+        if isinstance(report.get("flight_budget_breakdown"), dict)
+        else {}
+    )
     print(
         f"Uçuş / bütçe     : {report.get('flights_total')} / {report.get('flight_budget')} "
-        f"(taban {report.get('flight_budget_breakdown', {}).get('base', 0)}, "
-        f"atıf {report.get('flight_budget_breakdown', {}).get('attribution', 0)}, "
-        f"ön eleme {report.get('flight_budget_breakdown', {}).get('prescreen', 0)}, "
-        f"onay {report.get('flight_budget_breakdown', {}).get('confirm', 0)})"
+        f"(taban {breakdown.get('base', 0)}, "
+        f"adil taban {breakdown.get('fair_incumbent', 0)}, "
+        f"atıf {breakdown.get('attribution', 0)}, "
+        f"ön eleme {breakdown.get('prescreen', 0)}, "
+        f"onay {breakdown.get('confirm', 0)})"
     )
     print(f"Durma nedeni     : {reason}")
     print(f"Toplam süre      : {float(report.get('elapsed_s', 0.0)):.2f} sn")

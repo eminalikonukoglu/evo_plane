@@ -17,8 +17,9 @@ Kapsam (çoğu sahte FDM stub'ı — hızlı birim testleri):
   ``ValueError``; ``ap.thr_cap`` kalan toplam kapasiteyi raporlar.
 * ``_resolve_engine_count`` sırası: varyant manifesti ``propulsion.count`` →
   tanım ``engine.count`` → FDM (``propulsion/num-engines`` / katalog) → 1.
-* ``_engine_patch_blocker`` toplam itki bandı (örnek 2×76000 içeride; tek
-  motor 76000 dışarıda; turbofan/spool/sfc kontrolleri).
+* ``_engine_patch_blocker`` toplam itki bandı (W12.1: 0.30–1.60 → örnek
+  2×76000 ve tek motor 76000 içeride; tek motor 20000 dışarıda;
+  turbofan/spool/sfc kontrolleri).
 * ``@pytest.mark.sim`` gerçek uçuş: ``AircraftDefinition.example()`` iki
   motorlu uçuşta iki motorun itkisi eşit (< %1 fark).
 """
@@ -423,27 +424,33 @@ def _definition(**engine_overrides: Any) -> Any:
 
 
 def test_engine_patch_blocker_total_thrust_band() -> None:
-    """Bant TOPLAM itkiye göre: count × max_thrust_n / 129000 ∈ [0.7, 1.3]."""
+    """Bant TOPLAM itkiye göre: count × max_thrust_n / 129000 ∈ [0.30, 1.60] (W12.1)."""
     from airframe.conversion import F16_GEN0_SOURCE
 
     assert F16_GEN0_SOURCE["engine"]["max_thrust_n"] == pytest.approx(129000.0)
     # Örnek 2×76000 = 152000 → 1.178294 bant içi (W12: motor yaması uygulanır).
     assert _engine_patch_blocker(_definition()) is None
     assert _engine_patch_blocker(_definition(count=2, max_thrust_n=76000.0)) is None
-    # Aynı 76000 N tek motorla toplam 0.589147 → bant dışı.
-    single = _engine_patch_blocker(_definition(count=1, max_thrust_n=76000.0))
-    assert single is not None
-    assert "thrust_scale bant dışı" in single
-    assert "toplam=1×76000.0 N" in single
-    assert "0.589147" in single
-    # 1×129000 = 1.0 içeride; 2×129000 = 2.0 dışarıda; 1×50000 = 0.388 dışarıda;
-    # 3×50000 = 1.163 içeride (toplam kuralı: motor başına değil toplam).
+    # W12.1: aynı 76000 N tek motorla toplam 0.589147 artık bant İÇİ (0.30–1.60).
+    assert _engine_patch_blocker(_definition(count=1, max_thrust_n=76000.0)) is None
+    # Bant dışı düşük örnek: 1×20000 N = 0.155039 (< 0.30).
+    weak = _engine_patch_blocker(_definition(count=1, max_thrust_n=20000.0))
+    assert weak is not None
+    assert "thrust_scale bant dışı" in weak
+    assert "toplam=1×20000.0 N" in weak
+    assert "0.155039" in weak
+    # 1×129000 = 1.0 içeride; 2×129000 = 2.0 dışarıda; 1×50000 = 0.388 ve
+    # 1×48000 = 0.372 içeride; 3×50000 = 1.163 içeride (toplam kuralı);
+    # 1×12000 = 0.093 (flying_wing preseti) dışarıda.
     assert _engine_patch_blocker(_definition(count=1, max_thrust_n=129000.0)) is None
     double_anchor = _engine_patch_blocker(_definition(count=2, max_thrust_n=129000.0))
     assert double_anchor is not None and "thrust_scale bant dışı" in double_anchor
-    low_single = _engine_patch_blocker(_definition(count=1, max_thrust_n=50000.0))
-    assert low_single is not None and "thrust_scale bant dışı" in low_single
+    assert _engine_patch_blocker(_definition(count=1, max_thrust_n=50000.0)) is None
+    assert _engine_patch_blocker(_definition(count=1, max_thrust_n=48000.0)) is None
     assert _engine_patch_blocker(_definition(count=3, max_thrust_n=50000.0)) is None
+    flying_wing = _engine_patch_blocker(_definition(count=1, max_thrust_n=12000.0))
+    assert flying_wing is not None and "thrust_scale bant dışı" in flying_wing
+    assert "toplam=1×12000.0 N" in flying_wing
     # Spool / sfc bantları ve turbofan kapısı aynen kalır.
     assert _engine_patch_blocker(_definition(spool_tau_s=2.0)) is None
     assert _engine_patch_blocker(_definition(sfc_scale=1.2)) is None
@@ -461,7 +468,11 @@ def test_engine_patch_blocker_total_thrust_band() -> None:
     from airframe import xml_export
 
     assert xml_export.engine_patch_blocker(_definition()) is None
-    assert xml_export.engine_patch_blocker(_definition(count=1, max_thrust_n=76000.0)) is not None
+    assert xml_export.engine_patch_blocker(_definition(count=1, max_thrust_n=76000.0)) is None
+    assert (
+        xml_export.engine_patch_blocker(_definition(count=1, max_thrust_n=20000.0))
+        is not None
+    )
 
 
 # ------------------------------------------- 6) @sim: gerçek uçuşta motor simetrisi

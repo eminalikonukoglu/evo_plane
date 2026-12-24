@@ -38,6 +38,8 @@ from runner_jsbsim.flight import (
     GA_THETA_RAD,
     GO_AROUND_DURATION_S,
     LANDING_GRACE_HDOT_FPS,
+    LANDING_GRACE_MAX_AGL_FT,
+    LANDING_GRACE_ROLLOUT_S,
     LANDING_GRACE_S,
     MISSION_END_S,
     SPD_TARGETS,
@@ -600,12 +602,16 @@ def test_landing_grace_accepts_hover_with_filtered_hdot_only() -> None:
     hover = {"agl": 5.7, "hdot": 0.0}
     # Eski çağrı (hdot_lpf yok): katı hdot < 0 korunur (test_w9_fixes pini).
     assert _landing_grace_active(state, hover, MISSION_END_S) is False
-    # W10: LPF'li hdot +1 ft/s altında → 5,7 ft hover'da grace açık kalır.
-    assert LANDING_GRACE_HDOT_FPS == pytest.approx(1.0)
+    # W10: LPF'li hdot eşik altında → 5,7 ft hover'da grace açık kalır.
+    # W12.1: eşik +1 → +2 ft/s (hafif balloon/flare yüzmesi grace'i kapatmaz;
+    # süre sınırı 760+60 = 820 sn float'ı yine keser).
+    assert LANDING_GRACE_HDOT_FPS == pytest.approx(2.0)
     assert _landing_grace_active(state, hover, MISSION_END_S, hdot_lpf=0.2) is True
     assert _landing_grace_active(state, hover, MISSION_END_S, hdot_lpf=-0.5) is True
     assert _landing_grace_active(state, hover, MISSION_END_S, hdot_lpf=0.99) is True
-    assert _landing_grace_active(state, hover, MISSION_END_S, hdot_lpf=1.01) is False
+    assert _landing_grace_active(state, hover, MISSION_END_S, hdot_lpf=1.01) is True
+    assert _landing_grace_active(state, hover, MISSION_END_S, hdot_lpf=1.99) is True
+    assert _landing_grace_active(state, hover, MISSION_END_S, hdot_lpf=2.01) is False
     assert _landing_grace_active(state, hover, MISSION_END_S, hdot_lpf=3.0) is False
     # Pencere/AGL/faz koşulları aynen: grace süresi dolunca kapalı.
     assert (
@@ -614,9 +620,29 @@ def test_landing_grace_accepts_hover_with_filtered_hdot_only() -> None:
         )
         is False
     )
+    # W12.1: AGL tavanı 500 → 1500 ft; 500,1 ft artık pencerenin İÇİNDE,
+    # tavanın 0,1 ft üstü (1500,1) kapalı.
     assert (
         _landing_grace_active(
             state, {**hover, "agl": 500.1}, MISSION_END_S, hdot_lpf=0.2
+        )
+        is True
+    )
+    assert (
+        _landing_grace_active(
+            state,
+            {**hover, "agl": LANDING_GRACE_MAX_AGL_FT},
+            MISSION_END_S,
+            hdot_lpf=0.2,
+        )
+        is True
+    )
+    assert (
+        _landing_grace_active(
+            state,
+            {**hover, "agl": LANDING_GRACE_MAX_AGL_FT + 0.1},
+            MISSION_END_S,
+            hdot_lpf=0.2,
         )
         is False
     )
@@ -628,6 +654,111 @@ def test_landing_grace_accepts_hover_with_filtered_hdot_only() -> None:
         )
         is False
     )
+
+
+def test_wow_property_state_reader_and_clean_sensor_channel() -> None:
+    """W12.1: ``gear/wow`` _StateReader'ın 20. kanalı; sensor_noise \"wow\"u kirletmez."""
+    import random as _random
+
+    assert flight_mod.TD_WOW_PROPERTY == "gear/wow"
+    assert flight_mod.TD_WOW_THRESHOLD == pytest.approx(0.5)
+    names = flight_mod._StateReader.NAMES
+    assert len(names) == 20 and names[-1] == "gear/wow"
+    assert names[0] == "simulation/sim-time-sec"
+    # Ham 20'li: [sim_t, alt_sl, agl, vt, vc_kts, hdot, phi, theta, psi, p, q, r, nz,
+    #            lat, lon, beta, alpha, gear_cmd, gear_pos, wow]
+    raw = [
+        500.0, 1000.0, 800.0, 300.0, 160.0, -8.0, 0.02, 0.05, 0.3, 0.01, 0.02, 0.0,
+        1.2, 40.0, 32.0, 0.5, 0.04, 1.0, 1.0, 1.0,
+    ]
+    clean = flight_mod._state_from_raw(list(raw), {"type": "none"}, _random.Random(0))
+    assert clean["wow"] == pytest.approx(1.0)
+    assert clean["gear_up"] == 0.0
+    assert clean["vt"] == pytest.approx(300.0)
+    assert clean["vc"] == pytest.approx(160.0 * flight_mod.KT2FPS)
+    rng_a = _random.Random(123)
+    rng_b = _random.Random(123)
+    noisy = flight_mod._state_from_raw(
+        list(raw), {"type": "sensor_noise", "severity": 1.0}, rng_a
+    )
+    # \u015eiddetli sensor_noise: baro/h\u0131z kanallar\u0131 g\u00fcr\u00fclt\u00fcl\u00fc, ama wow temiz fizik bayra\u011f\u0131.
+    assert noisy["wow"] == pytest.approx(1.0)
+    assert noisy["alt"] != pytest.approx(1000.0) or noisy["vc"] != pytest.approx(
+        160.0 * flight_mod.KT2FPS
+    )
+    assert noisy["gear_up"] == 0.0
+    # wow = 0.0 (havada) da aynen taşınır; eşik altı/üstü ayrımı çağıranın işi.
+    raw_air = list(raw)
+    raw_air[-1] = 0.0
+    assert flight_mod._state_from_raw(raw_air, {"type": "none"}, rng_b)["wow"] == 0.0
+    assert flight_mod.TD_FLOAT_BAND_TOP_FT == pytest.approx(5.70)
+    assert flight_mod.TD_TOUCHDOWN_AGL_FT == pytest.approx(5.6)
+    # Rollout payı go-around penceresine sığar (760 + 60 + 5 < 760 + 60 + 20).
+    assert LANDING_GRACE_ROLLOUT_S == pytest.approx(5.0)
+    assert LANDING_GRACE_ROLLOUT_S < GO_AROUND_DURATION_S
+
+
+@pytest.mark.slow
+@pytest.mark.sim
+def test_real_flight_wow_touchdown_grace_rollout_and_tas_speed_track(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W12.1 gerçek uçuş: WOW teması (AGL > 5,6 ft), grace içi rollout, TAS-rampa RMS."""
+    if importlib.util.find_spec("jsbsim") is None or importlib.util.find_spec(
+        "aerosandbox"
+    ) is None:
+        pytest.skip("jsbsim/aerosandbox kurulu değil")
+    from airframe.definition import default_aircraft_definition
+
+    monkeypatch.setenv("EVO_VARIANT_CACHE", str(tmp_path / "variants"))
+    scenarios = gen_mission_scenarios(20, 44)
+    aircraft_def = default_aircraft_definition().to_dict()
+    assert aircraft_def["engine"]["count"] == 1
+    assert aircraft_def["engine"]["max_thrust_n"] == pytest.approx(129000.0)
+
+    # m44-000015: oturma AGL'si 5,6 ft eşiğinin ÜSTÜNDE (5,84 ft) → eski AGL kuralı
+    # hiç tetiklenmezdi; gear/wow teması 765,17 sn'de (grace içinde) yakalar ve
+    # LANDING_GRACE_ROLLOUT_S = 5 sn koşu tamamlanır (landing_distance_m > 0, max_g_land).
+    hover = run_flight(
+        copy.deepcopy(scenarios[15]),
+        copy.deepcopy(dict(DEFAULT_AUTOPILOT_DEF)),
+        use_twin_commands=True,
+        aircraft_def=aircraft_def,
+    )
+    _assert_w10_summary_contract(hover)
+    assert hover["touchdown"] is not None
+    assert hover["touchdown"]["timestamp"] > MISSION_END_S  # grace içinde temas
+    assert hover["touchdown"]["agl_ft"] > flight_mod.TD_FLOAT_BAND_TOP_FT
+    assert hover["touchdown"]["agl_ft"] > flight_mod.TD_TOUCHDOWN_AGL_FT
+    assert hover["touchdown"]["agl_ft"] == pytest.approx(5.843, abs=0.05)
+    assert hover["touchdown"]["vc_kt"] == pytest.approx(195.5, abs=0.6)
+    assert hover["crashed"] is False
+    assert hover["outcome"] == "full_success"
+    assert hover["landing_distance_m"] == pytest.approx(529.13, abs=5.0)
+    assert hover["max_g_land"] == pytest.approx(2.6188, abs=0.03)
+    assert hover["max_g_land"] <= 3.0
+    # TAS (vt) − sürekli faz rampası ekseni: eski CAS/basamak ölçümünden farklı
+    # ~81 kt; alt_track_rms_ft rampadan etkilenmez.
+    assert hover["speed_track_rms_kt"] == pytest.approx(81.133, abs=0.5)
+    assert hover["alt_track_rms_ft"] == pytest.approx(7524.34, abs=10.0)
+
+    # m44-000000: temas 775,02 sn (760 sn görev sonu + grace); rollout ile
+    # landing_distance_m ~452 m (eski kesimde 0,0 kalıyordu), max_g_land ~1,94.
+    base = run_flight(
+        copy.deepcopy(scenarios[0]),
+        copy.deepcopy(dict(DEFAULT_AUTOPILOT_DEF)),
+        use_twin_commands=True,
+        aircraft_def=aircraft_def,
+    )
+    _assert_w10_summary_contract(base)
+    assert base["touchdown"] is not None
+    assert base["touchdown"]["timestamp"] == pytest.approx(775.02, abs=0.1)
+    assert base["touchdown"]["timestamp"] > MISSION_END_S
+    assert base["landing_distance_m"] == pytest.approx(452.07, abs=5.0)
+    assert base["max_g_land"] == pytest.approx(1.9438, abs=0.03)
+    assert base["outcome"] == "full_success"
+    assert base["speed_track_rms_kt"] == pytest.approx(79.829, abs=0.5)
+    assert base["alt_track_rms_ft"] == pytest.approx(7329.22, abs=10.0)
 
 
 def test_baseline_flare_servo_filters_hdot_with_lpf() -> None:

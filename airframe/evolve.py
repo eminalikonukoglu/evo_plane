@@ -406,7 +406,7 @@ ENGINE_TARGET_MAP: dict[str, TargetSpec] = {
         step_fraction=0.02,
         note=(
             "Motor itkisi ±%2/nesil (Gen 0 ankajı 129000 N; thrust_scale "
-            "bantı 0.7-1.3); XML'de engine/F100-PW-229.xml "
+            "bantı 0.30-1.60, W12.1); XML'de engine/F100-PW-229.xml "
             "milthrust/maxthrust (engine_patch=True)."
         ),
     ),

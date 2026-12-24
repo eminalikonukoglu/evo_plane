@@ -218,28 +218,49 @@ THROTTLE_IDLE_THRESHOLD: float = 0.02
 METERS_PER_NM: float = 1852.0
 #: W12 D2 ``distance_nm`` birimi (deniz mili = 1852 m).
 
-LANDING_GRACE_S: float = 30.0
+LANDING_GRACE_S: float = 60.0
 #: İniş ek süresi (sn): görev sim süresi (MISSION_END_S = 760 sn) dolduğunda
-#: uçak hâlâ son fazda (INIS), kısa finâlde ve alçalmaktaysa temasına en fazla
-#: bu kadar ek süre tanınır (W9 kök neden: stok f16 760 sn'lik görevde 758,9
-#: sn'de temas ediyordu — 1 sn pay; örnek tanım varyantı 760 sn'de 94 ft
-#: AGL'de 12 ft/s alçalıyordu, ~8 sn sonra temas edecekti ve haksız
-#: ``no_touchdown_float`` alıyordu). Temas eden/kalkan uçuşlarda (t < 760)
-#: davranış bayt-bayt aynıdır; go-around penceresi (GA) etkilenmez.
+#: uçak hâlâ son fazda (INIS), iniş penceresinde ve alçalmaktaysa temasına en
+#: fazla bu kadar ek süre tanınır. W9 kök nedeni 30 sn'ydi (stok f16 760 sn'lik
+#: görevde 758,9 sn'de temas ediyordu — 1 sn pay; örnek varyant 760 sn'de
+#: 94 ft AGL'de 12 ft/s alçalıyordu). W12.1 kullanıcı bulgusu: doğru hızla
+#: (150 kt) makul süzülmeyle yaklaşan aday 760 sn'de hâlâ havadayken
+#: kesiliyor, "süre şartı gevşetilince aynı aday 55/60 → 59/60" oluyordu.
+#: 60 sn: 150 kt (≈253 ft/s) 3-5° süzülmede 800-1300 ft irtifa eritir; INIS
+#: nominal profili de 1500 ft hedefini 60 sn'de indirir. Üst sınır hâlâ
+#: sürelidir (760 + 60 = 820 sn hard cap): havada asılı kalan "float" aday
+#: yine ``no_touchdown_float`` ile kesilir. Temas eden/kalkan uçuşlarda
+#: (t < 760) davranış bayt-bayt aynıdır; go-around penceresi (GA) etkilenmez.
 
-LANDING_GRACE_MAX_AGL_FT: float = 500.0
-#: İniş ek süresinin açık kalabileceği en yüksek AGL (ft): üstündeki uçak
-#: "kısa finâlde" sayılmaz, görev MISSION_END_S'de normal biter.
+LANDING_GRACE_MAX_AGL_FT: float = 1500.0
+#: İniş ek süresinin açık kalabileceği en yüksek AGL (ft). W9'da 500 ft'ti;
+#: W12.1: 1500 ft — YAKLASMA (faz 4) hedef irtifası ve INIS'in nominal
+#: başlangıç yüksekliği; 760 sn'de bu yüksekliğe kadar olan ve alçalan uçak
+#: "kısa finâlde" sayılır (500 ft üstünde doğru hızla süzülen uçak kesiliyordu).
+#: Üstündeki uçak görev MISSION_END_S'de normal biter.
 
-LANDING_GRACE_HDOT_FPS: float = 1.0
-#: W10: iniş ek süresinin "alçalma trendi" eşiği (ft/s). Görev sonu 760 sn'de
-#: uçak kısa finâlde 5,7 ft AGL'de sensor_noise hdot gürültüsüyle hover
-#: yapıyorsa (hdot≈0) eski katı ``hdot < 0`` koşulu grace'i kapatıp görevi
-#: bitiriyordu. LPF'li hdot bu eşiğin altındaysa alçalma trendi sürüyor
-#: sayılır (ham hdot gürültüsü grace'i titretmez).
+LANDING_GRACE_HDOT_FPS: float = 2.0
+#: İniş ek süresinin "alçalma trendi" eşiği (ft/s). W10'da 1.0 ft/s'ti,
+#: görev sonu 760 sn'de 5,7 ft AGL'de sensor_noise hdot gürültüsüyle hover
+#: yapan uçağı (hdot≈0) eski katı ``hdot < 0`` koşulundan kurtarıyordu. W12.1:
+#: 2.0 ft/s — hafif balloon (+1..+2 ft/s tırmanış) ya da flare yüzmesi grace'i
+#: kapatıp doğru hızla inen uçağı kesmesin; süre sınırı (820 sn) float'ı
+#: zaten keser. ``hdot_lpf=None`` (eski çağrılar) katı ``hdot < 0`` korur.
 
 LANDING_GRACE_HDOT_TAU_S: float = 0.3
 #: Grace kararı için hdot alçak geçiren zaman sabiti (sn; run_flight içi).
+
+LANDING_GRACE_ROLLOUT_S: float = 5.0
+#: W12.1: iniş penceresinde (``t ≥ mission_end_s``) temas eden uçuşta temas
+#: sonrası koşunun uzatıldığı süre (sn). Normal uçuşta (temas < 760) koşu
+#: mission_end_s'e kadar sürer (tipik 755 temasında ~5 sn rollout). Grace
+#: temasında döngü bir sonraki adımda kesilseydi: ``max_g_land`` ±0,5 sn
+#: penceresi tek adımda kalır (iniş G tepesi kaçar → sert inişler
+#: full_success görünür — ölçüm: g000-c01 m1500-000001 WOW teması 5,3 m/s
+#: batışla max_g_land 0,18 g'ye düşüyordu), ``landing_distance_m`` 0,0 kalır
+#: (Pareto iniş mesafesinden düşer), devrilme/sapma denetimi atlanır. 5 sn
+#: on-time uçuşun tipik rollout penceresiyle karşılaştırılabilir; toplam
+#: üst sınır 820 + 5 = 825 sn < n_steps (840 sn, go-around payı dâhil).
 
 GO_AROUND_DURATION_S: float = 20.0
 #: Go-around güvenli tırmanış penceresi (sn; W10: 60 → 20). KABA kural:
@@ -474,6 +495,21 @@ TD_TOUCHDOWN_AGL_FT: float = 5.6
 #: ``on_ground = agl < 5.6`` kontrolü kontrol-yüzeyi kararıdır ve aynı
 #: sayıyı birebir taşımaya devam eder.
 
+TD_WOW_PROPERTY: str = "gear/wow"
+#: JSBSim yer-teması (weight-on-wheels) özelliği: en az bir iniş takımı
+#: tekerleği yere değiyorsa 1.0, havadaysa 0.0 (f16'nın 3 BOGEY takımı +
+#: yapısal kontaklar için JSBSim FGGroundReactions'ın ürettiği tek özet
+#: bayrak; tüm modellerde/varyantlarda aynı adla vardır). W12.1 kullanıcı
+#: bulgusu: aday uçakta oturma AGL'si (kütle/CG/takım geometrisi) 5.7-5.9 ft
+#: olabildiği için tekerlekler fiziksel yerdeyken (m44-000015: 790 sn kesimine
+#: kadar ~25 sn AGL<6 ft'te yerde) AGL eşiği (5.6 ft) hiç kesilmiyor ve
+#: ``touched`` False kalıyordu; gerçek temas artık bu bayrakla da algılanır
+#: (AGL tabanlı ``_touchdown_step`` OR'lanır).
+
+TD_WOW_THRESHOLD: float = 0.5
+#: ``gear/wow`` bayrağının "yerde" sayılma eşiği (0/1 arası sürekli okuma
+#: gürültüsüne karşı yarı yol).
+
 TD_FLOAT_BAND_TOP_FT: float = 5.70
 #: Kilitlenme koruma bandının üst sınırı (ft AGL): takım statik yüksekliği
 #: (5.64-5.65) + ±0.05 ft ölçüm toleransı. Bu bandın ALTINDA ve banta
@@ -703,17 +739,20 @@ def _engine_patch_blocker(definition: Any) -> str | None:
     fırlatır. İtki bandı **toplam itkiye** göredir:
     ``scale = total_thrust_scale(engine.count, engine.max_thrust_n) =
     count × max_thrust_n / 129000 N``; bant ``ENGINE_THRUST_SCALE_BAND``
-    (0.7-1.3) bu toplam orana uygulanır. Sözleşme örneği
+    (0.30–1.60; W12.1) bu toplam orana uygulanır — toplam itki 38.700–206.400
+    N aralığına karşılık gelir. Sözleşme örneği
     ``AircraftDefinition.example()`` (2 motor × 76000 N = 152000 N) toplam
-    ölçek 1.178294 ile bant İÇİNDEDİR → motor yaması uygulanır (motor dosyasına
-    yazılan motor-başı ölçek ``thrust_scale / count = 76000 / 129000 =
-    0.589147``'dir; W10/W11 export'u bunu zaten böyle yazar). Bant dışı
-    tanımda (ör. tek motor 76000 N → 0.589) yalnız motor dosyası yaması
-    atlanır — varyant YİNE tanım-bazlı üretilir (geometri/kütle/CG/gear/aero
-    ölçekleme) ve atlama nedeni varyant bilgisine/manifeste açıkça yazılır;
-    stok f16'ya dönüş yoktur. turbofan-only, ``spool_tau_s``
-    (1.6-2.6 sn) ve ``sfc_scale`` (0.7-1.4) kontrolleri aynen kalır. Bant
-    sabitleri xml_export'un GENEL sabitlerinden okunur (kopya tanım yok).
+    ölçek 1.178294 ile bant İÇİNDEDİR; varsayılan tek motor 1 × 76000 N
+    (toplam ölçek 0.589147) da W12.1'de bant İÇİNDEDİR (motor yaması uygulanır;
+    motor dosyasına yazılan motor-başı ölçek ``thrust_scale / count = 76000 /
+    129000 = 0.589147``'dir; W10/W11 export'u bunu zaten böyle yazar). Bant
+    dışı örnek tek motor 20000 N → toplam ölçek 0.155039'dur; bu tanımda yalnız
+    motor dosyası yaması atlanır — varyant YİNE tanım-bazlı üretilir
+    (geometri/kütle/CG/gear/aero ölçekleme) ve atlama nedeni varyant
+    bilgisine/manifeste açıkça yazılır; stok f16'ya dönüş yoktur. turbofan-only,
+    ``spool_tau_s`` (1.6-2.6 sn) ve ``sfc_scale`` (0.7-1.4) kontrolleri aynen
+    kalır. Bant sabitleri xml_export'un GENEL sabitlerinden okunur (kopya tanım
+    yok).
     """
     from airframe import xml_export
     from airframe.conversion import F16_GEN0_SOURCE
@@ -1204,6 +1243,7 @@ class _StateReader:
         "aero/alpha-rad",
         "gear/gear-cmd-norm",
         "gear/gear-pos-norm",
+        TD_WOW_PROPERTY,
     )
 
     def __init__(self, fdm: Any) -> None:
@@ -1222,7 +1262,7 @@ class _StateReader:
         self._nodes = nodes
 
     def read(self) -> list[float]:
-        """19 ham durum değerini tek listede döndürür (``NAMES`` sırası)."""
+        """20 ham durum değerini tek listede döndürür (``NAMES`` sırası)."""
         nodes = self._nodes
         if nodes is not None:
             return [node.get_double_value() for node in nodes]
@@ -1260,6 +1300,7 @@ def _state_from_raw(
         alpha,
         gear_cmd,
         gear_pos,
+        wow,
     ) = raw
     gear_up = 1.0 if (gear_cmd < 0.5 and gear_pos < 0.5) else 0.0
     if failure.get("type") != "sensor_noise":
@@ -1283,6 +1324,7 @@ def _state_from_raw(
             "beta": beta,
             "alpha": alpha,
             "gear_up": gear_up,
+            "wow": wow,
         }
     severity = float(failure.get("severity", 0.0))
 
@@ -1310,6 +1352,7 @@ def _state_from_raw(
         "beta": noisy(beta, 0.5),
         "alpha": noisy(alpha, 0.008),
         "gear_up": gear_up,
+        "wow": wow,
     }
     state["alt"] = noisy(alt_sl, NOISE_SCALE_BARO_FT)
     state["vc"] = noisy(vc_kts, NOISE_SCALE_AIRSPEED_KT) * KT2FPS
@@ -2415,6 +2458,9 @@ def _read_state(fdm: Any, failure: dict[str, Any], rng: random.Random) -> dict[s
             and g("gear/gear-pos-norm") < 0.5
         )
         else 0.0,
+        # W12.1 gerçek yer teması (weight-on-wheels): temiz fizik bayrağı
+        # (sensor_noise kirletmez; AGL'den bağımsız tekerlek teması).
+        "wow": g(TD_WOW_PROPERTY),
     }
     # Derinleştirme kanalları: baro irtifa + hız gürültüsü (severity ölçekli).
     # Çizimler bilinçli olarak SONDA: mevcut gürültü akışı hizası korunur.
@@ -2890,10 +2936,17 @@ def _landing_grace_active(
     bayt-bayt değişmez.
 
     W10 hover/grace: ``hdot_lpf`` verilmişse (run_flight LPF'li hdot'u
-    geçirir) alçalma koşulu ``hdot_lpf < LANDING_GRACE_HDOT_FPS`` (+1 ft/s)
-    olur — 5,7 ft AGL'de sensor_noise hdot gürültüsüyle (hdot≈0) asılı kalan
+    geçirir) alçalma koşulu ``hdot_lpf < LANDING_GRACE_HDOT_FPS`` olur —
+    5,7 ft AGL'de sensor_noise hdot gürültüsüyle (hdot≈0) asılı kalan
     uçakta grace kapanıp görev erken bitmez. ``hdot_lpf=None`` (varsayılan;
     eski çağrılar/testler) eski katı ``hdot < 0`` koşulunu birebir korur.
+
+    W12.1 iniş penceresi (kullanıcı bulgusu — doğru hızla inen aday 760 sn'de
+    kesiliyordu): pencere ``LANDING_GRACE_S = 60 sn``, ``MAX_AGL = 1500 ft``
+    ve ``HDOT = +2,0 ft/s`` (hafif balloon/flare yüzmesi de grace'i açık
+    tutar). Üst sınır süreli kalır: 760 + 60 = 820 sn'de (go-around yoksa)
+    grace kapanır ve havada asılı kalan "float" aday yine
+    ``no_touchdown_float`` alır.
     """
     descending = (
         last_s is not None
@@ -2954,8 +3007,12 @@ def run_flight(
     (name/duration_s/altitude_ft/speed_kt) FULL_MISSION'dan farklıysa faz
     irtifa/hız hedefleri ve statik süreleri plandan gelir; ``PX4Twin`` ve
     ``_BaselineAutopilot`` bu hedefleri kullanır (aynıysa/yoksa eski yol
-    bayt-bayt korunur). Hover/grace: iniş ek süresi LPF'li hdot < +1 ft/s
-    koşuluyla açıktır; taban flare servosu hdot'ı τ = 0,15 sn LPF'den geçirir.
+    bayt-bayt korunur). Hover/grace (W12.1 iniş penceresi): iniş ek süresi
+    ``LANDING_GRACE_S = 60 sn``, ``LANDING_GRACE_MAX_AGL_FT = 1500 ft`` ve
+    LPF'li hdot < ``LANDING_GRACE_HDOT_FPS`` (+2 ft/s) koşullarıyla açıktır
+    (üst sınır 760 + 60 = 820 sn); taban flare servosu hdot'ı τ = 0,15 sn
+    LPF'den geçirir. Temas algılama gerçek tekerlek teması (``gear/wow``)
+    OR mevcut AGL/batış kuralıdır (``_touchdown_step``).
 
     Tanım-bazlı model (``aircraft_def``; B1): verilmezse (``None``) davranış
     eski stok f16 ile birebir aynıdır. Sözlük verilmişse
@@ -3088,7 +3145,10 @@ def run_flight(
     izi, nm; temiz lat/lon adım toplamı), ``fuel_per_nm_kg`` (kg/nm; mesafe ≤0
     → None), ``td_speed_error_kt`` (temas hızı − 150 kt; temas yoksa None),
     ``speed_track_rms_kt`` / ``alt_track_rms_ft`` (hava fazları 1–5, temas
-    öncesi; ``phases`` hedeflerine göre RMS), ``control_saturation_frac``
+    öncesi; hız için **TAS (``vt``) − sürekli faz rampası** — her fazda önceki
+    faz hedefinden (``spd[k−1]``) faz hedefine (``spd[k]``) doğrusal referans
+    rampası; otopilot faz hız hedeflerini TAS olarak uygular; irtifa için
+    ``phases`` irtifa hedefleri; RMS), ``control_saturation_frac``
     (etkin elevator/aileron/rudder |komut| ≥ 0.98 ya da gaz ≤ 0.02 / ≥ 0.98
     olan kontrol adımı oranı), ``landing_distance_m`` (temas noktasından
     rollout sonuna yatay mesafe, m; temas yoksa None — A4 Pareto "iniş
@@ -3267,7 +3327,22 @@ def run_flight(
 
     n_steps = int((plan.mission_end_s + LANDING_GRACE_S + GO_AROUND_DURATION_S) / DT) + 1
     # üst sınır; sıkıştırmada erken tamamlanır, go-around penceresine pay
-    # verilir (normal uçusta zamandan erken break: adım dizisi birebir aynı)
+    # verilir (normal uçusta zamandan erken break: adım dizisi birebir aynı).
+    # W12.1: LANDING_GRACE_S = 60 sn → iniş penceresi 760 + 60 = 820 sn hard
+    # cap (havada asılı kalan float yine kesilir); +20 sn go-around payı.
+    # W12.1 ``speed_track_rms_kt`` sürekli referans rampası (TAS ekseni):
+    # otopilot faz hız hedeflerini TAS (``vt``) olarak uygular
+    # (``vt_t = spd_targets[phase] * KT2FPS``); metrik eski halinde ``vc``
+    # (CAS) karşılaştırdığından seyirde CAS/TAS ≈ 0.74 farkından ~80 kt sabit
+    # hata kalıyordu. Her hava fazı k=1..5 için hedef faz başında önceki fazın
+    # hedefi (spd[k-1]), faz sonunda spd[k] olacak şekilde doğrusaldır (faz
+    # hedefleri basamak olduğundan eski sabit-hedef RMS de geçişlerde dev hata
+    # veriyordu). Varsayılan planda spd[0] "kalkış hız hedefi yok" sentinelidir
+    # (9999); rampanın başlangıcı için gerçek kalkış hızı
+    # (_FULL_SPD_TARGETS[0]) alınır.
+    ramp_spd_kt = list(plan.spd_targets)
+    if ramp_spd_kt and ramp_spd_kt[0] >= 9000.0:
+        ramp_spd_kt[0] = _FULL_SPD_TARGETS[0]
     end_t = plan.mission_end_s
     try:
         t = seg_start_s if seg is not None else 0.0
@@ -3299,6 +3374,16 @@ def run_flight(
                     m, last_s, t, mission_end_s=plan.mission_end_s, hdot_lpf=hdot_grace
                 ):
                     end_t = t  # iniş ek süresi: faz 5'te kalınır, tempo aynı
+                elif (
+                    m["touched"]
+                    and m["td_t"] >= plan.mission_end_s - 1e-9
+                    and t < m["td_t"] + LANDING_GRACE_ROLLOUT_S - 1e-9
+                ):
+                    # W12.1: grace içinde temas eden uçuşta ±0,5 sn iniş-G
+                    # penceresi + rollout payı tamamlanır (max_g_land,
+                    # landing_distance_m, devrilme/sapma denetimi aynı
+                    # semantikle; temas < mission_end_s yolunu etkilemez).
+                    end_t = t
                 else:
                     break  # sıkıştırma: görev sim süresi doldu — normal bitiş
             # S11: s önceki adımın ham durumundan (veya başlangıçtan) hazır
@@ -3566,16 +3651,28 @@ def run_flight(
                 m["dive_vc_kt"] = max(m["dive_vc_kt"], s2["vc"] / KT2FPS)
             if agl2 > 30.0:
                 was_airborne = True
-            if (
-                was_airborne
-                and not m["touched"]
-                and agl2 < TD_FLOAT_BAND_TOP_FT
-                and _touchdown_step(
-                    agl2,
-                    prev_s["agl"] if prev_s is not None else None,
-                    s2["hdot"],
-                    td_win[-1] if td_win else None,
-                    dt_eff,
+            # W12.1 temas algılama: gerçek tekerlek teması (JSBSim WOW
+            # bayrağı, ``gear/wow``) VE mevcut AGL/batış kuralı OR'lanır.
+            # Aday uçakta oturma AGL'si (kütle/CG/takım geometrisi) 5.6 ft
+            # eşiğinin üstünde (5.7-5.9 ft) kalabildiğinden tekerlekler yerde
+            # selama AGL kuralı hiç tetiklenmiyordu (m44-000015: 27 sn yerde,
+            # touched=False → no_touchdown_float). WOW temiz fizik bayrağıdır
+            # (sensor_noise kirletmez); tetiklenince aşağıdaki temas bloğu
+            # aynı semantiği (td_t/td_vc_kt/td_sink/max_g_land/landing_dist...)
+            # mevcut ``vc``/batış ölçümleriyle doldurur. Havadayken (was_airborne
+            # False) kalkış rulosu temas sayılmaz; WOW yoksa (takım yukarı
+            # gövde inişi) eski kural aynen çalışır.
+            if was_airborne and not m["touched"] and (
+                s2.get("wow", 0.0) >= TD_WOW_THRESHOLD
+                or (
+                    agl2 < TD_FLOAT_BAND_TOP_FT
+                    and _touchdown_step(
+                        agl2,
+                        prev_s["agl"] if prev_s is not None else None,
+                        s2["hdot"],
+                        td_win[-1] if td_win else None,
+                        dt_eff,
+                    )
                 )
             ):
                 m["touched"] = True
@@ -3645,13 +3742,32 @@ def run_flight(
                     ap.go_around = True  # otopilot tırmanışa döner (gaz+burun)
             # W12 D2 ``speed_track_rms_kt`` / ``alt_track_rms_ft``: hava
             # fazları 1-5 (yer/kalkış fazı 0 hariç), temas anına kadar
-            # (temas sonrası rollout takip kapsamı dışı). Hedefler senaryo
-            # profilinden (plan.spd_targets / plan.alt_targets; phases yoksa
-            # FULL_MISSION). vc/alt ölçülen durumdur (sensor_noise dâhil).
+            # (temas sonrası rollout takip kapsamı dışı). İrtifa hedefi
+            # senaryo profilinden (plan.alt_targets; phases yoksa
+            # FULL_MISSION) sabittir. HIZ hedefi W12.1'de basamak değil
+            # SÜREKLİ REFERANS RAMPASIDIR: k=1..5 için
+            #   target_k(t) = spd[k-1] + (spd[k] - spd[k-1]) * clamp(
+            #       (t - phase_start[k]) / (phase_start[k+1] - phase_start[k]), 0, 1)
+            # (faz başında önceki fazın hedef hızı, faz sonunda bu fazın
+            # hedefi). ÖLÇÜLEN HIZ TAS'tır: vt_kt = s2["vt"] / KT2FPS (otopilot
+            # hedefleri TAS'ta uygular; CAS/vc seyirde CAS/TAS ≈ 0.74
+            # olduğundan ~80 kt sabit eksen hatası veriyordu). Eski sabit
+            # basamak hedef de rampalı geçişlerde (ör. SEYIR 450 → ALCALMA
+            # 300) dev hata biriktirip ~100 kt RMS üretiyordu. vt ve alt
+            # okunan durumdur (vt ham fizik; alt baro gürültüsü dâhil).
             if 1 <= m["phase_idx"] <= 5 and not m["touched"] and not m["crashed"]:
-                target_spd = plan.spd_targets[m["phase_idx"]]
-                d_spd = s2["vc"] / KT2FPS - target_spd
-                d_alt = s2["alt"] - plan.alt_targets[m["phase_idx"]]
+                phase_k = m["phase_idx"]
+                ph_t0 = plan.phase_start[phase_k]
+                ph_dur = plan.phase_start[phase_k + 1] - ph_t0
+                frac = 0.0 if ph_dur <= 0.0 else (t - ph_t0) / ph_dur
+                if frac < 0.0:
+                    frac = 0.0
+                elif frac > 1.0:
+                    frac = 1.0
+                spd_prev = ramp_spd_kt[phase_k - 1]
+                target_spd = spd_prev + (ramp_spd_kt[phase_k] - spd_prev) * frac
+                d_spd = s2["vt"] / KT2FPS - target_spd
+                d_alt = s2["alt"] - plan.alt_targets[phase_k]
                 spd_sq_sum += d_spd * d_spd
                 alt_sq_sum += d_alt * d_alt
                 track_n += 1

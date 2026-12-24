@@ -379,19 +379,20 @@ def test_prepare_aircraft_variant_generated_path_and_cache(
     assert manifest["kind"] == "generated"
     assert manifest["genome_version"] == 2
     assert manifest["variant_cache"]["export_kind"] == "generated"
-    # W12 D1 (A3 + A1): generated yol da motor yaması bloğu taşır; iki aile de
-    # 1×76000 N (conventional/v_tail/canard/bwb → 0.589) ya da 1×12000 N
-    # (flying_wing → 0.093) toplam itkiyle bant DIŞIDIR → applied False,
-    # identity True (stok motor kopyası) ve açık skip_reason.
+    # W12 D1 (A3 + A1) + W12.1: generated yol da motor yaması bloğu taşır.
+    # W12.1 bant 0.30–1.60 → conventional 1×76000 N (0.589) bant İÇİ: applied
+    # True, identity False, motor dosyası yamalı (changes milthrust/maxthrust).
+    # flying_wing 1×12000 N (0.093) hâlâ bant DIŞI: applied False, identity
+    # True (stok motor kopyası) ve açık skip_reason.
+    expect_applied = layout == "conventional"
     assert manifest["variant_cache"]["engine_patch_requested"] is True
-    assert manifest["variant_cache"]["engine_patch_applied"] is False
+    assert manifest["variant_cache"]["engine_patch_applied"] is expect_applied
     skip_reason = manifest["variant_cache"]["engine_patch_skip_reason"]
-    assert isinstance(skip_reason, str) and "thrust_scale bant dışı" in skip_reason
     assert manifest["variant_cache"]["key"] == first["cache_key"]
     assert "engine_patch" in manifest
     engine_patch = manifest["engine_patch"]
-    assert engine_patch["applied"] is False
-    assert engine_patch["identity"] is True
+    assert engine_patch["applied"] is expect_applied
+    assert engine_patch["identity"] is (not expect_applied)
     assert engine_patch["skip_reason"] == skip_reason
     assert engine_patch["count"] == definition["engine"]["count"]
     assert engine_patch["total_thrust_n"] == pytest.approx(
@@ -400,30 +401,56 @@ def test_prepare_aircraft_variant_generated_path_and_cache(
     assert engine_patch["per_engine_thrust_scale"] == pytest.approx(
         float(definition["engine"]["max_thrust_n"]) / 129000.0
     )
-    assert engine_patch["changes"] == {}
+    assert engine_patch["thrust_scale"] == pytest.approx(
+        float(definition["engine"]["count"])
+        * float(definition["engine"]["max_thrust_n"])
+        / 129000.0
+    )
+    if expect_applied:
+        assert skip_reason is None
+        assert set(engine_patch["changes"]) == {"milthrust", "maxthrust"}
+        assert engine_patch["values"]["maxthrust"] == pytest.approx(
+            29000.0 * float(definition["engine"]["max_thrust_n"]) / 129000.0
+        )
+    else:
+        assert isinstance(skip_reason, str) and "thrust_scale bant dışı" in skip_reason
+        assert engine_patch["changes"] == {}
     assert manifest["out_dir"] == first["out_dir"]
     assert manifest["paths"]["aircraft"] == str(xml_path.resolve())
     assert manifest["paths"]["reset"] == str(reset_path.resolve())
-    # Entry (A1 ek düzeltmesi): atlanan yamada legacy ile aynı alanlar.
-    assert first["engine_patch"] is False
-    assert first["engine_patch_skip_reason"] == skip_reason
+    # Entry (A1 ek düzeltmesi): atlanan yamada legacy ile aynı alanlar; uygulanan
+    # yamada entry'ye engine_patch alanı eklenmez (kanıt manifest["engine_patch"]).
+    if expect_applied:
+        assert "engine_patch" not in first
+        assert "engine_patch_skip_reason" not in first
+    else:
+        assert first["engine_patch"] is False
+        assert first["engine_patch_skip_reason"] == skip_reason
     assert first["manifest"]["kind"] == "generated"
     assert first["variant_cache"]["export_kind"] == "generated"
     assert first["variant_cache"]["engine_patch_requested"] is True
-    assert first["variant_cache"]["engine_patch_applied"] is False
+    assert first["variant_cache"]["engine_patch_applied"] is expect_applied
     assert first["variant_cache"]["engine_patch_skip_reason"] == skip_reason
     assert first["cache_key"] == flight_mod.variant_cache_key(
         definition, export_kind="generated"
     )
     assert first["cache_key"] != flight_mod.variant_cache_key(definition)
     assert xml_path.read_text(encoding="utf-8").find("evo_plane W11-XML") >= 0
-    # Atlanan yamada motor dosyası stok şablonun bayt-eşit kopyasıdır.
     from airframe import xml_export
 
     _name, stock_engine = xml_export.locate_stock_engine_xml()
-    assert (Path(first["out_dir"]) / "engine/F100-PW-229.xml").read_bytes() == (
-        stock_engine.read_bytes()
-    )
+    engine_bytes = (Path(first["out_dir"]) / "engine/F100-PW-229.xml").read_bytes()
+    if expect_applied:
+        # Yamalı motor dosyası stok şablondan farklı (milthrust/maxthrust değişti).
+        assert engine_bytes != stock_engine.read_bytes()
+        disk_values = xml_export._engine_tag_values(
+            engine_bytes.decode("utf-8"), xml_export._ENGINE_PATCH_TAGS
+        )
+        assert disk_values == pytest.approx(engine_patch["values"])
+        assert disk_values["maxthrust"] == pytest.approx(29000.0 * 76000.0 / 129000.0)
+    else:
+        # Atlanan yamada motor dosyası stok şablonun bayt-eşit kopyasıdır.
+        assert engine_bytes == stock_engine.read_bytes()
 
     started = time.perf_counter()
     second = flight_mod.prepare_aircraft_variant(copy.deepcopy(definition))
@@ -433,10 +460,14 @@ def test_prepare_aircraft_variant_generated_path_and_cache(
     assert second["cache_key"] == first["cache_key"]
     assert second["out_dir"] == first["out_dir"]
     assert second["variant_cache"]["export_kind"] == "generated"
-    assert second["variant_cache"]["engine_patch_applied"] is False
+    assert second["variant_cache"]["engine_patch_applied"] is expect_applied
     assert second["variant_cache"]["engine_patch_skip_reason"] == skip_reason
-    assert second["engine_patch"] is False
-    assert second["engine_patch_skip_reason"] == skip_reason
+    if expect_applied:
+        assert "engine_patch" not in second
+        assert "engine_patch_skip_reason" not in second
+    else:
+        assert second["engine_patch"] is False
+        assert second["engine_patch_skip_reason"] == skip_reason
     assert second["race_lost"] is False
     assert cached_s < 2.0  # önbellek isabeti export yapmaz
 

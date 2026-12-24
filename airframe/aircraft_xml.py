@@ -1190,8 +1190,9 @@ def _apply_engine_patch(
     Uygulanabilirlik kararı ``xml_export.engine_patch_blocker`` ile tek
     kaynaktan gelir (yalnız turbofan; toplam itki ölçeği
     ``total_thrust_scale(count, max_thrust_n) = count × max_thrust_n / 129000``
-    ``ENGINE_THRUST_SCALE_BAND`` içinde; ``spool_tau_s``/``sfc_scale``
-    bantları). Uygulanabilirse legacy yolun aynı mekanizması
+    ``ENGINE_THRUST_SCALE_BAND`` içinde (W12.1: 0.30–1.60; tek motor 76000 N
+    = 0.589 ve 2×76000 N = 1.178 bant içi, 1×20000 N = 0.155 bant dışı);
+    ``spool_tau_s``/``sfc_scale`` bantları). Uygulanabilirse legacy yolun aynı mekanizması
     ``xml_export._write_engine_patch`` çağrılır: ``out_dir/engine/<motor>.xml``
     motor-başı ölçekle yeniden yazılır — ``milthrust``/``maxthrust`` ×
     ``per_engine_thrust_scale = thrust_scale / count = max_thrust_n / 129000``,
@@ -1841,7 +1842,8 @@ def export_jsbsim_aircraft(
 
         Motor kuralı (legacy ``export_f16_variant(engine_patch=True)`` ile
         aynı): toplam itki ölçeği ``total_thrust_scale(engine.count,
-        engine.max_thrust_n)`` ``ENGINE_THRUST_SCALE_BAND`` içindeyse
+        engine.max_thrust_n)`` ``ENGINE_THRUST_SCALE_BAND`` (W12.1:
+        0.30–1.60) içindeyse
         ``out_dir/engine/<motor>.xml`` motor-başı ölçekle yamalanır
         (``milthrust``/``maxthrust`` × ``max_thrust_n / 129000``,
         ``tsfc``/``atsfc`` × ``engine.sfc_scale``, ``bypassratio``

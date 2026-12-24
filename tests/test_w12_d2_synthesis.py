@@ -3,16 +3,23 @@
 Kapsam:
 
 * hızlı birim testleri (sahte ``run_segment`` / ``linearize_aircraft``):
-  çıktı şekli/şema/anahtarlar, determinizm, bütçe (≤ 96 parça çağrısı) ve
-  ayar havuzu kimlikleri (2 descent + 2 flare; ``gen_mission_scenarios(20,
-  seed=1000 + seed mod 1000)``), LQR seçim kuralı (iyi LQR → ``lqr``; kötü /
-  geçemeyen LQR → ``structured``; marj şartı geçmezse ``ok=False``),
+  çıktı şekli/şema/anahtarlar, determinizm, bütçe (≤ 108 parça çağrısı; arama
+  102 + marj onarımı 6) ve ayar havuzu kimlikleri (W12.1: 6 parça — 3
+  descent + 3 flare, ``sensor_noise`` senaryoları dâhil; ``gen_mission_scenarios(20,
+  seed=1000 + seed mod 1000)``; seed 3'te klon ``m1003-900003``), LQR seçim
+  kuralı (iyi LQR → ``lqr``; kötü LQR → ``structured``; kararsız modelde LQR
+  marjı düşer ama yapısal otopilot marjları geçer → ``structured`` seçilir,
+  ``ok=True``), marj blokları (``margins`` seçilen yöntemin; ``stage1_margins``
+  structured + ``stage2_margins`` LQR ayrı), ``_structured_point_margins`` /
+  ``_repair_structured_gains`` (gaz kanalı PM < 45° → onarım kp 0.001→0.0015),
   doğrusallaştırma hattı (5 nokta, kısmi nokta hatası), ``weights`` doğrulama,
-  ``_segment_score`` / ``_SegmentEvaluator`` önbellek / ``_merge_weights``,
+  ``_segment_score`` (+``hard_landing`` cezası 25: ``max_g_land > 3.0``) /
+  ``_SegmentEvaluator`` önbellek / ``_merge_weights``,
 * ``@pytest.mark.sim`` gerçek ``linearize_aircraft`` ile 1 nokta marj testi
-  (GM ≥ 6 dB, PM ≥ 45°),
+  (GM ≥ 6 dB, PM ≥ 45°) + yapısal otopilot marjı (``fw_throttle_kp=0.002`` →
+  gaz PM ≥ 45°),
 * ``@pytest.mark.slow`` + ``@pytest.mark.sim`` gerçek ``synthesize_autopilot``
-  (varsayılan uçak, seed=0; ~103 s) — yalnız ``-m slow`` ya da açık seçimle.
+  (varsayılan uçak, seed=0; W12.1 ~127 s) — yalnız ``-m slow`` ya da açık seçimle.
 """
 
 from __future__ import annotations
@@ -28,6 +35,7 @@ from jsonschema import Draft202012Validator
 from px4_twin.synthesis import (
     DEFAULT_WEIGHTS,
     ENERGY_PARAMS,
+    HARD_LANDING_MAX_G,
     LINEAR_POINTS,
     MARGIN_GM_MIN_DB,
     MARGIN_PM_MIN_DEG,
@@ -36,8 +44,12 @@ from px4_twin.synthesis import (
     _loop_margins,
     _lqr_for_point,
     _merge_weights,
+    _pool_scenarios_meta,
+    _repair_structured_gains,
     _scenario_seed,
     _segment_score,
+    _structured_margins,
+    _structured_point_margins,
     _tuning_pool,
     synthesize_autopilot,
 )
@@ -191,10 +203,23 @@ def _autopilot_schema_errors(definition: dict[str, Any]) -> list[str]:
 
 
 def test_constants_and_defaults() -> None:
-    assert SEGMENT_CALL_BUDGET == 96
+    # W12.1: parça çağrısı bütçesi 96 → 108 (arama 102 + marj onarımı 6).
+    assert SEGMENT_CALL_BUDGET == 108
     assert MARGIN_GM_MIN_DB == 6.0 and MARGIN_PM_MIN_DEG == 45.0
     assert len(STRUCTURED_PARAMS) == 14 and len(set(STRUCTURED_PARAMS)) == 14
-    assert len(ENERGY_PARAMS) == 11 and len(set(ENERGY_PARAMS)) == 11
+    # W12.1: ENERGY_PARAMS 11 → 13 (flare_td_sink_fps, p5_speed_margin_kt eklendi).
+    assert len(ENERGY_PARAMS) == 13 and len(set(ENERGY_PARAMS)) == 13
+    for key in (
+        "flare_td_sink_fps",
+        "p5_speed_margin_kt",
+        "flare_sched_agl_ft",
+        "flare_sched_agl_lo_ft",
+        "flare_sink_fps",
+        "flare_engage_agl_ft",
+        "flare_hold_kp",
+        "flare_hold_ki",
+    ):
+        assert key in ENERGY_PARAMS, key
     # Enerji parametreleri controller varsayılanlarında tanımlı.
     from px4_twin.controller import _EG_DEFAULTS
 
@@ -203,6 +228,7 @@ def test_constants_and_defaults() -> None:
     assert len(LINEAR_POINTS) == 5
     assert LINEAR_POINTS[0] == {"alt_ft": 8000.0, "vc_kt": 300.0}
     assert LINEAR_POINTS[-1] == {"alt_ft": 500.0, "vc_kt": 160.0}
+    # W12.1: DEFAULT_WEIGHTS'a hard_landing (25.0) cezası eklendi.
     assert set(DEFAULT_WEIGHTS) == {
         "td_speed_error_kt",
         "sink_rate_ms",
@@ -211,7 +237,9 @@ def test_constants_and_defaults() -> None:
         "control_saturation_frac",
         "outcome_fail",
         "no_touchdown",
+        "hard_landing",
     }
+    assert DEFAULT_WEIGHTS["hard_landing"] == pytest.approx(25.0)
 
 
 def test_scenario_seed_mapping_and_tuning_pool_identities() -> None:
@@ -221,11 +249,53 @@ def test_scenario_seed_mapping_and_tuning_pool_identities() -> None:
     assert _scenario_seed(1000) == 1000
     assert _scenario_seed(1234) == 1234
     assert _scenario_seed(-1) == 1999
+    # W12.1: ayar havuzu 6 parça — 2 sabit descent + 1 sensor_noise descent +
+    # 2 sabit flare + 1 kalan en güçlü sensor_noise flare (seed 5 → 1005).
     descents, flares = _tuning_pool(5)
-    assert [item["scenario_id"] for item in descents] == ["m1005-000003", "m1005-000004"]
-    assert [item["scenario_id"] for item in flares] == ["m1005-000004", "m1005-000010"]
-    assert [item["scenario_id"] for item in descents] != [
-        item["scenario_id"] for item in _tuning_pool(0)[0]
+    assert [item["scenario_id"] for item in descents] == [
+        "m1005-000003", "m1005-000004", "m1005-000019",
+    ]
+    assert [item["scenario_id"] for item in flares] == [
+        "m1005-000004", "m1005-000010", "m1005-000009",
+    ]
+    assert descents[2]["failure"]["type"] == "sensor_noise"
+    assert flares[2]["failure"]["type"] == "sensor_noise"
+    assert descents[0]["scenario_id"] not in {item["scenario_id"] for item in descents[1:]}
+    # Seed 0 → 1000: descent [3, 4, 9]; flare [4, 10, 11].
+    d0, f0 = _tuning_pool(0)
+    assert [item["scenario_id"] for item in d0] == [
+        "m1000-000003", "m1000-000004", "m1000-000009",
+    ]
+    assert [item["scenario_id"] for item in f0] == [
+        "m1000-000004", "m1000-000010", "m1000-000011",
+    ]
+    # Seed 3 → 1003: havuzda uygun sensor_noise descent yok → klon yolu:
+    # m1003-900003 (sensor_noise / approach / 0.6; kaynak m1003-000003).
+    d3, f3 = _tuning_pool(3)
+    assert [item["scenario_id"] for item in d3] == [
+        "m1003-000003", "m1003-000004", "m1003-900003",
+    ]
+    assert [item["scenario_id"] for item in f3] == [
+        "m1003-000004", "m1003-000010", "m1003-000009",
+    ]
+    clone = d3[2]
+    assert clone["failure"] == {
+        "type": "sensor_noise", "onset_phase": "approach", "severity": 0.6,
+    }
+    assert clone["seed"] == 1003 and clone["mass_kg"] == pytest.approx(12000.0)
+    meta = _pool_scenarios_meta(d3, f3, 1003)
+    assert [m["name"] for m in meta] == [
+        "descent_0", "descent_1", "descent_2", "flare_0", "flare_1", "flare_2",
+    ]
+    clone_meta = meta[2]
+    assert clone_meta["scenario_id"] == "m1003-900003"
+    assert clone_meta["cloned"] is True and clone_meta["pool_index"] is None
+    assert clone_meta["sensor_noise"] is True
+    assert clone_meta["noise_onset_phase"] == "approach"
+    assert clone_meta["noise_severity"] == pytest.approx(0.6)
+    assert all(m["cloned"] is False for m in meta if m["name"] != "descent_2")
+    assert [m["scenario_id"] for m in descents] != [
+        item["scenario_id"] for item in d0
     ]
     # Ayar havuzu 1000–1999 bandındadır (kabul havuzu 44/145/1100'den ayrı).
     for seed in (0, 5, 44, 145, 999):
@@ -305,6 +375,20 @@ def test_segment_score_penalties_and_extra_weight() -> None:
     assert score_custom == pytest.approx(
         3.0 * 1.0 + 0.2 * 10.0 + 0.005 * 100.0 + 2.0 * 0.1 + 2.0 * 1.5
     )
+    # W12.1: hard_landing cezası — max_g_land > HARD_LANDING_MAX_G (3.0) → +25
+    # (DEFAULT_WEIGHTS["hard_landing"] = 25.0; outcome_fail'ten AYRI, sensor_noise
+    # parçaları dâhil tüm parçalara aynı ağırlıkla).
+    assert HARD_LANDING_MAX_G == pytest.approx(3.0)
+    hard = {**good, "max_g_land": 3.2}
+    assert _segment_score(hard, weights)[0] == pytest.approx(score + 25.0)
+    assert _segment_score(hard, weights)[1] is True
+    assert _segment_score({**good, "max_g_land": 3.0}, weights)[0] == pytest.approx(score)
+    assert _segment_score({**good, "max_g_land": 2.6}, weights)[0] == pytest.approx(score)
+    assert _segment_score({**good, "max_g_land": None}, weights)[0] == pytest.approx(score)
+    assert _segment_score(hard, {**weights, "hard_landing": 0.0})[0] == pytest.approx(score)
+    assert _segment_score(hard, {**weights, "hard_landing": 40.0})[0] == pytest.approx(
+        score + 40.0
+    )
 
 
 def test_loop_margins_canary_and_lqr_for_point_invalid() -> None:
@@ -322,6 +406,82 @@ def test_loop_margins_canary_and_lqr_for_point_invalid() -> None:
     }
     result = _lqr_for_point(bad_names, {key: DEFAULT_AUTOPILOT_DEF["gains"][key] for key in STRUCTURED_PARAMS})
     assert result["ok"] is False and "eşlenemedi" in result["reason"]
+
+
+def test_structured_point_margins_throttle_pm_and_repair_helpers() -> None:
+    """W12.1: seçilen (structured) otopilotun marjı kanal başına ölçülür; gaz PM < 45° → onarım."""
+    from px4_twin.controller import _EG_DEFAULTS
+
+    result = {
+        "ok": True,
+        "A": copy.deepcopy(FAKE_A),
+        "B": copy.deepcopy(FAKE_B),
+        "x_names": list(FAKE_X_NAMES),
+        "u_names": list(FAKE_U_NAMES),
+    }
+    gains = {key: float(DEFAULT_AUTOPILOT_DEF["gains"][key]) for key in STRUCTURED_PARAMS}
+    energy = {key: float(value) for key, value in _EG_DEFAULTS.items()}
+    points = [{"alt_ft": 8000.0, "vc_kt": 300.0}]
+    # Varsayılan fw_throttle_kp=0.001: elevator PM 59,09° geçer, gaz kanalı PM
+    # 40,13° < 45° → nokta marj şartını GEÇMEZ (stabil, GM 100 dB).
+    design = _structured_point_margins(result, gains, energy)
+    assert design["ok"] is True and design["stable"] is True
+    assert design["margin_ok"] is False
+    assert design["gain_margin_db"] == pytest.approx(100.0)
+    assert design["gain_margin_db_elevator"] == pytest.approx(100.0)
+    assert design["gain_margin_db_throttle"] == pytest.approx(100.0)
+    assert design["phase_margin_db_elevator"] == pytest.approx(59.09064347750639, abs=1e-6)
+    assert design["phase_margin_db_throttle"] == pytest.approx(40.13066433765621, abs=1e-6)
+    assert design["phase_margin_db"] == pytest.approx(design["phase_margin_db_throttle"])
+    assert design["phase_margin_db"] < MARGIN_PM_MIN_DEG
+    assert "speed_cap_active" in design and "vmax_kt" in design
+    assert design["elevator_lpf_tau_s"] == pytest.approx(0.08)
+    # fw_throttle_kp = 0.002 → gaz PM 53,34° ≥ 45° → nokta geçer.
+    kp002 = {**gains, "fw_throttle_kp": 0.002}
+    fixed = _structured_point_margins(result, kp002, energy)
+    assert fixed["ok"] is True and fixed["margin_ok"] is True
+    assert fixed["phase_margin_db_throttle"] == pytest.approx(53.3407332645601, abs=1e-6)
+    assert fixed["phase_margin_db_elevator"] == pytest.approx(59.0906419829293, abs=1e-6)
+    assert fixed["phase_margin_db"] == pytest.approx(fixed["phase_margin_db_throttle"])
+    assert fixed["phase_margin_db"] >= MARGIN_PM_MIN_DEG
+    # Blok özeti: structured etiketi, en dar nokta, worst_gm/worst_pm alias'ları.
+    block = _structured_margins([result], gains, energy, points)
+    assert block["method"] == "structured" and block["ok"] is False
+    assert block["worst_phase_margin_deg"] == pytest.approx(40.13066433765621, abs=1e-6)
+    assert block["worst_pm_deg"] == pytest.approx(block["worst_phase_margin_deg"])
+    assert block["worst_gain_margin_db"] == pytest.approx(100.0)
+    assert block["gain_margin_min_db"] == MARGIN_GM_MIN_DB
+    assert block["phase_margin_min_deg"] == MARGIN_PM_MIN_DEG
+    assert len(block["points"]) == 1 and block["points"][0]["ok"] is False
+    assert block["points"][0]["point"] == "point_0"
+    assert block["skipped_points"] == []
+    # Onarım: gaz kanalı merdiveni — kp 0.001 → 0.0015 (2. deneme) yeter; PM 46,91° ≥ 45°.
+    repaired = _repair_structured_gains(
+        [result], gains, energy, points, base_margins=block
+    )
+    assert repaired["ok"] is True and repaired["trials"] == 2
+    assert list(repaired["changed"].keys()) == ["fw_throttle_kp"]
+    assert tuple(repaired["changed"]["fw_throttle_kp"]) == pytest.approx((0.001, 0.0015))
+    assert repaired["gains"]["fw_throttle_kp"] == pytest.approx(0.0015)
+    assert repaired["reason"] is None
+    assert repaired["margins"]["ok"] is True
+    assert repaired["margins"]["worst_phase_margin_deg"] == pytest.approx(
+        46.91485475137446, abs=1e-6
+    )
+    assert repaired["margins"]["worst_phase_margin_deg"] >= MARGIN_PM_MIN_DEG
+    assert set(repaired["gains"]) == set(STRUCTURED_PARAMS)
+    # base_margins verilmeden de aynı sonuç (kendi özetini hesaplar).
+    repaired2 = _repair_structured_gains([result], gains, energy, points)
+    assert repaired2["ok"] is True and repaired2["changed"] == repaired["changed"]
+    # Zaten geçen marj → onarım denemesi yok.
+    no_need = _repair_structured_gains(
+        [result], kp002, energy, points, base_margins=_structured_margins([result], kp002, energy, points)
+    )
+    assert no_need["ok"] is True and no_need["trials"] == 0 and no_need["changed"] == {}
+    # Doğrusallaştırma noktası yoksa onarım yapılamaz (açık Türkçe neden).
+    empty = _repair_structured_gains([], gains, energy, points)
+    assert empty["ok"] is False and empty["trials"] == 0 and empty["changed"] == {}
+    assert "doğrusallaştırma noktası yok" in empty["reason"]
 
 
 def test_fake_structured_selection_budget_pool_and_no_mutation(fake_sim) -> None:
@@ -343,59 +503,126 @@ def test_fake_structured_selection_budget_pool_and_no_mutation(fake_sim) -> None
     # Girdi mutasyona uğramaz.
     assert plane == plane_before and base == base_before
 
-    # Bütçe: Aşama 1 parça çağrısı ≤ 96; Aşama 2 LQR değerlendirmesi 4 çağrı.
+    # Bütçe (W12.1): Aşama 1 ≤ 108 parça çağrısı (arama 102 + marj onarımı 6);
+    # Aşama 2 LQR değerlendirmesi 6 çağrı (3 descent + 3 flare).
     s1 = result["stage1"]
-    assert 1 <= s1["segment_calls"] <= SEGMENT_CALL_BUDGET
-    assert result["stage2"]["segment_calls"] == 4
+    assert 1 <= s1["segment_calls"] <= SEGMENT_CALL_BUDGET == 108
+    assert s1["segment_calls"] == 108
+    assert result["stage2"]["segment_calls"] == 6
     assert len(fake.segment_calls) == s1["segment_calls"] + result["stage2"]["segment_calls"]
-    # Havuz kimlikleri: 2 descent + 2 flare; senaryo tohumu 1003 (seed=3).
+    # Havuz kimlikleri (W12.1): 3 descent + 3 flare, sensor_noise dâhil; tohum 1003.
     assert s1["tuning_scenario_seed"] == 1003
     assert s1["tuning_pool"] == {
         "seed": 1003,
-        "descent": ["m1003-000003", "m1003-000004"],
-        "flare": ["m1003-000004", "m1003-000010"],
+        "descent": ["m1003-000003", "m1003-000004", "m1003-900003"],
+        "flare": ["m1003-000004", "m1003-000010", "m1003-000009"],
+        "sensor_noise": [
+            "m1003-000004", "m1003-900003", "m1003-000004", "m1003-000009",
+        ],
     }
-    assert set(s1["segments"]) == {"descent_0", "descent_1", "flare_0", "flare_1"}
+    # 6 parça: 3 descent + 3 flare (descent_2 klon sensor_noise / approach / 0.6).
+    assert set(s1["segments"]) == {
+        "descent_0", "descent_1", "descent_2", "flare_0", "flare_1", "flare_2",
+    }
     for name, segment in s1["segments"].items():
         assert "elapsed_s" not in segment, f"{name}: elapsed_s segment kopyasında olmamalı"
-    assert set(s1["scores"]) == {"descent_0", "descent_1", "flare_0", "flare_1"}
-    # İlk dört çağrı taban değerlendirmesi: 2 descent + 2 flare, flare_authority=twin + eg bloğu.
-    first_pool = fake.segment_calls[:4]
-    assert [c["kind"] for c in first_pool] == ["descent", "descent", "flare", "flare"]
+    assert set(s1["scores"]) == {
+        "descent_0", "descent_1", "descent_2", "flare_0", "flare_1", "flare_2",
+    }
+    # stage1.scenarios: 6 kayıt; descent_2 klon (cloned True, pool_index None).
+    assert [item["name"] for item in s1["scenarios"]] == [
+        "descent_0", "descent_1", "descent_2", "flare_0", "flare_1", "flare_2",
+    ]
+    assert s1["scenarios"][2]["scenario_id"] == "m1003-900003"
+    assert s1["scenarios"][2]["cloned"] is True and s1["scenarios"][2]["pool_index"] is None
+    assert s1["scenarios"][2]["noise_onset_phase"] == "approach"
+    assert s1["scenarios"][2]["noise_severity"] == pytest.approx(0.6)
+    assert s1["scenarios"][2]["sensor_noise"] is True
+    assert all(item["cloned"] is False for i, item in enumerate(s1["scenarios"]) if i != 2)
+    # İlk altı çağrı taban değerlendirmesi: 3 descent + 3 flare, flare_authority=twin + eg.
+    first_pool = fake.segment_calls[:6]
+    assert [c["kind"] for c in first_pool] == [
+        "descent", "descent", "descent", "flare", "flare", "flare",
+    ]
     assert [c["scenario_id"] for c in first_pool] == [
         "m1003-000003",
         "m1003-000004",
+        "m1003-900003",
         "m1003-000004",
         "m1003-000010",
+        "m1003-000009",
     ]
     first_def = first_pool[0]["autopilot_def"]
     assert first_def["flare_authority"] == "twin"
     assert first_def["energy_guidance"]["mode"] == "w12"
-    assert len(first_def["energy_guidance"]) == 32  # mode + 31 parametre
+    assert len(first_def["energy_guidance"]) == 36  # mode + 35 parametre (W12.1)
     for key in ENERGY_PARAMS:
         assert key in first_def["energy_guidance"]
     # Aday tanımların hepsi aynı uçak tanımını alır.
     assert all(call["aircraft_def"] == plane for call in fake.segment_calls)
 
+    # Aşama 1 marj onarımı (W12.1): gaz kanalı PM 45°'nin altında → _repair_structured_gains
+    # kp/ki merdiveniyle düzeltir (bu fake modelde fw_throttle_ki 0.0004→0.0002, 9 deneme).
+    repair = s1["margin_repair"]
+    assert repair["attempted"] is True and repair["applied"] is True
+    assert repair["margin_ok"] is True and repair["reason"] is None
+    assert repair["trials"] == 9
+    assert list(repair["changed"].keys()) == ["fw_throttle_ki"]
+    assert tuple(repair["changed"]["fw_throttle_ki"]) == pytest.approx((0.0004, 0.0002))
+    assert repair["segment_calls"] == 6
+    assert s1["gains"]["fw_throttle_ki"] == pytest.approx(0.0002)
+    assert result["autopilot_def"]["gains"]["fw_throttle_ki"] == pytest.approx(0.0002)
+    assert repair["objective_before"] == pytest.approx(s1["objective"])
+    assert repair["objective_after"] == pytest.approx(s1["objective"])
+    # Seçilen yöntem structured → margins = structured bloğu (stage1_margins aynı);
+    # LQR marjları ayrı blokta (stage2_margins, ok).
+    s1m = result["stage1_margins"]
+    s2m = result["stage2_margins"]
+    assert result["margins"] == s1m
+    assert result["margins"]["method"] == "structured"
+    assert s1m["method"] == "structured" and s2m["method"] == "lqr"
+    assert s1m["ok"] is True and s2m["ok"] is True
+    assert result["margins"]["worst_gain_margin_db"] == pytest.approx(100.0)
+    assert s1m["worst_phase_margin_deg"] == pytest.approx(54.552487913748124, abs=1e-6)
+    assert s1m["worst_pm_deg"] == pytest.approx(s1m["worst_phase_margin_deg"])
+    assert s1m["worst_gm_db"] == pytest.approx(100.0)
+    assert s1m["worst_gain_margin_db"] >= MARGIN_GM_MIN_DB
+    assert s1m["worst_phase_margin_deg"] >= MARGIN_PM_MIN_DEG
+    assert s1m["gain_margin_min_db"] == MARGIN_GM_MIN_DB
+    assert s1m["phase_margin_min_deg"] == MARGIN_PM_MIN_DEG
+    assert s2m["worst_phase_margin_deg"] == pytest.approx(75.4635710302294, abs=1e-6)
+    assert len(s1m["points"]) == 5 and s1m["skipped_points"] == []
+    point0 = s1m["points"][0]
+    assert point0["point"] == "point_0" and point0["alt_ft"] == 8000.0
+    assert point0["vc_kt"] == 300.0 and point0["ok"] is True and point0["stable"] is True
+    # Kanal başına: elevator PM 59,09°, gaz (throttle) PM 54,58° → nokta marjı
+    # en dar kanal (gaz) = 54,58° ≥ 45°; iki kanalın kazanç marjı da 100 dB.
+    assert point0["phase_margin_db_elevator"] == pytest.approx(59.09064349673518, abs=1e-6)
+    assert point0["phase_margin_db_throttle"] == pytest.approx(54.580663796445734, abs=1e-6)
+    assert point0["phase_margin_db"] == pytest.approx(point0["phase_margin_db_throttle"])
+    assert point0["gain_margin_db"] == pytest.approx(100.0)
+    assert point0["gain_margin_db_elevator"] == pytest.approx(100.0)
+    assert point0["gain_margin_db_throttle"] == pytest.approx(100.0)
     # Aşama 2: 5 nokta, marjlar geçer, LQR tasarımı 5 noktada ok (ama seçilmedi).
     assert len(fake.linear_calls) == 1
     assert fake.linear_calls[0]["points"] == [dict(point) for point in LINEAR_POINTS]
-    assert result["margins"]["ok"] is True
-    assert result["margins"]["worst_gain_margin_db"] >= MARGIN_GM_MIN_DB
-    assert result["margins"]["worst_phase_margin_deg"] >= MARGIN_PM_MIN_DEG
-    assert result["margins"]["gain_margin_min_db"] == MARGIN_GM_MIN_DB
-    assert result["margins"]["phase_margin_min_deg"] == MARGIN_PM_MIN_DEG
-    assert len(result["margins"]["points"]) == 5
-    assert result["margins"]["skipped_points"] == []
+    assert len(s2m["points"]) == 5 and s2m["skipped_points"] == []
+    assert s2m["points"][0]["ok"] is True and s2m["points"][0]["stable"] is True
+    assert s2m["points"][0]["gain_margin_db"] == pytest.approx(100.0)
+    assert s2m["points"][0]["phase_margin_db"] == pytest.approx(75.4635710302294, abs=1e-6)
+    assert s2m["points"][0]["phase_margin_db_throttle"] == pytest.approx(
+        s2m["points"][0]["phase_margin_db"]
+    )
     assert result["stage2"]["points_ok"] == 5 and result["stage2"]["points_total"] == 5
     assert len(result["trim_points"]) == 5
     assert result["trim_points"][0]["alt_ft"] == 8000.0
     assert result["trim_points"][0]["vc_kt"] == 300.0
     assert result["trim_points"][0]["trim"]["theta_deg"] == 2.5
     assert "modes" not in result["trim_points"][0]
-    # Çıktı şekli.
+    # Çıktı şekli (W12.1: + stage1_margins, stage2_margins).
     for key in ("ok", "autopilot_def", "method", "margins", "trim_points", "reasons",
-                "stage1", "stage2", "objective", "elapsed_s"):
+                "stage1", "stage2", "objective", "elapsed_s",
+                "stage1_margins", "stage2_margins"):
         assert key in result, key
     assert result["elapsed_s"] >= 0.0
     assert isinstance(json.dumps(result), str)
@@ -442,27 +669,58 @@ def test_fake_lqr_selected_when_beats_stage1(fake_sim) -> None:
     ]
     assert out_def["flare_authority"] == "twin"
     assert _autopilot_schema_errors(out_def) == []
-    # LQR değerlendirmesi 4 parça çağrısıdır (2 descent + 2 flare).
-    assert result["stage2"]["segment_calls"] == 4
-    assert len(fake.segment_calls) == result["stage1"]["segment_calls"] + 4
+    # LQR değerlendirmesi 6 parça çağrısıdır (W12.1: 3 descent + 3 flare).
+    assert result["stage2"]["segment_calls"] == 6
+    assert len(fake.segment_calls) == result["stage1"]["segment_calls"] + 6
     assert result["objective"]["stage2"] < result["stage1"]["objective"]
+    # Seçilen yöntem lqr → margins = LQR bloğu; stage1_margins structured ayrı kalır.
+    assert result["margins"] == result["stage2_margins"]
+    assert result["margins"]["method"] == "lqr"
+    assert result["stage1_margins"]["method"] == "structured"
+    assert result["stage1_margins"]["ok"] is True
+    assert result["stage2_margins"]["worst_phase_margin_deg"] == pytest.approx(
+        75.4635710302294, abs=1e-6
+    )
+    assert result["margins"]["worst_phase_margin_deg"] >= MARGIN_PM_MIN_DEG
+    assert result["margins"]["worst_gain_margin_db"] >= MARGIN_GM_MIN_DB
 
 
 def test_fake_lqr_not_selected_when_margins_fail(fake_sim) -> None:
-    fake = fake_sim(lqr_penalty=-5.0, unstable=True)  # marj şartı geçmez → LQR seçilmez
+    """W12.1 anlamı: unstable A'da LQR marjı düşer → structured seçilir, ok=True."""
+    fake = fake_sim(lqr_penalty=-5.0, unstable=True)  # LQR marj şartı geçmez
     result = synthesize_autopilot(_aircraft(), _base_autopilot(), seed=3)
-    assert result["ok"] is False
+    # LQR elenir ama yapısal (structured) otopilot marjları geçer → sentez BAŞARILI.
+    assert result["ok"] is True
     assert result["method"] == "structured"
-    assert result["margins"]["ok"] is False
-    assert len(result["margins"]["points"]) == 5
-    assert all(not point["ok"] for point in result["margins"]["points"])
-    assert result["margins"]["worst_gain_margin_db"] < MARGIN_GM_MIN_DB
-    assert result["stage2"]["margin_ok"] is False
     assert result["stage2"]["selected"] is False
+    assert result["stage2"]["margin_ok"] is False
     assert result["stage2"]["objective"] is None  # marj geçmeyince LQR koşulmaz
+    assert result["objective"]["selected"] == pytest.approx(result["stage1"]["objective"])
+    assert result["objective"]["stage2"] is None
+    # Seçilen yöntemin marjları (structured): tüm noktalar geçer, en dar PM 46,18°.
+    assert result["margins"] == result["stage1_margins"]
+    assert result["margins"]["method"] == "structured"
+    assert result["margins"]["ok"] is True
+    assert len(result["margins"]["points"]) == 5
+    assert all(point["ok"] for point in result["margins"]["points"])
+    assert result["margins"]["worst_gain_margin_db"] == pytest.approx(100.0)
+    assert result["margins"]["worst_phase_margin_deg"] == pytest.approx(
+        46.18354260630909, abs=1e-6
+    )
+    assert result["margins"]["worst_phase_margin_deg"] >= MARGIN_PM_MIN_DEG
+    # LQR marjları ayrı blokta ve ŞARTI GEÇMİYOR (GM −8,17 dB < 6 dB).
+    s2m = result["stage2_margins"]
+    assert s2m["method"] == "lqr" and s2m["ok"] is False
+    assert len(s2m["points"]) == 5
+    assert all(not point["ok"] for point in s2m["points"])
+    assert s2m["worst_gain_margin_db"] == pytest.approx(-8.171604950699379, abs=1e-6)
+    assert s2m["worst_gain_margin_db"] < MARGIN_GM_MIN_DB
+    assert result["stage2"]["points_ok"] == 5 and result["stage2"]["points_total"] == 5
     assert "gain_schedule" not in result["autopilot_def"]
     assert result["autopilot_def"]["energy_guidance"]["mode"] == "w12"
-    assert any("Marj şartı" in text for text in result["reasons"])
+    assert any(
+        "marj şartı geçmedi" in text.lower() for text in result["reasons"]
+    ), result["reasons"]
     assert "Marj şartı geçmedi; LQR seçilmedi" in result["stage2"]["reason"]
     assert len(fake.segment_calls) == result["stage1"]["segment_calls"]  # Aşama 2 parça çağrısı yok
 
@@ -568,7 +826,54 @@ def test_sim_real_linearize_one_point_margins() -> None:
     )
 
 
-# ------------------------------------------------------------------ gerçek sentez (ağır: ~103 s)
+@pytest.mark.sim
+def test_sim_structured_point_margins_throttle_pm_and_repair() -> None:
+    """W12.1 gerçek nokta: varsayılan gaz PM < 45° → onarım; kp=0.002 → PM ≥ 45°."""
+    pytest.importorskip("jsbsim")
+    from airframe.definition import default_aircraft_definition
+    from px4_twin.controller import _EG_DEFAULTS
+    from runner_jsbsim.linear import linearize_aircraft
+
+    plane = default_aircraft_definition().to_dict()
+    point = {"alt_ft": 8000.0, "vc_kt": 300.0}
+    result = linearize_aircraft(plane, [point])[0]
+    assert result["ok"] is True, result.get("reason")
+    gains = {key: float(DEFAULT_AUTOPILOT_DEF["gains"][key]) for key in STRUCTURED_PARAMS}
+    energy = {key: float(value) for key, value in _EG_DEFAULTS.items()}
+    # Varsayılan fw_throttle_kp=0.001: gaz kanalı PM ~33,7° < 45° → marj şartı geçmez.
+    base_design = _structured_point_margins(result, gains, energy)
+    assert base_design["ok"] is True and base_design["stable"] is True
+    assert base_design["margin_ok"] is False
+    assert base_design["phase_margin_db"] == pytest.approx(
+        base_design["phase_margin_db_throttle"]
+    )
+    assert base_design["phase_margin_db_throttle"] == pytest.approx(33.699, abs=0.05)
+    assert base_design["phase_margin_db"] < MARGIN_PM_MIN_DEG
+    assert base_design["phase_margin_db_elevator"] >= MARGIN_PM_MIN_DEG
+    assert base_design["gain_margin_db"] >= MARGIN_GM_MIN_DB
+    base_block = _structured_margins([result], gains, energy, [point])
+    assert base_block["ok"] is False and base_block["method"] == "structured"
+    assert base_block["worst_phase_margin_deg"] < MARGIN_PM_MIN_DEG
+    # Onarım (gaz kanalı merdiveni): ilk geçen aday ≥ 45° PM verir.
+    repaired = _repair_structured_gains(
+        [result], gains, energy, [point], base_margins=base_block
+    )
+    assert repaired["ok"] is True and repaired["trials"] >= 1 and repaired["changed"]
+    assert repaired["margins"]["ok"] is True
+    assert repaired["margins"]["worst_phase_margin_deg"] >= MARGIN_PM_MIN_DEG
+    assert repaired["margins"]["worst_gain_margin_db"] >= MARGIN_GM_MIN_DB
+    assert repaired["margins"]["worst_phase_margin_deg"] > base_block["worst_phase_margin_deg"]
+    # fw_throttle_kp = 0.002 doğrudan geçer: gaz PM ~53,1° ≥ 45°, elevator ~103°.
+    kp002 = {**gains, "fw_throttle_kp": 0.002}
+    fixed = _structured_point_margins(result, kp002, energy)
+    assert fixed["ok"] is True and fixed["margin_ok"] is True
+    assert fixed["phase_margin_db_throttle"] == pytest.approx(53.132, abs=0.05)
+    assert fixed["phase_margin_db_throttle"] >= MARGIN_PM_MIN_DEG
+    assert fixed["phase_margin_db_elevator"] >= MARGIN_PM_MIN_DEG
+    assert fixed["gain_margin_db"] >= MARGIN_GM_MIN_DB
+
+
+# ------------------------------------------------------------------ gerçek sentez (ağır: ~127 s)
 
 
 @pytest.mark.slow
@@ -595,10 +900,24 @@ def test_real_synthesis_default_aircraft_seed0() -> None:
     assert margins["worst_phase_margin_deg"] >= MARGIN_PM_MIN_DEG
     assert len(margins["points"]) == 5
     s1 = result["stage1"]
-    assert 1 <= s1["segment_calls"] <= SEGMENT_CALL_BUDGET
+    assert 1 <= s1["segment_calls"] <= SEGMENT_CALL_BUDGET == 108
     assert s1["tuning_scenario_seed"] == 1000
-    assert s1["tuning_pool"]["descent"] == ["m1000-000003", "m1000-000004"]
-    assert s1["tuning_pool"]["flare"] == ["m1000-000004", "m1000-000010"]
+    # W12.1 havuzu: 3 descent + 3 flare (sensor_noise dâhil).
+    assert s1["tuning_pool"]["descent"] == [
+        "m1000-000003", "m1000-000004", "m1000-000009",
+    ]
+    assert s1["tuning_pool"]["flare"] == [
+        "m1000-000004", "m1000-000010", "m1000-000011",
+    ]
+    assert s1["tuning_pool"]["seed"] == 1000
+    assert len(s1["tuning_pool"]["sensor_noise"]) == 4
+    assert [item["name"] for item in s1["scenarios"]] == [
+        "descent_0", "descent_1", "descent_2", "flare_0", "flare_1", "flare_2",
+    ]
+    assert "margin_repair" in s1
+    assert result["stage1_margins"]["method"] == "structured"
+    assert result["stage2_margins"]["method"] == "lqr"
+    assert result["margins"]["method"] == result["method"]
     assert len(result["trim_points"]) == 5
     assert all(point["ok"] for point in result["trim_points"])
     assert result["elapsed_s"] < 600.0

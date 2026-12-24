@@ -15,8 +15,9 @@ Kapsam:
   eden runner'a geçirir, eski (kabul etmeyen) runner'a geçirmez.
 * W12 D1: motor yaması bandı toplam itkiye göredir — sözleşme örneği
   ``AircraftDefinition.example()`` 2×76000 N = 152 kN (1.178) bant içidir,
-  motor yaması uygulanır (motor-başı 0.589147); tek motor 76000 N (0.589)
-  bant dışıdır, yalnız motor yaması atlanır ve neden kayda geçer.
+  motor yaması uygulanır (motor-başı 0.589147); W12.1: bant 0.30–1.60 →
+  tek motor 76000 N (0.589) da bant içidir; bant dışı örnek tek motor
+  20000 N'dir (0.155) — yalnız motor yaması atlanır ve neden kayda geçer.
 * Entegrasyon: gerçek ``export_f16_variant`` (VLM) + gerçek ``run_flight``
   (jsbsim) tek senaryoda; süre makul tutulur (tek uçuş, önbellek tmp dizin).
 
@@ -598,22 +599,26 @@ def test_example_definition_engine_patch_applied_in_band(
     assert "engine_patch_skip_reason" not in entry2
 
 
-def test_single_engine_76000_definition_engine_patch_skipped_explicitly(
+def test_single_engine_20000_definition_engine_patch_skipped_explicitly(
     variant_cache: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Bant dışı örnek: tek motor 76000 N (toplam 0.589) → yalnız motor yaması atlanır."""
+    """Bant dışı örnek: tek motor 20000 N (toplam 0.155) → yalnız motor yaması atlanır.
+
+    W12.1: bant 0.30–1.60 olduğundan 1×76000 N (0.589) artık bant İÇİdir
+    (yama uygulanır); dışarıda kalan örnek 1×20000 N'dir.
+    """
     from airframe.definition import AircraftDefinition
 
     calls = _patch_export(monkeypatch)
     single = AircraftDefinition.example().to_dict()
-    single["aircraft_id"] = "jet_single_76000"
-    single["engine"] = {"type": "turbofan", "count": 1, "max_thrust_n": 76000.0}
+    single["aircraft_id"] = "jet_single_20000"
+    single["engine"] = {"type": "turbofan", "count": 1, "max_thrust_n": 20000.0}
     entry = prepare_aircraft_variant(single)
     assert calls["export"][0]["engine_patch"] is False  # bant dışı → yama istenmez
     assert calls["export"][0]["aero_scaling"] is True
     assert entry["engine_patch"] is False
     assert "thrust_scale bant dışı" in entry["engine_patch_skip_reason"]
-    assert "toplam=1×76000.0 N" in entry["engine_patch_skip_reason"]
+    assert "toplam=1×20000.0 N" in entry["engine_patch_skip_reason"]
     assert "engine_patch" not in entry["manifest"]  # motor dosyası yamalanmadı
     assert "engine_patch_applied" in entry["manifest"]["variant_cache"]
     assert entry["manifest"]["variant_cache"]["engine_patch_requested"] is True
@@ -622,7 +627,7 @@ def test_single_engine_76000_definition_engine_patch_skipped_explicitly(
     # Model yine varyant dizininden yüklenecek (stok f16 değil).
     fake = _FakeJsbsim(empty_weight_lbs=_kg_to_lbs(6400.0))
     fdm, *_ = _setup_fdm(fake, _scenario(), entry)
-    assert ("load_model", "jet_single_76000", False) in fdm.calls
+    assert ("load_model", "jet_single_20000", False) in fdm.calls
     assert not any(call[:2] == ("load_model", "f16") for call in fdm.calls)
 
 

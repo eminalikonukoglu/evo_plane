@@ -234,7 +234,13 @@ def summarize(
       olmayan uçuşta 0.0 kalır (yeni bir alan değildir; ``touchdown``
       bloğunun yokluğu temas olmadığını gösterir).
     * ``speed_track_rms_kt`` — hava fazlarında (1–5; kalkış/yer fazı 0 hariç,
-      temas sonrası rollout hariç) ``vc − vc_hedef(profil)`` RMS'i (kt).
+      temas sonrası rollout hariç) **TAS (``vt``) − sürekli faz rampası** RMS'i
+      (kt); W12.1: otopilot faz hız hedeflerini TAS olarak uyguladığından
+      ölçülen hız TAS'tır (``vt_kt = vt_fps / KT2FPS``; eski CAS/``vc``
+      karşılaştırması seyirde CAS/TAS ≈ 0.74 farkından ~80 kt sabit hata
+      veriyordu) ve hedef her fazda sürekli doğrusal referans rampasıdır —
+      ``target_k(t) = spd[k−1] + (spd[k] − spd[k−1]) · clamp((t −
+      phase_start[k]) / duration_k, 0, 1)`` (basamak hedef değil).
     * ``alt_track_rms_ft`` — aynı fazlarda ``alt − irtifa_hedefi(profil)``
       RMS'i (ft).
     * ``control_saturation_frac`` — kontrol adımlarının herhangi bir ana

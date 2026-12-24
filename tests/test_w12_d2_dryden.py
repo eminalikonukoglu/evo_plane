@@ -173,10 +173,13 @@ def test_length_scale_refresh_at_low_altitude_keeps_finite() -> None:
 # ------------------------------------------------------------------ gerçek uçuş (sim)
 
 
-PIN_APPROACH_TD_KT = 182.8
-PIN_APPROACH_SINK_MS = 0.491
-PIN_APPROACH_MAX_G = 2.0534
-PIN_APPROACH_TD_ERROR_KT = 32.75
+# W12.1: varsayılan tek motor 129000 N + dürüst iniş ölçümü (WOW/grace/TAS) →
+# m44-000000 taban otopilot yaklaşma pini: 182,8→182,9 kt; batış 0,491→0,666 m/s;
+# max G 2,0534→2,0103; temas hızı hatası 32,75→32,91 kt.
+PIN_APPROACH_TD_KT = 182.9
+PIN_APPROACH_SINK_MS = 0.666
+PIN_APPROACH_MAX_G = 2.0103
+PIN_APPROACH_TD_ERROR_KT = 32.91
 
 
 def _strip_timing(result: dict[str, Any]) -> dict[str, Any]:
@@ -203,7 +206,7 @@ def test_sim_approach_legacy_pin_and_turbulence_determinism() -> None:
     assert legacy["sink_rate_ms"] == pytest.approx(PIN_APPROACH_SINK_MS)
     assert legacy["max_g"] == pytest.approx(PIN_APPROACH_MAX_G)
     assert legacy["td_speed_error_kt"] == pytest.approx(PIN_APPROACH_TD_ERROR_KT)
-    assert legacy["outcome_ok"] is False  # +32,75 kt > 15 kt sınırı (taban otopilot)
+    assert legacy["outcome_ok"] is False  # +32,9 kt > 15 kt sınırı (taban otopilot)
     assert "temas hızı hatası" in str(legacy["reason"])
 
     # Blok yokken (dönüşümsüz kopya) sonuç aynı — eski yol bayt-eşit.

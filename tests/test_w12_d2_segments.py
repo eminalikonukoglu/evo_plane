@@ -148,10 +148,13 @@ def test_sim_four_segments_shape_types_and_determinism() -> None:
 
     approach = results["approach"]
     assert approach["touchdown"] is True
-    assert approach["touchdown_speed_kt"] == pytest.approx(182.8)
-    assert approach["td_speed_error_kt"] == pytest.approx(32.75)
-    assert approach["sink_rate_ms"] == pytest.approx(0.491)
-    assert approach["max_g"] == pytest.approx(2.0534)
+    # W12.1 (varsayılan tek motor 129000 N + dürüst iniş ölçümü): m44-000000
+    # ile taban otopilot pini: 182,8→182,9 kt; hata 32,75→32,91 kt; batış
+    # 0,491→0,666 m/s; max G 2,0534→2,0103.
+    assert approach["touchdown_speed_kt"] == pytest.approx(182.9)
+    assert approach["td_speed_error_kt"] == pytest.approx(32.91)
+    assert approach["sink_rate_ms"] == pytest.approx(0.666)
+    assert approach["max_g"] == pytest.approx(2.0103)
     assert approach["outcome_ok"] is False
     assert "temas hızı hatası" in str(approach["reason"])
 

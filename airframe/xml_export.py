@@ -61,8 +61,10 @@ motor dosyası (``engine/F100-PW-229.xml``) aynen kopyalanır; bu kapı tanımı
 itki kollarını **motor dosyasına yazar**: ``milthrust``/``maxthrust`` motor
 başına ``per_engine_thrust_scale = thrust_scale / count`` çarpanıyla
 (``thrust_scale = count × max_thrust_n / Gen0_129000_N`` toplam ölçek; bant
-0.7–1.3 bu toplam üzerinden denetlenir — ``example()`` 2×76000 N = 1.178 bant
-içi), ``tsfc``/``atsfc`` ``sfc_scale`` ile, ``bypassratio`` ise tanımın
+0.30–1.60 bu toplam üzerinden denetlenir — tek motor 76000 N = 0.589 ve
+``example()`` 2×76000 N = 1.178 ikisi de bant içi; W12.1 kullanıcı bulgusu:
+eski dar 0.7–1.3 bandı 76 kN varsayılanını dışarıda bırakıp stok 129 kN'un
+uçmasına yol açıyordu), ``tsfc``/``atsfc`` ``sfc_scale`` ile, ``bypassratio`` ise tanımın
 ``engine.spool_tau_s`` değerinden ölçülmüş FGSpoolUp yasasıyla (aşağıda)
 çevrilerek. Yama metin-düzeyi regex cerrahisidir (``_build_reset_text``
 geleneği): biçimlendirme ve yorumlar korunur, yalnız beş etiketin değeri
@@ -2044,7 +2046,13 @@ _GEN0_MAX_THRUST_N: float = float(F16_GEN0_SOURCE["engine"]["max_thrust_n"])
 #: modülün üretim doğrulaması TEK kaynak kullanır (kopya sabit yasaktır):
 #: ``thrust_scale`` stok itkiye oran, ``spool_tau_s`` N2 60→95% geçiş süresi
 #: (sn), ``sfc_scale`` tsfc/atsfc çarpanı. Gen 0 ankajında üçü de kimliktir.
-ENGINE_THRUST_SCALE_BAND: tuple[float, float] = (0.7, 1.3)
+#: W12.1 (kullanıcı bulgusu): bant 0.7–1.3 iken varsayılan tek motorlu tanım
+#: (1×76000 N → 0.589147) bant dışı sayılıyor, motor dosyası yamalanmıyor ve
+#: stok F100-PW-229 (129 kN) uçuyordu — tanım itkisi sonucu değiştirmiyordu.
+#: Fiziksel aralık 0.30–1.60 (toplam 38700–206400 N): 1×76000 = 0.589147,
+#: 2×76000 = 1.178295, 1×129000 = 1.0, 1×60000 = 0.465116, 1×48000 = 0.372093
+#: bant içi; 1×20000 = 0.155039 hâlâ bant dışı (sessiz kırpma yok, yama atlanır).
+ENGINE_THRUST_SCALE_BAND: tuple[float, float] = (0.30, 1.60)
 ENGINE_SPOOL_TAU_BAND_S: tuple[float, float] = (1.6, 2.6)
 ENGINE_SFC_SCALE_BAND: tuple[float, float] = (0.7, 1.4)
 
@@ -2087,8 +2095,10 @@ def total_thrust_scale(count: int, max_thrust_n: float) -> float:
     ``engine.max_thrust_n`` sözleşmede **motor başına** itkidir (şema:
     "Motor başına maksimum itki (newton)"); toplam itki
     ``count × max_thrust_n``'dir ve evrim bant denetimi
-    (``ENGINE_THRUST_SCALE_BAND`` 0.7–1.3) bu **toplam** oran üzerinden
-    yapılır. Örnek: ``example()`` 2 × 76000 N = 152000 N → 1.178 (bant içi).
+    (``ENGINE_THRUST_SCALE_BAND`` 0.30–1.60; W12.1) bu **toplam** oran
+    üzerinden yapılır. Örnek: ``example()`` 2 × 76000 N = 152000 N → 1.178
+    (bant içi); varsayılan tek motor 1 × 76000 N → 0.589 (bant içi; W12.1
+    öncesi 0.7–1.3 bandında dışarıdaydı ve stok 129 kN uçuyordu).
     Motor dosyasına yazılan motor-başı ölçek ``total_thrust_scale / count``
     (= ``max_thrust_n / 129000``)'tur.
 
@@ -2311,8 +2321,9 @@ def engine_patch_blocker(
     """Motor itki yaması bu tanımla uygulanabilir mi? Uygulanamazsa Türkçe neden.
 
     Bant kurallarının **tek kaynağı** (``ENGINE_THRUST_SCALE_BAND`` toplam itki
-    ölçeği ``total_thrust_scale(count, max_thrust_n)`` üzerinden,
-    ``ENGINE_SPOOL_TAU_BAND_S``, ``ENGINE_SFC_SCALE_BAND``, yalnız turbofan):
+    ölçeği ``total_thrust_scale(count, max_thrust_n)`` üzerinden — W12.1:
+    0.30–1.60, toplam 38700–206400 N; ``ENGINE_SPOOL_TAU_BAND_S``,
+    ``ENGINE_SFC_SCALE_BAND``, yalnız turbofan):
     ``_engine_patch_values`` bant dışında ``ValueError`` fırlatır;
     ``aircraft_xml.export_jsbsim_aircraft`` aynı engeli görünce yamayı atlar,
     stok motoru kopyalar ve nedeni rapora yazar (sessiz kırpma yok).
@@ -2365,7 +2376,8 @@ def _engine_patch_values(
     ``count`` verilmezse ``parsed.engine.count`` kullanılır (opsiyonel override
     geriye uyumlu API'dir). Toplam itki ölçeği ``total_thrust_scale(count,
     max_thrust_n) = count × max_thrust_n / 129000`` üzerinden bant denetlenir
-    (W10-PHYS: ``example()`` 2×76000 N → 1.178 bant içi); dönen
+    (W10-PHYS: ``example()`` 2×76000 N → 1.178 bant içi; W12.1: bant
+    0.30–1.60, tek motor 76000 N → 0.589 da bant içi); dönen
     ``thrust_scale`` bu **toplam** ölçektir. Motor dosyasına yazılan motor-başı
     ölçek ``thrust_scale / count``'tur. Bant kuralları
     ``engine_patch_blocker`` ile tek kaynaktan gelir.
@@ -2513,7 +2525,7 @@ def _write_engine_patch(
         "notes": [
             (
                 "thrust_scale = count × max_thrust_n / 129000 N (TOPLAM; bant "
-                "0.7–1.3 bu oran üzerinden denetlenir)"
+                "0.30–1.60 bu oran üzerinden denetlenir)"
             ),
             (
                 "motor dosyasına motor-başı ölçek yazılır: "
@@ -2580,7 +2592,7 @@ def export_engine_patch(
 
     Raises:
         ValueError: ``engine.type`` turbofan değilse, ``count`` geçersizse,
-            bir kol evrim bandının (thrust_scale 0.7-1.3; τ 1.6-2.6 sn; sfc
+            bir kol evrim bandının (thrust_scale 0.30-1.60; τ 1.6-2.6 sn; sfc
             0.7-1.4) dışındaysa, turbine şablonu bulunamazsa ya da şablon
             beklenmedikse (Türkçe mesaj).
         KeyError: Sözlük tanımda zorunlu alan eksikse (Türkçe mesaj).
@@ -2922,8 +2934,9 @@ def export_f16_variant(
     olduğundan itki kolları bu dosyaya **motor başına** yazılır:
     ``milthrust``/``maxthrust`` ``per_engine_thrust_scale = thrust_scale /
     count`` çarpanıyla (``thrust_scale = count × max_thrust_n / 129000 N``
-    toplam ölçek; bant 0.7–1.3 toplam üzerinden — ``example()`` 2×76000 N =
-    1.178 bant içi, motor-başı 0.589), ``tsfc``/``atsfc`` ``sfc_scale`` ile,
+    toplam ölçek; bant 0.30–1.60 toplam üzerinden — ``example()`` 2×76000 N =
+    1.178 bant içi, tek motor 76000 N = 0.589 da bant içi (W12.1), motor-başı
+    0.589; 1×20000 N = 0.155 bant dışı), ``tsfc``/``atsfc`` ``sfc_scale`` ile,
     ``bypassratio`` tanımın ``engine.spool_tau_s``'inden ölçülmüş FGSpoolUp
     yasasıyla (modül docstring'inde). Yama metin-düzeyi cerrahidir; kimlikte
     (Gen 0: count=1, ölçek 1, ``spool_tau_s``/``sfc_scale`` ``None``) motor

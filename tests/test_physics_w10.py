@@ -196,10 +196,20 @@ def test_total_thrust_scale_count_semantics_and_band() -> None:
     assert total_thrust_scale(2, 76000.0) == pytest.approx(152000.0 / 129000.0)
     assert total_thrust_scale(2, 64500.0) == pytest.approx(1.0)
     low, high = ENGINE_THRUST_SCALE_BAND
-    assert (low, high) == (0.7, 1.3)
+    # W12.1: bant 0.30–1.60 (toplam 38 700–206 400 N) — 1×76000 N (0.589) artık
+    # bant İÇİ (motor yaması uygulanır); dışarıda kalan örnek 1×20000 N (0.155).
+    assert (low, high) == (0.30, 1.60)
     in_band = total_thrust_scale(2, 76000.0)
-    assert low <= in_band <= high  # example() artık bant İÇİ
-    assert not (low <= total_thrust_scale(1, 76000.0) <= high)  # tek motor 76k dışı
+    assert low <= in_band <= high  # example() bant İÇİ
+    assert low <= total_thrust_scale(1, 76000.0) <= high  # tek motor 76k bant İÇİ
+    assert total_thrust_scale(1, 76000.0) == pytest.approx(76000.0 / 129000.0)
+    assert total_thrust_scale(1, 20000.0) == pytest.approx(20000.0 / 129000.0)
+    assert not (low <= total_thrust_scale(1, 20000.0) <= high)  # 1×20k bant dışı
+    assert not (low <= total_thrust_scale(1, 12000.0) <= high)  # flying_wing preseti dışı
+    assert low <= total_thrust_scale(1, 60000.0) <= high  # 0.465
+    assert low <= total_thrust_scale(1, 48000.0) <= high  # 0.372
+    assert low <= total_thrust_scale(1, 129000.0) <= high  # 1.0
+    assert not (low <= total_thrust_scale(1, 38700.0 * 0.99) <= high)  # alt sınır altı
 
     for bad_count in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="engine.count"):
@@ -1109,9 +1119,10 @@ def test_engine_count_single_identity_and_export_engine_patch_compat(tmp_path: P
     assert half_engine["values"]["milthrust"] == pytest.approx(8900.0)
     assert half_engine["values"]["maxthrust"] == pytest.approx(14500.0)
 
-    # Tek motor 76000 N (toplam 0.589) bant dışı → motor yaması ValueError.
+    # Tek motor 20000 N (toplam 0.155) bant dışı → motor yaması ValueError.
+    # (W12.1: 1×76000 N = 0.589 artık bant İÇİ; dışarıda kalan örnek 1×20000 N.)
     single_weak = replace(
-        anchor, engine=Engine(type="turbofan", count=1, max_thrust_n=76000.0)
+        anchor, engine=Engine(type="turbofan", count=1, max_thrust_n=20000.0)
     )
     with pytest.raises(ValueError, match="thrust_scale bant dışı"):
         export_f16_variant(
@@ -1121,6 +1132,24 @@ def test_engine_count_single_identity_and_export_engine_patch_compat(tmp_path: P
             aero_scaling=False,
             engine_patch=True,
         )
+    # Tek motor 76000 N (0.589) artık bant içi → motor yaması uygulanır.
+    single_76k = replace(
+        anchor, engine=Engine(type="turbofan", count=1, max_thrust_n=76000.0)
+    )
+    report_76k = export_f16_variant(
+        single_76k,
+        tmp_path / "single_76k",
+        reset_name="gen_variant",
+        aero_scaling=False,
+        engine_patch=True,
+    )
+    assert verify_variant(report_76k) is True
+    assert report_76k["engine_patch"]["identity"] is False
+    assert report_76k["engine_patch"]["thrust_scale"] == pytest.approx(76000.0 / 129000.0)
+    assert report_76k["engine_patch"]["per_engine_thrust_scale"] == pytest.approx(
+        76000.0 / 129000.0
+    )
+    assert report_76k["engine_patch"]["total_thrust_n"] == pytest.approx(76000.0)
     with pytest.raises(ValueError, match="thrust_scale bant dışı"):
         export_engine_patch(anchor, tmp_path / "bad_override", count=2)
 

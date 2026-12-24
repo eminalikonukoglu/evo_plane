@@ -42,7 +42,9 @@ from orchestrator.run0 import evolve_generation
 from px4_twin.controller import DEFAULT_GAINS
 from px4_twin.evolve import GAIN_TARGET_MAP
 from runner_jsbsim.flight import (
+    LANDING_GRACE_HDOT_FPS,
     LANDING_GRACE_MAX_AGL_FT,
+    LANDING_GRACE_ROLLOUT_S,
     LANDING_GRACE_S,
     MISSION_END_S,
     _landing_grace_active,
@@ -69,8 +71,12 @@ def _grace_state(**overrides: Any) -> dict[str, Any]:
 
 
 def test_landing_grace_constants() -> None:
-    assert LANDING_GRACE_S == pytest.approx(30.0)
-    assert LANDING_GRACE_MAX_AGL_FT == pytest.approx(500.0)
+    # W12.1 iniş penceresi: grace 30→60 sn, AGL 500→1500 ft, hdot eşiği 1→2 ft/s;
+    # grace içi temasta rollout payı 5 sn (toplam üst sınır 760+60+5 = 825 sn).
+    assert LANDING_GRACE_S == pytest.approx(60.0)
+    assert LANDING_GRACE_MAX_AGL_FT == pytest.approx(1500.0)
+    assert LANDING_GRACE_HDOT_FPS == pytest.approx(2.0)
+    assert LANDING_GRACE_ROLLOUT_S == pytest.approx(5.0)
     assert MISSION_END_S == pytest.approx(760.0)
 
 
@@ -94,7 +100,7 @@ def test_landing_grace_active_truth_table() -> None:
     assert _landing_grace_active(_grace_state(touched=True), last, MISSION_END_S) is False
     assert _landing_grace_active(_grace_state(crashed=True), last, MISSION_END_S) is False
     assert _landing_grace_active(_grace_state(), None, MISSION_END_S) is False
-    # Kısa finâl sınırı: 500 ft dâhil, üstü yok.
+    # İniş penceresi AGL sınırı (W12.1: 1500 ft): dâhil, üstü yok.
     assert (
         _landing_grace_active(
             _grace_state(), {"agl": LANDING_GRACE_MAX_AGL_FT, "hdot": -1.0}, MISSION_END_S

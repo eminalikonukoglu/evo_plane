@@ -312,6 +312,9 @@ def test_constants_and_thresholds() -> None:
     assert CONFIRM_PAIRS == 250 and ESCALATE_PAIRS == 500
     assert w12.MAX_LANDING_G == 3.0
     assert w12.MAX_TD_SPEED_ERROR_KT == 15.0
+    # D3.1: sert iniş vetosunun oran toleransı (%1) — hem w12 hem legacy_selection re-export.
+    assert w12.HARD_LANDING_TOLERANCE_RATE == pytest.approx(0.01)
+    assert legacy_selection.HARD_LANDING_TOLERANCE_RATE == pytest.approx(0.01)
     assert w12.SPEED_TRACK_RMS_TOLERANCE_PCT == 0.10
     assert w12.MAX_SPEED_TRACK_RMS_KT == 25.0
     assert w12.MAX_DISTANCE_REL_DIFF == 0.02
@@ -456,17 +459,123 @@ def test_veto_crash_reason_and_crash_cause() -> None:
 
 
 def test_veto_hard_landing() -> None:
-    cand, inc = make_pool(7001, 250, fuel_gain=0.05, noise_cv=0.08)
-    c = clone(cand)
-    max_idx = max(
-        (idx for idx, row in enumerate(c) if row["max_g_land"] is not None),
-        key=lambda idx: c[idx]["max_g_land"],
+    """D3.1 sert iniş toleransı: veto yalnız sayı artışı VE oran > %1 (250'de 1 → yok, 3 → var).
+
+    ``HARD_LANDING_TOLERANCE_RATE = 0.01``: 250 çiftte 1 sert iniş (%0,4) veto etmez;
+    2/250 (%0,8) de etmez; 3/250 (%1,2) veto eder. 20 çiftte 1/20 (%5) veto eder.
+    Sayı artışı yoksa (delta 0) oran aşılsa da veto yoktur (VE kuralı).
+    """
+    assert w12.HARD_LANDING_TOLERANCE_RATE == pytest.approx(0.01)
+    assert legacy_selection.HARD_LANDING_TOLERANCE_RATE == pytest.approx(0.01)
+    inc = _uniform_rows(250, prefix="h", max_g_land=2.0)
+
+    def _flip(rows: list[dict[str, Any]], indices: tuple[int, ...]) -> list[dict[str, Any]]:
+        out = clone(rows)
+        for idx in indices:
+            out[idx]["outcome"] = "failure"
+            out[idx]["failure_reasons"] = ["hard_landing"]
+        return out
+
+    # 250 çiftte 1 sert iniş: sayı artışı var (1 > 0) ama oran 0,004 ≤ 0,01 → VETO YOK.
+    one = _flip(inc, (0,))
+    safe = evaluate_safety(one, inc)
+    assert safe["ok"] is True and safe["vetoes"] == [] and safe["status"] == "ok"
+    check = safe["checks"][VETO_HARD_LANDING]
+    assert check["violated"] is False and check["status"] == "ok"
+    assert check["candidate"] == 1 and check["incumbent"] == 0 and check["delta"] == 1
+    assert check["candidate_rate"] == pytest.approx(1 / 250)
+    assert check["incumbent_rate"] == pytest.approx(0.0)
+    assert check["tolerance"] == pytest.approx(0.01)
+    assert check["rate_exceeded"] is False
+    assert safe["thresholds"]["hard_landing_tolerance_rate"] == pytest.approx(0.01)
+    # 2/250 = 0,008 ≤ 0,01 → veto yok.
+    two = _flip(inc, (0, 1))
+    safe_two = evaluate_safety(two, inc)
+    assert safe_two["vetoes"] == [] and safe_two["ok"] is True
+    assert safe_two["checks"][VETO_HARD_LANDING]["candidate_rate"] == pytest.approx(2 / 250)
+    assert safe_two["checks"][VETO_HARD_LANDING]["rate_exceeded"] is False
+    # 3/250 = 0,012 > 0,01 → VETO (sayı artışı 3 > 0 VE oran aşıldı).
+    three = _flip(inc, (0, 1, 2))
+    bad = evaluate_safety(three, inc)
+    assert bad["vetoes"] == [VETO_HARD_LANDING] and bad["ok"] is False
+    c3 = bad["checks"][VETO_HARD_LANDING]
+    assert c3["candidate"] == 3 and c3["incumbent"] == 0 and c3["delta"] == 3
+    assert c3["violated"] is True and c3["status"] == "violation"
+    assert c3["candidate_rate"] == pytest.approx(3 / 250)
+    assert c3["rate_exceeded"] is True
+    # Sınır tam %1: 250'de 2,5 olmaz; 100 çiftte 1/100 = %1 → aşılmaz (eşitlik ihlal değil).
+    inc100 = _uniform_rows(100, prefix="u", max_g_land=2.0)
+    one100 = _flip(inc100, (0,))
+    safe100 = evaluate_safety(one100, inc100)
+    assert safe100["vetoes"] == []
+    assert safe100["checks"][VETO_HARD_LANDING]["candidate_rate"] == pytest.approx(0.01)
+    assert safe100["checks"][VETO_HARD_LANDING]["rate_exceeded"] is False
+    two100 = _flip(inc100, (0, 1))
+    assert evaluate_safety(two100, inc100)["vetoes"] == [VETO_HARD_LANDING]
+
+    # 20 çiftte 1 sert iniş: 1/20 = %5 > %1 → VETO (küçük örneklemde tek olay oranı aşar).
+    cand20, inc20 = make_pool(7001, 20, fuel_gain=0.05, noise_cv=0.08)
+    # Tabanın sert iniş sayısını adayla eşitle (delta = +1 olacak şekilde) — güvenlik
+    # CRN'inde ölçümler paylaşılır; hangi aday satırlarının sert iniş olduğunu say.
+    c20 = clone(cand20)
+    cand_hard = sum(1 for row in c20 if "hard_landing" in row["failure_reasons"])
+    inc_hard = sum(1 for row in inc20 if "hard_landing" in row["failure_reasons"])
+    if cand_hard <= inc_hard:
+        # Adayda tabanla aynı sayıda (ya da daha az) sert iniş varsa birkaç satırı çevir.
+        need = (inc_hard - cand_hard) + 1
+        targets = [
+            i for i, row in enumerate(c20)
+            if "hard_landing" not in row["failure_reasons"] and row["outcome"] == "full_success"
+        ]
+        # 20'de oranı aşmak için 1 sert iniş yeter ama tabanla fark en az 1 olmalı.
+        if len(targets) >= need:
+            for idx in targets[:need]:
+                c20[idx]["outcome"] = "failure"
+                c20[idx]["failure_reasons"] = ["hard_landing"]
+        check20 = evaluate_safety(c20, inc20)["checks"][VETO_HARD_LANDING]
+        assert check20["delta"] >= 1
+        assert check20["violated"] is True and check20["rate_exceeded"] is True
+        assert evaluate_safety(c20, inc20)["vetoes"] == [VETO_HARD_LANDING]
+    # Kontrollü 20 çift: 1/20 = %5 → veto; 0 → veto yok.
+    inc20u = _uniform_rows(20, prefix="t", max_g_land=2.0)
+    one20 = _flip(inc20u, (0,))
+    safe20 = evaluate_safety(one20, inc20u)
+    assert safe20["vetoes"] == [VETO_HARD_LANDING]
+    check_u20 = safe20["checks"][VETO_HARD_LANDING]
+    assert check_u20["candidate_rate"] == pytest.approx(0.05) and check_u20["rate_exceeded"] is True
+
+    # Oran aşılsa da sayı artışı yoksa veto YOK (VE kuralı): 3'e karşı 3 → delta 0.
+    inc_three = _flip(inc, (10, 11, 12))
+    same = evaluate_safety(three, inc_three)
+    assert same["vetoes"] == [] and same["ok"] is True
+    same_check = same["checks"][VETO_HARD_LANDING]
+    assert same_check["delta"] == 0 and same_check["candidate"] == 3
+    assert same_check["candidate_rate"] == pytest.approx(3 / 250)
+    assert same_check["rate_exceeded"] is True and same_check["violated"] is False
+
+    # Toleranslı aday (1/250 sert iniş) yakıtı %5 iyiyse TERFİ eder; 3/250 veto → held + ayrıntı metni.
+    inc_fuel = _uniform_rows(250, prefix="p", max_g_land=2.0, fuel=3.2)
+    cand_fuel = _uniform_rows(250, prefix="p", max_g_land=2.0, fuel=3.04)
+    cand_fuel[0]["outcome"] = "failure"
+    cand_fuel[0]["failure_reasons"] = ["hard_landing"]
+    promoted = evaluate(cand_fuel, inc_fuel)
+    assert promoted["veto_reasons"] == [] and promoted["decision"] == DECISION_PROMOTED
+    assert promoted["safety"]["checks"][VETO_HARD_LANDING]["candidate_rate"] == pytest.approx(
+        1 / 250
     )
-    c[max_idx]["outcome"] = "failure"
-    c[max_idx]["failure_reasons"] = ["hard_landing"]
-    result = _safety_case(c, inc)
-    assert result["veto_reasons"] == [VETO_HARD_LANDING]
-    assert result["safety"]["checks"][VETO_HARD_LANDING]["delta"] == 1
+    assert promoted["thresholds"]["hard_landing_tolerance_rate"] == pytest.approx(0.01)
+    cand_fuel3 = clone(cand_fuel)
+    for idx in (1, 2):
+        cand_fuel3[idx]["outcome"] = "failure"
+        cand_fuel3[idx]["failure_reasons"] = ["hard_landing"]
+    vetoed = evaluate(cand_fuel3, inc_fuel)
+    assert vetoed["veto_reasons"] == [VETO_HARD_LANDING]
+    assert vetoed["decision"] == DECISION_HELD and vetoed["next_n"] is None
+    assert any(
+        "hard_landing_artisi: aday 3 > şampiyon 0 sert iniş (oran 0.012 vs tolerans 0.010; "
+        "oran aşıldı=True)" in text
+        for text in vetoed["reasons"]
+    ), vetoed["reasons"]
 
 
 def test_veto_landing_g_absolute_relative_second_highest_and_max_g_fallback() -> None:

@@ -413,7 +413,9 @@ edildi). Spool zaman ölçeği tanımı: **τ = N2 60→95% geçiş süresi =
 35/r sn** → Gen 0 **τ₀ = 1.75 sn**, A4'ün `ENGINE_SPOOL_TAU_S = 1.8` sn
 spool-down sabitiyle aynı ölçek. `spool_tau_from_bypass_ratio` /
 `bypass_ratio_from_spool_tau` dönüşümleri `xml_export`'tadır (tek kaynak:
-`ENGINE_THRUST_SCALE_BAND` 0.7–1.3, `ENGINE_SPOOL_TAU_BAND_S` 1.6–2.6 sn,
+`ENGINE_THRUST_SCALE_BAND` 0.30–1.60 (W12.1: eski 0.7–1.3 bandı tek motor
+76000 N = 0.589'u dışarıda bırakıp stok 129 kN'un uçmasına yol açıyordu; yeni
+bant toplam 38.7–206.4 kN), `ENGINE_SPOOL_TAU_BAND_S` 1.6–2.6 sn,
 `ENGINE_SFC_SCALE_BAND` 0.7–1.4).
 
 **Kimlik ve determinizm:** kimlik denetimi sayısaldır — hesaplanan beş
@@ -504,7 +506,7 @@ Koşum: `artifacts/a2_engine_evidence/evidence_run.py` (çıktı:
   yakıt akışı üzerindeki etki çalışma noktasına göre doğrusal olmayan
   JSBSim off-design modelinden geçer — rölantide birebir (×s), mil
   çalışma noktasında `tsfc` özelliği birebir (×s) ölçülür.
-* Bantlar sabittir (0.7–1.3 itki; 1.6–2.6 sn spool; 0.7–1.4 SFC) ve
+* Bantlar sabittir (0.30–1.60 itki — W12.1; 1.6–2.6 sn spool; 0.7–1.4 SFC) ve
   `apply_actions` kırpması ile `export_engine_patch` doğrulaması aynı
   kaynaktan okur — bant dışı tanım üretimde `ValueError` ile yalanlanır.
 * Motor itki RCA'sı (hangi kök neden itkiyi artırır/azaltır) A7

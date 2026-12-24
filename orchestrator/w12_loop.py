@@ -28,11 +28,13 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
    sayısını korur).
 2. **Sentez — ORTAK havuz (nesil içi karşılaştırılabilir objective)** — kalan
    her adaya ``synthesize_autopilot(cand_def, DEFAULT_AUTOPILOT_DEF,
-   seed=synth_seed)``; **``synth_seed = W12_SYNTH_SEED_BASE + g = 1000 + g``**
-   (nesil içinde TÜM adaylar için AYNI tohum; A2 ayar havuzu
-   ``1000 + (seed mod 1000)`` = ``1000 + g`` → 1000–1066,
-   ``W12_MAX_GENERATIONS = 67`` ile 1299 bandı içinde; değerlendirme tohumu
-   1500+g ve onay tohumları 5000+ ile çakışmaz). **Gerekçe (KAPI 3 düzeltmesi):**
+   seed=synth_seed)``; **``synth_seed = 1000 + g + 10·offset``** (``offset =
+   base_seed mod 43``; D3.1 tohum ofseti). Varsayılan ``base_seed=43`` → ofset
+   0 → ``1000 + g``; ör. 47 → ofset 4 → ``1040 + g`` (A2 ayar havuzu
+   ``1000 + (seed mod 1000)`` = 1040–1044). Nesil içinde TÜM adaylar için AYNI
+   tohum; değerlendirme (``1500 + g + 5·offset``) ve onay (``5000 + 15·g +
+   2·offset``) tohumlarıyla çakışmaz; en büyük sentez tohumu 1486 ≤ 1999.
+   **Gerekçe (KAPI 3 düzeltmesi):**
    eski aday başına ``(g·40 + j·3) mod 300`` tohumu her adaya FARKLI ayar
    senaryosu veriyordu — kolay havuzda düşük ``objective`` alan aday finalist
    oluyordu; ortak havuzda objective'ler kıyaslanabilir. Varsayılan iş parçacığı:
@@ -43,9 +45,9 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
 3. **Uçuş ön elemesi (pre-screen) — finalist seçimi tam görev kanıtıyla** —
    sentezi ``ok`` TÜM adaylar (≤ 16) için aynı değerlendirme havuzunun ilk
    ``PRESCREEN_SCENARIOS`` (4) senaryosu (``gen_mission_scenarios(count,
-   eval_seed)[:4]``; ``eval_seed = 1500 + g``) tam görev slim uçuşlarıyla
-   koşulur (``use_twin_commands=True``, telemetri/snapshot yok). Varsayılan
-   ``_prescreen_candidates``: havuz öncesi her aday için
+   eval_seed)[:4]``; ``eval_seed = 1500 + g + 5·offset``) tam görev slim
+   uçuşlarıyla koşulur (``use_twin_commands=True``, telemetri/snapshot yok).
+   Varsayılan ``_prescreen_candidates``: havuz öncesi her aday için
    ``prepare_aircraft_variant`` seri çağrılır (varyantlar sentezden zaten
    önbellekte), sonra tek ``multiprocessing.Pool(workers)`` ile ``(aday,
    senaryo)`` görevleri üst düzey ``_prescreen_worker`` → ``runner_jsbsim.
@@ -70,22 +72,33 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
    tam görev güvenliğini öngörmüyor (ör. en düşük objective'li aday 20
    senaryoda 3 full + 13 no_touchdown_float); önce tam görevde kaza/sert iniş
    yapmayanlar, sonra en çok full verenler, sonra segment objective'i gelir.
-5. **Değerlendirme uçuşları** — ``eval_seed = 1500 + g`` (1000–1999 bandı);
-   ``gen_mission_scenarios(count, eval_seed)`` bir kez üretilir (CRN; ilk 4
-   senaryosu ön elemede kullanılır) ve şampiyon + her finalist aynı havuzda
+5. **Değerlendirme uçuşları — ADİL kıyas (D3.1)** — ``eval_seed = 1500 + g +
+   5·offset`` (1000–1999 bandı); ``gen_mission_scenarios(count, eval_seed)`` bir
+   kez üretilir (CRN; ilk 4 senaryosu ön elemede kullanılır). Şampiyon = o an
+   mevcut ``(aircraft_def, autopilot_def)``; ilk nesil
+   ``default_aircraft_definition()`` + ``DEFAULT_AUTOPILOT_DEF``. Aynı havuzda
    ``run0.run_generation(..., use_twin_commands=True, write_telemetry=False,
-   write_snapshot=False, screen=False, workers=workers)`` ile slim koşulur
-   (varsayılan ``count=20`` → 5×20 = 100 uçuş). Şampiyon = o an mevcut
-   (aircraft_def, autopilot_def); ilk nesil ``default_aircraft_definition()`` +
-   ``DEFAULT_AUTOPILOT_DEF``. Her finalist için ``evaluate_promotion(cand_rows,
-   champ_rows, candidate_meta={"empty_kg": ..., "score_version": "w12-v1"},
-   incumbent_meta=...)``; 20 çiftte güvenlik vetoları burada oluşur.
-6. **Umut veriyor + onay** — umut veren aday: ``safety.ok`` ve ``veto_reasons``
-   boş VE (``fuel_delta_kg_per_nm < 0`` ya da ``pareto.candidate_dominates``).
-   Umut verenlerin en iyisi (en düşük ``fuel_delta_kg_per_nm``; beraberlikte en
-   düşük ``empty_kg``; sonra aday sırası) onaya gider:
-   * 1. havuz: ``confirm_seed = 5000 + g·15`` (5000–5999 bandı), 250 çift (500
-     uçuş; aday + şampiyon aynı 250 senaryoda) → ``evaluate_promotion(...)``
+   write_snapshot=False, screen=False, workers=workers)`` ile slim koşulur:
+   * şampiyon (20 uçuş, ``base``);
+   * her finalist için **iki** koşum: (1) ``eval_finalist`` = aday gövde +
+     adayın sentezli AP'si; (2) **``fair_incumbent``** = **şampiyon gövde +
+     adayın sentezli AP'si** (aynı otopilot → yalnız gövde etkisi; 4×20 = 80
+     uçuş, ayrı bütçe kalemi ``fair_incumbent``, ``timings["fair_incumbent_s"]``).
+   Değerlendirme ``evaluate_promotion(cand_rows, fair_rows, ...)`` ile ADİL
+   tabana göre yapılır (``candidate["screening"]`` = ``evaluation``: güvenlik
+   vetoları, yakıt delta/GA, Pareto buradan; ``promising``/``_best_promising``/
+   ``_best_finalist`` adil ``screening``'i kullanır). Gerçek şampiyona göre
+   kıyas bilgi amaçlıdır (``evaluation_vs_champion`` = ``screening_vs_champion``).
+   Varsayılan ``count=20``: şampiyon 20 + finalist 80 + adil taban 80 = 180 uçuş.
+6. **Umut veriyor + onay (adil taban)** — umut veren aday: ``safety.ok`` ve
+   ``veto_reasons`` boş VE (``fuel_delta_kg_per_nm < 0`` ya da
+   ``pareto.candidate_dominates`` — adil tabana göre). Umut verenlerin en iyisi
+   (en düşük ``fuel_delta_kg_per_nm``; beraberlikte en düşük ``empty_kg``; sonra
+   aday sırası) onaya gider:
+   * 1. havuz: ``confirm_seed = 5000 + 15·g + 2·offset`` (5000–5999 bandı),
+     250 çift (500 uçuş; aday tarafı aday gövde + aday AP'si, **şampiyon
+     (fair_incumbent) tarafı şampiyon gövde + adayın sentezli AP'si** — aynı
+     otopilot — aynı 250 senaryoda CRN) → ``evaluate_promotion(...)``
      (**``n_flights`` VERİLMEZ**: D2 sözleşmesinde ``n_flights`` toplam uçuştur,
      ``n_flights // 2`` çift; 250 çift için 250 değil 500 uçuş / ya da hiç
      vermemek gerekir),
@@ -96,13 +109,17 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
    ``promoted`` → şampiyon güncellenir; ``held`` → şampiyon kalır. Umut vermeyen
    ya da seçilmeyen finalistler ``held`` (gerekçe kayıtta). Onay yoksa 0 ek uçuş.
 7. **Katkı ayrıştırması** — nesilin en iyi finalisti (onaya giden ya da en iyi
-   sıralı) için aynı ``eval_seed`` havuzunda iki ek koşum: (a) aday gövde +
-   ``DEFAULT_AUTOPILOT_DEF`` (``airframe_only``), (b) şampiyon gövde (terfi
-   öncesi) + aday otopilot (``autopilot_only``); ayrıca ``combined`` (finalistin
-   kendi değerlendirmesi) ve ``champion`` (şampiyon değerlendirmesi). Her blok:
+   sıralı) için aynı ``eval_seed`` havuzunda tek ek koşum: aday gövde +
+   ``DEFAULT_AUTOPILOT_DEF`` (``airframe_only``; ``count`` uçuş, bütçe kalemi
+   ``attribution`` = ``count``). Diğer bloklar: (a) ``combined`` = aday gövde +
+   aday AP (finalistin kendi değerlendirmesi); (b) ``autopilot_only`` =
+   **şampiyon gövde + aday AP** — değerlendirmede uçulan ``fair_incumbent``
+   satırları yeniden kullanılır (**ek uçuş yok**; satır yoksa ``None`` + hata
+   kaydı); (c) ``champion`` = şampiyon gövde + şampiyon AP. Her blok:
    ``full/partial/failure/full_rate``, ``fuel_per_nm_kg`` medyanı,
-   ``td_speed_error_abs_median_kt``, ``safety_ok``/``vetoes``, ``max_g_land_p90``.
-   2×``count`` ek uçuş (varsayılan 40). Diğer finalistlerde ``attribution``
+   ``td_speed_error_abs_median_kt``, ``safety_ok``/``vetoes``, ``max_g_land_p90``
+   + ``airframe``/``autopilot``/``same_autopilot`` (combined ve autopilot_only
+   True; airframe_only ve champion False). Diğer finalistlerde ``attribution``
    yalnız ``combined`` + ``None``.
 8. **CMA-ES güncellemesi** — yalnız kendi 8 örneklemi (λ=8) üzerinden, uygunluk
    değeri küçük iyi (aşağıdaki sabitler); arşiv/çeşitlilik adayları enjeksiyondur
@@ -120,20 +137,36 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
 
 Uçuş bütçesi (nesil başına; varsayılan ``count=20``)
 -----------------------------------------------------
-``base`` 5×20 = 100 (şampiyon + 4 finalist) + ``attribution`` 2×20 = 40 +
-``prescreen`` ``n_ok × 4`` (sentez-ok aday sayısı ≤ 16 → ≤ 64) + ``confirm``
-0 / 500 / 1000 (250 → 500 çift). ``flight_budget_breakdown`` dört kalemi taşır
-(``base, attribution, confirm, prescreen``); eski (prescreen'siz) state'lerde
-``prescreen`` 0 okunur.
+``base`` 5×20 = 100 (şampiyon 20 + 4 finalist 4×20) + **``fair_incumbent``**
+``n_finalist × count`` = 4×20 = 80 (adil taban: şampiyon gövde + aday AP) +
+``attribution`` 1×20 = 20 (yalnız ``airframe_only``) + ``prescreen`` ``n_ok × 4``
+(sentez-ok aday sayısı ≤ 16 → ≤ 64) + ``confirm`` 0 / 500 / 1000 (250 → 500
+çift). Nesil başına en fazla 264 (onaysız), 764 (250 çift onaylı) ya da 1264
+(500 çift onaylı) planlı uçuş; gerçek uçuş = planlanan. ``flight_budget_breakdown``
+beş kalemi taşır (``base, fair_incumbent, attribution, prescreen, confirm``);
+eski state'lerde eksik alanlar (``prescreen`` / ``fair_incumbent``) 0 okunur.
 
-Uygunluk (fitness) sabitleri (küçük iyi)
-----------------------------------------
-``flown`` + güvenlik geçti + yakıt deltası var → ``fuel_rel_delta`` (ör. −0.05 =
-şampiyondan %5 iyi); güvenlik geçti ama yakıt kanıtı yok → ``1.0``; güvenlik
-vetosu → ``10.0 + 0.1·len(veto_reasons)``; uçuş hatası → ``50.0``; finalist
-değil → ``75.0``; sentez başarısız → ``100.0``; ekran reddi → ``200.0``; öneri
-başarısız → ``300.0``. 16 adayın tamamı için değer hesaplanır; CMA-ES güncellemesi
-kendi 8 örneğinin değerleriyle yapılır.
+Tohum ofseti (D3.1)
+-------------------
+``offset = base_seed mod 43`` (43 → 0: tüm eski tohumlar birebir korunur;
+47 → 4): ``synth_seed_for(g, i, base_seed) = 1000 + g + 10·offset``;
+``eval_seed_for(g, base_seed) = 1500 + g + 5·offset``;
+``confirm_seed_for(g, base_seed) = 5000 + 15·g + 2·offset`` (+7 ikinci 250).
+Onay tohum bandı üst sınırı 5999 → ``max_generations_for_seed(base_seed)``
+(ofset 0: 67; ofset 4: 66).
+
+Uygunluk (fitness) sabitleri (küçük iyi; D3.1 farklılaştırma)
+-------------------------------------------------------------
+(i) **Uçan finalist**: güvenlik geçti + yakıt deltası var → ``fuel_rel_delta``
+(ör. −0.05 = şampiyondan %5 iyi); güvenlik geçti ama yakıt kanıtı yok → ``1.0``;
+güvenlik vetosu → ``10.0 + 0.1·len(veto_reasons)``; uçuş hatası → ``50.0``.
+(ii) **Finalist olmayan sentez-ok aday** (düz 75 yığılması kalktı):
+``60 + 25·(1 − prescreen.full_rate) + 8·(crash_count + hard_landing_count) +
+6·obj_norm + 0.001·index`` (``obj_norm`` = o nesil sentez-ok adaylar arasında
+``objective_selected`` sıra-normalizasyonu, 0 en iyi … 1 en kötü). (iii) **Sentez
+başarısız**: ``100 + 5·obj_norm`` (objective varsa) ya da 100; **ekran reddi**:
+``150 + 0.001·index``; **öneri reddi**: ``200 + 0.001·index``. 16 adayın tamamı
+için değer hesaplanır; CMA-ES güncellemesi kendi 8 örneğinin değerleriyle yapılır.
 
 Determinizm, durum ve resume
 ----------------------------
@@ -206,6 +239,7 @@ __all__ = [
     "ARCHIVE_MAX",
     "CANDIDATES_PER_GENERATION",
     "CMA_CANDIDATES",
+    "CONFIRM_SEED_OFFSET_STRIDE",
     "DEFAULT_BASE_SEED",
     "DEFAULT_COUNT",
     "DEFAULT_MAX_MINUTES",
@@ -214,6 +248,7 @@ __all__ = [
     "DIVERSITY_MAX_TRIES",
     "DIVERSITY_MIN_DISTANCE",
     "ELITE_MUTATION_SIGMA",
+    "EVAL_SEED_OFFSET_STRIDE",
     "FINALISTS",
     "JITTER_SIGMA",
     "MAX_STEP",
@@ -222,6 +257,7 @@ __all__ = [
     "STOP_BASE_FAILED",
     "STOP_COMPLETED",
     "STOP_TIME_BUDGET",
+    "SYNTH_SEED_OFFSET_STRIDE",
     "W12_CONFIRM_PAIRS",
     "W12_CONFIRM_SEED_BASE",
     "W12_CONFIRM_SEED_MAX",
@@ -234,6 +270,7 @@ __all__ = [
     "W12_LAYOUT",
     "W12_MAX_GENERATIONS",
     "W12_REPORT_FILENAME",
+    "W12_SEED_OFFSET_MOD",
     "W12_STATE_FILENAME",
     "W12_STATE_SCHEMA_VERSION",
     "W12_STRATEGY",
@@ -249,8 +286,10 @@ __all__ = [
     "encode_genes",
     "eval_seed_for",
     "genes_from_definition",
+    "max_generations_for_seed",
     "resolve_synth_workers",
     "run_w12_generations",
+    "seed_offset_for",
     "summarize_rows",
     "synth_seed_for",
 ]
@@ -308,18 +347,27 @@ STAGE_DUPLICATE: str = "duplicate_fingerprint"
 
 # ------------------------------------------------------------- tohum bantları
 
+W12_SEED_OFFSET_MOD: int = 43
+#: Tohum ofseti modu (D3.1): ``seed_offset = base_seed % 43``. Varsayılan 43 →
+#: ofset 0 (tüm eski pinler birebir korunur); yeni evrim tohumları (ör. 47 →
+#: ofset 4) sentez/değerlendirme/onay havuz bantlarını kaydırır.
+
+SYNTH_SEED_OFFSET_STRIDE: int = 10
+EVAL_SEED_OFFSET_STRIDE: int = 5
+CONFIRM_SEED_OFFSET_STRIDE: int = 2
+#: Ofset başına tohum kayması: sentez +10, değerlendirme +5, onay +2 (D3.1).
+
 W12_SYNTH_SEED_BASE: int = 1000
 W12_SYNTH_SEED_MIN: int = 1000
-W12_SYNTH_SEED_MAX: int = 1299
-#: ORTAK sentez tohumu: ``1000 + g`` (nesil içinde TÜM adaylar aynı ayar havuzu
-#: ``1000 + (seed mod 1000) = 1000 + g``; ``W12_MAX_GENERATIONS=67`` → 1000–1066,
-#: 1000–1299 bandı içinde). Eski aday başına ``(g·40 + j·3) mod 300`` formülü
-#: KAPI 3 düzeltmesiyle kaldırıldı: farklı havuzlar → kıyaslanamaz objective.
+#: ORTAK sentez tohumu: ``1000 + g + 10·ofset`` (nesil içinde TÜM adaylar aynı
+#: ayar havuzu; A2 havuzu = ``1000 + (seed mod 1000)``). 43 için ``1000 + g``;
+#: ör. 47 (ofset 4) → 1040 + g → havuz 1040–1044. Üst sınır ``W12_SYNTH_SEED_MAX``
+#: aşağıda (W12_MAX_GENERATIONS ve ofset moduna göre) hesaplanır (= 1486).
 
 PRESCREEN_SCENARIOS: int = 4
 #: Uçuş ön elemesi: her sentez-ok aday için değerlendirme havuzunun ilk 4
-#: senaryosu (aynı ``eval_seed = 1500 + g``) tam görev slim uçuşu; finalist
-#: sırası bu kanıta dayanır (``prescreen`` kırılımı ``n_ok × 4`` uçuş).
+#: senaryosu (aynı ``eval_seed``) tam görev slim uçuşu; finalist sırası bu
+#: kanıta dayanır (``prescreen`` kırılımı ``n_ok × 4`` uçuş).
 
 PRESCREEN_TASK_TIMEOUT_S: float = 180.0
 #: Ön eleme havuzunda tek ``(aday, senaryo)`` görevi için bekleme sınırı (sn);
@@ -330,21 +378,32 @@ W12_SYNTH_WORKERS_MAX: int = 8
 #: Sentez süreç havuzu üst sınırı (RAM güvenliği; ~0,4–0,6 GB/işçi).
 
 W12_EVAL_SEED_BASE: int = 1500
-#: Değerlendirme tohumu ``1500 + g`` (ayar/eleme bandı 1000–1999).
+#: Değerlendirme tohumu ``1500 + g + 5·ofset`` (ayar/eleme bandı 1000–1999).
+#: 43 → 1500 + g; 47 → 1520 + g; en büyük (g=66, ofset 42) 1776 ≤ 1999.
 
 W12_CONFIRM_SEED_BASE: int = 5000
 W12_CONFIRM_SEED_STRIDE: int = 15
 W12_CONFIRM_SEED_SECOND_OFFSET: int = 7
 W12_CONFIRM_SEED_MAX: int = 5999
 W12_CONFIRM_PAIRS: int = 250
-#: Onay havuzu: ``5000 + g·15`` (+7 ikinci 250 çift); 250 çift = 500 uçuş.
+#: Onay havuzu: ``5000 + 15·g + 2·ofset`` (+7 ikinci 250 çift); 43 → 5000+15g,
+#: 47 → 5008+15g (ikinci 5015+15g); 250 çift = 500 uçuş.
 
 W12_MAX_GENERATIONS: int = (
     (W12_CONFIRM_SEED_MAX - W12_CONFIRM_SEED_BASE - W12_CONFIRM_SEED_SECOND_OFFSET)
     // W12_CONFIRM_SEED_STRIDE
     + 1
 )
-#: Onay tohum bandı 5000–5999 içinde kalabilecek en fazla nesil sayısı (67).
+#: Onay tohum bandı 5000–5999 içinde kalabilecek en fazla nesil sayısı (67;
+#: ofset 0 için). Ofsetli tohumlarda üst sınır ``max_generations_for_seed``.
+
+W12_SYNTH_SEED_MAX: int = (
+    W12_SYNTH_SEED_BASE
+    + (W12_MAX_GENERATIONS - 1)
+    + (W12_SEED_OFFSET_MOD - 1) * SYNTH_SEED_OFFSET_STRIDE
+)
+#: Sentez tohumu üst sınırı: 1000 + 66 + 42·10 = 1486 (A2 havuzu da 1000–1486;
+#: değerlendirme tohumları 1500+ ile çakışmaz).
 
 # --------------------------------------------------------------- genom kutusu
 
@@ -398,11 +457,29 @@ W12_FITNESS_NO_FUEL: float = 1.0
 W12_FITNESS_VETO_BASE: float = 10.0
 W12_FITNESS_VETO_PER_CODE: float = 0.1
 W12_FITNESS_FLIGHT_ERROR: float = 50.0
-W12_FITNESS_NOT_FINALIST: float = 75.0
+#: (i) Uçan finalistler: güvenli + yakıt → ``fuel_rel_delta`` (≈ −0.05 … +0.05);
+#: güvenli ama yakıt kanıtı yok → 1.0; güvenlik vetosu → 10.0 + 0.1·kod; uçuş
+#: hatası → 50.0.
+
+W12_FITNESS_NOT_FINALIST: float = 60.0
+W12_FITNESS_NOT_FINALIST_FULL_PENALTY: float = 25.0
+W12_FITNESS_NOT_FINALIST_CRASH_PENALTY: float = 8.0
+W12_FITNESS_NOT_FINALIST_OBJ_PENALTY: float = 6.0
+#: (ii) Finalist olmayan sentez-ok adaylar (D3.1 farklılaştırma — düz 75 yığılması
+#: kalktı): ``60 + 25·(1 − prescreen.full_rate) + 8·(crash+hard_landing) +
+#: 6·obj_norm + 0.001·index``; ``obj_norm`` = adayın ``objective_selected``
+#: değerinin o nesil sentez-ok adaylar arasındaki [0,1] sıra-normalizasyonu
+#: (0 en iyi, 1 en kötü). En iyi ≈ 60 (4/4 full, 0 kaza, düşük objective), kötü
+#: ≈ 99+ (3/4, kazalı, yüksek objective); indeks tie-break'i tekil değer verir.
+
 W12_FITNESS_SYNTH_FAILED: float = 100.0
-W12_FITNESS_SCREEN_FAILED: float = 200.0
-W12_FITNESS_PROPOSE_FAILED: float = 300.0
-#: Küçük iyi; flown güvenli adaylar ``fuel_rel_delta`` (≈ −0.05 … +0.05) alır.
+W12_FITNESS_SYNTH_FAILED_OBJ_PENALTY: float = 5.0
+#: (iii) Sentez başarısız: ``100 + 5·obj_norm`` (objective varsa) ya da 100.
+
+W12_FITNESS_SCREEN_FAILED: float = 150.0
+W12_FITNESS_PROPOSE_FAILED: float = 200.0
+W12_FITNESS_INDEX_TIEBREAK: float = 0.001
+#: Ekran reddi: ``150 + 0.001·index``; öneri reddi: ``200 + 0.001·index``.
 
 ACTIONS_INFO: str = "w12: sabit aksiyon tablosu yön vermez (yalnız bilgi)"
 
@@ -439,43 +516,91 @@ def derive_seed(base_seed: int, generation: int, purpose: str) -> int:
     return int.from_bytes(digest[:8], "big") % (2**31 - 1)
 
 
-def eval_seed_for(generation: int) -> int:
-    """Değerlendirme havuzu tohumu: ``1500 + g`` (1000–1999 bandı)."""
-    return int(W12_EVAL_SEED_BASE + int(generation))
+def _validate_base_seed(base_seed: Any) -> int:
+    """``base_seed`` negatif olmayan tamsayı mı? Değilse ``ValueError``."""
+    if isinstance(base_seed, bool) or not isinstance(base_seed, int) or base_seed < 0:
+        raise ValueError(f"base_seed negatif olmayan tamsayı olmalı: {base_seed!r}")
+    return int(base_seed)
 
 
-def confirm_seed_for(generation: int) -> int:
-    """Onay havuzu 1. tohumu: ``5000 + g·15`` (5000–5999 bandı)."""
-    seed = int(W12_CONFIRM_SEED_BASE + int(generation) * W12_CONFIRM_SEED_STRIDE)
+def seed_offset_for(base_seed: int = DEFAULT_BASE_SEED) -> int:
+    """Tohum bandı kayma ofseti: ``base_seed % 43`` (43 → 0; 47 → 4; 42 → 42).
+
+    Varsayılan 43 ofset 0'dır (tüm eski tohum pinleri birebir korunur); yeni
+    evrim tohumu (ör. 47) sentez/değerlendirme/onay havuzlarını kaydırır.
+    """
+    return _validate_base_seed(base_seed) % W12_SEED_OFFSET_MOD
+
+
+def eval_seed_for(generation: int, base_seed: int = DEFAULT_BASE_SEED) -> int:
+    """Değerlendirme havuzu tohumu: ``1500 + g + 5·ofset`` (1000–1999 bandı)."""
+    offset = seed_offset_for(base_seed)
+    return int(W12_EVAL_SEED_BASE + int(generation) + offset * EVAL_SEED_OFFSET_STRIDE)
+
+
+def confirm_seed_for(generation: int, base_seed: int = DEFAULT_BASE_SEED) -> int:
+    """Onay havuzu 1. tohumu: ``5000 + 15·g + 2·ofset`` (5000–5999 bandı; +7 ikinci)."""
+    offset = seed_offset_for(base_seed)
+    seed = int(
+        W12_CONFIRM_SEED_BASE
+        + int(generation) * W12_CONFIRM_SEED_STRIDE
+        + offset * CONFIRM_SEED_OFFSET_STRIDE
+    )
     if seed + W12_CONFIRM_SEED_SECOND_OFFSET > W12_CONFIRM_SEED_MAX:
         raise ValueError(
             f"onay tohumu bandı (5000–5999) aşıldı: gen {generation} → {seed} "
-            f"(en fazla {W12_MAX_GENERATIONS} nesil)"
+            f"(base_seed {base_seed}, ofset {offset}; en fazla "
+            f"{max_generations_for_seed(base_seed)} nesil)"
         )
     return seed
 
 
-def confirm_seed2_for(generation: int) -> int:
-    """Onay havuzu 2. tohumu: ``confirm_seed_for(g) + 7``."""
-    return confirm_seed_for(generation) + W12_CONFIRM_SEED_SECOND_OFFSET
+def confirm_seed2_for(generation: int, base_seed: int = DEFAULT_BASE_SEED) -> int:
+    """Onay havuzu 2. tohumu: ``confirm_seed_for(g, base_seed) + 7``."""
+    return confirm_seed_for(generation, base_seed) + W12_CONFIRM_SEED_SECOND_OFFSET
 
 
-def synth_seed_for(generation: int, index: int = 0) -> int:
-    """Ortak sentez tohumu: ``1000 + g`` (nesil içinde aday indeksinden BAĞIMSIZ).
+def max_generations_for_seed(base_seed: int = DEFAULT_BASE_SEED) -> int:
+    """Bu ``base_seed`` ofsetiyle onay tohum bandının izin verdiği en fazla nesil.
+
+    ``W12_MAX_GENERATIONS`` (67, ofset 0) üst sınırdır; ofsetli tohumlarda
+    ``5000 + 15·(n−1) + 2·ofset + 7 ≤ 5999`` koşuluna göre daralır (ör. 47 →
+    ofset 4 → 66; 42 → ofset 42 → 61).
+    """
+    offset = seed_offset_for(base_seed)
+    usable = (
+        W12_CONFIRM_SEED_MAX
+        - W12_CONFIRM_SEED_BASE
+        - W12_CONFIRM_SEED_SECOND_OFFSET
+        - offset * CONFIRM_SEED_OFFSET_STRIDE
+    )
+    return int(min(W12_MAX_GENERATIONS, usable // W12_CONFIRM_SEED_STRIDE + 1))
+
+
+def synth_seed_for(
+    generation: int, index: int = 0, base_seed: int = DEFAULT_BASE_SEED
+) -> int:
+    """Ortak sentez tohumu: ``1000 + g + 10·ofset`` (aday indeksinden BAĞIMSIZ).
 
     Tüm adaylar aynı ayar havuzuyla sentezlenir (A2 havuz tohumu
-    ``1000 + (seed mod 1000) = 1000 + g``) → ``objective.selected`` değerleri
-    nesil içinde kıyaslanabilir (KAPI 3 düzeltmesi). ``index`` eski çağrı
-    imzasıyla uyum için korunmuştur, sonucu değiştirmez.
+    ``1000 + (seed mod 1000)``) → ``objective.selected`` değerleri nesil içinde
+    kıyaslanabilir (KAPI 3 düzeltmesi). ``base_seed=43`` (ofset 0) → ``1000 + g``;
+    ör. 47 (ofset 4) → 1040 + g (havuz 1040–1044). ``index`` eski çağrı imzasıyla
+    uyum için korunmuştur, sonucu değiştirmez.
 
     Raises:
-        ValueError: Tohum 1000–1299 bandı dışına çıkarsa (g > 299).
+        ValueError: Tohum 1000–1486 bandı dışına çıkarsa ya da ``base_seed``
+            geçersizse.
     """
     del index
-    seed = int(W12_SYNTH_SEED_BASE + int(generation))
+    offset = seed_offset_for(base_seed)
+    seed = int(
+        W12_SYNTH_SEED_BASE + int(generation) + offset * SYNTH_SEED_OFFSET_STRIDE
+    )
     if not W12_SYNTH_SEED_MIN <= seed <= W12_SYNTH_SEED_MAX:
         raise ValueError(
-            f"sentez tohumu {seed} 1000–1299 bandı dışında (nesil {generation})"
+            f"sentez tohumu {seed} {W12_SYNTH_SEED_MIN}–{W12_SYNTH_SEED_MAX} bandı "
+            f"dışında (nesil {generation}, base_seed {base_seed})"
         )
     return seed
 
@@ -1400,9 +1525,62 @@ def _is_promising(result: Mapping[str, Any]) -> bool:
     return pareto.get("candidate_dominates") is True
 
 
-def _candidate_fitness(candidate: Mapping[str, Any]) -> float:
-    """CMA-ES uygunluk değeri (küçük iyi; sabitler modül docstring'inde)."""
+def _objective_norm_ranks(
+    candidates: Sequence[Mapping[str, Any]],
+) -> tuple[dict[int, float], list[float]]:
+    """Sentez-ok adayların ``objective_selected`` sıra-normalizasyonu: 0 en iyi … 1 en kötü.
+
+    Yalnız sentezi ``ok`` ve sonlu ``objective_selected`` (yoksa
+    ``objective_stage1``) taşıyan adaylar sıralanır; ``n == 1`` → 0.0; eşitlikte
+    aday indeksi sırası. Dönüş: ``({aday_index: obj_norm}, sıralı_objective'ler)``
+    (ikinci öğe sentezi başarısız ama objective'i olan adayların konum
+    normalizasyonu için kullanılır).
+    """
+    pairs: list[tuple[float, int]] = []
+    for candidate in candidates:
+        synthesis = candidate.get("synthesis")
+        if not isinstance(synthesis, Mapping) or not synthesis.get("ok"):
+            continue
+        objective = _finite(synthesis.get("objective_selected"))
+        if objective is None:
+            objective = _finite(synthesis.get("objective_stage1"))
+        if objective is None:
+            continue
+        pairs.append((float(objective), int(candidate["index"])))
+    pairs.sort()
+    count = len(pairs)
+    norms = {
+        index: (0.0 if count <= 1 else float(rank) / float(count - 1))
+        for rank, (_objective, index) in enumerate(pairs)
+    }
+    return norms, [objective for objective, _index in pairs]
+
+
+def _candidate_fitness(
+    candidate: Mapping[str, Any], *, obj_norm: float | None = None
+) -> float:
+    """CMA-ES uygunluk değeri (küçük iyi; D3.1 farklılaştırma — sabitler modül docstring'inde).
+
+    (i) **Uçan finalist**: güvenli + yakıt kanıtı → ``fuel_rel_delta`` (≈ −0.05 …
+    +0.05); güvenli ama yakıt kanıtı yok → ``W12_FITNESS_NO_FUEL`` (1.0);
+    güvenlik vetosu → ``10.0 + 0.1·kod``; uçuş hatası → 50.0 (aynen).
+
+    (ii) **Finalist olmayan sentez-ok aday** (D3.1 — düz 75 yığılması kalktı):
+    ``60 + 25·(1 − prescreen.full_rate) + 8·(crash_count + hard_landing_count)
+    + 6·obj_norm + 0.001·index``. ``obj_norm`` = adayın ``objective_selected``
+    değerinin o nesil sentez-ok adaylar arasındaki [0,1] sıra-normalizasyonu
+    (0 en iyi, 1 en kötü). En iyi ≈ 60 (4/4 full, 0 kaza, düşük objective);
+    kötü ≈ 99+ (3/4, kazalı, yüksek objective); indeks tie-break'i her adaya
+    tekil değer verir.
+
+    (iii) **Sentez başarısız**: ``100 + 5·obj_norm`` (objective varsa) ya da 100;
+    **ekran reddi**: ``150 + 0.001·index``; **öneri reddi**: ``200 + 0.001·index``.
+
+    CMA-ES güncellemesi yalnız 8 CMA örneğiyle yapılmaya devam eder (enjeksiyon
+    adayları dağılımı güncellemez); her adayın değeri kayda yazılır.
+    """
     stage = candidate.get("stage")
+    index = int(candidate.get("index", 0))
     if stage == STAGE_FLOWN:
         result = candidate.get("screening") or {}
         safety = result.get("safety") if isinstance(result.get("safety"), Mapping) else {}
@@ -1418,12 +1596,33 @@ def _candidate_fitness(candidate: Mapping[str, Any]) -> float:
     if stage == STAGE_FLIGHT_ERROR:
         return float(W12_FITNESS_FLIGHT_ERROR)
     if stage == STAGE_NOT_FINALIST:
-        return float(W12_FITNESS_NOT_FINALIST)
+        prescreen = (
+            candidate.get("prescreen")
+            if isinstance(candidate.get("prescreen"), Mapping)
+            else {}
+        )
+        full_rate = _finite(prescreen.get("full_rate"))
+        if full_rate is None:
+            full_rate = 0.0
+        crash_or_hard = int(prescreen.get("crash_count", 0) or 0) + int(
+            prescreen.get("hard_landing_count", 0) or 0
+        )
+        norm = 0.0 if obj_norm is None else float(obj_norm)
+        return float(
+            W12_FITNESS_NOT_FINALIST
+            + W12_FITNESS_NOT_FINALIST_FULL_PENALTY * (1.0 - float(full_rate))
+            + W12_FITNESS_NOT_FINALIST_CRASH_PENALTY * crash_or_hard
+            + W12_FITNESS_NOT_FINALIST_OBJ_PENALTY * norm
+            + W12_FITNESS_INDEX_TIEBREAK * index
+        )
     if stage == STAGE_SYNTH_FAILED:
-        return float(W12_FITNESS_SYNTH_FAILED)
+        base = float(W12_FITNESS_SYNTH_FAILED)
+        if obj_norm is not None:
+            base += W12_FITNESS_SYNTH_FAILED_OBJ_PENALTY * float(obj_norm)
+        return base
     if stage == STAGE_SCREEN_FAILED:
-        return float(W12_FITNESS_SCREEN_FAILED)
-    return float(W12_FITNESS_PROPOSE_FAILED)
+        return float(W12_FITNESS_SCREEN_FAILED + W12_FITNESS_INDEX_TIEBREAK * index)
+    return float(W12_FITNESS_PROPOSE_FAILED + W12_FITNESS_INDEX_TIEBREAK * index)
 
 
 def _default_base_aircraft_def() -> dict[str, Any]:
@@ -1502,9 +1701,10 @@ class _W12Loop:
         self.flight_budget = 0
         self.budget_breakdown: dict[str, int] = {
             "base": 0,
+            "fair_incumbent": 0,
             "attribution": 0,
-            "confirm": 0,
             "prescreen": 0,
+            "confirm": 0,
         }
         self.seen_aircraft_fps: list[str] = []
         self.distinct_airframes_flown: list[str] = []
@@ -1626,7 +1826,16 @@ class _W12Loop:
         try:
             self.n_generations = int(params["n_generations"])
             self.count = int(params["count"])
-            self.base_seed = int(params["base_seed"])
+            raw_base_seed = params["base_seed"]
+            if (
+                isinstance(raw_base_seed, bool)
+                or not isinstance(raw_base_seed, int)
+                or raw_base_seed < 0
+            ):
+                raise ValueError(
+                    f"base_seed negatif olmayan tamsayı olmalı: {raw_base_seed!r}"
+                )
+            self.base_seed = int(raw_base_seed)
             self.max_minutes = float(params["max_minutes"])
             self.layout = str(params["layout"])
             self.cruise_speedup = float(params.get("cruise_speedup", 1.0))
@@ -1637,8 +1846,12 @@ class _W12Loop:
                 f"w12_state.json layout desteklenmiyor: {self.layout!r} "
                 f"(w12 yalnız {W12_LAYOUT!r})"
             )
-        if self.n_generations < 1 or self.n_generations > W12_MAX_GENERATIONS:
-            raise ValueError(f"w12_state.json n_generations geçersiz: {self.n_generations!r}")
+        seed_limit = max_generations_for_seed(self.base_seed)
+        if self.n_generations < 1 or self.n_generations > seed_limit:
+            raise ValueError(
+                f"w12_state.json n_generations geçersiz: {self.n_generations!r} "
+                f"(base_seed {self.base_seed} için en fazla {seed_limit})"
+            )
         if self.count < 1:
             raise ValueError(f"w12_state.json count geçersiz: {self.count!r}")
         if self.cruise_speedup <= 0.0 or not math.isfinite(self.cruise_speedup):
@@ -1695,12 +1908,14 @@ class _W12Loop:
         self.flight_budget = int(payload["flight_budget"])
         breakdown = payload.get("flight_budget_breakdown")
         if isinstance(breakdown, dict):
-            # ``prescreen`` D3 KAPI 3 düzeltmesiyle eklendi; eski state'lerde yok → 0.
+            # ``prescreen`` (D3) ve ``fair_incumbent`` (D3.1) sonradan eklendi;
+            # eski state'lerde yok → 0 (geriye uyumlu okuma).
             self.budget_breakdown = {
                 "base": int(breakdown.get("base", 0)),
+                "fair_incumbent": int(breakdown.get("fair_incumbent", 0)),
                 "attribution": int(breakdown.get("attribution", 0)),
-                "confirm": int(breakdown.get("confirm", 0)),
                 "prescreen": int(breakdown.get("prescreen", 0)),
+                "confirm": int(breakdown.get("confirm", 0)),
             }
         for key in ("seen_aircraft_fps", "distinct_airframes_flown"):
             value = payload.get(key, [])
@@ -2042,16 +2257,34 @@ class _W12Loop:
         generation: int,
         gen_dir: Path,
         best: Mapping[str, Any],
-        champ_def: Mapping[str, Any],
         champ_rows: Sequence[Mapping[str, Any]],
         eval_scenarios: Sequence[Mapping[str, Any]],
         eval_seed: int,
         timings: dict[str, float],
     ) -> dict[str, Any]:
-        """En iyi finalist için gövde/otopilot/birlikte katkı ayrıştırması (2×count uçuş)."""
+        """En iyi finalist için gövde/otopilot/birlikte katkı ayrıştırması (1×count ek uçuş).
+
+        D3.1 (adil kıyas): ``autopilot_only`` = şampiyon gövde + adayın sentezli
+        AP'si (adil taban) — bu satırlar değerlendirme aşamasında zaten uçuldu
+        (``fair_incumbent``), **ek uçuş yok**; yalnız ``airframe_only`` (aday
+        gövde + ``DEFAULT_AUTOPILOT_DEF``) için ``count`` uçuş eklenir
+        (``flight_budget_breakdown["attribution"] = count``). Bloklar:
+
+        * ``combined`` — aday gövde + aday AP; ``airframe="candidate"``,
+          ``autopilot="candidate"``, ``same_autopilot=True``;
+        * ``autopilot_only`` — şampiyon gövde + aday AP (fair incumbent satırları
+          yeniden kullanılır); ``airframe="champion"``, ``autopilot="candidate"``,
+          ``same_autopilot=True``;
+        * ``champion`` — şampiyon gövde + şampiyon AP; ``same_autopilot=False``;
+        * ``airframe_only`` — aday gövde + varsayılan AP; ``autopilot="default"``,
+          ``same_autopilot=False``.
+
+        ``same_autopilot`` = blok adayın sentezli AP'sini mi kullanıyor (combined
+        ile aynı otopilot → gövde etkisi izole).
+        """
         candidate_id = str(best["candidate_id"])
-        self.flight_budget += 2 * self.count
-        self.budget_breakdown["attribution"] += 2 * self.count
+        self.flight_budget += self.count
+        self.budget_breakdown["attribution"] += self.count
         base_autopilot = _default_autopilot_def()
         t_phase = time.perf_counter()
         airframe_run = self._run_config(
@@ -2065,33 +2298,41 @@ class _W12Loop:
             aircraft_def=best["aircraft_def"],
             autopilot_def=base_autopilot,
         )
-        autopilot_run = self._run_config(
-            stage="attribution_autopilot_only",
-            config_id=f"{candidate_id}-autopilot-only",
-            out_root=gen_dir / "attribution" / "autopilot_only",
-            generation=generation,
-            seed=eval_seed,
-            count=self.count,
-            scenarios=eval_scenarios,
-            aircraft_def=champ_def,
-            autopilot_def=best["autopilot_def"],
-        )
         timings["attribution_s"] += time.perf_counter() - t_phase
         errors: list[str] = []
 
-        def _block(run_result: Mapping[str, Any]) -> dict[str, Any] | None:
-            if not run_result.get("ok"):
-                return None
-            rows = list(run_result.get("rows") or [])
-            self.flights_total += len(rows)
+        def _rows_block(
+            rows: Sequence[Mapping[str, Any]],
+            *,
+            airframe: str,
+            autopilot: str,
+            same_autopilot: bool,
+            safety: Mapping[str, Any] | None = None,
+        ) -> dict[str, Any]:
             summary = summarize_rows(rows)
-            safety = evaluate_safety(rows, list(champ_rows))
-            summary["safety_ok"] = bool(safety["ok"])
-            summary["vetoes"] = list(safety["vetoes"])
+            safety_block = (
+                safety
+                if safety is not None
+                else evaluate_safety(rows, list(champ_rows))
+            )
+            summary["safety_ok"] = bool(safety_block["ok"])
+            summary["vetoes"] = list(safety_block["vetoes"])
+            summary["airframe"] = airframe
+            summary["autopilot"] = autopilot
+            summary["same_autopilot"] = bool(same_autopilot)
             return summary
 
-        airframe_block = _block(airframe_run)
-        if airframe_block is None:
+        airframe_block: dict[str, Any] | None = None
+        if airframe_run.get("ok"):
+            airframe_rows = list(airframe_run.get("rows") or [])
+            self.flights_total += len(airframe_rows)
+            airframe_block = _rows_block(
+                airframe_rows,
+                airframe="candidate",
+                autopilot="default",
+                same_autopilot=False,
+            )
+        else:
             message = str(airframe_run.get("error"))
             errors.append(message)
             self.errors.append(
@@ -2102,28 +2343,32 @@ class _W12Loop:
                     "error": message,
                 }
             )
-        autopilot_block = _block(autopilot_run)
-        if autopilot_block is None:
-            message = str(autopilot_run.get("error"))
-            errors.append(message)
-            self.errors.append(
-                {
-                    "generation": int(generation),
-                    "stage": "attribution_autopilot_only",
-                    "config": candidate_id,
-                    "error": message,
-                }
+        fair_rows = list(best.get("fair_incumbent_rows") or [])
+        autopilot_block: dict[str, Any] | None = None
+        if fair_rows:
+            autopilot_block = _rows_block(
+                fair_rows,
+                airframe="champion",
+                autopilot="candidate",
+                same_autopilot=True,
             )
         screening = best.get("screening") or {}
         combined_safety = screening.get("safety") or {}
         combined = dict(best.get("eval_rows_summary") or summarize_rows([]))
         combined["safety_ok"] = bool(combined_safety.get("ok"))
         combined["vetoes"] = list(screening.get("veto_reasons") or [])
+        combined["airframe"] = "candidate"
+        combined["autopilot"] = "candidate"
+        combined["same_autopilot"] = True
         champion_block = summarize_rows(list(champ_rows))
         champion_block["safety_ok"] = True
         champion_block["vetoes"] = []
+        champion_block["airframe"] = "champion"
+        champion_block["autopilot"] = "champion"
+        champion_block["same_autopilot"] = False
         return {
             "candidate_id": candidate_id,
+            "baseline": "fair_incumbent_same_autopilot",
             "combined": combined,
             "airframe_only": airframe_block,
             "autopilot_only": autopilot_block,
@@ -2140,10 +2385,16 @@ class _W12Loop:
         gen_dir: Path,
         selected: Mapping[str, Any],
         champ_def: Mapping[str, Any],
-        champ_auto: Mapping[str, Any],
         timings: dict[str, float],
     ) -> tuple[dict[str, Any], bool]:
-        """250 çiftlik onay havuzu (+ gerekirse 2. 250 → 500 çift); terfi kararı."""
+        """250 çiftlik onay havuzu (+ gerekirse 2. 250 → 500 çift); terfi kararı.
+
+        D3.1 adil kıyas: onay havuzunda aday tarafı = aday gövde + adayın
+        sentezli AP'si, şampiyon (taban) tarafı = **şampiyon gövde + adayın
+        sentezli AP'si** (aynı otopilot; yalnız gövde farkı). İki taraf da aynı
+        250 (ve gerekirse +250) senaryoda CRN ile koşulur; karar
+        ``evaluate_promotion`` ile gövde katkısı izole edilerek verilir.
+        """
         from scenarios.mission import gen_mission_scenarios
 
         candidate_id = str(selected["candidate_id"])
@@ -2151,8 +2402,8 @@ class _W12Loop:
         cand_auto = selected["autopilot_def"]
         cand_meta = _promotion_meta(cand_def)
         inc_meta = _promotion_meta(champ_def)
-        confirm_seed = confirm_seed_for(generation)
-        confirm_seed2 = confirm_seed2_for(generation)
+        confirm_seed = confirm_seed_for(generation, self.base_seed)
+        confirm_seed2 = confirm_seed2_for(generation, self.base_seed)
         pools: list[dict[str, Any]] = []
         flights = 0
         t_phase = time.perf_counter()
@@ -2171,6 +2422,7 @@ class _W12Loop:
                     "seed": str(seed),
                     "n_pairs": str(W12_CONFIRM_PAIRS),
                     "flights": str(2 * W12_CONFIRM_PAIRS),
+                    "baseline": "fair_incumbent",
                 },
             )
             cand_run = self._run_config(
@@ -2184,21 +2436,22 @@ class _W12Loop:
                 aircraft_def=cand_def,
                 autopilot_def=cand_auto,
             )
+            # Adil taban: ŞAMPİYON GÖVDE + ADAYIN SENTEZLİ AP'Sİ (aynı otopilot).
             inc_run = self._run_config(
-                stage=f"{stage}_champion",
-                config_id=f"{candidate_id}-{stage}-champion",
-                out_root=gen_dir / "confirm" / root_name / "champion",
+                stage=f"{stage}_fair_incumbent",
+                config_id=f"{candidate_id}-{stage}-fair-incumbent",
+                out_root=gen_dir / "confirm" / root_name / "fair_incumbent",
                 generation=generation,
                 seed=int(seed),
                 count=W12_CONFIRM_PAIRS,
                 scenarios=scenarios,
                 aircraft_def=champ_def,
-                autopilot_def=champ_auto,
+                autopilot_def=cand_auto,
             )
             if not (cand_run["ok"] and inc_run["ok"]):
                 for run, role in (
                     (cand_run, f"{stage}_candidate"),
-                    (inc_run, f"{stage}_champion"),
+                    (inc_run, f"{stage}_fair_incumbent"),
                 ):
                     if not run["ok"]:
                         self.errors.append(
@@ -2262,7 +2515,14 @@ class _W12Loop:
                 incumbent_meta=dict(inc_meta),
             )
             summary1 = _summarize_result(res1)
-            pools.append({"stage": "confirm250", "seed": confirm_seed, "result": summary1})
+            pools.append(
+                {
+                    "stage": "confirm250",
+                    "seed": confirm_seed,
+                    "baseline": "fair_incumbent",
+                    "result": summary1,
+                }
+            )
             _emit_done("confirm250", confirm_seed, summary1)
             final_summary = summary1
             decision_raw = str(summary1["decision"])
@@ -2279,7 +2539,12 @@ class _W12Loop:
                     )
                     summary2 = _summarize_result(res2)
                     pools.append(
-                        {"stage": "confirm500", "seed": confirm_seed2, "result": summary2}
+                        {
+                            "stage": "confirm500",
+                            "seed": confirm_seed2,
+                            "baseline": "fair_incumbent",
+                            "result": summary2,
+                        }
                     )
                     _emit_done("confirm500", confirm_seed2, summary2)
                     final_summary = summary2
@@ -2301,6 +2566,7 @@ class _W12Loop:
         confirmation = {
             "candidate_id": candidate_id,
             "trigger": "best_promising",
+            "baseline": "fair_incumbent_same_autopilot",
             "pools": pools,
             "final": final_summary,
             "decision": final_decision,
@@ -2315,8 +2581,8 @@ class _W12Loop:
     def _run_generation(self, generation: int) -> dict[str, Any]:
         """Tek nesli yürütür ve rapor kaydını döndürür (durumu günceller)."""
         gen_t0 = time.perf_counter()
-        eval_seed = eval_seed_for(generation)
-        confirm_seed_for(generation)  # tohum bandı doğrulaması (5000–5999)
+        eval_seed = eval_seed_for(generation, self.base_seed)
+        confirm_seed_for(generation, self.base_seed)  # tohum bandı doğrulaması
         gen_dir = self.root / "artifacts" / "w12" / f"gen_{generation:03d}"
         gen_dir.mkdir(parents=True, exist_ok=True)
         flights_start = self.flights_total
@@ -2328,6 +2594,7 @@ class _W12Loop:
             "synth_s": 0.0,
             "prescreen_s": 0.0,
             "eval_s": 0.0,
+            "fair_incumbent_s": 0.0,
             "attribution_s": 0.0,
             "confirm_s": 0.0,
         }
@@ -2369,7 +2636,7 @@ class _W12Loop:
                 "source": spec["source"],
                 "x": [float(value) for value in spec["x"]],
                 "genes": {key: float(value) for key, value in spec["genes"].items()},
-                "synth_seed": synth_seed_for(generation, index),
+                "synth_seed": synth_seed_for(generation, index, self.base_seed),
                 "unique": True,
                 "jitter_applied": False,
                 "parent_fingerprint": spec.get("parent_fingerprint"),
@@ -2817,6 +3084,7 @@ class _W12Loop:
         inc_meta = _promotion_meta(champ_def)
         t_phase = time.perf_counter()
         for candidate in finalist_cands:
+            # (1) Aday: aday gövde + adayın sentezli AP'si
             run = self._run_config(
                 stage="eval_finalist",
                 config_id=str(candidate["candidate_id"]),
@@ -2829,38 +3097,87 @@ class _W12Loop:
                 autopilot_def=candidate["autopilot_def"],
             )
             candidate["eval_run_dir"] = run.get("run_dir")
-            if not run["ok"]:
+            # (2) ADİL taban (D3.1): ŞAMPİYON GÖVDE + ADAYIN SENTEZLİ AP'Sİ —
+            #     aynı otopilot, farklı gövde (gövde katkısı izole edilir).
+            self.flight_budget += self.count
+            self.budget_breakdown["fair_incumbent"] += self.count
+            t_fair = time.perf_counter()
+            fair_run = self._run_config(
+                stage="fair_incumbent",
+                config_id=f"{candidate['candidate_id']}-fair-incumbent",
+                out_root=gen_dir / "fair_incumbent" / str(candidate["candidate_id"]),
+                generation=generation,
+                seed=eval_seed,
+                count=self.count,
+                scenarios=eval_scenarios,
+                aircraft_def=champ_def,
+                autopilot_def=candidate["autopilot_def"],
+            )
+            timings["fair_incumbent_s"] += time.perf_counter() - t_fair
+            candidate["fair_run_dir"] = fair_run.get("run_dir")
+            if not (run["ok"] and fair_run["ok"]):
                 candidate["stage"] = STAGE_FLIGHT_ERROR
-                candidate["eval_error"] = run.get("error")
-                candidate["eval_flights"] = 0
-                candidate["eval_rows_summary"] = None
-                candidate["screening"] = None
-                candidate["promising"] = False
-                self.errors.append(
-                    {
-                        "generation": int(generation),
-                        "stage": "eval_finalist",
-                        "config": candidate["candidate_id"],
-                        "error": str(run.get("error")),
-                    }
+                error_text = str(
+                    run.get("error") if not run["ok"] else fair_run.get("error")
                 )
+                candidate["eval_error"] = error_text
+                candidate["eval_flights"] = 0
+                candidate["fair_flights"] = 0
+                candidate["eval_rows_summary"] = None
+                candidate["fair_incumbent_rows_summary"] = None
+                candidate["screening"] = None
+                candidate["screening_vs_champion"] = None
+                candidate["promising"] = False
+                if not run["ok"]:
+                    self.errors.append(
+                        {
+                            "generation": int(generation),
+                            "stage": "eval_finalist",
+                            "config": candidate["candidate_id"],
+                            "error": str(run.get("error")),
+                        }
+                    )
+                if not fair_run["ok"]:
+                    self.errors.append(
+                        {
+                            "generation": int(generation),
+                            "stage": "fair_incumbent",
+                            "config": candidate["candidate_id"],
+                            "error": str(fair_run.get("error")),
+                        }
+                    )
                 continue
             rows = list(run["rows"])
-            self.flights_total += len(rows)
+            fair_rows = list(fair_run["rows"])
+            self.flights_total += len(rows) + len(fair_rows)
             candidate["stage"] = STAGE_FLOWN
             candidate["flown"] = True
             candidate["flights"] = len(rows)
             candidate["eval_flights"] = len(rows)
+            candidate["fair_flights"] = len(fair_rows)
+            candidate["fair_incumbent_rows"] = fair_rows
             candidate["eval_rows_summary"] = summarize_rows(rows)
+            candidate["fair_incumbent_rows_summary"] = summarize_rows(fair_rows)
+            cand_meta = _promotion_meta(candidate["aircraft_def"])
+            # (a) ADİL değerlendirme: aynı-otopilot şampiyon gövde tabanına göre
+            #     (yakıt deltası/GA/Pareto/güvenlik vetoları; ``screening`` bu).
             result = evaluate_promotion(
                 rows,
-                champ_rows,
-                candidate_meta=_promotion_meta(candidate["aircraft_def"]),
+                fair_rows,
+                candidate_meta=dict(cand_meta),
                 incumbent_meta=dict(inc_meta),
             )
             summary = _summarize_result(result)
             candidate["screening"] = summary
             candidate["promising"] = _is_promising(summary)
+            # (b) Bilgi: gerçek şampiyona (şampiyon gövde + şampiyon AP) göre.
+            result_vs_champion = evaluate_promotion(
+                rows,
+                champ_rows,
+                candidate_meta=dict(cand_meta),
+                incumbent_meta=dict(inc_meta),
+            )
+            candidate["screening_vs_champion"] = _summarize_result(result_vs_champion)
             self.safety_finalists_total += 1
             safety_ok = bool(summary["safety"].get("ok")) and not summary["veto_reasons"]
             if safety_ok:
@@ -2876,9 +3193,17 @@ class _W12Loop:
                 "flown": str(sum(1 for item in finalist_cands if item["stage"] == STAGE_FLOWN)),
                 "promising": str(sum(1 for item in finalist_cands if item.get("promising"))),
                 "flights": str(
-                    sum(int(item.get("eval_flights") or 0) for item in finalist_cands)
+                    sum(
+                        int(item.get("eval_flights") or 0)
+                        + int(item.get("fair_flights") or 0)
+                        for item in finalist_cands
+                    )
                     + len(champ_rows)
                 ),
+                "fair_incumbent_flights": str(
+                    sum(int(item.get("fair_flights") or 0) for item in finalist_cands)
+                ),
+                "baseline": "fair_incumbent_same_autopilot",
                 "wall_s": f"{timings['eval_s']:.2f}",
             },
         )
@@ -2893,7 +3218,6 @@ class _W12Loop:
                 generation=generation,
                 gen_dir=gen_dir,
                 best=best_finalist,
-                champ_def=champ_def,
                 champ_rows=champ_rows,
                 eval_scenarios=eval_scenarios,
                 eval_seed=eval_seed,
@@ -2909,6 +3233,9 @@ class _W12Loop:
                 safety = screening.get("safety") or {}
                 combined["safety_ok"] = bool(safety.get("ok"))
                 combined["vetoes"] = list(screening.get("veto_reasons") or [])
+                combined["airframe"] = "candidate"
+                combined["autopilot"] = "candidate"
+                combined["same_autopilot"] = True
                 candidate["attribution"] = {
                     "combined": combined,
                     "airframe_only": None,
@@ -2926,7 +3253,6 @@ class _W12Loop:
                 gen_dir=gen_dir,
                 selected=selected,
                 champ_def=champ_def,
-                champ_auto=champ_auto,
                 timings=timings,
             )
             selected["confirm"] = confirmation
@@ -2946,7 +3272,8 @@ class _W12Loop:
                 "fuel_rel_delta": final.get("fuel_rel_delta"),
                 "fuel_ci95": final.get("fuel_ci95"),
                 "n_pairs": final.get("n_pairs"),
-                "confirm_seed": int(confirm_seed_for(generation)),
+                "confirm_seed": int(confirm_seed_for(generation, self.base_seed)),
+                "baseline": "fair_incumbent_same_autopilot",
                 "score_version": SCORE_VERSION,
             }
             new_champion = {
@@ -2999,8 +3326,21 @@ class _W12Loop:
             )
 
         # Arşiv: eski şampiyon (terfide) + güvenliği geçen iyi finalistler.
+        # D3.1 fitness: finalist olmayan sentez-ok adaylar da ön eleme kalitesi +
+        # objective sırasıyla tekil/sürekli değer alır (düz 75 yığılması yok).
+        objective_norms, ok_objectives = _objective_norm_ranks(candidates)
         for candidate in candidates:
-            candidate["fitness"] = _candidate_fitness(candidate)
+            index = int(candidate["index"])
+            norm = objective_norms.get(index)
+            if norm is None and candidate["stage"] == STAGE_SYNTH_FAILED:
+                synthesis = candidate.get("synthesis") or {}
+                objective = _finite(synthesis.get("objective_selected"))
+                if objective is None:
+                    objective = _finite(synthesis.get("objective_stage1"))
+                if objective is not None and ok_objectives:
+                    less = sum(1 for value in ok_objectives if value < float(objective))
+                    norm = min(1.0, float(less) / float(len(ok_objectives)))
+            candidate["fitness"] = _candidate_fitness(candidate, obj_norm=norm)
         if promoted:
             old_fp = old_champion.get("fingerprint")
             old_genes = old_champion.get("genes") or genes_from_definition(
@@ -3198,7 +3538,7 @@ class _W12Loop:
                     "generation": int(generation),
                     "status": "error",
                     "base_failed": False,
-                    "eval_seed": eval_seed_for(generation),
+                    "eval_seed": eval_seed_for(generation, self.base_seed),
                     "count": int(self.count),
                     "wall_s": 0.0,
                     "timings": {},
@@ -3301,9 +3641,13 @@ def _candidate_record(candidate: Mapping[str, Any]) -> dict[str, Any]:
         "is_finalist": bool(candidate.get("is_finalist", False)),
         "flown": candidate.get("stage") == STAGE_FLOWN,
         "eval_flights": candidate.get("eval_flights"),
+        "fair_flights": candidate.get("fair_flights"),
         "eval_rows_summary": candidate.get("eval_rows_summary"),
+        "fair_incumbent_rows_summary": candidate.get("fair_incumbent_rows_summary"),
         "eval_error": candidate.get("eval_error"),
         "screening": candidate.get("screening"),
+        "evaluation": candidate.get("screening"),
+        "evaluation_vs_champion": candidate.get("screening_vs_champion"),
         "promising": bool(candidate.get("promising", False)),
         "confirm": candidate.get("confirm"),
         "attribution": candidate.get("attribution"),
@@ -3408,11 +3752,15 @@ def run_w12_generations(
     """W12 evrim döngüsünü yürütür ve KAPI 3 raporunu döndürür (``w12-v1``).
 
     Args:
-        n_generations: Nesil sayısı (1 … ``W12_MAX_GENERATIONS`` = 67).
-        count: Değerlendirme havuzu senaryo sayısı (varsayılan 20: 4 finalist +
-            şampiyon aynı havuzda; 5×20 = 100 uçuş/nesil).
+        n_generations: Nesil sayısı (1 …
+            ``max_generations_for_seed(base_seed)``; ofset 0'da 67).
+        count: Değerlendirme havuzu senaryo sayısı (varsayılan 20: 4 finalist
+            + adil taban (fair_incumbent) + şampiyon aynı havuzda; 4×20 + 4×20 +
+            20 = 180 değerlendirme uçuşu/nesil).
         base_seed: Tüm tohumların kökü (CMA/elit/çeşitlilik/jitter buradan
-            türetilir; değerlendirme tohumu 1500+g, onay 5000+15g).
+            türetilir; tohum ofseti ``base_seed mod 43``: sentez
+            ``1000+g+10·ofset``, değerlendirme ``1500+g+5·ofset``, onay
+            ``5000+15g+2·ofset``; 43 → ofset 0).
         max_minutes: Duvar süresi bütçesi (dakika; nesil sınırında denetlenir;
             ``<= 0`` sınırsız). Sayaç bu çağrının başından işler.
         out_root: Çıktı kökü (``w12_state.json``, ``w12_report.json``,
@@ -3488,15 +3836,16 @@ def run_w12_generations(
         raise TypeError(f"n_generations tamsayı olmalı: {n_generations!r}")
     if n_generations < 1:
         raise ValueError(f"n_generations en az 1 olmalı (mevcut: {n_generations})")
-    if n_generations > W12_MAX_GENERATIONS:
-        raise ValueError(
-            f"n_generations en fazla {W12_MAX_GENERATIONS} olabilir (onay tohum bandı "
-            f"5000–5999; mevcut: {n_generations})"
-        )
     if isinstance(count, bool) or not isinstance(count, int) or count < 1:
         raise ValueError(f"count en az 1 olmalı (mevcut: {count!r})")
-    if isinstance(base_seed, bool) or not isinstance(base_seed, int) or base_seed < 0:
-        raise ValueError(f"base_seed negatif olmayan tamsayı olmalı: {base_seed!r}")
+    base_seed = _validate_base_seed(base_seed)
+    seed_limit = max_generations_for_seed(base_seed)
+    if n_generations > seed_limit:
+        raise ValueError(
+            f"n_generations en fazla {seed_limit} olabilir (onay tohum bandı "
+            f"5000–5999; base_seed {base_seed} → ofset {seed_offset_for(base_seed)}; "
+            f"mevcut: {n_generations})"
+        )
     max_minutes_value = float(max_minutes)
     if not math.isfinite(max_minutes_value):
         raise ValueError(f"max_minutes sonlu olmalı: {max_minutes!r}")

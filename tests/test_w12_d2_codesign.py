@@ -238,11 +238,15 @@ def test_sim_base_shape_two_point_fuel_formula_mass_determinism_and_timing(
         "screen",
     ):
         assert constraints[name]["ok"] is True, name
+    # W12.1: varsayılan tek motor 129000 N (motor kütlesi bütçede ~1720 kg) →
+    # kütle bütçesi CG'si 0,309 (kutu içi [0.25, 0.40]); eski 2×76000'da CG alt
+    # sınıra (0,25) dayanıyor ve box_boundary uyarısı üretiyordu. Artık uyarı yok.
     box_boundary = constraints["box_boundary"]
-    assert box_boundary["ok"] is False
+    assert box_boundary["ok"] is True
     assert box_boundary["blocking"] is False
-    assert "kisit eksik: cg_fraction alt sınırda (0.25)" in box_boundary["warning"]
-    assert first["reasons"] == ["kisit eksik: cg_fraction alt sınırda (0.25)"]
+    assert box_boundary["at_bound"] == []
+    assert box_boundary["warning"] == ""
+    assert first["reasons"] == []
     assert constraints["step_limit"]["ok"] is True
     assert constraints["step_limit"]["blocking"] is False
 

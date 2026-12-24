@@ -130,7 +130,7 @@
         "null"
       ],
       "minimum": 0,
-      "description": "Opsiyonel (1.3.0, W12 D2 A1): hava fazlarında (1–5) hız takip RMS'i (kt; vc − profil hız hedefi). Ölçüm yoksa null."
+      "description": "Opsiyonel (1.3.0, W12 D2 A1; W12.1 tanım): hava fazlarında (1–5) hız takip RMS'i (kt; TAS (vt) − sürekli faz rampası: hedef_k(t) = spd[k−1] + (spd[k] − spd[k−1])·clamp((t − phase_start[k])/süre_k, 0, 1); otopilot faz hız hedeflerini TAS olarak uygular, eski CAS/vc basamak karşılaştırması ~80 kt sabit hata veriyordu). Ölçüm yoksa null."
     },
     "alt_track_rms_ft": {
       "type": [

@@ -558,11 +558,15 @@ _EG_DEFAULTS: dict[str, float] = {
     "p4_margin_lo_kt": 170.0,    # v_max(4) alçak AGL'de hedef + bu (kt)
     "p4_agl_hi_ft": 8000.0,      # faz 4 hız tavanı harman üst AGL (ft)
     "p4_agl_lo_ft": 1500.0,      # faz 4 hız tavanı harman alt AGL (ft)
-    "p5_speed_margin_kt": 10.0,  # v_max(5) = yaklaşma hedefi + bu (kt)
+    "p5_speed_margin_kt": 20.0,  # v_max(5) = yaklaşma hedefi + bu (kt)
     "sb_margin_kt": 0.0,         # speedbrake eşiği = max(v_max + bu, sb_off)
     "sb_off_kt": 160.0,          # bu hızın altında speedbrake KAPALI (kt)
     "flare_hold_margin_kt": 100.0,  # hold-off: vc > temas hedefi + bu (kt)
     "flare_hold_sink_fps": 0.5,  # hold-off batış hedefi (ft/s ~ 0.15 m/s)
+    "flare_td_sink_fps": 2.0,    # temas batış hedefi (ft/s; AGL zamanlı profilin alt ucu)
+    "flare_sched_agl_ft": 90.0,  # batış profili üst AGL (ft; 0 = kapalı → sabit flare_sink_fps)
+    "flare_sched_agl_lo_ft": 30.0,  # batış profili alt AGL (ft)
+    "flare_hold_agl_ft": 0.0,    # hold-off üst AGL (ft; 0 = sınırsız — eski davranış)
     "p5_flat_agl_hi_ft": 1100.0,  # faz 5 yaklaşma sığlaştırma üst AGL (ft)
     "p5_flat_agl_lo_ft": 80.0,   # faz 5 yaklaşma sığlaştırma alt AGL (ft)
     "p5_flat_theta_min_rad": -0.03,  # AGL <= lo iken faz 5 pitch alt kırpımı (rad)
@@ -572,7 +576,7 @@ _EG_DEFAULTS: dict[str, float] = {
     "flare_hold_kp": 0.012,      # W12 flare/hold-off PI: rad per (ft/s) batış hatası
     "flare_hold_ki": 0.004,      # W12 flare/hold-off PI: rad per ((ft/s)·sn)
     "flare_engage_agl_ft": 200.0,  # W12 modda flare kapısı AGL (ft; taban 45)
-    "flare_sink_fps": 5.75,        # W12 modda normal (hız hedef bandında) batış (ft/s)
+    "flare_sink_fps": 7.0,         # W12 modda üst (AGL ≥ flare_sched_agl_ft) batış hedefi (ft/s)
     "gear_guard_agl_ft": 400.0,    # gear-up faz-5 batış koruması üst AGL (ft)
     "gear_guard_sink_fps": 12.0,   # gear-up faz-5 batış eşiği (ft/s)
     "gear_guard_kp": 0.02,         # rad per (ft/s) aşım — gear-up batış koruması
@@ -2081,14 +2085,23 @@ class PX4Twin:
           sınıra (0.10 rad) dayalıysa integral DONAR (anti-windup, tabanla aynı)
         * ``theta = clamp(prop + int, −0.02, 0.10)`` rad
 
-        **W12 ek (opt-in ``energy_guidance`` mode "w12"):** hız-farkındalıklı
-        **hold-off**: ``vc > _approach_target_kt(5) + flare_hold_margin_kt``
-        iken batış hedefi ``flare_hold_sink_fps`` (~0–1 ft/s; yer etkisinde
-        batışı küçük tutup hızın temas hedefine inmesini bekle), hız hedef +
-        pay bandına inince normal batış hedefi ``fw_flare_pitch_sink_fps``
-        (temas). Bu modda flare latch'i yapışkandır (pencere üstüne hafif
-        balloon'da düşmez; temas/faz 5 çıkışında sıfırlanır) ve flare etkin P
-        kazancı ``fw_pitch_rate_kp · kp_att = fw_flare_pitch_kp`` olur.
+        **W12 ek (opt-in ``energy_guidance`` mode "w12"):** AGL zamanlı batış
+        profili + PI: hedef batış ``flare_sink_fps`` ile başlar; AGL
+        ``flare_sched_agl_ft`` → ``flare_sched_agl_lo_ft`` arasında doğrusal
+        olarak temas batışına ``flare_td_sink_fps`` iner (temas batışı → iniş
+        G sınırı ≤ 3 g). Üst == alt == 0 ise zamanlama kapalıdır (sabit
+        ``flare_sink_fps``). Hız-farkındalıklı **hold-off**: ``vc >
+        _approach_target_kt(5) + flare_hold_margin_kt`` iken (ve
+        ``flare_hold_agl_ft`` > 0 ise ``agl ≤ flare_hold_agl_ft`` bandında)
+        batış hedefi ``flare_hold_sink_fps`` (~0–1 ft/s; yer etkisinde batışı
+        küçük tutup hızın temas hedefine inmesini bekle). PI çıkışı
+        ``theta = clamp(flare_hold_kp·err + I, flare_theta_min_rad,
+        flare_theta_max_rad)``; hold-off etkinken üst kırpım
+        ``min(flare_theta_max_rad, flare_hold_theta_max_rad)``; integral
+        ``flare_hold_ki·err·dt`` ile birikir, doygunlukta donar (anti-windup).
+        Bu modda flare latch'i yapışkandır (pencere üstüne hafif balloon'da
+        düşmez; temas/faz 5 çıkışında sıfırlanır) ve flare etkin P kazancı
+        ``fw_pitch_rate_kp · kp_att = fw_flare_pitch_kp`` olur.
         ``energy_guidance`` yokken yukarıdaki eski davranış bayt-eşittir.
 
         Ayrıca flare etkinken pitch tutum kazancı ``fw_flare_pitch_kp /
@@ -2140,12 +2153,30 @@ class PX4Twin:
         sink_target = self._gain("fw_flare_pitch_sink_fps")
         hold_active = False
         if self._eg is not None:
-            sink_target = self._eg["flare_sink_fps"]
-            if vc > 0.0:
+            eg = self._eg
+            # AGL zamanlı batış profili: yüksekte (AGL ≥ flare_sched_agl_ft)
+            # yaklaşma batışı ``flare_sink_fps``; ``flare_sched_agl_ft`` →
+            # ``flare_sched_agl_lo_ft`` arasında doğrusal olarak temas
+            # batışına ``flare_td_sink_fps`` iner (temas batışı → iniş G
+            # sınırı ≤ 3 g). Üst == alt == 0 ise zamanlama kapalıdır: sabit
+            # ``flare_sink_fps`` (eski davranış).
+            sink_target = eg["flare_sink_fps"]
+            td_sink = eg["flare_td_sink_fps"]
+            sched_hi = eg["flare_sched_agl_ft"]
+            sched_lo = eg["flare_sched_agl_lo_ft"]
+            if sched_hi > sched_lo:
+                frac = saturation((agl - sched_lo) / (sched_hi - sched_lo), 0.0, 1.0)
+            elif sched_hi == 0.0 and sched_lo == 0.0:
+                frac = 1.0
+            else:
+                frac = 1.0 if agl >= sched_hi else 0.0
+            sink_target = td_sink + frac * (sink_target - td_sink)
+            hold_agl = eg["flare_hold_agl_ft"]
+            if vc > 0.0 and (hold_agl <= 0.0 or agl <= hold_agl):
                 # Hold-off: hızı temas hedefi + payın üstündeyken batışı ~0 tut.
                 td_target_kt = self._approach_target_kt(5)
-                if vc / KT2FPS > td_target_kt + self._eg["flare_hold_margin_kt"]:
-                    sink_target = self._eg["flare_hold_sink_fps"]
+                if vc / KT2FPS > td_target_kt + eg["flare_hold_margin_kt"]:
+                    sink_target = eg["flare_hold_sink_fps"]
                     hold_active = True
         prop = sink_fps * self._gain("fw_flare_pitch_hdot_gain")
         theta_min = _FLARE_THETA_MIN_RAD

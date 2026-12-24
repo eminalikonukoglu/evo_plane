@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # W12.1 (kullanıcı bulgusu): yalnız main değil — w12-onarim dalına push da
+    # CI'ı (test + sim-flight-gate: gerçek JSBSim taban kapısı) tetikler.
+    branches: [main, w12-onarim]
   pull_request:
   workflow_dispatch:
   release:
@@ -50,6 +52,8 @@ jobs:
   # (fresh-clone kanıtı); bu iş ayrı kurulumla taban başarısını denetler.
   # Her PR'da 8 uçuş (tohum 44 + 145 × 4, eşik 7/8), sürüm öncesi / main /
   # workflow_dispatch / release'te 40 uçuş (tohum 44 + 145 × 20, eşik 38/40).
+  # W12.1: w12-onarim dalına push da bu işi tetikler (40 uçuşluk kapı; ayrıca
+  # workflow_dispatch her zaman açık).
   sim-flight-gate:
     name: Sim uçuş kapısı (JSBSim, KAPI 1 tabanı)
     runs-on: ubuntu-latest

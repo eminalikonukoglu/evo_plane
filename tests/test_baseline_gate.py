@@ -51,13 +51,19 @@ def test_default_and_effective_workers(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_aircraft_definition_example_and_family() -> None:
-    # W12 D1 KAPI 1 fallback: varsayılan "example" geçici olarak tek motor
-    # (count=1, 76000 N — tek motorlu taban 39/40); donmuş sözleşme örneği
-    # 2 motorlu example_two_engine alias'ı ile ölçülür.
+    # W12 D1 KAPI 1 fallback: varsayılan "example" tek motor; W12.1: motor itkisi
+    # stok F100-PW-229 sınıfı 129000 N (1×76000 = 76 kN motor yaması artık bant
+    # içi olunca taban 37/40'a düşmüştü → 1×129000 = 39/40; tanım = uçan motor).
+    # Donmuş sözleşme örneği 2 motorlu example_two_engine alias'ı ile ölçülür.
     example = bg.aircraft_definition("example")
     assert example["aircraft_id"] == "jet_f16class_g000"
     assert example["engine"]["count"] == 1
-    assert example["engine"]["max_thrust_n"] == pytest.approx(76000.0)
+    assert example["engine"]["max_thrust_n"] == pytest.approx(129000.0)
+    from airframe.definition import default_aircraft_definition
+
+    default_def = default_aircraft_definition()
+    assert default_def.engine.count == 1
+    assert default_def.engine.max_thrust_n == pytest.approx(129000.0)
     assert "topology" not in example
     two_engine = bg.aircraft_definition("example_two_engine")
     assert two_engine["engine"]["count"] == 2
@@ -68,6 +74,33 @@ def test_aircraft_definition_example_and_family() -> None:
     assert "topology" in tandem
     with pytest.raises(ValueError, match="bilinmeyen --aircraft"):
         bg.aircraft_definition("olmayan_aile")
+
+
+def test_default_aircraft_definition_single_engine_129000_matches_flying_engine() -> None:
+    """W12.1: varsayılan tanım 1×129000 N (stok F100 sınıfı; ölçek 1.0 → motor bayt-eşit);
+    ``example()`` 2×76000 donmuş sözleşme örneği değişmedi; geometri/kütle aynı."""
+    from airframe import xml_export
+    from airframe.definition import AircraftDefinition, default_aircraft_definition
+
+    default_def = default_aircraft_definition()
+    example = AircraftDefinition.example()
+    assert default_def.engine.type == example.engine.type == "turbofan"
+    assert default_def.engine.count == 1
+    assert default_def.engine.max_thrust_n == pytest.approx(129000.0)
+    assert default_def.engine.spool_tau_s is None and default_def.engine.sfc_scale is None
+    assert example.engine.count == 2
+    assert example.engine.max_thrust_n == pytest.approx(76000.0)
+    assert default_def.to_dict()["geometry"] == example.to_dict()["geometry"]
+    assert default_def.to_dict()["mass"] == example.to_dict()["mass"]
+    # Toplam itki ölçeği 1.0 → motor yaması gerekmez (stok motor kimlik/bayt-eşit).
+    assert xml_export.total_thrust_scale(1, 129000.0) == pytest.approx(1.0)
+    assert xml_export.engine_patch_blocker(default_def) is None
+    example_engine = bg.aircraft_definition("example")["engine"]
+    assert example_engine["type"] == "turbofan"
+    assert example_engine["count"] == 1
+    assert example_engine["max_thrust_n"] == pytest.approx(129000.0)
+    assert example_engine.get("spool_tau_s") is None
+    assert example_engine.get("sfc_scale") is None
 
 
 # ------------------------------------------------------------------ gate özeti

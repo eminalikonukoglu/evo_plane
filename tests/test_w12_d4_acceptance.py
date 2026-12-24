@@ -475,8 +475,18 @@ def test_reproducibility_safety_or_full_rate_rule() -> None:
     assert result_a["failures"] == []
 
     # B) Veto + tam başarı tabandan düşük → tekrarlanabilirlik KALDI.
+    # D3.1 sert iniş toleransı: 100 çiftte 1 hard_landing (%1) veto ETMEZ (eşitlik
+    # aşılmaz); 2/100 = %2 > %1 → hard_landing_artisi vetosu. Burada 2 sert iniş
+    # (full 98) → veto + tam başarı tabandan (1.0) düşük → KALDI.
     base = _rows()
-    second_bad = _rows(fuel=2.85, full=99, hard_idx=(99,))
+    one_hard = _rows(fuel=2.85, full=99, hard_idx=(99,))
+    one_hard_result = wa.evaluate_acceptance(base, champ, af, one_hard)
+    assert one_hard_result["criteria"]["reproducibility"]["safety_ok"] is True
+    assert one_hard_result["criteria"]["reproducibility"]["safety_vetoes"] == []
+    assert one_hard_result["criteria"]["reproducibility"]["safety_not_worse"] is True
+    assert one_hard_result["criteria"]["reproducibility"]["ok"] is True
+    assert one_hard_result["gate4_passed"] is True
+    second_bad = _rows(fuel=2.85, full=98, hard_idx=(98, 99))
     result_b = wa.evaluate_acceptance(base, champ, af, second_bad)
     repro_b = result_b["criteria"]["reproducibility"]
     assert repro_b["fuel_ok"] is True and repro_b["ci_ok"] is True

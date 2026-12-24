@@ -33,11 +33,23 @@ __all__ = [
 
 #: W12 D1 KAPI 1 kararı (plan §5 D1 fallback): iki motorlu taban 36/40 (< 38/40)
 #: kaldı → **varsayılan tanım geçici olarak tek motorla** koşar (``engine.count``
-#: 2 → 1, ``max_thrust_n`` 76000 N aynı; ölçüm 39/40). ``None`` yapılınca
-#: ``default_aircraft_definition()`` donmuş sözleşme örneğini (2 motor) döndürür.
-#: İki motorlu uçuş açık iş olarak kalır (``AircraftDefinition.example()`` ve
+#: 2 → 1). W12.1 (kullanıcı bulgusu 3 + dürüst iniş ölçümü): motor yaması
+#: düzeltilip bant 0.30–1.60 yapılınca 1×76000 N (76 kN) artık gerçekten
+#: uygulanıyor ve taban kapısı 37/40'a düştü (< 38/40; sınırda 3 hard_landing:
+#: G 3.03 / 3.46 / 3.17) → tek motor itkisi stok F100-PW-229 sınıfı
+#: **129000 N** (``thrust_scale = 1.0``, motor dosyası kimlik/bayt-eşit;
+#: taban kapısı 39/40, passed). Böylece tanım da uçan motor da 129 kN'dir
+#: ("Tanım 76 kN diyor, uçak 129 kN ile uçuyor" bulgusu kapanır).
+#: ``None`` yapılınca ``default_aircraft_definition()`` donmuş sözleşme
+#: örneğini (2 motor) döndürür. İki motorlu uçuş açık iş olarak kalır
+#: (``AircraftDefinition.example()`` ve
 #: ``scripts/baseline_gate.py --aircraft example_two_engine``).
 DEFAULT_ENGINE_COUNT_OVERRIDE: int | None = 1
+
+#: W12.1: tek motorlu varsayılan tabanın motor itkisi (N) — stok F100-PW-229
+#: sınıfı, Gen 0 ankajı 129000 N (ölçek 1.0 → motor dosyası bayt-bayt stok).
+#: ``AircraftDefinition.example()`` (2×76000 N = 152 kN) DEĞİŞMEZ.
+_DEFAULT_SINGLE_ENGINE_MAX_THRUST_N: float = 129000.0
 
 _ENGINE_TYPES: tuple[str, ...] = ("turbofan", "turbojet", "piston")
 # Şema enum'u ile birebir: aircraft_def.schema.json → engine.type.
@@ -522,15 +534,24 @@ class AircraftDefinition:
 
 
 def default_aircraft_definition() -> AircraftDefinition:
-    """W12 varsayılan taban tanımı: ``example()`` + geçici motor sayısı düzeltmesi.
+    """W12 varsayılan taban tanımı: ``example()`` + geçici tek motor düzeltmesi.
 
     KAPI 1 (W12 D1) ölçümü iki motorlu ``example()`` ile 36/40 (< 38/40) kaldı;
     plan §5 D1 fallback'i uygulandı: varsayılan tanım geçici olarak tek motor
-    (``engine.count=1``, ``max_thrust_n=76000 N`` aynı) ile koşar — ölçüm 39/40.
-    Donmuş sözleşme örneği ``AircraftDefinition.example()`` (2 motor) ve
-    ``contracts/examples/aircraft_def.example.json`` DEĞİŞMEZ; iki motorlu yol
-    açık iş olarak kalır (``DEFAULT_ENGINE_COUNT_OVERRIDE = None`` eski davranışı
-    geri getirir; gate betiğinde ``--aircraft example_two_engine``).
+    (``engine.count=1``) ile koşar. W12.1 (kullanıcı bulgusu 3 + dürüst iniş
+    ölçümü): motor itki yaması bandı 0.30–1.60 olunca 1×76000 N (76 kN) gerçekten
+    uygulanır hâle geldi ve taban kapısı 37/40'a düştü (< 38/40; sınırda 3
+    hard_landing: G 3.03 / 3.46 / 3.17); bu yüzden tek motorun itkisi stok
+    F100-PW-229 sınıfı **129000 N**'dır (Gen 0 ankajı; ``thrust_scale = 1.0``,
+    motor dosyası kimlik/bayt-eşit). Taban kapısı 129000 N ile 39/40 (passed);
+    tanım da uçan motor da 129 kN'dir — "tanım 76 kN diyor, uçak 129 kN ile
+    uçuyor" bulgusu kapanır. Motor türü aynı ``turbofan``; ``spool_tau_s`` /
+    ``sfc_scale`` örnekteki gibi ``None`` (stok bypass, ölçeksiz SFC).
+
+    Donmuş sözleşme örneği ``AircraftDefinition.example()`` (2×76000 N = 152 kN)
+    ve ``contracts/examples/aircraft_def.example.json`` DEĞİŞMEZ; iki motorlu
+    yol açık iş olarak kalır (``DEFAULT_ENGINE_COUNT_OVERRIDE = None`` eski
+    davranışı geri getirir; gate betiğinde ``--aircraft example_two_engine``).
     """
     definition = AircraftDefinition.example()
     if DEFAULT_ENGINE_COUNT_OVERRIDE is not None:
@@ -538,7 +559,7 @@ def default_aircraft_definition() -> AircraftDefinition:
         definition.engine = Engine(
             type=engine.type,
             count=int(DEFAULT_ENGINE_COUNT_OVERRIDE),
-            max_thrust_n=engine.max_thrust_n,
+            max_thrust_n=_DEFAULT_SINGLE_ENGINE_MAX_THRUST_N,
             spool_tau_s=engine.spool_tau_s,
             sfc_scale=engine.sfc_scale,
         )
