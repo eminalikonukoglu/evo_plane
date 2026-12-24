@@ -230,3 +230,40 @@ Tohumlar (seed 47 → ofset 4): sentez **1040 + g**, değerlendirme/ön eleme **
 - **Dosya başına test sayıları (son durum):** `test_w12_d3_loop.py` 36; `test_w12_d4_acceptance.py` 39; `test_w12_d2_synthesis.py` 17 (16 non-slow + 1 slow); `test_w12_d2_controller.py` 20; `test_w12_d2_selection.py` 26; `test_w12_d2_codesign.py` 23; `test_w12_d2_linear.py` 5; `test_w12_d2_segments.py` 4; `test_w12_d2_dryden.py` 31; `test_w12_d2_summary_fields.py` 26; `test_w12_d1_engine_patch.py` 10; `test_w12_d1_multimotor.py` 24; `test_w10_flight.py` 21; `test_w9_fixes.py` 12; `test_physics_w10.py` 16; `test_flight_variant.py` 22; `test_w11_integration.py` 23; `test_baseline_gate.py` 15.
 - **Kapılar:** KAPI 1 `artifacts/w12_gate1/gate1_d31.json` (GEÇTİ, 41,06 s); KAPI 2 özeti `artifacts/w12_gate2/kapi2_d31_dogrulama.json` (GEÇTİ; hız satırı KISMİ — değişmedi); KAPI 3 seed 47 koşusu **yapılmadı** (koordinatör; §6).
 - **Kapsam denetimi:** `git status --short` → A5 değişiklikleri yalnız `.github/workflows/ci.yml`, `CHANGELOG.md`, `contracts/README.md`, `contracts/schemas/flight_summary.schema.json`, `docs/w12_d31_duzeltme_raporu.md` (yeni), `tests/test_*.py` (18 dosya); kaynak dosyalar (`airframe/*`, `orchestrator/*`, `px4_twin/*`, `runner_jsbsim/*`) A1–A4'ün commit'siz değişiklikleridir — A5 dokunmadı; `git add/commit/checkout/restore` kullanılmadı; README/pyproject/scripts değişmedi.
+
+## 9. KAPI 3 seed 47 gerçek koşusu (koordinatör, 2026-12-24)
+
+Komut: `python -m orchestrator.cli run-gens --strategy w12 --n 5 --count 20 --seed 47 --root artifacts\w12_gate3_seed47 --max-minutes 0`
+(11:44:56–12:34:09, **2950,07 sn = 49,2 dk**, çıkış 0; JSON `artifacts/w12_gate3_seed47/w12_report.json`).
+
+| Ölçüt | Şart | Ölçüm | Durum |
+|---|---|---|---|
+| Nesil / altyapı | 5 nesil, `errors == []` | 5/5 tamam, `failed=0`, `errors=[]`, `stopped_reason="completed"` (nesil süreleri 568,0 / 529,1 / 541,9 / 606,3 / 704,3 sn) | **GEÇTİ** |
+| Güvenlik geçen aday | ≥ %50 (10/20) | **0/20 = %0,0** (`safety_finalists 0/20`; beş nesilde de `promising=[]`, onay havuzu hiç tetiklenmedi) | **KALDI** |
+| Uçan farklı gövde | ≥ 10 | **21** (`distinct_airframes_flown=21`) | **GEÇTİ** |
+| Uçuş bütçesi | `flights_total ≤ flight_budget` | 1280 / 1280 = `base 500 + fair_incumbent 400 + attribution 100 + prescreen 280 + confirm 0` | **GEÇTİ** |
+| Determinizm/resume/sürüm | testler | `tests/test_w12_d3_loop.py` 36/36; seed 47 ofseti (sentez 1040+g, eval 1520+g, onay 5008+15g) koşuda kullanıldı (`score_version="w12-v1"`) | **GEÇTİ** |
+
+**KAPI 3 sonucu: KALDI** (güvenlik %0,0 < %50; önceki iki koşu %35 ve %45 idi). Şampiyon değişmedi (gen_000 tabanı,
+129 kN, boş 6400 kg, fingerprint `9b8ffda2d75f`); terfi yok.
+
+**Neden — dürüst ölçüm ortaya çıkardı:** D3.1'in gerçek temas algılama (`gear/wow`) + grace-rollout ile ±0,5 sn
+iniş-G penceresi, aday gövde + sentezli otopilot uçuşlarında iniş G'sini artık tam ölçüyor. Seed 47 finalistleri:
+cand full 4–17/20 (fair incumbent = şampiyon gövde + **aynı** aday AP: 9–20/20 full). Vetolar: `hard_landing_artisi`
+(çoğunlukla `hard_landing_artisi` + `inis_g_ihlali`), `inis_g_ihlali` (G p90 3,1–7,2 > 3,0), `temas_hizi_hatasi`,
+`crash_artisi`; 1 vakada `hiz_takibi_yetersiz`. Tipik desen: temiz hızla (137–141 kt, |hata| 10–13 kt) inen aday
+1,6–1,9 m/s batışla G 3,28–3,49 ile sınırda `hard_landing` oluyor (g000-c09: 4 senaryo; m1520-000012…19);
+g000-c03 (S 28,6 m², tv 0,62) G 4,07–4,28; g000-c01 (S 25,6 m², cg 0,336) 6 `no_touchdown_float` + 4 HL.
+**Adil taban da kırılgan:** g000-c03'te şampiyon gövde + aynı AP 14/20 full (6 HL) — yani sentez (6 parça: 3 descent +
+3 flare, 1040+g havuzu) aday gövdelere ve yeni havuza seed 0'daki 39/40 başarısını genelleştirmiyor; W12 flare
+yasasının AGL zamanlı batış profili (7→2 ft/s) + 17 adaylık arama bütçesi, rüzgâr/kütle/gürültü çeşitliliğinde G'yi
+3,0 altında tutmaya yetmiyor. Sensör gürültüsü düzeltmesi seed 0'da çalıştı (gürültü alt kümesi 11/12→1/12,
+20/20→0/20), ancak yeni ölçümle sınırda G>3 kuyrukları öne çıktı.
+
+**Sonuç:** Kullanıcı bulguları 1, 2, 3 (ve 5, 6 + veto toleransı, TAS-rampa metriği, CI dal tetiklemesi) düzeltildi;
+KAPI 1 (`39/40`) ve KAPI 2 (`39/40`, medyan 7,11 kt, probe 19/20) yeniden doğrulandı. KAPI 3 yeni tohumla tekrarlandı
+ve **güvenlik oranı %0/20 ile kaldı**; eşik gevşetilmedi, D4 (20 nesillik koşular + 9000 son denetimi + sürüm)
+başlatılmadı. Sıradaki iş: sentezin iniş-G sağlamlığını artırmak (ör. tam-görev yakıt-yanmış kütleli descent
+parçası / daha geniş ayar havuzu / `hard_landing` cezası ve arama bütçesi ayarı / daha güvenli flare batış
+varsayılanı) ve KAPI 3'ü tekrar koşmak; ayrıca kullanıcı bulgusu 4 (süpürme/sivrilme duyarlılığı) yeni 129 kN
+itkiyle henüz ölçülmedi.
