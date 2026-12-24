@@ -11,7 +11,8 @@ içindedir. Doğrulama: `python -m pytest tests -q` (bkz. `tests/test_contracts.
 sürüm/geriye-uyum makine denetimi `tests/test_contract_compat.py`;
 `aircraft_def` 1.1.0 için `tests/test_schema_aircraft_v110.py`;
 `aircraft_def` 1.2.0 (genom v2) için `tests/test_schema_aircraft_v120.py`;
-`autopilot_def` 1.1.0 için `tests/test_schema_autopilot_v110.py`;
+`autopilot_def` 1.1.0 için `tests/test_schema_autopilot_v110.py` ve 1.2.0
+(`loop_structure`) için `tests/test_w12_2_loop_structure.py`;
 `scenario` için `tests/test_schema_v110.py`, `tests/test_schema_scenario_v120.py` ve
 `tests/test_schema_scenario_v130.py`; `flight_summary` için `tests/test_schema_v120.py` ve
 `tests/test_schema_flight_summary_v130.py`).
@@ -87,6 +88,42 @@ Notlar:
   yeni alanlar `None` iken v1.0.0 örneğiyle bayt-bayt aynı kalır.
 
 ## Sürüm Geçmişi
+
+### `autopilot_def` 1.1.0 → 1.2.0 (geriye-uyumlu; 2026-12-24, W12.2)
+
+W12.2 iniş odaklı düzeltme turunda A2'nin çevrim yapısı sentezi için
+`autopilot_def` şeması **minor** sürüm artışıyla 1.2.0'a yükseltildi
+(`contracts/versions.json`: `{"current": "1.2.0", "min_accepted": "1.0.0"}`).
+Değişiklik **additive ve opsiyoneldir**; `required` listesi, `family`/`source`
+enum'ları, mevcut alanlar ve donmuş `contracts/examples/*` örnekleri
+değişmedi:
+
+- **Yeni opsiyonel üst düzey `loop_structure` nesnesi** (`additionalProperties:
+  false`; kök `required` içinde değil): `pitch_vertical` (`direct` |
+  `cascade_vs`, varsayılan `direct`), `pitch_rate` (`p` | `pi`, varsayılan
+  `p`), `flare` (`sink_pi` | `sink_pi_hddot`, varsayılan `sink_pi`), `speed`
+  (`pi` | `pi_accel`, varsayılan `pi`), `low_alt_guard` (boolean, varsayılan
+  `false`). Blok yokken eski davranış bayt-eşittir; bilinmeyen/geçersiz
+  değerler controller `_parse_loop_structure` tarafından sessizce varsayılana
+  düşürülür (opsiyonel alan disiplini — koşum hatası üretmez).
+- **Çevrim kazanımları** (`fw_vs_alt_kp`, `fw_vs_kp`, `fw_vs_ki`,
+  `fw_vs_hdot_max_fps`, `fw_vs_low_agl_fps`, `fw_vs_blend_agl_ft`,
+  `fw_pitch_rate_ki`, `fw_flare_hddot_kp`, `fw_throttle_accel_ff`,
+  `fw_sink_guard_kp`, `fw_sink_guard_agl_ft`, `fw_sink_guard_sink_fps` — 12
+  adet) `gains` serbest sözlüğünde taşınır; `energy_guidance` yeni
+  `low_speed_thr_kp` / `low_speed_thr_margin_kt` anahtarları da serbest
+  sözlükte olduğundan ek şema değişikliği gerektirmedi.
+- **Kanıt/geriye uyum:** `tests/test_w12_2_loop_structure.py` (şema 1.2.0,
+  donmuş v1.0.0 örneği + v1.1.0 örneği 1.2.0'da geçerli, `loop_structure`
+  tam/kısmi/boş geçerli, bilinmeyen alan/enum dışı/yanlış tip reddedilir,
+  PX4Twin kayıpsız tur), `tests/test_contract_compat.py::test_autopilot_def_v120_is_additive_and_optional`,
+  `tests/test_schema_autopilot_v110.py` (x-version pin güncellendi; v1.1.0
+  alanları/örnekleri geçerli), `tests/test_w12_d2_controller.py` yeni
+  `_parse_loop_structure`/`step`/`roundtrip` testleri ve
+  `tests/test_w12_d2_synthesis.py` (çıktı `loop_structure` şema hatası yok).
+- `contracts/examples/autopilot_def.example.json` **DONMUZ dokunulmadı**;
+  yeni sürüm örneği `tests/data/` altına eklenmedi (şema testleri örnek AP'leri
+  doğrudan içeride üretir).
 
 ### W12.1 (2026-12-24) — `speed_track_rms_kt` tanım netleştirmesi (sürüm DEĞİŞMEDİ: 1.3.0)
 

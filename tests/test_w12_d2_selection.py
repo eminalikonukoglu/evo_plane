@@ -312,9 +312,14 @@ def test_constants_and_thresholds() -> None:
     assert CONFIRM_PAIRS == 250 and ESCALATE_PAIRS == 500
     assert w12.MAX_LANDING_G == 3.0
     assert w12.MAX_TD_SPEED_ERROR_KT == 15.0
-    # D3.1: sert iniş vetosunun oran toleransı (%1) — hem w12 hem legacy_selection re-export.
+    # D3.2: sert iniş vetosu sayı tabanlı — oran %1 + asgari 1 olay toleransı;
+    # hem w12 hem legacy_selection re-export.
     assert w12.HARD_LANDING_TOLERANCE_RATE == pytest.approx(0.01)
+    assert w12.HARD_LANDING_TOLERANCE_MIN_COUNT == pytest.approx(1.0)
     assert legacy_selection.HARD_LANDING_TOLERANCE_RATE == pytest.approx(0.01)
+    assert legacy_selection.HARD_LANDING_TOLERANCE_MIN_COUNT == pytest.approx(1.0)
+    assert "HARD_LANDING_TOLERANCE_MIN_COUNT" in w12.__all__
+    assert "HARD_LANDING_TOLERANCE_MIN_COUNT" in legacy_selection.__all__
     assert w12.SPEED_TRACK_RMS_TOLERANCE_PCT == 0.10
     assert w12.MAX_SPEED_TRACK_RMS_KT == 25.0
     assert w12.MAX_DISTANCE_REL_DIFF == 0.02
@@ -459,15 +464,17 @@ def test_veto_crash_reason_and_crash_cause() -> None:
 
 
 def test_veto_hard_landing() -> None:
-    """D3.1 sert iniş toleransı: veto yalnız sayı artışı VE oran > %1 (250'de 1 → yok, 3 → var).
+    """D3.2 sayı tabanlı sert iniş toleransı: ``allowed = max(1, 0.01·n)``.
 
-    ``HARD_LANDING_TOLERANCE_RATE = 0.01``: 250 çiftte 1 sert iniş (%0,4) veto etmez;
-    2/250 (%0,8) de etmez; 3/250 (%1,2) veto eder. 20 çiftte 1/20 (%5) veto eder.
-    Sayı artışı yoksa (delta 0) oran aşılsa da veto yoktur (VE kuralı).
+    Veto YALNIZ aday sert iniş sayısı şampiyonunkinden fazla **VE** izin
+    verileni aşarsa: 20'de 1 → yok, 2 → veto; 100'de 1 → yok, 2 → veto;
+    250'de 1–2 → yok, 3 → veto; sayı artışı yoksa (delta 0) ya da aday
+    tabandan azsa veto yok.
     """
     assert w12.HARD_LANDING_TOLERANCE_RATE == pytest.approx(0.01)
+    assert w12.HARD_LANDING_TOLERANCE_MIN_COUNT == pytest.approx(1.0)
     assert legacy_selection.HARD_LANDING_TOLERANCE_RATE == pytest.approx(0.01)
-    inc = _uniform_rows(250, prefix="h", max_g_land=2.0)
+    assert legacy_selection.HARD_LANDING_TOLERANCE_MIN_COUNT == pytest.approx(1.0)
 
     def _flip(rows: list[dict[str, Any]], indices: tuple[int, ...]) -> list[dict[str, Any]]:
         out = clone(rows)
@@ -476,106 +483,192 @@ def test_veto_hard_landing() -> None:
             out[idx]["failure_reasons"] = ["hard_landing"]
         return out
 
-    # 250 çiftte 1 sert iniş: sayı artışı var (1 > 0) ama oran 0,004 ≤ 0,01 → VETO YOK.
-    one = _flip(inc, (0,))
-    safe = evaluate_safety(one, inc)
-    assert safe["ok"] is True and safe["vetoes"] == [] and safe["status"] == "ok"
-    check = safe["checks"][VETO_HARD_LANDING]
-    assert check["violated"] is False and check["status"] == "ok"
-    assert check["candidate"] == 1 and check["incumbent"] == 0 and check["delta"] == 1
-    assert check["candidate_rate"] == pytest.approx(1 / 250)
-    assert check["incumbent_rate"] == pytest.approx(0.0)
-    assert check["tolerance"] == pytest.approx(0.01)
-    assert check["rate_exceeded"] is False
-    assert safe["thresholds"]["hard_landing_tolerance_rate"] == pytest.approx(0.01)
-    # 2/250 = 0,008 ≤ 0,01 → veto yok.
-    two = _flip(inc, (0, 1))
-    safe_two = evaluate_safety(two, inc)
-    assert safe_two["vetoes"] == [] and safe_two["ok"] is True
-    assert safe_two["checks"][VETO_HARD_LANDING]["candidate_rate"] == pytest.approx(2 / 250)
-    assert safe_two["checks"][VETO_HARD_LANDING]["rate_exceeded"] is False
-    # 3/250 = 0,012 > 0,01 → VETO (sayı artışı 3 > 0 VE oran aşıldı).
-    three = _flip(inc, (0, 1, 2))
-    bad = evaluate_safety(three, inc)
-    assert bad["vetoes"] == [VETO_HARD_LANDING] and bad["ok"] is False
+    def _pair(
+        n: int,
+        cand_hard: tuple[int, ...],
+        inc_hard: tuple[int, ...] = (),
+        *,
+        prefix: str = "h",
+        fuel: float = 3.2,
+        cand_fuel: float | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        inc = _flip(_uniform_rows(n, prefix=prefix, max_g_land=2.0, fuel=fuel), inc_hard)
+        cand_base = _uniform_rows(
+            n, prefix=prefix, max_g_land=2.0,
+            fuel=fuel if cand_fuel is None else cand_fuel,
+        )
+        cand = _flip(cand_base, cand_hard)
+        return cand, inc
+
+    def _check(
+        n: int,
+        cand_hard: tuple[int, ...],
+        inc_hard: tuple[int, ...],
+        *,
+        expect_veto: bool,
+        expect_allowed: float,
+        expect_delta: int,
+        prefix: str = "h",
+    ) -> dict[str, Any]:
+        cand, inc = _pair(n, cand_hard, inc_hard, prefix=prefix)
+        safe = evaluate_safety(cand, inc)
+        check = safe["checks"][VETO_HARD_LANDING]
+        count_exceeds = len(cand_hard) > expect_allowed
+        assert check["candidate"] == len(cand_hard)
+        assert check["incumbent"] == len(inc_hard)
+        assert check["delta"] == expect_delta
+        assert check["allowed_count"] == pytest.approx(expect_allowed)
+        assert check["count_exceeds_tolerance"] is count_exceeds
+        # Geriye uyum alanı: D3.2'de sayı tabanlı sonucun aynısı.
+        assert check["rate_exceeded"] is count_exceeds
+        assert check["tolerance"] == pytest.approx(0.01)
+        assert check["candidate_rate"] == pytest.approx(len(cand_hard) / n)
+        assert check["incumbent_rate"] == pytest.approx(len(inc_hard) / n)
+        assert ("hard_landing_artisi" in safe["vetoes"]) is expect_veto
+        assert check["violated"] is expect_veto
+        assert check["status"] == ("violation" if expect_veto else "ok")
+        assert safe["ok"] is (not expect_veto)
+        assert safe["status"] == ("vetoed" if expect_veto else "ok")
+        assert safe["thresholds"]["hard_landing_tolerance_rate"] == pytest.approx(0.01)
+        assert safe["thresholds"]["hard_landing_tolerance_min_count"] == pytest.approx(1.0)
+        return safe
+
+    # --- 250 çift: allowed = max(1, 2.5) = 2.5 → 1–2 veto yok, 3 veto ---
+    safe1 = _check(250, (0,), (), expect_veto=False, expect_allowed=2.5, expect_delta=1)
+    assert safe1["checks"][VETO_HARD_LANDING]["candidate_rate"] == pytest.approx(1 / 250)
+    _check(250, (0, 1), (), expect_veto=False, expect_allowed=2.5, expect_delta=2)
+    bad = _check(250, (0, 1, 2), (), expect_veto=True, expect_allowed=2.5, expect_delta=3)
     c3 = bad["checks"][VETO_HARD_LANDING]
-    assert c3["candidate"] == 3 and c3["incumbent"] == 0 and c3["delta"] == 3
-    assert c3["violated"] is True and c3["status"] == "violation"
     assert c3["candidate_rate"] == pytest.approx(3 / 250)
-    assert c3["rate_exceeded"] is True
-    # Sınır tam %1: 250'de 2,5 olmaz; 100 çiftte 1/100 = %1 → aşılmaz (eşitlik ihlal değil).
-    inc100 = _uniform_rows(100, prefix="u", max_g_land=2.0)
-    one100 = _flip(inc100, (0,))
-    safe100 = evaluate_safety(one100, inc100)
-    assert safe100["vetoes"] == []
+
+    # --- 100 çift: allowed = max(1, 1.0) = 1.0 → 1 veto yok, 2 veto ---
+    safe100 = _check(100, (0,), (), expect_veto=False, expect_allowed=1.0, expect_delta=1)
     assert safe100["checks"][VETO_HARD_LANDING]["candidate_rate"] == pytest.approx(0.01)
-    assert safe100["checks"][VETO_HARD_LANDING]["rate_exceeded"] is False
-    two100 = _flip(inc100, (0, 1))
-    assert evaluate_safety(two100, inc100)["vetoes"] == [VETO_HARD_LANDING]
+    _check(100, (0, 1), (), expect_veto=True, expect_allowed=1.0, expect_delta=2)
 
-    # 20 çiftte 1 sert iniş: 1/20 = %5 > %1 → VETO (küçük örneklemde tek olay oranı aşar).
-    cand20, inc20 = make_pool(7001, 20, fuel_gain=0.05, noise_cv=0.08)
-    # Tabanın sert iniş sayısını adayla eşitle (delta = +1 olacak şekilde) — güvenlik
-    # CRN'inde ölçümler paylaşılır; hangi aday satırlarının sert iniş olduğunu say.
-    c20 = clone(cand20)
-    cand_hard = sum(1 for row in c20 if "hard_landing" in row["failure_reasons"])
-    inc_hard = sum(1 for row in inc20 if "hard_landing" in row["failure_reasons"])
-    if cand_hard <= inc_hard:
-        # Adayda tabanla aynı sayıda (ya da daha az) sert iniş varsa birkaç satırı çevir.
-        need = (inc_hard - cand_hard) + 1
-        targets = [
-            i for i, row in enumerate(c20)
-            if "hard_landing" not in row["failure_reasons"] and row["outcome"] == "full_success"
-        ]
-        # 20'de oranı aşmak için 1 sert iniş yeter ama tabanla fark en az 1 olmalı.
-        if len(targets) >= need:
-            for idx in targets[:need]:
-                c20[idx]["outcome"] = "failure"
-                c20[idx]["failure_reasons"] = ["hard_landing"]
-        check20 = evaluate_safety(c20, inc20)["checks"][VETO_HARD_LANDING]
-        assert check20["delta"] >= 1
-        assert check20["violated"] is True and check20["rate_exceeded"] is True
-        assert evaluate_safety(c20, inc20)["vetoes"] == [VETO_HARD_LANDING]
-    # Kontrollü 20 çift: 1/20 = %5 → veto; 0 → veto yok.
-    inc20u = _uniform_rows(20, prefix="t", max_g_land=2.0)
-    one20 = _flip(inc20u, (0,))
-    safe20 = evaluate_safety(one20, inc20u)
-    assert safe20["vetoes"] == [VETO_HARD_LANDING]
-    check_u20 = safe20["checks"][VETO_HARD_LANDING]
-    assert check_u20["candidate_rate"] == pytest.approx(0.05) and check_u20["rate_exceeded"] is True
+    # --- 20 çift: allowed = max(1, 0.2) = 1.0 → 1 veto yok, 2 veto ---
+    safe20 = _check(20, (0,), (), expect_veto=False, expect_allowed=1.0, expect_delta=1)
+    c20 = safe20["checks"][VETO_HARD_LANDING]
+    assert c20["candidate_rate"] == pytest.approx(0.05)
+    assert c20["count_exceeds_tolerance"] is False
+    _check(20, (0, 1), (), expect_veto=True, expect_allowed=1.0, expect_delta=2)
 
-    # Oran aşılsa da sayı artışı yoksa veto YOK (VE kuralı): 3'e karşı 3 → delta 0.
-    inc_three = _flip(inc, (10, 11, 12))
-    same = evaluate_safety(three, inc_three)
-    assert same["vetoes"] == [] and same["ok"] is True
+    # --- VE kuralı: sayı artışı yoksa (delta 0) veto yok ---
+    same = _check(250, (0, 1, 2), (10, 11, 12), expect_veto=False, expect_allowed=2.5, expect_delta=0)
     same_check = same["checks"][VETO_HARD_LANDING]
-    assert same_check["delta"] == 0 and same_check["candidate"] == 3
-    assert same_check["candidate_rate"] == pytest.approx(3 / 250)
-    assert same_check["rate_exceeded"] is True and same_check["violated"] is False
+    assert same_check["candidate"] == 3 and same_check["incumbent"] == 3
+    assert same_check["count_exceeds_tolerance"] is True
+    assert same_check["violated"] is False
+    # Aday tabandan AZSA (negatif delta) sayı izin verileni aşsa bile veto yok.
+    fewer = _check(250, (0, 1, 2), (10, 11, 12, 13), expect_veto=False, expect_allowed=2.5, expect_delta=-1)
+    assert fewer["checks"][VETO_HARD_LANDING]["count_exceeds_tolerance"] is True
+    _check(20, (0,), (1, 2), expect_veto=False, expect_allowed=1.0, expect_delta=-1)
 
-    # Toleranslı aday (1/250 sert iniş) yakıtı %5 iyiyse TERFİ eder; 3/250 veto → held + ayrıntı metni.
+    # --- Akış: 20 çiftte 1 sert iniş artık elemeye yol açmaz (need_more/250) ---
+    cand20, inc20 = _pair(20, (0,), (), prefix="p20", fuel=3.2, cand_fuel=3.04)
+    progressed = evaluate(cand20, inc20)
+    assert progressed["veto_reasons"] == [] and progressed["safety"]["ok"] is True
+    assert progressed["decision"] == DECISION_NEED_MORE and progressed["next_n"] == 250
+    assert progressed["safety"]["checks"][VETO_HARD_LANDING]["allowed_count"] == pytest.approx(1.0)
+
+    # --- 20 çiftte 2 sert iniş veto → held ---
+    cand20_bad, inc20_bad = _pair(20, (0, 1), (), prefix="p20", fuel=3.2, cand_fuel=3.04)
+    blocked = evaluate(cand20_bad, inc20_bad)
+    assert blocked["veto_reasons"] == [VETO_HARD_LANDING]
+    assert blocked["decision"] == DECISION_HELD and blocked["next_n"] is None
+    assert any(
+        "hard_landing_artisi: aday 2 > şampiyon 0 sert iniş (izin edilen 1.00 = "
+        "max(1, tolerans 0.010·n); oran 0.100; sayı aşıldı=True)" in text
+        for text in blocked["reasons"]
+    ), blocked["reasons"]
+
+    # --- 250 çift onay havuzu: 1 sert iniş toleranslı → terfi; 3 → veto + ayrıntı metni ---
     inc_fuel = _uniform_rows(250, prefix="p", max_g_land=2.0, fuel=3.2)
     cand_fuel = _uniform_rows(250, prefix="p", max_g_land=2.0, fuel=3.04)
-    cand_fuel[0]["outcome"] = "failure"
-    cand_fuel[0]["failure_reasons"] = ["hard_landing"]
+    cand_fuel = _flip(cand_fuel, (0,))
     promoted = evaluate(cand_fuel, inc_fuel)
     assert promoted["veto_reasons"] == [] and promoted["decision"] == DECISION_PROMOTED
     assert promoted["safety"]["checks"][VETO_HARD_LANDING]["candidate_rate"] == pytest.approx(
         1 / 250
     )
+    assert promoted["safety"]["checks"][VETO_HARD_LANDING]["allowed_count"] == pytest.approx(2.5)
     assert promoted["thresholds"]["hard_landing_tolerance_rate"] == pytest.approx(0.01)
-    cand_fuel3 = clone(cand_fuel)
-    for idx in (1, 2):
-        cand_fuel3[idx]["outcome"] = "failure"
-        cand_fuel3[idx]["failure_reasons"] = ["hard_landing"]
+    assert promoted["thresholds"]["hard_landing_tolerance_min_count"] == pytest.approx(1.0)
+    cand_fuel3 = _flip(cand_fuel, (1, 2))
     vetoed = evaluate(cand_fuel3, inc_fuel)
     assert vetoed["veto_reasons"] == [VETO_HARD_LANDING]
     assert vetoed["decision"] == DECISION_HELD and vetoed["next_n"] is None
     assert any(
-        "hard_landing_artisi: aday 3 > şampiyon 0 sert iniş (oran 0.012 vs tolerans 0.010; "
-        "oran aşıldı=True)" in text
+        "hard_landing_artisi: aday 3 > şampiyon 0 sert iniş (izin edilen 2.50 = "
+        "max(1, tolerans 0.010·n); oran 0.012; sayı aşıldı=True)" in text
         for text in vetoed["reasons"]
     ), vetoed["reasons"]
+
+
+def test_prescreen_seed_bands_disjoint_and_formula() -> None:
+    """D3.2: ön eleme AYRI tohum bandı (1800–1992); dört tohum bandı ayrık."""
+    from orchestrator import w12_loop
+
+    assert w12_loop.W12_PRESCREEN_SEED_BASE == 1800
+    assert w12_loop.W12_PRESCREEN_SEED_MAX == 1992
+    assert w12_loop.PRESCREEN_SEED_OFFSET_STRIDE == 3
+    assert w12_loop.PRESCREEN_SCENARIOS == 4
+    for name in ("W12_PRESCREEN_SEED_BASE", "W12_PRESCREEN_SEED_MAX", "PRESCREEN_SEED_OFFSET_STRIDE"):
+        assert name in w12_loop.__all__, name
+    assert "prescreen_seed_for" in w12_loop.__all__
+    # Yeni bantlar ayrık: sentez 1000–1486 · eval 1500–1776 · ön eleme 1800–1992 · onay 5000–5999.
+    assert (w12_loop.W12_SYNTH_SEED_MIN, w12_loop.W12_SYNTH_SEED_MAX) == (1000, 1486)
+    # Bant üst sınırı formülü: eval 1500 + 66 + 5·42 = 1776; ön eleme 1992; onay 5999.
+    assert w12_loop.W12_EVAL_SEED_BASE + 66 + 5 * 42 == 1776
+    assert w12_loop.W12_PRESCREEN_SEED_MAX == 1800 + 66 + 3 * 42 == 1992
+    eval_max = max(
+        w12_loop.eval_seed_for(g, bs)
+        for bs in range(w12_loop.W12_SEED_OFFSET_MOD)
+        for g in range(w12_loop.max_generations_for_seed(bs))
+    )
+    assert 1500 <= eval_max <= 1776 and eval_max == 1770  # en büyük geçerli çift (ofset 42, g=60)
+    pre_max = max(
+        w12_loop.prescreen_seed_for(g, bs)
+        for bs in range(w12_loop.W12_SEED_OFFSET_MOD)
+        for g in range(w12_loop.max_generations_for_seed(bs))
+    )
+    assert 1800 <= pre_max <= 1992 and pre_max == 1986
+    confirm_max = max(
+        w12_loop.confirm_seed2_for(g, bs)
+        for bs in range(w12_loop.W12_SEED_OFFSET_MOD)
+        for g in range(w12_loop.max_generations_for_seed(bs))
+    )
+    assert confirm_max == 5999
+    band_edges = ((1486, 1500), (1776, 1800), (1992, 5000), (5999, 6000))
+    assert all(low < high for low, high in band_edges)
+    # Formül: base_seed 43 → 1800+g; 47 → 1812+g; 42 → 1926+g.
+    assert [w12_loop.prescreen_seed_for(g, 43) for g in (0, 1, 4, 66)] == [1800, 1801, 1804, 1866]
+    assert [w12_loop.prescreen_seed_for(g, 47) for g in (0, 1, 4, 65)] == [1812, 1813, 1816, 1877]
+    assert [w12_loop.prescreen_seed_for(g, 42) for g in (0, 60, 66)] == [1926, 1986, 1992]
+    # Tüm geçerli (tohum, nesil) çiftlerinde bant ve eval'den ayrıklık.
+    for bs in range(43):
+        offset = w12_loop.seed_offset_for(bs)
+        for g in range(w12_loop.max_generations_for_seed(bs)):
+            pre = w12_loop.prescreen_seed_for(g, bs)
+            ev = w12_loop.eval_seed_for(g, bs)
+            assert 1800 <= pre <= 1992
+            assert pre == 1800 + g + 3 * offset
+            assert pre - ev == 300 - 2 * offset
+            assert pre > ev and pre < w12_loop.confirm_seed_for(g, bs)
+            assert pre not in {w12_loop.synth_seed_for(g, 0, bs)}
+    # Bant sınırı: 43 → g=192 = 1992 (üst sınır), g=193 → 1993 → ValueError;
+    # 42 → g=66 = 1992, g=67 → 1993 → ValueError; negatif nesil de bant dışı.
+    assert w12_loop.prescreen_seed_for(192, 43) == 1992
+    assert w12_loop.prescreen_seed_for(66, 42) == 1992
+    with pytest.raises(ValueError, match="ön eleme tohumu"):
+        w12_loop.prescreen_seed_for(193, 43)
+    with pytest.raises(ValueError, match="ön eleme tohumu"):
+        w12_loop.prescreen_seed_for(67, 42)
+    with pytest.raises(ValueError, match="ön eleme tohumu"):
+        w12_loop.prescreen_seed_for(-1, 43)
+    for bad_seed in (-1, True, "43", 1.5, None):
+        with pytest.raises(ValueError):
+            w12_loop.prescreen_seed_for(0, bad_seed)  # type: ignore[arg-type]
 
 
 def test_veto_landing_g_absolute_relative_second_highest_and_max_g_fallback() -> None:

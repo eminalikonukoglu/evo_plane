@@ -2877,6 +2877,12 @@ def export_f16_variant(
       fazladan 230 lb artardı.
     * ``avionics_kg``/``payload_kg`` > 0 ise pointmass satırları eklenir
       (merkez hattı, y=z=0; istasyonlar CG'den ileri-pozitif metre).
+    * **W12.2:** her varyanta sıfır-kütleli ``cg_trim`` pointmass'i **ilk**
+      sırada (JSBSim indeksi 0) eklenir — senaryo ``cg_offset_m`` kaymasını A1
+      ``runner_jsbsim/flight.py`` içinde ``inertia/pointmass-weight-lbs[0]`` +
+      ``inertia/pointmass-location-X-inches[0]`` ile fiziksel uygular; aviyonik/
+      payload satırları ondan sonra gelir (isimle bulunur). Ağırlık 0 olduğundan
+      additif kütle muhasebesi ve CG dengesi değişmez; ``patches``'e yazılmaz.
     * ``mass_balance/ixx,iyy,izz,ixz`` (SLUG*FT2; W10-PHYS) — atalet tensörü
       kütle (m/m0) ve açıklık (r=b/b0) oranıyla ölçeklenir: ``Ixx ×(m/m0)·r²``,
       ``Iyy/Izz ×(m/m0)``, ``Ixz ×(m/m0)·r`` (m0=7900 kg, b0=9.96 m ankrajı;
@@ -3133,6 +3139,12 @@ def export_f16_variant(
             node,
             value_m * _IN_PER_M,
         )
+    # --- W12.2: senaryo cg_offset_m için sıfır-kütleli cg_trim pointmass ----
+    # Her varyanta eklenir ve ilk <pointmass> olur → JSBSim indeksi 0.
+    # Ağırlık 0: emptywt + Σ pointmass ve CG dengesi değişmez; patch değildir.
+    cg_trim = _pointmass_element("cg_trim", 0.0, (0.0, 0.0, 0.0))
+    cg_trim.tail = "\n  "
+    mass_balance.append(cg_trim)
     if extras:
         mass_balance.append(
             ET.Comment(
@@ -3306,6 +3318,7 @@ def export_f16_variant(
                 "mtow_kg'nin JSBSim XML karşılığı yoktur; kütle bütçesi A3 "
                 "senaryolarında tüketilir"
             ),
+            "cg_trim sıfır-kütle pointmass (senaryo cg_offset_m için; W12.2)",
         ],
         "source": {"path": str(source), "sha256": source_sha256},
         "sha256": sha256_map,
@@ -3761,6 +3774,15 @@ def verify_variant(report: dict[str, Any]) -> bool:
             raise ValueError(f"kaldırılması gereken pointmass hâlâ duruyor: {name}")
 
     mass_balance = _require_node(aircraft_root, "mass_balance", "üretilen varyant")
+    pointmass_nodes = mass_balance.findall("pointmass")
+    if not pointmass_nodes or pointmass_nodes[0].get("name") != "cg_trim":
+        raise ValueError(
+            "mass_balance/pointmass[0] cg_trim olmalı (W12.2 sıfır-kütle "
+            "trim pointmass'i; JSBSim indeksi 0)"
+        )
+    cg_trim_weight = _require_node(pointmass_nodes[0], "weight", "mass_balance/cg_trim")
+    if abs(_number(cg_trim_weight, "verify cg_trim/weight")) > 1e-9:
+        raise ValueError("mass_balance cg_trim pointmass ağırlığı 0 olmalı (W12.2)")
     weights = [_number(node, "verify pointmass/weight")
                for node in mass_balance.findall("pointmass/weight")]
     total_lb = _number(

@@ -32,12 +32,13 @@ Kural özeti (sıra katıdır: önce güvenlik, sonra performans, en son istatis
                                ``crash`` YA DA ``crash_cause`` dolu — W10
                                ``_crash_count`` ile aynı tanım)
    ``hard_landing_artisi``     ``failure_reasons`` içinde ``hard_landing``       > artış VE
-                               taşıyan uçuş sayısı artar (W10                    oran > %1
-                               ``_hard_landing_count``) VE sert iniş oranı
-                               ``cand_hl / n_pairs > 0.01``
-                               (``HARD_LANDING_TOLERANCE_RATE``; D3.1 — tek
-                               sert iniş 250 uçuşta %0,4 → veto yok; 3/250
-                               %1,2 → veto; 20'de 1/20 %5 → veto)
+                               taşıyan uçuş sayısı artar (W10                    sayı > izin
+                               ``_hard_landing_count``) VE aday sert iniş       (izin =
+                               sayısı izin verileni aşar:                        max(1,
+                               ``cand_hl > allowed``;                           0.01·n))
+                               ``allowed = max(1.0, 0.01 · n_pairs)``
+                               (D3.2 sayı tabanlı; 20'de 1 veto yok, 2 veto;
+                               250'de 1–2 yok, 3 veto; 100'de 1 yok, 2 veto)
    ``inis_g_ihlali``           aday ``max_g_land`` p90'ı (2. en yüksek, W10        ≤ 3.0 G
                                ``second_highest``; geçerli değer yoksa ``max_g``    (mutlak;
                                üzerinden) **> 3.0** — YALNIZ mutlak eşik (W10       göreli fark
@@ -85,15 +86,27 @@ Kural özeti (sıra katıdır: önce güvenlik, sonra performans, en son istatis
    gevşetme değil, gerçek veriyle ölçülen yanlış kalibrasyonun düzeltmesi).
 
    **D3.1 sert iniş toleransı (``SCORE_VERSION`` ``"w12-v1"`` kaldı):**
-   ``hard_landing_artisi`` veto'su artık yalnız aday sert iniş sayısı
-   şampiyonunkinden fazla **VE** aday sert iniş oranı %1'i aşarsa verilir
-   (``HARD_LANDING_TOLERANCE_RATE = 0.01``; ``cand_hl / n_pairs > 0.01``).
-   Gerekçe (kullanıcı bulgusu): 250 uçuşluk onay havuzunda 247 tam uçuşlu aday
-   (taban 244) tek sert iniş (1/250 = %0,4) yüzünden eleniyordu — örneklem
-   gürültüsüyle tek olay terfiyi engellememeli. 250'de 1 → veto yok; 3/250 =
-   %1,2 → veto; 20 çiftlik değerlendirmede 1/20 = %5 → veto sürer
-   (``crash_artisi`` aynen katı, iniş G'si aynen mutlak 3.0, temas hızı 15 kt
-   ve hız takibi +%10 / koşullu 25 kt tavanı değişmedi).
+   ``hard_landing_artisi`` vetosu, aday sert iniş sayısı şampiyonunkinden
+   fazlaysa tek başına verilmez; gerekçe (kullanıcı bulgusu): 250 uçuşluk onay
+   havuzunda 247 tam uçuşlu aday (taban 244) tek sert iniş (1/250 = %0,4)
+   yüzünden eleniyordu — örneklem gürültüsüyle tek olay terfiyi engellememeli.
+
+   **D3.2 sayı tabanlı sert iniş toleransı (``SCORE_VERSION`` ``"w12-v1"``
+   kaldı):** D3.1'deki oran eşiği 20 çiftlik değerlendirmede işe yaramıyordu
+   (1/20 = %5 > %1 → taban daha az sert iniş yaptıysa aday tek olayla
+   eleniyordu; kullanıcı bulgusu 5). Yeni kural: ``allowed = max(
+   HARD_LANDING_TOLERANCE_MIN_COUNT, HARD_LANDING_TOLERANCE_RATE · n_pairs)``
+   (``MIN_COUNT = 1.0``, ``RATE = 0.01``); veto YALNIZ ``cand_hl > inc_hl``
+   **VE** ``cand_hl > allowed``. Örnekler: 20 çiftte 1 sert iniş (aday 1,
+   taban 0) → veto YOK; 2 > max(1, 0,2)=1 → veto. 250 çiftte 1 ve 2 > 2,5
+   değil → veto yok; 3 > 2,5 → veto. 100 çiftte 1 > max(1, 1)=1 değil → veto
+   yok; 2 > 1 → veto. ``checks["hard_landing_artisi"]`` alanları:
+   ``candidate``, ``incumbent``, ``delta``, ``candidate_rate``,
+   ``incumbent_rate``, ``tolerance`` (=0.01), ``allowed_count`` (=
+   max(1, 0.01·n)), ``count_exceeds_tolerance``; ``rate_exceeded`` geriye uyum
+   için ``count_exceeds_tolerance`` ile aynı değeri taşır. ``crash_artisi``
+   aynen katı, iniş G'si aynen mutlak 3.0, temas hızı 15 kt ve hız takibi +%10
+   / koşullu 25 kt tavanı değişmedi.
 
 2. **Performans — Pareto sıralaması (küçük iyi).** Ölçütler:
    ``fuel_per_nm_kg`` (mil başına yakıt, kg/nm), ``empty_kg`` (boş kütle) ve
@@ -181,6 +194,7 @@ __all__ = [
     "DECISION_NEED_MORE",
     "DECISION_PROMOTED",
     "ESCALATE_PAIRS",
+    "HARD_LANDING_TOLERANCE_MIN_COUNT",
     "HARD_LANDING_TOLERANCE_RATE",
     "LEGACY_SCORE_VERSION",
     "MAX_DISTANCE_REL_DIFF",
@@ -244,11 +258,16 @@ MAX_TD_SPEED_ERROR_KT: float = 15.0
 #: Temas hızı hatası (medyan mutlak) üst sınırı: 15 kt (plan §5 D2 A4 / KAPI 2).
 
 HARD_LANDING_TOLERANCE_RATE: float = 0.01
-#: Sert iniş vetosunun oran toleransı (D3.1): ``hard_landing_artisi`` yalnız
-#: aday sert iniş sayısı şampiyonunkinden fazla VE aday oranı ``cand_hl /
-#: n_pairs > 0.01`` ise verilir. 250 çiftte 1 sert iniş (%0,4) veto etmez;
-#: 3/250 (%1,2) ya da 20 çiftte 1/20 (%5) veto eder. Gerekçe: 250 uçuşta 247
-#: tam uçuşlu adayın (taban 244) tek sert inişle elenmemesi — örneklem gürültüsü.
+#: Sert iniş vetosunun oran bileşeni (D3.1; D3.2 sayı tabanlı):
+#: ``allowed = max(HARD_LANDING_TOLERANCE_MIN_COUNT, RATE · n_pairs)``; veto
+#: yalnız aday sert iniş sayısı şampiyonunkinden fazla VE ``cand_hl > allowed``.
+
+HARD_LANDING_TOLERANCE_MIN_COUNT: float = 1.0
+#: Sert iniş toleransının taban (asgari) olay sayısı (D3.2): 20 çiftlik
+#: değerlendirmede ``allowed = max(1.0, 0.2) = 1.0`` → 1 sert iniş veto etmez,
+#: 2 veto eder; 250'de ``allowed = 2.5`` → 1–2 veto yok, 3 veto; 100'de
+#: ``allowed = 1.0`` → 1 yok, 2 veto. Gerekçe: oran eşiği 1/20 = %5 > %1
+#: olduğundan küçük havuzda toleransı işlevsiz bırakıyordu (kullanıcı bulgusu 5).
 
 SPEED_TRACK_RMS_TOLERANCE_PCT: float = 0.10
 #: Hız takibi göreli toleransı: aday medyanı şampiyon medyanının en çok +%10'u
@@ -283,8 +302,8 @@ VETO_CRASH: str = "crash_artisi"
 #: Aday kaza sayısı (``crash`` reason ya da ``crash_cause`` dolu) şampiyonunkinden fazla.
 
 VETO_HARD_LANDING: str = "hard_landing_artisi"
-#: Aday ``hard_landing`` sayısı şampiyonunkinden fazla VE oranı
-#: ``HARD_LANDING_TOLERANCE_RATE`` (%1) üstünde.
+#: Aday ``hard_landing`` sayısı şampiyonunkinden fazla VE izin verileni aşar:
+#: ``cand_hl > max(HARD_LANDING_TOLERANCE_MIN_COUNT, RATE · n_pairs)`` (D3.2).
 
 VETO_LANDING_G: str = "inis_g_ihlali"
 #: Aday iniş G'si p90'ı (2. en yüksek) > 3.0 — YALNIZ mutlak eşik (W10 kuralı;
@@ -509,6 +528,7 @@ def _safety_from_pairs(
         "max_landing_g": float(MAX_LANDING_G),
         "max_td_speed_error_kt": float(MAX_TD_SPEED_ERROR_KT),
         "hard_landing_tolerance_rate": float(HARD_LANDING_TOLERANCE_RATE),
+        "hard_landing_tolerance_min_count": float(HARD_LANDING_TOLERANCE_MIN_COUNT),
         "speed_track_rms_tolerance_pct": float(SPEED_TRACK_RMS_TOLERANCE_PCT),
         "max_speed_track_rms_kt": float(MAX_SPEED_TRACK_RMS_KT),
         "landing_g_relative_is_veto": False,
@@ -538,16 +558,22 @@ def _safety_from_pairs(
         "delta": int(cand_crash - inc_crash),
     }
 
-    # 2) Sert iniş: sayı artmaz VE oran %1'i aşmaz (D3.1 tolerans; W10
-    #    _hard_landing_count tanımı). Tek sert iniş 250'de 1 (%0,4) → veto yok;
-    #    3/250 (%1,2) ya da 20'de 1/20 (%5) → veto.
+    # 2) Sert iniş: sayı artmaz VE izin verilen sayıyı aşmaz (D3.2 sayı tabanlı;
+    #    W10 _hard_landing_count tanımı). allowed = max(1.0, 0.01·n):
+    #    20'de 1 veto yok / 2 veto; 250'de 1–2 yok / 3 veto; 100'de 1 yok / 2 veto.
     cand_hl = sum(1 for row in cand_rows if _is_hard_landing(row))
     inc_hl = sum(1 for row in inc_rows if _is_hard_landing(row))
     cand_hl_rate = float(cand_hl) / float(n_rows)
     inc_hl_rate = float(inc_hl) / float(n_rows)
+    hl_allowed = float(
+        max(
+            HARD_LANDING_TOLERANCE_MIN_COUNT,
+            HARD_LANDING_TOLERANCE_RATE * float(n_rows),
+        )
+    )
     hl_delta = cand_hl > inc_hl
-    hl_rate_exceeded = cand_hl_rate > HARD_LANDING_TOLERANCE_RATE
-    hl_violated = bool(hl_delta and hl_rate_exceeded)
+    hl_count_exceeded = float(cand_hl) > hl_allowed
+    hl_violated = bool(hl_delta and hl_count_exceeded)
     checks[VETO_HARD_LANDING] = {
         "status": "violation" if hl_violated else "ok",
         "violated": bool(hl_violated),
@@ -557,7 +583,10 @@ def _safety_from_pairs(
         "candidate_rate": float(cand_hl_rate),
         "incumbent_rate": float(inc_hl_rate),
         "tolerance": float(HARD_LANDING_TOLERANCE_RATE),
-        "rate_exceeded": bool(hl_rate_exceeded),
+        "allowed_count": float(hl_allowed),
+        "count_exceeds_tolerance": bool(hl_count_exceeded),
+        # Geriye uyum (D3.1 adı): D3.2'de sayı tabanlı sonucun aynısı.
+        "rate_exceeded": bool(hl_count_exceeded),
     }
 
     # 3) İniş G'si p90'ı (2. en yüksek) ≤ 3.0 — YALNIZ mutlak eşik (W10 kuralı;
@@ -1304,9 +1333,10 @@ def _veto_detail_lines(safety: Mapping[str, Any]) -> list[str]:
         elif code == VETO_HARD_LANDING:
             lines.append(
                 f"{code}: aday {check.get('candidate')} > şampiyon {check.get('incumbent')} "
-                f"sert iniş (oran {_fmt(check.get('candidate_rate'), '.3f')} vs "
-                f"tolerans {_fmt(check.get('tolerance'), '.3f')}; "
-                f"oran aşıldı={check.get('rate_exceeded')}){suffix}"
+                f"sert iniş (izin edilen {_fmt(check.get('allowed_count'), '.2f')} = "
+                f"max(1, tolerans {_fmt(check.get('tolerance'), '.3f')}·n); oran "
+                f"{_fmt(check.get('candidate_rate'), '.3f')}; sayı aşıldı="
+                f"{check.get('count_exceeds_tolerance')}){suffix}"
             )
         elif code == VETO_LANDING_G:
             lines.append(
@@ -1632,6 +1662,7 @@ def evaluate_promotion(
             "max_landing_g": float(MAX_LANDING_G),
             "max_td_speed_error_kt": float(MAX_TD_SPEED_ERROR_KT),
             "hard_landing_tolerance_rate": float(HARD_LANDING_TOLERANCE_RATE),
+            "hard_landing_tolerance_min_count": float(HARD_LANDING_TOLERANCE_MIN_COUNT),
             "speed_track_rms_tolerance_pct": float(SPEED_TRACK_RMS_TOLERANCE_PCT),
             "max_speed_track_rms_kt": float(MAX_SPEED_TRACK_RMS_KT),
             "landing_g_relative_is_veto": False,

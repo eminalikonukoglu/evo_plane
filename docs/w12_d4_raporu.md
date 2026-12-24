@@ -3,6 +3,17 @@
 Tarih: 2026-12-23 · Dal: `w12-onarim` · Plan: [`docs/w12_duzeltme_plani_5_ajan.md`](w12_duzeltme_plani_5_ajan.md) §5 **D4** + §2 tohumlar + §9 kararlar
 Rol: **A5** (kabul aracı, testler, rapor) · Durum: **BAŞLATILMADI — KAPI 3 GEÇİLMEDİ (2026-12-23)**
 
+> **W12.2 güncellemesi (2026-12-24):** KAPI 3 geçilmeden D4 başlatılmadı; W12.2 inceleme
+> düzeltme turunda ara kapı (`scripts/w12_2_autopilot_gate.py`:
+> 5 tohum 1040–1044 × 40 uçuş ≥ 38 tam) **GEÇTİ** (`artifacts/w12_2_ap_gate/w12_2_autopilot_gate.json`,
+> 5/5 otopilot, 198/200 tam, 0 GA, 1 HL, 1 float). KAPI 3 aynı eşiklerle tekrarlandı
+> (`artifacts/w12_gate3_seed47_d32`, 3033,34 s): 5/5 nesil 0 hata, 1308/1308 uçuş, 21 gövde,
+> 0 terfi; **güvenlik geçen finalist 5/20 = %25,0 < %50 → KAPI 3 hâlâ KALDI** (hard landing ve
+> pas geçme vetoları sıfır; kalan vetolar `temas_hizi_hatasi` 13 ve `crash_artisi` 7 — aday
+> gövdelerin taban-gövde AP'siyle float/erken temas sorunu). Eşik gevşetilmedi; KAPI 4 ölçümü
+> yapılmadı, `main`'e birleştirme/sürüm yok. Ayrıntı `docs/w12_2_inceleme_duzeltme_raporu.md` §4.3.
+
+
 > **KAPI 4 ölçümü yapılmadı (dürüst durum).** Plan §5 kuralı: *"Bir kapı geçilmeden sonraki dalga
 > başlamaz."* KAPI 3 (D3) iki gerçek 5 nesillik koşuda da **güvenlik geçen finalist oranı** satırında
 > kaldı: ilk koşu `artifacts/w12_gate3_fail_safety` **7/20 = %35**; ön eleme + ortak sentez tohumu

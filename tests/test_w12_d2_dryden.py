@@ -173,13 +173,12 @@ def test_length_scale_refresh_at_low_altitude_keeps_finite() -> None:
 # ------------------------------------------------------------------ gerçek uçuş (sim)
 
 
-# W12.1: varsayılan tek motor 129000 N + dürüst iniş ölçümü (WOW/grace/TAS) →
-# m44-000000 taban otopilot yaklaşma pini: 182,8→182,9 kt; batış 0,491→0,666 m/s;
-# max G 2,0534→2,0103; temas hızı hatası 32,75→32,91 kt.
-PIN_APPROACH_TD_KT = 182.9
-PIN_APPROACH_SINK_MS = 0.666
-PIN_APPROACH_MAX_G = 2.0103
-PIN_APPROACH_TD_ERROR_KT = 32.91
+# W12.2: fiziksel CG (m44-000000 cg −0,05 m) + taban otopilot 1×129000 N →
+# yaklaşma pini: 178,7 kt; batış 0,672 m/s; max G 2,1236; temas hızı hatası 28,75 kt.
+PIN_APPROACH_TD_KT = 178.7
+PIN_APPROACH_SINK_MS = 0.672
+PIN_APPROACH_MAX_G = 2.1236
+PIN_APPROACH_TD_ERROR_KT = 28.75
 
 
 def _strip_timing(result: dict[str, Any]) -> dict[str, Any]:

@@ -346,6 +346,40 @@ def test_aircraft_def_v110_sample_still_valid_under_v120() -> None:
     assert not errors, "v1.1.0 örneği 1.2.0 şemasına uymuyor:\n" + "\n".join(problem_lines)
 
 
+def test_autopilot_def_v120_is_additive_and_optional() -> None:
+    """autopilot_def 1.2.0 (W12.2) additive: ``loop_structure`` opsiyonel, required büyümedi."""
+    versions: dict[str, dict[str, str]] = _load_json(VERSIONS_PATH)
+    assert versions["autopilot_def"] == {"current": "1.2.0", "min_accepted": "1.0.0"}
+    schema: dict[str, Any] = _load_json(_schema_path("autopilot_def"))
+    assert schema.get("x-version") == "1.2.0"
+    root = _node_at(schema, "")
+    assert root is not None
+    assert set(root.get("required", [])) == FROZEN_REQUIRED_V100["autopilot_def"][""]
+    assert "loop_structure" in root["properties"]
+    assert "loop_structure" not in root.get("required", [])
+    spec = root["properties"]["loop_structure"]
+    assert spec["type"] == "object" and spec["additionalProperties"] is False
+    assert set(spec["properties"]) == {
+        "pitch_vertical", "pitch_rate", "flare", "speed", "low_alt_guard"
+    }
+    assert spec["properties"]["pitch_vertical"]["enum"] == ["direct", "cascade_vs"]
+    assert spec["properties"]["pitch_rate"]["enum"] == ["p", "pi"]
+    assert spec["properties"]["flare"]["enum"] == ["sink_pi", "sink_pi_hddot"]
+    assert spec["properties"]["speed"]["enum"] == ["pi", "pi_accel"]
+    assert spec["properties"]["low_alt_guard"]["type"] == "boolean"
+    assert spec["properties"]["low_alt_guard"]["default"] is False
+    assert "loop_structure" not in root["properties"]["architecture"].get("enum", [])
+    # Donmuş v1.0.0 örneği ve v1.1.0 örneği 1.2.0 şemasında geçerli kalır.
+    validator = Draft202012Validator(schema)
+    for path in (
+        EXAMPLE_DIR / "autopilot_def.example.json",
+        REPO_ROOT / "tests" / "data" / "autopilot_def_v110_sample.json",
+    ):
+        sample = _load_json(path)
+        errors = sorted(validator.iter_errors(sample), key=lambda err: list(err.path))
+        assert not errors, f"{path.name} 1.2.0 şemasına uymuyor: {errors[:1]}"
+
+
 def test_scenario_v120_is_additive_and_optional() -> None:
     """scenario 1.2.0 (W12 D1) kazanımı korunur: failure.engine_scope opsiyonel.
 

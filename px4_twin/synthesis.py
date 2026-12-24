@@ -1,221 +1,184 @@
-"""Otopilot sentezi (W12 D2 A2) — yapısal ayar + LQR/TECS + marj denetimi.
+"""Otopilot sentezi (W12 D3.2/D3.3) — tam görev uçuşları + çevrim yapısı + LQR/TECS.
 
-Plan: ``docs/w12_duzeltme_plani_5_ajan.md`` §4 (ortak arayüz) ve §5 D2 A2.
-Tek giriş noktası :func:`synthesize_autopilot`:
+Tek giriş noktası :func:`synthesize_autopilot`::
 
-    synthesize_autopilot(aircraft_def, base_autopilot, *, weights=None, seed=0)
+    synthesize_autopilot(aircraft_def, base_autopilot, *, weights=None, seed=0,
+                         flight_workers=None, flight_fn=None)
 
-İki aşama, aynı parça havuzu (``runner_jsbsim.segments.run_segment``:
-``descent`` + ``flare``) üzerinde değerlendirilir; Aşama 2 ancak Aşama 1'i
-AYNI havuzda geçerse varsayılan olur (plan §9 kararı: önce yapısal ayar, LQR
-ancak onu geçerse):
+**Neden tam görev?** W12 D2/D3.1 sentezi yalnız 6 kısa parça (``run_segment``:
+3 descent + 3 flare) üzerinde ayar yapıyordu; parça vekili tam görevin faz
+3→4→5 durum taşınmasını, rüzgâr kaymasını, flare'ın 200 ft'ten itibaren
+başlamasını ve temas anını görmediğinden KAPI 3 seed 47'de sentezli
+otopilotlar taban gövdede 400 uçuşta 52 go-around + 51 sert iniş üretti
+(LQR seçilen nesillerde phase-5 TECS dalışı; ayrıca şiddetli shear'da flare
+mush'u). W12 D3.2'den itibaren **ANA ÖLÇÜT tam görev uçuşudur**
+(``runner_jsbsim.flight.run_flight``: tam görev, ``use_twin_commands=True``,
+``cruise_speedup=1.0``, telemetri yok). ``run_segment`` hiç çağrılmaz.
 
-**Aşama 1 — yapısal ayar.** İki parametre kümesi birlikte aranır:
+**Senaryo havuzu.** ``_scenario_seed(seed) = 1000 + (seed mod 1000)``;
+``gen_mission_scenarios(20, seed=pool_seed)`` içinden **10 senaryoluk**
+(``TUNING_POOL_SIZE``) çeşitlilik sınıflarını kapsayan alt küme deterministik
+greedy örtme ile seçilir (``_tuning_pool``): her tohumda indeks 0 (rüzgârsız,
+hafif, arızasız, cg=-0,05 m) çapa olarak dahildir; ardından kapalı sınıf
+ağırlıkları en yüksek senaryo seçilir (rüzgârsız/arızasız hafif ve mümkünse
+başka rüzgârsız-arızasız, ağır-arızasız, rüzgârlı/arızasız, sensor_noise,
+engine, flap_gear, cg_shift, cg≤-0,03 / cg≥+0,03, hafif/ağır, rüzgârlı/shear,
+şiddetli rüzgâr). Eşitlik tohum-türevli karıştırılmış sırayla bozulur; farklı
+tohumlar farklı havuz üretir (MC indeksleri 10-19 tohumla değişir). Havuz
+içeriği ``stage1.tuning_pool`` ve ``stage1.scenarios`` (sınıflar dâhil)
+raporlanır.
 
-1. **W12 enerji/iniş yönlendirmesi** (``ENERGY_PARAMS``, 13 parametre;
-   ``autopilot_def["energy_guidance"]`` bloğuna yazılır, aşağıya bakın;
-   bantlar ``_EG_BOUNDS``): ``flare_td_sink_fps``, ``p5_speed_margin_kt``,
-   ``flare_hold_kp``, ``flare_hold_ki``, ``flare_sched_agl_ft``,
-   ``flare_sched_agl_lo_ft``, ``flare_sink_fps``, ``flare_engage_agl_ft``,
-   ``p5_theta_max_rad``, ``p4_theta_min_rad``, ``p4_margin_lo_kt``,
-   ``p4_margin_hi_kt``, ``speed_cap_max_rad`` (W12 D3.1: AGL zamanlı batış
-   profili üçlüsü eklendi; ``flare_hold_margin_kt`` sabit 100 kt).
-2. **Eski 14 pitch/gaz/yatış/flare kazanımı** (``DEFAULT_GAINS``'ten; listesi
-   aşağıdaki ``STRUCTURED_PARAMS``):
+**Amaç fonksiyonu (küçük daha iyi; uçuş başına).** ``_segment_score`` (ad
+geriye uyum için korunur; eş anlamlı ``_flight_score``) bir tam görev
+``run_flight`` özetini cezalandırır:
 
-   * pitch (5): ``fw_pitch_alt_kp``, ``fw_pitch_vs_kp``, ``fw_pitch_att_kp``,
-     ``fw_pitch_att_ki`` (varsayılan 0 → toplamsal adım), ``fw_pitch_rate_kp``
-   * gaz (2): ``fw_throttle_kp``, ``fw_throttle_ki``
-   * yatış/enine-iz (3): ``fw_roll_att_kp``, ``fw_roll_rate_kp``, ``fw_roll_xtk_kp``
-   * flare (4): ``fw_flare_pitch_kp``, ``fw_flare_pitch_hdot_gain``,
-     ``fw_flare_pitch_sink_fps``, ``fw_flare_pitch_engage_agl_ft``
+====================================  ========  ==============================================
+anahtar                               varsay.   anlam
+====================================  ========  ==============================================
+``outcome_fail``                      100.0     ``outcome != full_success`` (herhangi bir başarısızlık)
+``go_around``                         40.0      go-around / ``goaround_abort`` ek cezası
+``hard_landing``                      40.0      ``hard_landing`` / ``max_g_land > 3,0`` ek cezası
+``crash``                             60.0      kaza (``crash`` / ``crashed`` / ``crash_cause``)
+``no_touchdown_float``                30.0      temassız biten float (``no_touchdown_float``)
+``other_failure``                     20.0      diğer partial/failure (``runway_exit``, ``tailstrike``,
+                                                ``shear_energy_unmanaged``, bilinmeyen)
+``g_margin``                          4.0       ``max(0, max_g_land − 2,5)`` (3,0'a yaklaşma payı)
+``g_excess``                          20.0      ``max(0, max_g_land − 3,0)`` (sert iniş eşiği aşımı)
+``td_speed_error_kt``                 0.2       ``|td_speed_error_kt|`` (kt)
+``sink_rate_ms``                      4.0       temas batışı (m/s)
+``speed_track_rms_kt``                0.02      tam görev hız takip RMS'i (kt)
+``alt_track_rms_ft``                  0.0005    tam görev irtifa takip RMS'i (ft)
+``control_saturation_frac``           2.0       kontrol doygunluk oranı (0..1)
+``fuel_per_nm_kg``                    0.0       yakıt (kg/nm; varsayılan kapalı, opsiyonel)
+====================================  ========  ==============================================
 
-(``fw_roll_xtk_ki`` varsayılan 1e-5 ile yaklaşma/flare segmentlerinde etkisiz
-kaldığından; ``fw_roll_head_*/fw_roll_xtk_kd/fw_yaw_*/steer_*/speedbrake_kp``
-set dışı bırakıldı — pitch/gaz/yatış/flare 14 parametre bütçesi.)
+Tek uçuşluk başarısızlık cezası ≥ 100 puan olduğundan toplamda **tam başarı
+oranı her şeyin önündedir** (havuzda 10/10 tam, 9/10 + 1 go-around'dan daima
+daha iyidir); ardından G payı, batış, temas hızı hatası ve takip gelir.
+``weights`` verilirse varsayılanların üzerine merge edilir; eski anahtar
+``no_touchdown`` → ``no_touchdown_float`` eşlenir; varsayılanda olmayan
+anahtar özet alanında sayısal değer varsa doğrusal ağırlıkla uygulanır
+(ör. ``fuel_per_nm_kg``, ``dive_sink_ms``), yoksa yok sayılır (``objective.
+weights``'ta görünür). Negatif/sayısal olmayan değer hata verir.
 
-Arama deterministik tohumlu koordinat inişidir (``random.Random(seed)``
-eski kazanım sırasını ve ilk yönleri belirler; aday değeri yalnız fonksiyondur,
-duvar saati karar vermez): öncelik sırası önce sabit sıralı ``ENERGY_PARAMS``
-(13), sonra tohumla karıştırılmış ``STRUCTURED_PARAMS`` (14); 1. süpürme
-her parametre × ± adım, 2. süpürme yalnız 1. süpürmede iyileşen parametreler ×
-yarım adım (bütçe kalırsa). Parça havuzu (``_tuning_pool``; W12 D3.1 sensor
-gürültüsü genişletmesi): ``gen_mission_scenarios(20, seed=1000 + (seed mod
-1000))`` içinden **2 sabit descent** (3: ağır ~12 t + 20 kt rüzgâr + shear +
-cg_shift; 4: hafif + sensor_noise 1.0) + **1 sensor_noise descent** (uygun
-onset approach/descent/cruise arasından approach öncelikli, en yüksek
-severity; yoksa indeks 3'ün ``sensor_noise/approach/0.6`` klonu) + **2 sabit
-flare** (4: gürültülü; 10: ağır ~12 t + rüzgârlı) + **kalan en güçlü
-sensor_noise flare** (varsa; onset farkına bakılmaz — ``run_segment``
-gürültüyü faz kapısı olmadan tüm parçaya uygular). Böylece her tohumda 3
-descent + 3 flare (6 parça çağrısı/aday): seed 0 → 1000: descent [3, 4, 9],
-flare [4, 10, 11]; seed 5 → 1005: descent [3, 4, 19], flare [4, 10, 9];
-eklenen gürültü senaryoları havuzdaki kullanılmamış indekslerden seçilir
-(aynı senaryo iki kez SAYILMAZ; indeks 4 D2'den beri hem descent hem flare
-listesindedir). count=20 ŞARTTIR: senaryo üreticisi sayıya göre farklı dizilim
-üretir (count=4'ün senaryoları tam görev havuzuyla aynı değildir). Descent
-faz 3→5 uçup iner (~2,1–2,7 sn), flare hızlıdır (~0,2 sn sıcak süreçte).
-Önbellek tam (kazanımlar + enerji bloğu) anahtarıyla çalışır; taban = bir aday
-(6 çağrı). Parça çağrısı bütçesi ``SEGMENT_CALL_BUDGET = 108``: bir adaylık
-pay (6, ``per_move``) yapısal marj onarımının havuz değerlendirmesi için
-ayrılır → arama bütçesi 102 (17 aday); toplam ``stage1.segment_calls`` ≤ 108;
-duvar süresi ~115–135 sn (``elapsed_s``).
-Parametre kutuları DAR GÜVENLİ BANTLARDIR (``_PARAM_BOUNDS``: pitch/yatış
-±%25–40, throttle 0.5×–2×, flare batış hedefi yalnız yukarı ≥3.0 ft/s, pitch
-tutum integrali ≤0.01; ``_EG_BOUNDS``: enerji bloğu kutuları): geniş bantlı
-arama parça vekilinde iyileşirken tam görevde varsayılan uçakta hard_landing
-üretiyordu (39/40 → 31/40); dar bantlarla sağlam taban korunur.
+**Çevrim yapısı kütüphanesi (W12 D3.3).** ``autopilot_def["loop_structure"]``
+beş çevrim ailesinden seçim taşır (``px4_twin.controller._parse_loop_structure``):
 
-Amaç fonksiyonu (küçük daha iyi) — ``weights`` anahtarları ve VARSAYILANLARI:
+* ``pitch_vertical``: ``direct`` (W12 alt→pitch) | ``cascade_vs`` (dış
+  alt→hdot_sp, iç VS PI → pitch; kazanımlar ``fw_vs_*``)
+* ``pitch_rate``: ``p`` | ``pi`` (``fw_pitch_rate_ki``, koşullu anti-windup)
+* ``flare``: ``sink_pi`` | ``sink_pi_hddot`` (``fw_flare_hddot_kp`` ile
+  hddot sönümleme/önsezi iç çevrimi)
+* ``speed``: ``pi`` | ``pi_accel`` (``fw_throttle_accel_ff`` ivme ileri beslemesi)
+* ``low_alt_guard``: ``False`` | ``True`` (``fw_sink_guard_*`` alçak irtifa
+  batış koruması)
 
-==========================  ======  ============================================
-anahtar                     varsay. segment alanı / anlamı
-==========================  ======  ============================================
-``td_speed_error_kt``       1.0     |td_speed_error_kt| (kt; temas hızı hatası)
-``sink_rate_ms``            3.0     sink_rate_ms (m/s; temas batışı; 3 m/s sınırı)
-``speed_track_rms_kt``      0.2     speed_track_rms_kt (kt; 100 kt RMS = 20 puan)
-``alt_track_rms_ft``        0.005   alt_track_rms_ft (ft; 1000 ft RMS = 5 puan)
-``control_saturation_frac`` 2.0     control_saturation_frac (0..1 doygunluk)
-``outcome_fail``            25.0    segment ``ok``/``outcome_ok`` değilse ceza
-``no_touchdown``            60.0    ``touchdown`` False ya da ``crashed`` ise ek ceza
-``hard_landing``            25.0    ``max_g_land > 3.0`` (g) ise ek ceza (D3.1)
-==========================  ======  ============================================
+Blok yokken controller bayt-eşit eski yoldur. Sentez Aşama 1'de önce **yapı
+araması** yapar: ``base`` (tüm varsayılan çevrimler) + 7 güvenli alternatif
+(``rate_pi``, ``flare_hddot``, ``rate_pi+flare_hddot``,
+``cascade_vs+flare_hddot+speed_accel``, ``low_alt_guard+flare_hddot``,
+``low_alt_guard+speed_accel``, ``low_alt_guard+flare_hddot+speed_accel``;
+sıra tohumla karışır), başlangıç kazanımları/enerji varsayılanlarıyla ve
+aktif çevrim parametrelerinin başlangıç değerleriyle tam görev havuzunda
+koşulur (8 havuz koşumu = 80 uçuş çağrısı). En düşük amaçlı yapı seçilir
+(eşitlikte ``base`` korunur → kötü yapı seçilmez); ``stage1.loop_search``
+aday skorlarını/seçileni raporlar. Sonra
+kazanım/parametre koordinat inişi **seçilen yapı üzerinde** yürür; arama
+sırası: aktif çevrim parametreleri (``LOOP_PARAMS``), sonra ``ENERGY_PARAMS``
+(15 enerji/iniş parametresi; ``low_speed_thr_kp`` ve
+``low_speed_thr_margin_kt`` W12 D3.2 eklentisi), sonra tohumla karıştırılmış
+``STRUCTURED_PARAMS`` (14 kazanım).
 
-``weights`` verilirse varsayılanların üzerine merge edilir (0 = kapat);
-varsayılanda olmayan anahtarlar ilgili segment özet alanına doğrusal ağırlık
-olarak uygulanır (ör. ``fuel_per_nm_kg``). Girdi doğrulaması: sözlük,
-anahtarlar dizge, değerler sonlu ve ≥ 0 (bool/negatif → ``ValueError`` /
-``TypeError``). Aynı ağırlıklar sensor_noise parçaları dahil her parçaya
-uygulanır (gürültülü parçada sert iniş aynı ``outcome_fail`` +
-``hard_landing`` + ``sink_rate_ms`` cezalarını alır).
+**Bütçe ve süre.** Havuz 10 senaryo, aday başına 10 tam görev uçuşu
+(``per_move = 10``); ``FLIGHT_CALL_BUDGET = 240`` uçuş çağrısı = 24 adaylık
+(8 yapı adayı + en çok 14 parametre adayı + 1 marj onarımı değerlendirmesi +
+1 LQR değerlendirmesi). Tam görev uçuşu ~6-8 sn; havuz içi senaryolar
+``ProcessPoolExecutor`` ile paralel (varsayılan ``min(8, cpu, havuz)`` işçi;
+``flight_workers`` parametresi ya da ``W12_SYNTH_FLIGHT_WORKERS`` ortam
+değişkeni; ``flight_workers=1`` / ``flight_fn`` enjeksiyonu seri ve test
+dostu). Ölçüm: havuz koşumu ~15-18 sn → tek sentez ~6-7,5 dk. Sonuçlar
+gönderim sırasına göre toplanır, toplamlar sabit havuz sırasında yapılır;
+aynı girdiyle ``elapsed_s`` dışındaki her alan birebir aynıdır.
+``stage1.segment_calls = 0``'dır (segment çağrısı yok); gerçek uçuş sayısı
+``stage1.flight_calls`` (ve ``stage2.flight_calls``) alanındadır.
+``SEGMENT_CALL_BUDGET = 108`` yalnız geriye uyum için bırakılmıştır (kullanılmaz).
 
-**Aşama 2 — LQR + TECS.** ``runner_jsbsim.linear.linearize_aircraft`` ile
-5 noktada (``LINEAR_POINTS``: 8000/6000/3000/1500/500 ft, 300→160 kt yaklaşma
-zarfı; 22000 ft seyir noktası dahil edilmez — gerekçe ``LINEAR_POINTS``
-yorumunda) enine-boyuna indirgenmiş (pitch ekseni) A/B matrisleri alınır,
-``scipy.linalg.solve_continuous_are`` ile sürekli LQR çözülür (Q/R sabitleri
-``LQR_Q``/``LQR_R``). Nokta başına kazançlar ``autopilot_def["gain_schedule"]``
-bloguna yazılır (autopilot_def.schema.json v1.1.0: üst düzey anahtar → sayı
-sözlüğü; TÜM değerler sayısal, kayıpsız tur):
+**Marj onarımı ve LQR.** Aşama 2 değişmedi: ``_linearize_points`` (5 nokta) →
+``_structured_margins`` → gerekirse ``_repair_structured_gains`` (onarılan
+kazanım tam görev havuzunda 1 adaylık bütçeyle değerlendirilir; yeni kazanım
+kabul edilir) → ``_lqr_design_from_results``. LQR ancak ``stage2_margins``
+geçer, tasarım üretilir VE bütçe kalırsa (1 adaylık = 10 uçuş) aynı tam görev
+havuzunda değerlendirilir; Aşama 1'den KESİN daha düşük amaç verirse seçilir,
+aksi hâlde (ya da bütçe yoksa) ``method = "structured"`` kalır (gerekçe
+``reasons``/``stage2.reason``). LQR tanımı seçilen ``loop_structure`` ve
+enerji bloğunu taşır; controller faz-5 alçak irtifada TECS yerine W12
+yasasını uygular.
 
-* ``point_<i>`` → ``alt_ft``, ``vc_kt``, ``mach``, ``trim_theta_rad``,
-  ``trim_elevator``, ``trim_throttle`` (varsa), ``k_alt`` (rad/ft; LQR irtifa
-  kazancı / pitch kazancı oranı), ``k_edot`` (rad/(ft/s); enerji hızı sönümü,
-  LQR hız/pitch oranı; yoksa Aşama 1 ``fw_pitch_vs_kp``), ``k_dist_p``
-  (cmd/fps; LQR gaz/hız kazancı), ``k_dist_i`` (Aşama 1 ``fw_throttle_ki``),
-  ``k_elev_<durum>`` / ``k_thr_<durum>`` (ham LQR kazançları), ``gain_margin_db``
-  ve ``phase_margin_db`` (o noktanın en dar marjı).
-* ``tecs`` → ``k_energy`` (0.35), ``k_couple`` (0.0004), ``k_alt``,
-  ``k_edot``, ``k_dist_p``, ``k_dist_i`` (Aşama 1 ayarlı kazançları; nokta
-  alanı yoksa TECS bunları kullanır).
+Çıktı sözleşmesi (mevcut anahtarlar korunur): ``ok, autopilot_def, method,
+margins, stage1_margins, stage2_margins, trim_points, reasons, stage1,
+stage2, objective, elapsed_s``. ``stage1``: ``objective, base_objective,
+gains, base_gains, loop_gains, base_loop_gains, energy_guidance,
+active_energy_guidance, base_energy_guidance, loop_structure,
+loop_structure_id, loop_search {candidates, selected}, scores, base_scores,
+ok, base_ok, improved, accepted_moves, segment_calls (0), flight_calls,
+flight_call_budget, flight_workers, pool_size, full_successes,
+base_full_successes, full_rate, class_counts, flights, base_flights, segments
+(= flights; eski ad korunur), tuning_scenario_seed, tuning_pool {seed, size,
+indices, scenarios, sensor_noise}, scenarios, margin_repair``. ``stage2``:
+``attempted, points_ok, points_total, points, margin_ok, objective, selected,
+reason, segment_calls (0), flight_calls, elapsed_s`` (+ skorlar).
+``ok`` = Aşama 1 tamamlandı VE seçilen otopilotun marj şartı tüm noktalarda
+geçti (davranış W12 D2 ile aynı).
 
-Controller (``px4_twin/controller.py``) ``gain_schedule`` görüldüğünde faz ≥ 4
-havada TECS yasasını uygular: ``E = alt + V²/(2g)``, ``Edot = hdot + V·Vdot/g``,
-``e_D = e_V + k_energy·(g/V)·e_E``; pitch = toplam enerji hızı + irtifa
-(potansiyel enerji) geri beslemesi, gaz = enerji dağılımı hatası ``e_D``
-üzerinde PI. En yakın nokta ``|Δalt|/5000 + |Δvc|/200`` ile seçilir ve
-noktanın ``k_alt/k_edot/k_dist_p/k_dist_i`` değerleri ``tecs`` bloğunu ezer.
-``gain_schedule`` yoksa controller bayt-eşit eski yoldadır.
-
-**Marj şartı (W12 D3.1: SEÇİLEN otopilot için).** Her doğrusallaştırma
-noktasında kazanç marjı ≥ **6 dB** ve faz marjı ≥ **45°** aranır
-(``MARGIN_GM_MIN_DB`` / ``MARGIN_PM_MIN_DEG``; 10⁻³–10³ rad/s logaritmik
-ızgara, ``_loop_margins``; geçiş yoksa sentinel: kazanç 100 dB, faz 180°;
-nokta marjı iki kanalın en darıdır). İki marj bloğu ayrı hesaplanır ve
-raporlanır:
-
-* **``stage1_margins`` (structured → uçan yapısal yasalar):**
-  ``_structured_point_margins`` uçan yapısal otopilotun doğrusal modelini
-  kurar (pitch alt/vs dış döngüsü + W12 hız tavanı, pitch tutum/rate kaskadı
-  ``fw_pitch_att_kp/ki`` + ``fw_pitch_rate_kp`` + komut LPF τ=0.08 sn, gaz PI
-  ``fw_throttle_kp/ki``; tesis A/B'si doğrusallaştırmadan). Kanal marjı
-  döngü-tesis-girişi kesilerek (diğer kanal kapalı), dönüş oranı
-  ``L(jω) = −c (jωI − A_open)⁻¹ b_inj``; kapalı çevrim kararlı olmalı.
-  Structured marjlar geçmiyorsa ``_repair_structured_gains`` kazanımları
-  güvenli bant içinde deterministik aday sırasıyla düzeltir (ör. gaz kanalı
-  PM 31–34° < 45° → ``fw_throttle_kp`` 0.001→0.002; bant üst sınırı,
-  eşikler gevşetilmez), onarılan aday havuzda bir kez değerlendirilir
-  (``stage1.margin_repair``: değişen kazanımlar, önce/sonra amaç ve marj);
-  geçen aday yoksa ``ok=False`` + gerekçe.
-* **``stage2_margins`` (LQR → ``gain_schedule``):** indirgenmiş döngü kazancı
-  ``L(jω) = K (jωI − A)⁻¹ B`` (elevator ve gaz kanalları) LQR kazancıyla.
-
-**Seçim ve ``ok``.** ``method = "lqr"`` ancak ``stage2_margins`` tüm
-noktalarda geçer, LQR tasarımı en az bir noktada başarılı olur ve LQR adayı
-aynı parça havuzunda Aşama 1'den (onarılmış haliyle) KESİN daha düşük amaç
-değeri verirse seçilir; aksi halde ``method = "structured"`` (Aşama 1 sonucu
-döner; gerekçe ``reasons``'ta, ``stage2`` her iki durumda da raporlanır).
-Dönüşte ``margins`` = **seçilen yöntemin** marj bloğudur (``method`` alanı
-``"structured"`` | ``"lqr"``; anahtarlar: ``ok``, ``method``, ``points``
-[``point``, ``alt_ft``, ``vc_kt``, ``gain_margin_db``, ``phase_margin_db``,
-kanal başına ``*_elevator``/``*_throttle``, ``stable``, ``ok``],
-``skipped_points``, ``gain_margin_min_db``, ``phase_margin_min_deg``,
-``worst_gain_margin_db``/``worst_gm_db``, ``worst_phase_margin_deg``/
-``worst_pm_deg``). ``stage1_margins`` ve ``stage2_margins`` ayrıca üst
-düzeydedir. ``ok`` = **Aşama 1 tamamlandı VE seçilen otopilotun marj şartı
-tüm noktalarda geçti**: (a) Aşama 1 geçerli bir ``autopilot_def`` üretti,
-(b) doğrusal model en az bir noktada çözüldü ve seçilen yöntemin TÜM çözülen
-noktalarında marjlar eşikleri sağladı. Doğrusallaştırma hiç çalışmadıysa ya
-da seçilen yöntemin herhangi bir noktasının marjı yetersizse ``ok = False``
-(``autopilot_def`` Aşama 1 sonucu olarak yine döner; gerekçe ``reasons``'ta).
-
-**Flare yetkisi ve W12 enerji bloğu (opt-in).** Üretilen ``autopilot_def``
-üst düzey ``flare_authority = "twin"`` bayrağı ve ``energy_guidance`` bloğu
-(``{"mode": "w12", <ENERGY_PARAMS>: değer, <diğer>: controller
-``_EG_DEFAULTS`` varsayılanı}``) taşır. İkisi de şema kökünde ek alandır
-(``contracts/schemas/autopilot_def.schema.json`` kökü ek alanlara açık;
-``PX4Twin._extra`` ile kayıpsız tur; ``architecture`` dizge kalır). Blok
-controller'da faz 3–5 hız tavanı korumalı irtifa yasasını, hız tavanına bağlı
-speedbrake'i ve faz 5'te hız-farkındalıklı flare/hold-off PI'sını açar; blok
-yokken ``step`` bayt-eşit eski yoldur. ``flare_authority = "twin"`` ikiz
-controller'ın ``_flare_law`` yasasını (W12 bloğu varsa W12 PI/hold-off)
-çalıştırır; ``flight.py`` bu bayrakla taban flare servo yazımını atlar.
-Aşama 1 adayları her iki alanla birlikte değerlendirilir; eski 4 flare
-kazanımı (``fw_flare_pitch_*``) taban servonun anahtarlarıdır ve arama
-kümesinde kalır.
-
-**Determinizm.** Aynı ``(aircraft_def, base_autopilot, weights, seed)``
-girdisiyle ``elapsed_s`` dışındaki tüm alanlar birebir aynıdır (arama
-tohumlanmış; nokta/anahtar sırası sabit; duvar saati karar vermez; segment
-özetlerinin ``elapsed_s`` alanı objective'e girmez). Ayar havuzu tohumu
-``1000 + (seed mod 1000)`` — 1000–1999 bandı (ör. seed=0 → 1000, seed=5 →
-1005); değerlendirme havuzu başka tohumlardan (ör. 1100) gelmelidir.
-
-Tembel bağımlılıklar: ``runner_jsbsim.segments``, ``runner_jsbsim.linear``,
-``numpy``/``scipy`` ve ``scenarios.mission`` çağrı anında import edilir;
+Tembel bağımlılıklar: ``runner_jsbsim.flight``, ``scenarios.mission``,
+``runner_jsbsim.linear``, ``numpy``/``scipy`` çağrı anında import edilir;
 modül importu stdlib dışı paket yüklemez ve JSBSim çağırmaz.
 
-Sahiplik: A2 (W12 D2) — ``px4_twin/*``.
+Sahiplik: A2 (W12 D2/D3.2/D3.3) — ``px4_twin/*``.
 """
 
 from __future__ import annotations
 
 import copy
 import math
+import os
 import random
 import time
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from typing import Any, Self
 
-from px4_twin.controller import _EG_DEFAULTS, _ELEVATOR_FILTER_TAU, DEFAULT_GAINS
+from px4_twin.controller import (
+    _EG_DEFAULTS,
+    _ELEVATOR_FILTER_TAU,
+    _LOOP_PARAM_DEFAULTS,
+    DEFAULT_GAINS,
+)
 
 __all__ = [
     "DEFAULT_WEIGHTS",
     "ENERGY_PARAMS",
+    "FLIGHT_CALL_BUDGET",
     "HARD_LANDING_MAX_G",
     "LINEAR_POINTS",
+    "LOOP_CANDIDATES",
+    "LOOP_PARAMS",
     "LQR_Q",
     "LQR_R",
     "MARGIN_GM_MIN_DB",
     "MARGIN_PM_MIN_DEG",
     "SEGMENT_CALL_BUDGET",
     "STRUCTURED_PARAMS",
+    "TUNING_POOL_SIZE",
     "synthesize_autopilot",
 ]
 
 # --------------------------------------------------------------------------- sabitler
 
-#: Aşama 1'de aranan 14 parametre (docstring'deki liste; sıra deterministiktir).
+#: Aşama 1'de aranan 14 yapısal kazanım (sıra deterministiktir; adlar W12
+#: D2'den beri korunur). Bantlar ``_PARAM_BOUNDS``; 4 ``fw_flare_pitch_*``
+#: kazanımı twin+eg flare'ı altında ikincil olsa da (pitch tutum P'si
+#: ``fw_flare_pitch_kp`` hariç) eski tanımlarla uyum için kümede kalır.
 STRUCTURED_PARAMS: tuple[str, ...] = (
     "fw_pitch_alt_kp",
     "fw_pitch_vs_kp",
@@ -233,19 +196,9 @@ STRUCTURED_PARAMS: tuple[str, ...] = (
     "fw_flare_pitch_engage_agl_ft",
 )
 
-#: Parametre başına (alt, üst, adım) sınırları. Çarpımsal olmayan (0 tabanlı
-#: ya da mutlak adımlı) parametreler açıkça verilir. Değerler [alt, üst] içine
-#: kırpılır; adım 1. süpürmede tam, 2. süpürmede yarıdır.
-#:
-#: DAR GÜVENLİ BANTLAR (W12 D2 ölçümü): parça (segment) vekili tam görevin
-#: faz 3→4→5 durum taşınmasını birebir görmez (approach parçası 8000 ft/300 kt
-#: IC'den başlar; tam görevde faz 4 girişi ~14 000 ft, faz 5 girişi ~2 300-3 700
-#: ft'dir). Geniş bantlı arama (0.25×–4×) ilk ölçümde varsayılan uçakta
-#: 39/40 → 31/40 (9 sert iniş, max G 7.05) ve probe'da 8/20 → 8/20 (11 float)
-#: üretti. Bu yüzden pitch/yatış kazanımları ±%25–40 bantla sınırlıdır, pitch
-#: tutum integrali 0'dan yalnız küçük adımla (≤0.01) açılır, flare batış hedefi
-#: yalnız YUKARI (≥3.0 ft/s; düşürmek 18.6 m kanatta float'ı artırdı), flare
-#: batış kazancı/kazancı ölçülü artar. Bkz. rapor §2.
+#: Parametre başına (alt, üst, adım) sınırları (DAR GÜVENLİ BANTLAR; W12 D2
+#: ölçümüyle kalibre: geniş bantlı arama tam görevde 39/40 → 31/40 üretmişti).
+#: Değer [alt, üst] içine kırpılır; adım 1. süpürmede tam, 2. süpürmede yarıdır.
 _PARAM_BOUNDS: dict[str, tuple[float, float, float]] = {
     "fw_pitch_alt_kp": (0.00045 * 0.70, 0.00045 * 1.30, 0.00045 * 0.12),
     "fw_pitch_vs_kp": (0.0022 * 0.70, 0.0022 * 1.35, 0.0022 * 0.12),
@@ -263,51 +216,44 @@ _PARAM_BOUNDS: dict[str, tuple[float, float, float]] = {
     "fw_flare_pitch_engage_agl_ft": (30.0, 60.0, 6.0),
 }
 
-#: W12 D2 ek: opt-in enerji/iniş yönlendirmesi parametreleri (``energy_guidance``
-#: bloğunda koşan aktif arama kümesi; sıra öncelik sırasıdır — önce bunlar
-#: aranır, bütçe kalırsa ``STRUCTURED_PARAMS`` 14 kazanımı denenir). Sabit
-#: kalan W12 parametreleri (p3/p4 tavanları, sb_margin, p4 AGL bandı, flare
-#: theta_min, hold_sink 0.5, mode "w12" ve aşağıdaki nottaki üç sabit) controller
-#: ``_EG_DEFAULTS``'tan gelir ve sentez çıktısındaki bloğa aynen yazılır.
+#: W12 enerji/iniş yönlendirmesi parametreleri (``energy_guidance`` bloğu;
+#: ÖNCELİK SIRASI: önce bunlar aranır). W12 D3.2: ``low_speed_thr_kp`` ve
+#: ``low_speed_thr_margin_kt`` eklendi (faz-5 düşük-hız itki desteği; şiddetli
+#: rüzgâr kaymasında 140 kt'ye düşüp 15° burunla mush olup 3-5 g sert iniş
+#: üretiyordu). Sabit kalan diğer EG parametreleri ``_EG_DEFAULTS``'tan gelir.
 ENERGY_PARAMS: tuple[str, ...] = (
     "flare_td_sink_fps",
     "p5_speed_margin_kt",
     "flare_hold_kp",
     "flare_hold_ki",
+    "low_speed_thr_kp",
+    "low_speed_thr_margin_kt",
+    "flare_engage_agl_ft",
     "flare_sched_agl_ft",
     "flare_sched_agl_lo_ft",
     "flare_sink_fps",
-    "flare_engage_agl_ft",
     "p5_theta_max_rad",
     "p4_theta_min_rad",
     "p4_margin_lo_kt",
     "p4_margin_hi_kt",
     "speed_cap_max_rad",
 )
-#: W12 D3.1: ``flare_td_sink_fps`` (temas batış hedefi), ``flare_sched_agl_ft``
-#: ve ``flare_sched_agl_lo_ft`` (AGL zamanlı batış profili) eklendi;
-#: ``flare_hold_margin_kt`` (hold-off hız payı) aramadan çıkarıldı: varsayılan
-#: 100 kt ile hold-off ancak 250 kt üzerinde açılır (W12 hız tavanı 160–170 kt
-#: olduğundan pratikte etkisiz; düşük değerler ağır senaryolarda erken
-#: yükselmeye yol açıyordu) ve sabit olarak ``_EG_DEFAULTS``'tan gelir.
-#: Not (W12 ölçümü): ``flare_theta_max_rad`` (0.30), ``flare_hold_theta_max_rad``
-#: (0.24) ve ``p5_flat_agl_hi_ft`` (1100) sabit tutulur. Ölçüm: flare tavanını
-#: 0.24'e düşüren arama tam görev kapısında varsayılan uçağı 39/40 → 31/40
-#: (ağır senaryolarda 9 hard_landing) yapıyordu; geniş flatten bandını (1100→
-#: 900) daraltmak probe'da 20/20 → 15/20 düşürüyordu.
 
-#: Enerji parametresi başına (alt, üst, adım) sınırları. Adımlar kaba
-#: tutuldu (eşik aşmalı yanıt yüzeyi); değer [alt, üst] içine kırpılır.
-#: ``flare_sched_agl_ft == 0`` profili kapatır (sabit ``flare_sink_fps``).
+#: Enerji parametresi başına (alt, üst, adım). ``flare_td_sink_fps`` alt
+#: sınırı 1,0 ft/s: daha düşük hedefler (≤1,0) tam görev havuzunda float
+#: (``no_touchdown_float``) üretiyordu; 1,0-3,0 bandı güvenli. Adımlar:
+#: td 0,25 ft/s (hassas iniş), diğerleri kaba eşik-aşmalı yüzey.
 _EG_BOUNDS: dict[str, tuple[float, float, float]] = {
-    "flare_td_sink_fps": (1.4, 4.0, 0.5),
+    "flare_td_sink_fps": (1.0, 3.0, 0.25),
     "p5_speed_margin_kt": (5.0, 25.0, 5.0),
-    "flare_hold_kp": (0.008, 0.028, 0.004),
+    "flare_hold_kp": (0.006, 0.024, 0.003),
     "flare_hold_ki": (0.002, 0.008, 0.001),
+    "low_speed_thr_kp": (0.0, 0.06, 0.01),
+    "low_speed_thr_margin_kt": (5.0, 30.0, 5.0),
+    "flare_engage_agl_ft": (140.0, 280.0, 40.0),
     "flare_sched_agl_ft": (50.0, 160.0, 20.0),
     "flare_sched_agl_lo_ft": (10.0, 50.0, 10.0),
     "flare_sink_fps": (5.0, 10.0, 1.0),
-    "flare_engage_agl_ft": (140.0, 280.0, 40.0),
     "p5_theta_max_rad": (0.04, 0.22, 0.04),
     "p4_theta_min_rad": (-0.62, -0.38, 0.06),
     "p4_margin_lo_kt": (100.0, 200.0, 25.0),
@@ -315,51 +261,109 @@ _EG_BOUNDS: dict[str, tuple[float, float, float]] = {
     "speed_cap_max_rad": (0.03, 0.12, 0.02),
 }
 
-#: Parça çağrısı bütçesi (``run_segment`` çağrı sayısı; önbellek düşülmüş).
-#: W12 D3.1 havuzu aday başına 6 çağrıdır (3 descent + 3 flare; ölçüm:
-#: descent ~2,1–2,7 sn, flare ~0,2 sn sıcak süreçte → aday ~6,5 sn).
-#: Bütçenin bir adaylık payı (``per_move`` = 6) yapısal marj onarımının havuz
-#: değerlendirmesi için ayrılır: arama bütçesi ``SEGMENT_CALL_BUDGET -
-#: per_move`` = 102 → 17 aday (10. enerji parametresi ``p4_theta_min_rad``
-#: dahil) + onarım 6 çağrı = 108; toplam tek sentez ~115–135 sn.
+#: Çevrim kütüphanesi parametreleri (``gains`` içinde ``fw_*``; yalnız seçilen
+#: ``loop_structure`` çevrimlerinin aktif parametreleri aranır). Sıra öncelik
+#: sırasıdır: ağırlık merkezi dikey kaskad parametreleri, sonra rate PI,
+#: flare hddot, hız ivme FF, batış koruması.
+LOOP_PARAMS: tuple[str, ...] = (
+    "fw_vs_alt_kp",
+    "fw_vs_kp",
+    "fw_vs_ki",
+    "fw_vs_hdot_max_fps",
+    "fw_vs_low_agl_fps",
+    "fw_vs_blend_agl_ft",
+    "fw_pitch_rate_ki",
+    "fw_flare_hddot_kp",
+    "fw_throttle_accel_ff",
+    "fw_sink_guard_kp",
+    "fw_sink_guard_agl_ft",
+    "fw_sink_guard_sink_fps",
+)
+
+#: Çevrim parametresi başına (alt, üst, adım) sınırları.
+_LOOP_BOUNDS: dict[str, tuple[float, float, float]] = {
+    "fw_vs_alt_kp": (0.02, 0.12, 0.02),
+    # W12 D3.3: cascade_vs iç VS çevrimi kp>=0.008 ve ki>=0.0005 ile ağır
+    # rüzgâr kayması/aft CG'de (m44-000003, m145-000011) 6 m/s batış zarfını
+    # koruyor; daha zayıf iç çevrim 150 ft altında sink_rate/çarpma üretiyordu.
+    "fw_vs_kp": (0.008, 0.012, 0.002),
+    "fw_vs_ki": (0.0005, 0.0015, 0.00025),
+    "fw_vs_hdot_max_fps": (40.0, 110.0, 15.0),
+    "fw_vs_low_agl_fps": (6.0, 18.0, 3.0),
+    "fw_vs_blend_agl_ft": (1500.0, 4000.0, 500.0),
+    "fw_pitch_rate_ki": (0.0, 0.3, 0.05),
+    "fw_flare_hddot_kp": (0.0, 0.0036, 0.0006),
+    "fw_throttle_accel_ff": (0.0, 0.05, 0.01),
+    "fw_sink_guard_kp": (0.005, 0.06, 0.01),
+    "fw_sink_guard_agl_ft": (200.0, 600.0, 75.0),
+    "fw_sink_guard_sink_fps": (8.0, 18.0, 2.0),
+}
+
+#: Tam görev çağrısı bütçesi (``run_flight`` çağrı sayısı; önbellek düşülmüş).
+#: 240 = 24 havuz koşumu (10 uçuş/havuz): 8 yapı adayı (80) + en çok 14
+#: parametre adayı (140) + 1 marj onarımı (10) + 1 LQR değerlendirmesi (10).
+FLIGHT_CALL_BUDGET: int = 240
+
+#: Geriye uyum (W12 D2/D3.1 parça çağrısı bütçesi); yeni sentezde KULLANILMAZ —
+#: ``stage1.segment_calls = 0``, gerçek sayaç ``flight_calls``'tur.
 SEGMENT_CALL_BUDGET: int = 108
 
-#: Sert iniş eşiği (g; ``flight.HARD_NZ`` / ``segments.LANDING_MAX_G`` ile
-#: aynı): iniş G'si bunun üzerine çıkan parça ``hard_landing`` cezası alır.
+#: Ayar havuzu boyutu (tam görev senaryosu; 20'lik havuzdan seçilir).
+TUNING_POOL_SIZE: int = 10
+#: Seçim kaynağı havuz boyutu (senaryo üreticisi sayıya duyarlıdır; 20 şart).
+_SOURCE_POOL_SIZE: int = 20
+#: Yapı aramasında ``base`` dışında koşulacak aday sayısı (toplam 8 havuz koşumu).
+_LOOP_SEARCH_SLOTS: int = 7
+#: Varsayılan iç paralellik işçi üst sınırı.
+_DEFAULT_FLIGHT_WORKERS: int = 8
+
+#: Sert iniş eşiği (g; ``flight.HARD_NZ`` ile aynı).
 HARD_LANDING_MAX_G: float = 3.0
+#: G payı yumuşak eşiği: ``g_margin`` ağırlığı ``max(0, G − 2,5)`` için.
+G_SOFT_MAX: float = 2.5
 
 #: Varsayılan amaç ağırlıkları (modül docstring tablosu; küçük daha iyi).
-#: Ölçek: temas hızı hatası 1 puan/kt (ana hedef); hız/irtifa RMS ikincil
-#: (100 kt RMS = 20 puan, 1000 ft RMS = 5 puan); batış 3 puan/(m/s) (güvenlik
-#: 3 m/s sınırına yaklaşınca belirgin ceza); segment hedefi kaçırma 25 puan;
-#: temas yok/kaza ayrıca 60 puan (metrikler None diye objective düşmesin);
-#: sert iniş (``max_g_land > HARD_LANDING_MAX_G``) ayrıca ``hard_landing``
-#: (25 puan, W12 D3.1: sensor_noise dahil TÜM parçalarda aynı ağırlık).
 DEFAULT_WEIGHTS: dict[str, float] = {
-    "td_speed_error_kt": 1.0,
-    "sink_rate_ms": 3.0,
-    "speed_track_rms_kt": 0.2,
-    "alt_track_rms_ft": 0.005,
+    "td_speed_error_kt": 0.2,
+    "sink_rate_ms": 4.0,
+    "speed_track_rms_kt": 0.02,
+    "alt_track_rms_ft": 0.0005,
     "control_saturation_frac": 2.0,
-    "outcome_fail": 25.0,
-    "no_touchdown": 60.0,
-    "hard_landing": 25.0,
+    "g_margin": 4.0,
+    "g_excess": 20.0,
+    "outcome_fail": 100.0,
+    "go_around": 40.0,
+    "hard_landing": 40.0,
+    "crash": 60.0,
+    "no_touchdown_float": 30.0,
+    "other_failure": 20.0,
+    "fuel_per_nm_kg": 0.0,
 }
+
+#: Amaçta doğrusal özet alanı olmayan (sınıf/ceza) ağırlık anahtarları.
+_NON_LINEAR_WEIGHT_KEYS: frozenset[str] = frozenset(
+    {
+        "outcome_fail",
+        "go_around",
+        "hard_landing",
+        "crash",
+        "no_touchdown_float",
+        "no_touchdown",
+        "other_failure",
+        "g_margin",
+        "g_excess",
+    }
+)
+#: Eski anahtar → yeni anahtar eşlemesi (``weights`` geriye uyum).
+_WEIGHT_ALIASES: dict[str, str] = {"no_touchdown": "no_touchdown_float"}
 
 #: Marj şartı eşikleri (plan §5 D2 A2 madde 5).
 MARGIN_GM_MIN_DB: float = 6.0
 MARGIN_PM_MIN_DEG: float = 45.0
-#: Geçiş yoksa marj sentinelleri (sonsuz marj; sayısal, deterministik).
 _MARGIN_GM_SENTINEL_DB: float = 100.0
 _MARGIN_PM_SENTINEL_DEG: float = 180.0
 
-#: Doğrusallaştırma noktaları (irtifa ft, kalibre hız kt): 5 nokta yaklaşma
-#: zarfı (TECS/LQR yasası controller'da faz ≥ 4'te, yani yaklaşma/iniş
-#: irtifa-hız zarfında etkindir: 8000→500 ft, 300→160 kt). Seyir noktası
-#: (22000 ft/450 kt) bilinçli olarak DIŞARIDA: o noktada doğrusallaştırılmış
-#: phugoid hafif kararsız (λ≈+0.007) olduğundan throttle döngüsü faz marjı
-#: 31° (< 45° şartı) çıkıyor; yasa o zarfda hiç çalışmadığından çizelgeye
-#: alınmaz (ölçüm: docs/w12 D2 A2 raporu).
+#: Doğrusallaştırma noktaları (irtifa ft, kalibre hız kt): 5 nokta yaklaşma zarfı.
 LINEAR_POINTS: tuple[dict[str, float], ...] = (
     {"alt_ft": 8000.0, "vc_kt": 300.0},
     {"alt_ft": 6000.0, "vc_kt": 280.0},
@@ -368,8 +372,7 @@ LINEAR_POINTS: tuple[dict[str, float], ...] = (
     {"alt_ft": 500.0, "vc_kt": 160.0},
 )
 
-#: LQR durum/çıkış ağırlıkları (indirgenmiş pitch ekseni; ft/fps/rad birimleri:
-#: irtifa hatası, hız hatası, pitch tutumu/rate'i ve enerji hızı).
+#: LQR durum/çıkış ağırlıkları (indirgenmiş pitch ekseni).
 LQR_Q: dict[str, float] = {
     "alt": 1.0 / (200.0 * 200.0),
     "vt": 1.0 / (40.0 * 40.0),
@@ -378,11 +381,7 @@ LQR_Q: dict[str, float] = {
     "alpha": 0.0,
     "w": 0.0,
 }
-#: LQR kumanda ağırlıkları (elevator/gaz normalize komut). Gaz ağırlığı
-#: 25.0: indirgenmiş modelde tam gaz → Vt ivmesi ~66 ft/s² olduğundan küçük R
-#: (0.5) 0.4 sn'lik bir hız döngüsü (K ≈ 0.035 cmd/fps, hız hedefi rampasında
-#: doymuş gaz) üretir; R=25 → K ≈ 0.005 cmd/fps, τ ≈ 3 sn (kaskad + motor
-#: spool zaman ölçeğiyle uyumlu, doygunluk payı bırakır).
+#: LQR kumanda ağırlıkları (elevator/gaz normalize komut).
 LQR_R: dict[str, float] = {
     "elevator": 1.0,
     "throttle": 25.0,
@@ -394,10 +393,85 @@ _TECS_BLOCK_DEFAULTS: dict[str, float] = {
 }
 
 _FREQ_GRID: tuple[float, float, int] = (1e-3, 1e3, 2400)
-#: Marj taraması: 10^-3..10^3 rad/s logaritmik ızgara (deterministik).
 
 
-# --------------------------------------------------------------------------- doğrulama
+# --------------------------------------------------------------------------- çevrim yapısı adayları
+
+
+def _structure_candidate(
+    candidate_id: str,
+    *,
+    vertical: str = "direct",
+    rate: str = "p",
+    flare: str = "sink_pi",
+    speed: str = "pi",
+    guard: bool = False,
+) -> dict[str, Any]:
+    """Bir çevrim yapısı adayı: kimlik, ``loop_structure`` bloğu ve aktif parametreler."""
+    structure = {
+        "pitch_vertical": vertical,
+        "pitch_rate": rate,
+        "flare": flare,
+        "speed": speed,
+        "low_alt_guard": guard,
+    }
+    active: list[str] = []
+    if vertical == "cascade_vs":
+        active += [
+            "fw_vs_alt_kp",
+            "fw_vs_kp",
+            "fw_vs_ki",
+            "fw_vs_hdot_max_fps",
+            "fw_vs_low_agl_fps",
+            "fw_vs_blend_agl_ft",
+        ]
+    if rate == "pi":
+        active.append("fw_pitch_rate_ki")
+    if flare == "sink_pi_hddot":
+        active.append("fw_flare_hddot_kp")
+    if speed == "pi_accel":
+        active.append("fw_throttle_accel_ff")
+    if guard:
+        active += ["fw_sink_guard_kp", "fw_sink_guard_agl_ft", "fw_sink_guard_sink_fps"]
+    return {"id": candidate_id, "structure": structure, "loop_params": tuple(active)}
+
+
+#: Çevrim yapısı aday havuzu: ``base`` + 7 güvenli alternatif (toplam 8 havuz
+#: koşumu; her tohum 8'ini de koşar, alternatiflerin sırası tohumla karışır).
+#: Adaylar 10 zor senaryoluk stres kümesinde (ağır + rüzgâr/shear + cg ±0,05
+#: + cg_shift + sensor_noise, 44/145/1040/1044) önce doğrulandı: ham
+#: ``cascade_vs`` (flare_hddot ve speed_accel olmadan) ve ham
+#: ``low_alt_guard`` ağır shear'da sırasıyla çarpma/float ürettiğinden
+#: havuzda YALNIZ güvenli kombinasyonlar aranır (ham yapılar controller
+#: kütüphanesinde durur; bkz. controller._LOOP_DEFAULTS).
+_LOOP_CANDIDATE_POOL: tuple[dict[str, Any], ...] = (
+    _structure_candidate("base"),
+    _structure_candidate("rate_pi", rate="pi"),
+    _structure_candidate("flare_hddot", flare="sink_pi_hddot"),
+    _structure_candidate("rate_pi+flare_hddot", rate="pi", flare="sink_pi_hddot"),
+    _structure_candidate(
+        "cascade_vs+flare_hddot+speed_accel",
+        vertical="cascade_vs",
+        flare="sink_pi_hddot",
+        speed="pi_accel",
+    ),
+    _structure_candidate("low_alt_guard+flare_hddot", guard=True, flare="sink_pi_hddot"),
+    _structure_candidate("low_alt_guard+speed_accel", guard=True, speed="pi_accel"),
+    _structure_candidate(
+        "low_alt_guard+flare_hddot+speed_accel",
+        guard=True,
+        flare="sink_pi_hddot",
+        speed="pi_accel",
+    ),
+)
+#: Genel ad listesi (``stage1.loop_search.available``).
+LOOP_CANDIDATES: tuple[str, ...] = tuple(item["id"] for item in _LOOP_CANDIDATE_POOL)
+_LOOP_CANDIDATE_BY_ID: dict[str, dict[str, Any]] = {
+    item["id"]: item for item in _LOOP_CANDIDATE_POOL
+}
+
+
+# --------------------------------------------------------------------------- doğrulama / ağırlık
 
 
 def _as_number(value: Any) -> float | None:
@@ -409,12 +483,19 @@ def _as_number(value: Any) -> float | None:
 
 
 def _merge_weights(weights: Mapping[str, Any] | None) -> dict[str, float]:
-    """Varsayılan ağırlıkları kullanıcı ağırlıklarıyla birleştirir ve doğrular."""
+    """Varsayılan ağırlıkları kullanıcı ağırlıklarıyla birleştirir/doğrular.
+
+    Eski anahtar ``no_touchdown`` → ``no_touchdown_float`` eşlenir (kullanıcı
+    ikisini birden verdiyse açık ``no_touchdown_float`` kazanır). Varsayılanda
+    olmayan anahtarlar sözlükte korunur; özet alanında sayısal değer varsa
+    doğrusal uygulanır, yoksa yok sayılır.
+    """
     merged = dict(DEFAULT_WEIGHTS)
     if weights is None:
         return merged
     if not isinstance(weights, Mapping):
         raise TypeError(f"weights sözlük olmalı; gelen: {type(weights).__name__}")
+    validated: dict[str, float] = {}
     for key, value in weights.items():
         if not isinstance(key, str) or not key:
             raise TypeError(f"weights anahtarı boş olmayan dizge olmalı; gelen: {key!r}")
@@ -425,6 +506,15 @@ def _merge_weights(weights: Mapping[str, Any] | None) -> dict[str, float]:
             raise ValueError(f"weights[{key!r}] sonlu olmalı; gelen: {value!r}")
         if number < 0.0:
             raise ValueError(f"weights[{key!r}] negatif olamaz; gelen: {value!r}")
+        validated[key] = number
+    for key, number in validated.items():
+        target = _WEIGHT_ALIASES.get(key)
+        if target is not None:
+            if target not in validated:
+                merged[target] = number
+            if key not in merged:
+                merged[key] = number
+            continue
         merged[key] = number
     return merged
 
@@ -434,284 +524,473 @@ def _scenario_seed(seed: int) -> int:
     return 1000 + (int(seed) % 1000)
 
 
-#: Ayar havuzu (W12 D2 ek; W12 D3.1: sensor_noise genişletmesi):
-#: ``gen_mission_scenarios(20, seed=scenario_seed)`` içinden
-#: **2 sabit descent + en az 1 sensor_noise descent + 2 sabit flare +
-#: mümkünse 1 sensor_noise flare**. count=20 şarttır: senaryo üreticisi sayıya
-#: göre farklı dizilim üretir (count=4'ün 3. senaryosu tam görev havuzundaki
-#: 3. senaryoyla aynı değildir). Sabit descent: 3 (ağır ~12 t, 20 kt rüzgâr +
-#: shear, cg_shift) ve 4 (hafif, sensor_noise 1.0); sabit flare: 4 (gürültülü)
-#: ve 10 (ağır ~12 t, rüzgârlı).
-#:
-#: **Sensor gürültüsü (W12 D3.1 kullanıcı bulgusu):** ilk onay havuzundaki sert
-#: inişlerin çoğu ``sensor_noise`` arızasındaydı; ayar havuzuna gürültülü
-#: senaryolar eklenir:
-#:
-#: * (b) uygun onset'li (``_NOISE_ONSET_PHASES``: approach/descent/cruise) en
-#:   yüksek severity'li ``sensor_noise`` senaryosu descent olarak eklenir
-#:   (``onset_phase == "approach"`` öncelikli; eşitlikte en düşük indeks).
-#:   Havuzda uygun gürültülü senaryo yoksa ilk descent (indeks 3) klonlanır:
-#:   ``failure = {"type": "sensor_noise", "onset_phase": "approach",
-#:   "severity": 0.6}`` ve kimlik ``m<tohum>-9<indeks>`` (sayısal son ek —
-#:   ``flight.py`` gürültü RNG'si son eki tamsayı okur).
-#: * (c)+(d) sabit 2 flare + kalan (kullanılmayan) en yüksek severity'li
-#:   ``sensor_noise`` senaryosu flare olarak eklenir (varsa; onset farkına
-#:   bakılmaz: ``run_segment`` gürültüyü faz kapısı olmadan tüm parçaya
-#:   uygular). Böylece her tohumda 3 descent + 3 flare (5–6 çağrı/aday)
-#:   olur: ör. seed 0 → 1000: descent [3, 4, 9], flare [4, 10, 11];
-#:   seed 5 → 1005: descent [3, 4, 19], flare [4, 10, 9].
-#:
-#: Aynı senaryo iki kez sayılmaz (indeks kümesi). Descent ~2,1–2,7 sn, flare
-#: ~0,2 sn sıcak süreçte → aday ~6,5 sn; çağrı bütçesi
-#: ``SEGMENT_CALL_BUDGET`` ile sınırlıdır (bkz. sabit notu).
-_TUNING_POOL_SIZE: int = 20
-_DESCENT_SCENARIO_INDICES: tuple[int, ...] = (3, 4)
-_FLARE_SCENARIO_INDICES: tuple[int, ...] = (4, 10)
-_NOISE_ONSET_PHASES: tuple[str, ...] = ("approach", "descent", "cruise")
-_FALLBACK_NOISE_SEVERITY: float = 0.6
-_CLONE_ID_BASE: int = 900_000
+# --------------------------------------------------------------------------- senaryo havuzu
+
+#: Çeşitlilik sınıfı ağırlıkları (greedy örtme; kapalı sınıfın ağırlığı kadar
+#: kazanç). ``calm_ff_light_cgneg`` = rüzgârsız + arızasız + hafif + cg≤-0,03
+#: (indeks 0 çapası); ağırlığı en yüksek olduğundan ilk seçilen odur.
+_POOL_FEATURE_WEIGHTS: dict[str, float] = {
+    "calm_ff_light_cgneg": 10.0,
+    "calm_fault_free": 5.0,
+    "low_wind_fault_free": 3.0,
+    "heavy_fault_free": 4.0,
+    "windy_fault_free": 3.0,
+    "sensor_noise": 5.0,
+    "sensor_noise_high": 2.0,
+    "sensor_noise_mid": 1.0,
+    "engine": 4.0,
+    "flap_gear": 4.0,
+    "cg_shift": 4.0,
+    "cg_shift_heavy": 5.0,
+    "cg_neg": 2.0,
+    "cg_pos": 2.0,
+    "light": 2.0,
+    "heavy": 2.0,
+    "windy_shear": 3.0,
+    "strong_wind": 2.0,
+}
 
 
-def _is_sensor_noise(scenario: Mapping[str, Any]) -> bool:
-    """Senaryonun arızası ``sensor_noise`` mı?"""
-    failure = scenario.get("failure")
-    return isinstance(failure, Mapping) and str(failure.get("type")) == "sensor_noise"
+def _pool_features(scenario: Mapping[str, Any]) -> set[str]:
+    """Senaryonun çeşitlilik sınıfları (havuz seçimi ve raporlama için)."""
+    wind = scenario.get("wind") if isinstance(scenario.get("wind"), Mapping) else {}
+    failure = scenario.get("failure") if isinstance(scenario.get("failure"), Mapping) else {}
+    ftype = str(failure.get("type") or "none")
+    severity = _as_number(failure.get("severity")) or 0.0
+    wind_kt = _as_number(wind.get("speed_kt")) or 0.0
+    gust_kt = _as_number(wind.get("gust_kt")) or 0.0
+    shear_raw = wind.get("shear")
+    shear = bool(shear_raw.get("enabled")) if isinstance(shear_raw, Mapping) else False
+    mass_kg = _as_number(scenario.get("mass_kg")) or 0.0
+    cg_m = _as_number(scenario.get("cg_offset_m")) or 0.0
+    calm = wind_kt <= 5.0 and not shear and gust_kt <= 1.0
+    fault_free = ftype == "none" or severity <= 0.0
+    light = mass_kg <= 9000.0
+    heavy = mass_kg >= 11000.0
+    feats: set[str] = set()
+    if calm and fault_free:
+        feats.add("calm_fault_free")
+    if calm and fault_free and light and cg_m <= -0.03:
+        feats.add("calm_ff_light_cgneg")
+    if fault_free and wind_kt <= 10.0 and not shear:
+        feats.add("low_wind_fault_free")
+    if fault_free and heavy:
+        feats.add("heavy_fault_free")
+    if fault_free and (wind_kt >= 15.0 or shear):
+        feats.add("windy_fault_free")
+    if ftype == "sensor_noise":
+        feats.add("sensor_noise")
+        feats.add("sensor_noise_high" if severity >= 0.8 else "sensor_noise_mid")
+    elif ftype in ("engine", "flap_gear", "cg_shift"):
+        feats.add(ftype)
+        if ftype == "cg_shift" and heavy:
+            # Ağır gövde + CG kayması (ör. 12 t, cg -0,05, 20 kt rüzgâr +
+            # shear + cg_shift 1.0): çevrim yapısı için kritik zarf; hafif
+            # cg_shift ile kapanmasın diye ayrı sınıf (W12 D3.3).
+            feats.add("cg_shift_heavy")
+    if cg_m <= -0.03:
+        feats.add("cg_neg")
+    if cg_m >= 0.03:
+        feats.add("cg_pos")
+    if light:
+        feats.add("light")
+    if heavy:
+        feats.add("heavy")
+    if wind_kt >= 15.0 or shear:
+        feats.add("windy_shear")
+    if wind_kt >= 30.0 or gust_kt >= 4.5:
+        feats.add("strong_wind")
+    return feats
 
 
-def _noise_severity(scenario: Mapping[str, Any]) -> float:
-    """``sensor_noise`` ise severity (yoksa 0.0)."""
-    if not _is_sensor_noise(scenario):
-        return 0.0
-    failure = scenario.get("failure") or {}
-    severity = _as_number(failure.get("severity"))
-    return 0.0 if severity is None else float(severity)
+def _select_pool_indices(
+    scenarios: Sequence[Mapping[str, Any]], pool_seed: int, size: int = TUNING_POOL_SIZE
+) -> list[int]:
+    """Deterministik greedy çeşitlilik örtmesi: seçilen havuz indeksleri (artan sıralı).
 
-
-def _noise_onset(scenario: Mapping[str, Any]) -> str | None:
-    """``sensor_noise`` ise onset_phase (değilse None)."""
-    if not _is_sensor_noise(scenario):
-        return None
-    failure = scenario.get("failure") or {}
-    onset = failure.get("onset_phase")
-    return None if onset is None else str(onset)
-
-
-def _clone_with_sensor_noise(
-    scenario: Mapping[str, Any], pool_seed: int, source_index: int
-) -> dict[str, Any]:
-    """Descent senaryosunu ``sensor_noise/approach`` yaparak klonlar.
-
-    Kimlik ``m<pool_seed>-<900000+source_index>`` olur (havuzdaki hiçbir
-    indeksle çakışmaz; ``flight.py`` gürültü RNG tohumu
-    ``int(scenario_id.split("-")[-1]) + seed`` tamsayı okur).
+    İndeks 0 (rüzgârsız/ağırlıksız hafif arıza yok çapası) mutlaka dahildir;
+    her adımda kapalı sınıf ağırlığı en yüksek senaryo seçilir. Eşitlik
+    ``random.Random(pool_seed)`` ile karıştırılmış sıraya göre bozulur
+    (deterministik; farklı tohum farklı MC seçimi).
     """
-    clone = copy.deepcopy(dict(scenario))
-    clone["failure"] = {
-        "type": "sensor_noise",
-        "onset_phase": "approach",
-        "severity": float(_FALLBACK_NOISE_SEVERITY),
-    }
-    clone["scenario_id"] = f"m{int(pool_seed)}-{_CLONE_ID_BASE + int(source_index):06d}"
-    return clone
+    count = len(scenarios)
+    if count <= 0:
+        return []
+    size = max(1, min(int(size), count))
+    shuffled = list(range(count))
+    random.Random(int(pool_seed)).shuffle(shuffled)
+    rank = {index: position for position, index in enumerate(shuffled)}
+    features = [_pool_features(item) for item in scenarios]
+    anchor = 0 if count > size or 0 in range(count) else shuffled[0]
+    chosen = [anchor]
+    covered = set(features[anchor])
+    while len(chosen) < size:
+        best_index: int | None = None
+        best_key: tuple[float, int] | None = None
+        for index in range(count):
+            if index in chosen:
+                continue
+            gain = sum(
+                _POOL_FEATURE_WEIGHTS.get(feature, 1.0)
+                for feature in features[index] - covered
+            )
+            key = (gain, -rank[index])
+            if best_key is None or key > best_key:
+                best_key = key
+                best_index = index
+        if best_index is None:
+            break
+        chosen.append(best_index)
+        covered |= features[best_index]
+    return sorted(chosen)
 
 
-def _tuning_pool(seed: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Aşama 1/2 parça havuzu: ([descent senaryoları], [flare senaryoları]).
+def _tuning_pool(seed: int) -> list[dict[str, Any]]:
+    """Tam görev ayar havuzu: 20'lik havuzdan seçilmiş ``TUNING_POOL_SIZE`` senaryo.
 
-    ``gen_mission_scenarios(_TUNING_POOL_SIZE, seed=_scenario_seed(seed))``
-    görev senaryosu şemasını (rüzgâr, kütle, cg, arıza, fazlar) taşır;
-    ``run_segment`` bunların descent/flare dilimini uçar. Tohum 1000–1999
-    bandına eşlenir (``_scenario_seed``): ör. seed=0 → 1000, seed=5 → 1005.
-    Havuz içeriği modül docstring'indeki kurala göre seçilir (2 sabit
-    descent + 1 sensor_noise descent + 2 sabit flare + 1 sensor_noise flare).
+    ``gen_mission_scenarios(20, seed=_scenario_seed(seed))`` üretir; seçim
+    ``_select_pool_indices`` (çeşitlilik sınıflarını kapsayan greedy örtme).
+    Dönüş: havuz indeksine göre artan sıralı senaryo kopyaları (uzunluk 10).
     """
     from scenarios.mission import gen_mission_scenarios
 
     pool_seed = _scenario_seed(seed)
-    scenarios = gen_mission_scenarios(_TUNING_POOL_SIZE, seed=pool_seed)
-    descents = [copy.deepcopy(scenarios[index]) for index in _DESCENT_SCENARIO_INDICES]
-    flares = [copy.deepcopy(scenarios[index]) for index in _FLARE_SCENARIO_INDICES]
-    used: set[int] = set(_DESCENT_SCENARIO_INDICES) | set(_FLARE_SCENARIO_INDICES)
-
-    # (b) uygun onset'li sensor_noise descent: approach öncelikli, en yüksek
-    # severity, eşitlikte en düşük indeks.
-    eligible: list[tuple[int, int, float, int]] = []
-    for index, scenario in enumerate(scenarios):
-        if index in used or not _is_sensor_noise(scenario):
-            continue
-        onset = _noise_onset(scenario)
-        if onset not in _NOISE_ONSET_PHASES:
-            continue
-        eligible.append(
-            (0 if onset == "approach" else 1, -_noise_severity(scenario), index, index)
-        )
-    if eligible:
-        eligible.sort()
-        chosen = eligible[0][2]
-        descents.append(copy.deepcopy(scenarios[chosen]))
-        used.add(chosen)
-    else:
-        source_index = _DESCENT_SCENARIO_INDICES[0]
-        descents.append(_clone_with_sensor_noise(scenarios[source_index], pool_seed, source_index))
-
-    # (c)+(d) sabit 2 flare + kalan en güçlü sensor_noise flare (varsa; onset
-    # farkına bakılmaz — run_segment gürültüyü faz kapısı olmadan uygular).
-    best: tuple[float, int] | None = None
-    for index, scenario in enumerate(scenarios):
-        if index in used or not _is_sensor_noise(scenario):
-            continue
-        key = (_noise_severity(scenario), -index)
-        if best is None or key > best:
-            best = (key[0], index)
-    if best is not None:
-        flares.append(copy.deepcopy(scenarios[best[1]]))
-        used.add(best[1])
-    return descents, flares
+    scenarios = gen_mission_scenarios(_SOURCE_POOL_SIZE, seed=pool_seed)
+    chosen = _select_pool_indices(scenarios, pool_seed, TUNING_POOL_SIZE)
+    return [copy.deepcopy(scenarios[index]) for index in chosen]
 
 
 def _pool_scenarios_meta(
-    descents: Sequence[Mapping[str, Any]],
-    flares: Sequence[Mapping[str, Any]],
-    pool_seed: int,
+    scenarios: Sequence[Mapping[str, Any]], pool_seed: int
 ) -> list[dict[str, Any]]:
-    """``stage1.scenarios``: hangi senaryo hangi parçada (ad, tür, arıza...)."""
+    """``stage1.scenarios``: havuz üyelerinin kimlik/arıza/sınıf kayıtları."""
     from scenarios.mission import gen_mission_scenarios
 
-    pool = gen_mission_scenarios(_TUNING_POOL_SIZE, seed=int(pool_seed))
-    id_to_index = {str(item.get("scenario_id")): i for i, item in enumerate(pool)}
+    source = gen_mission_scenarios(_SOURCE_POOL_SIZE, seed=int(pool_seed))
+    id_to_index = {str(item.get("scenario_id")): i for i, item in enumerate(source)}
     records: list[dict[str, Any]] = []
-    for kind, members in (("descent", descents), ("flare", flares)):
-        for position, scenario in enumerate(members):
-            sid = str(scenario.get("scenario_id"))
-            failure = scenario.get("failure") or {}
-            wind = scenario.get("wind") or {}
-            records.append(
-                {
-                    "name": f"{kind}_{position}",
-                    "kind": kind,
-                    "scenario_id": sid,
-                    "pool_seed": int(pool_seed),
-                    "pool_index": id_to_index.get(sid),
-                    "cloned": sid not in id_to_index,
-                    "failure_type": str(failure.get("type")),
-                    "failure_onset_phase": (
-                        None if failure.get("onset_phase") is None else str(failure.get("onset_phase"))
-                    ),
-                    "failure_severity": float(_as_number(failure.get("severity")) or 0.0),
-                    "sensor_noise": _is_sensor_noise(scenario),
-                    "noise_onset_phase": _noise_onset(scenario),
-                    "noise_severity": float(_noise_severity(scenario)),
-                    "mass_kg": float(_as_number(scenario.get("mass_kg")) or 0.0),
-                    "wind_kt": float(_as_number(wind.get("speed_kt")) or 0.0),
-                }
-            )
+    for position, scenario in enumerate(scenarios):
+        sid = str(scenario.get("scenario_id"))
+        failure = scenario.get("failure") if isinstance(scenario.get("failure"), Mapping) else {}
+        wind = scenario.get("wind") if isinstance(scenario.get("wind"), Mapping) else {}
+        shear_raw = wind.get("shear")
+        features = _pool_features(scenario)
+        records.append(
+            {
+                "name": f"scenario_{position}",
+                "kind": "full_mission",
+                "scenario_id": sid,
+                "pool_seed": int(pool_seed),
+                "pool_index": id_to_index.get(sid),
+                "cloned": sid not in id_to_index,
+                "failure_type": str(failure.get("type")),
+                "failure_onset_phase": (
+                    None if failure.get("onset_phase") is None else str(failure.get("onset_phase"))
+                ),
+                "failure_severity": float(_as_number(failure.get("severity")) or 0.0),
+                "sensor_noise": "sensor_noise" in features,
+                "noise_onset_phase": (
+                    str(failure.get("onset_phase"))
+                    if str(failure.get("type")) == "sensor_noise"
+                    and failure.get("onset_phase") is not None
+                    else None
+                ),
+                "noise_severity": (
+                    float(_as_number(failure.get("severity")) or 0.0)
+                    if str(failure.get("type")) == "sensor_noise"
+                    else 0.0
+                ),
+                "mass_kg": float(_as_number(scenario.get("mass_kg")) or 0.0),
+                "cg_offset_m": float(_as_number(scenario.get("cg_offset_m")) or 0.0),
+                "wind_kt": float(_as_number(wind.get("speed_kt")) or 0.0),
+                "gust_kt": float(_as_number(wind.get("gust_kt")) or 0.0),
+                "shear": bool(shear_raw.get("enabled")) if isinstance(shear_raw, Mapping) else False,
+                "calm": "calm_fault_free" in features,
+                "fault_free": str(failure.get("type") or "none") in ("none",)
+                or float(_as_number(failure.get("severity")) or 0.0) <= 0.0,
+                "classes": sorted(features),
+            }
+        )
     return records
 
 
-# --------------------------------------------------------------------------- parça çağrısı
+# --------------------------------------------------------------------------- tam görev çağrısı / puan
 
 
-class _SegmentsUnavailable(RuntimeError):
-    """``runner_jsbsim.segments`` yok/import edilemiyor (Aşama 1 durur)."""
+class _FlightsUnavailable(RuntimeError):
+    """``runner_jsbsim.flight.run_flight`` yok/import edilemiyor (Aşama 1 durur)."""
 
 
-def _segment_call(
-    kind: str, scenario: dict[str, Any], autopilot_def: dict[str, Any], aircraft_def: dict[str, Any]
+def _flight_call(
+    scenario: dict[str, Any], autopilot_def: dict[str, Any], aircraft_def: dict[str, Any]
 ) -> dict[str, Any]:
-    """``run_segment`` tembel çağrısı (tek parça; kopyalarla izole edilir)."""
+    """``run_flight`` tembel çağrısı (tam görev, twin komutları, telemetri yok)."""
     try:
-        from runner_jsbsim import segments as segments_module
+        from runner_jsbsim import flight as flight_module
     except Exception as exc:  # modül henüz yazılmamış olabilir
-        raise _SegmentsUnavailable(
-            f"runner_jsbsim.segments import edilemedi: {type(exc).__name__}: {exc}"
+        raise _FlightsUnavailable(
+            f"runner_jsbsim.flight import edilemedi: {type(exc).__name__}: {exc}"
         ) from exc
-    run_segment = getattr(segments_module, "run_segment", None)
-    if not callable(run_segment):
-        raise _SegmentsUnavailable("runner_jsbsim.segments.run_segment çağrılabilir değil")
-    summary = run_segment(
-        kind,
+    run_flight = getattr(flight_module, "run_flight", None)
+    if not callable(run_flight):
+        raise _FlightsUnavailable("runner_jsbsim.flight.run_flight çağrılabilir değil")
+    summary = run_flight(
         copy.deepcopy(scenario),
         copy.deepcopy(autopilot_def),
-        copy.deepcopy(aircraft_def),
+        use_twin_commands=True,
+        cruise_speedup=1.0,
+        aircraft_def=copy.deepcopy(aircraft_def),
     )
     if not isinstance(summary, dict):
-        raise TypeError(f"run_segment({kind!r}) sözlük döndürmedi: {type(summary).__name__}")
+        raise TypeError(f"run_flight sözlük döndürmedi: {type(summary).__name__}")
     return summary
 
 
-def _segment_score(summary: dict[str, Any], weights: Mapping[str, float]) -> tuple[float, bool]:
-    """Tek parça özetini ağırlıklı skalara çevirir (küçük daha iyi).
+def _infra_failure_summary(exc: BaseException) -> dict[str, Any]:
+    """Uçuş istisnası özeti: tam başarısızlık sınıfı (altyapı hatası işaretli)."""
+    return {
+        "outcome": "failure",
+        "reasons": ["infra_failure"],
+        "failure_reasons": ["infra_failure"],
+        "infra_failure": True,
+        "infra_error": f"{type(exc).__name__}: {exc}"[:400],
+        "max_g_land": None,
+        "max_g": 0.0,
+        "sink_rate_ms": 0.0,
+        "td_speed_error_kt": None,
+        "touchdown": None,
+        "touched": False,
+        "crashed": False,
+        "go_around": False,
+        "crash_cause": None,
+    }
 
-    Varsayılan beş metrik + ``outcome_fail`` + ``no_touchdown`` +
-    ``hard_landing`` (``max_g_land > HARD_LANDING_MAX_G``) cezaları;
-    kullanıcı ağırlığı eklenen başka bir alan varsa o alan sayısal ve
-    sonluysa ağırlığıyla toplanır. ``td_speed_error_kt`` mutlak değerle girer
-    (işaret hedefin altı/üstü bilgisini taşır ama ceza simetriktir). Aynı
-    ağırlıklar sensor_noise parçaları dahil her parçaya uygulanır.
-    """
-    score = 0.0
-    ok = bool(summary.get("ok", False)) and bool(summary.get("outcome_ok", True))
-    if not ok:
-        score += weights.get("outcome_fail", 0.0)
-    if summary.get("crashed") or summary.get("touchdown") is False:
-        # İniş parçası hedefleri (approach/flare) temas ister: temas yoksa ya
-        # da kaza varsa metrikler None olduğundan objective yanıltıcı düşmesin.
-        score += weights.get("no_touchdown", 0.0)
-    # Sert iniş cezası (``max_g_land > HARD_LANDING_MAX_G``): sensor_noise
-    # parçaları dahil TÜM parçalarda aynı ağırlıkla uygulanır (W12 D3.1:
-    # gürültüde sert inişi düşürmek için outcome_fail'ten AYRI, açık ceza).
+
+def _flight_task(
+    scenario: dict[str, Any], autopilot_def: dict[str, Any], aircraft_def: dict[str, Any]
+) -> dict[str, Any]:
+    """İşçi süreci görevi: tek tam görev uçuşu; diğer istisnalar altyapı özeti olur."""
+    try:
+        return _flight_call(scenario, autopilot_def, aircraft_def)
+    except _FlightsUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 — havuz çökmesin, skorlansın
+        return _infra_failure_summary(exc)
+
+
+def _flight_class(summary: Mapping[str, Any]) -> str:
+    """Tam görev özetini sınıflandırır: full_success | go_around | crash |
+    hard_landing | no_touchdown_float | other_failure."""
+    outcome = str(summary.get("outcome") or "full_success")
+    raw_reasons = summary.get("reasons")
+    if raw_reasons is None:
+        raw_reasons = summary.get("failure_reasons")
+    reasons = [str(item) for item in (raw_reasons or [])]
+    go_around = bool(summary.get("go_around")) or "goaround_abort" in reasons
+    crash = (
+        "crash" in reasons
+        or bool(summary.get("crashed"))
+        or (
+            outcome == "failure"
+            and bool(summary.get("crash_cause"))
+            and "hard_landing" not in reasons
+            and "runway_exit" not in reasons
+        )
+    )
     max_g_land = _as_number(summary.get("max_g_land"))
-    if max_g_land is not None and max_g_land > HARD_LANDING_MAX_G:
-        score += weights.get("hard_landing", 0.0)
+    hard = "hard_landing" in reasons or (
+        max_g_land is not None and max_g_land > HARD_LANDING_MAX_G
+    )
+    raw_td = summary.get("touchdown")
+    if isinstance(raw_td, Mapping):
+        touched = bool(summary.get("touched", True))
+    elif isinstance(raw_td, bool):
+        touched = raw_td
+    else:
+        touched = bool(summary.get("touched", False))
+    if outcome == "full_success" and not reasons and not go_around and not crash and not hard:
+        return "full_success"
+    if crash:
+        return "crash"
+    if go_around:
+        return "go_around"
+    if hard:
+        return "hard_landing"
+    if "no_touchdown_float" in reasons or (
+        outcome != "full_success" and not touched and not crash and not go_around
+    ):
+        return "no_touchdown_float"
+    return "other_failure"
+
+
+def _segment_score(summary: dict[str, Any], weights: Mapping[str, float]) -> tuple[float, bool]:
+    """Tek tam görev uçuş özetini ağırlıklı skalara çevirir (küçük daha iyi).
+
+    Dönüş ``(score, full_success)``. Sınıf cezaları (``outcome_fail`` +
+    sınıfa özgü ``go_around``/``hard_landing``/``crash``/``no_touchdown_float``/
+    ``other_failure``), sürekli G payı terimleri (``g_margin`` eşik 2,5 g;
+    ``g_excess`` eşik 3,0 g) ve sayısal özet alanları (``td_speed_error_kt``
+    mutlak değerle; ``sink_rate_ms``, ``speed_track_rms_kt``,
+    ``alt_track_rms_ft``, ``control_saturation_frac`` ve varsa kullanıcı
+    ağırlıklı diğer sayısal alanlar) toplanır. Ad ``_segment_score`` geriye
+    uyum için korunmuştur; eş anlamlısı ``_flight_score``'tur.
+    """
+    flight_class = _flight_class(summary)
+    full = flight_class == "full_success"
+    score = 0.0
+    if not full:
+        score += float(weights.get("outcome_fail", 0.0))
+        class_key = {
+            "go_around": "go_around",
+            "hard_landing": "hard_landing",
+            "crash": "crash",
+            "no_touchdown_float": "no_touchdown_float",
+        }.get(flight_class, "other_failure")
+        score += float(weights.get(class_key, 0.0))
+    max_g_land = _as_number(summary.get("max_g_land"))
+    if max_g_land is not None:
+        score += float(weights.get("g_margin", 0.0)) * max(0.0, max_g_land - G_SOFT_MAX)
+        score += float(weights.get("g_excess", 0.0)) * max(0.0, max_g_land - HARD_LANDING_MAX_G)
     for key, weight in weights.items():
-        if weight == 0.0 or key in ("outcome_fail", "no_touchdown", "hard_landing"):
+        if weight == 0.0 or key in _NON_LINEAR_WEIGHT_KEYS:
             continue
-        raw = summary.get(key)
-        number = _as_number(raw)
+        number = _as_number(summary.get(key))
         if number is None:
             continue
         if key == "td_speed_error_kt":
             number = abs(number)
-        score += weight * number
-    return score, ok
+        score += float(weight) * number
+    return score, full
 
 
-class _SegmentEvaluator:
-    """Parça havuzu (2–4 descent + 2–3 flare) + önbellek + çağrı bütçesi sayacı."""
+#: Eş anlamlı ad (yeni kod/raporlarda ``_flight_score``).
+_flight_score = _segment_score
+
+
+def _clean_flights(flights: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Rapor kopyasından duvar-saati/makine alanlarını (``wall_s``,
+    ``aircraft_variant``) atar (determinizm sözleşmesi)."""
+    cleaned: dict[str, dict[str, Any]] = {}
+    for name, summary in flights.items():
+        cleaned[name] = {
+            key: copy.deepcopy(value)
+            for key, value in summary.items()
+            if key not in ("wall_s", "aircraft_variant")
+        }
+    return cleaned
+
+
+def _flight_class_counts(flights: Mapping[str, Mapping[str, Any]]) -> dict[str, int]:
+    """Havuzdaki sınıf dağılımı (full_success, go_around, hard_landing, ...)."""
+    counts = {
+        "full_success": 0,
+        "go_around": 0,
+        "hard_landing": 0,
+        "crash": 0,
+        "no_touchdown_float": 0,
+        "other_failure": 0,
+    }
+    for summary in flights.values():
+        counts[_flight_class(summary)] += 1
+    return counts
+
+
+# --------------------------------------------------------------------------- uçuş koşucusu
+
+
+class _FlightRunner:
+    """Tam görev uçuşlarını seri ya da kalıcı ``ProcessPoolExecutor`` ile koşar.
+
+    İşçi havuzu sentez boyunca bir kez açılır (her adayda yeniden süreç
+    başlatmaz); sonuçlar gönderim sırasına göre döner (deterministik toplam).
+    ``flight_fn`` verilirse (test enjeksiyonu) seri çağrılır:
+    ``flight_fn(scenario, autopilot_def, aircraft_def) -> dict``.
+    """
+
+    def __init__(
+        self,
+        workers: int,
+        flight_fn: Callable[..., dict[str, Any]] | None = None,
+    ) -> None:
+        self.flight_fn = flight_fn
+        self.workers = 1 if flight_fn is not None else max(1, int(workers))
+        self._executor: ProcessPoolExecutor | None = None
+
+    def __enter__(self) -> Self:
+        if self.workers > 1 and self.flight_fn is None:
+            self._executor = ProcessPoolExecutor(max_workers=self.workers)
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+
+    def run(self, cases: Sequence[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]) -> list[dict[str, Any]]:
+        """``(senaryo, autopilot_def, aircraft_def)`` üçlülerini koşar; sıra korunur."""
+        if not cases:
+            return []
+        if self._executor is not None:
+            futures = [
+                self._executor.submit(_flight_task, scenario, autopilot_def, aircraft_def)
+                for scenario, autopilot_def, aircraft_def in cases
+            ]
+            return [future.result() for future in futures]
+        results: list[dict[str, Any]] = []
+        for scenario, autopilot_def, aircraft_def in cases:
+            if self.flight_fn is not None:
+                try:
+                    summary = self.flight_fn(
+                        copy.deepcopy(scenario),
+                        copy.deepcopy(autopilot_def),
+                        copy.deepcopy(aircraft_def),
+                    )
+                except _FlightsUnavailable:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    summary = _infra_failure_summary(exc)
+                if not isinstance(summary, dict):
+                    summary = _infra_failure_summary(
+                        TypeError(f"flight_fn sözlük döndürmedi: {type(summary).__name__}")
+                    )
+                results.append(summary)
+            else:
+                results.append(_flight_task(scenario, autopilot_def, aircraft_def))
+        return results
+
+
+class _FullFlightEvaluator:
+    """Tam görev havuzu (10 senaryo) + önbellek + çağrı sayacı."""
 
     def __init__(
         self,
         aircraft_def: dict[str, Any],
         base_autopilot: dict[str, Any],
-        descent_scenarios: list[dict[str, Any]],
-        flare_scenarios: list[dict[str, Any]],
+        scenarios: Sequence[dict[str, Any]],
         weights: Mapping[str, float],
+        runner: _FlightRunner,
     ) -> None:
         self.aircraft_def = copy.deepcopy(dict(aircraft_def))
         self.base_autopilot = copy.deepcopy(dict(base_autopilot))
-        self.descent_scenarios = [copy.deepcopy(dict(item)) for item in descent_scenarios]
-        self.flare_scenarios = [copy.deepcopy(dict(item)) for item in flare_scenarios]
+        self.scenarios = [copy.deepcopy(dict(item)) for item in scenarios]
         self.weights = dict(weights)
+        self.runner = runner
         self.calls = 0
-        self._cache: dict[tuple[str, int, tuple[tuple[str, float], ...]], dict[str, Any]] = {}
+        self._cache: dict[tuple[str, tuple[tuple[str, Any], ...]], dict[str, Any]] = {}
 
-    def _pool(self) -> list[tuple[str, str, int, dict[str, Any]]]:
-        """Havuz üyeleri: (anahtar, parça türü, senaryo indeksi, senaryo)."""
-        members: list[tuple[str, str, int, dict[str, Any]]] = []
-        for index, scenario in enumerate(self.descent_scenarios):
-            members.append((f"descent_{index}", "descent", index, scenario))
-        for index, scenario in enumerate(self.flare_scenarios):
-            members.append((f"flare_{index}", "flare", index, scenario))
-        return members
+    def _names(self) -> list[str]:
+        return [f"scenario_{index}" for index in range(len(self.scenarios))]
 
     def candidate_definition(
-        self, gains: Mapping[str, float], eg: Mapping[str, float] | None = None
+        self,
+        gains: Mapping[str, float],
+        eg: Mapping[str, float] | None = None,
+        loop_structure: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Aday otopilot tanımı: taban kopya + kazanım merge + W12 enerji bloğu.
-
-        ``energy_guidance`` bloğu ``_EG_DEFAULTS`` kopyası üzerine ``eg`` aktif
-        değerleriyle yazılır (mode "w12"); ``flare_authority = "twin"``.
-        """
+        """Aday tanımı: taban kopya + kazanım merge + W12 enerji bloğu + yapı bloğu."""
         definition = copy.deepcopy(self.base_autopilot)
         merged = definition.get("gains")
         merged = dict(merged) if isinstance(merged, dict) else {}
@@ -725,61 +1004,108 @@ class _SegmentEvaluator:
                 if key in _EG_DEFAULTS:
                     block[key] = float(value)
         definition["energy_guidance"] = block
+        if loop_structure is not None:
+            definition["loop_structure"] = copy.deepcopy(dict(loop_structure))
         return definition
 
-    def evaluate(
-        self, gains: Mapping[str, float], eg: Mapping[str, float] | None = None
-    ) -> dict[str, Any]:
-        """Aday (kazanımlar + enerji bloğu) kümesini descent + flare havuzunda koşar."""
-        eg_vals = {
-            key: float(_EG_DEFAULTS[key]) if eg is None or key not in eg else float(eg[key])
-            for key in ENERGY_PARAMS
-        }
-        cache_key = tuple(
-            (key, round(float(gains[key]), 12)) for key in STRUCTURED_PARAMS
-        ) + tuple((f"eg:{key}", round(eg_vals[key], 12)) for key in ENERGY_PARAMS)
-        autopilot_def = self.candidate_definition(gains, eg_vals)
-        segments: dict[str, dict[str, Any]] = {}
+    def _cache_key(
+        self,
+        gains: Mapping[str, float],
+        eg: Mapping[str, float],
+        loop_structure: Mapping[str, Any] | None,
+    ) -> tuple[tuple[str, Any], ...]:
+        items: list[tuple[str, Any]] = []
+        for key in sorted(gains):
+            items.append((f"g:{key}", round(float(gains[key]), 12)))
+        for key in sorted(eg):
+            items.append((f"e:{key}", round(float(eg[key]), 12)))
+        if loop_structure is not None:
+            for key in sorted(loop_structure):
+                items.append((f"l:{key}", loop_structure[key]))
+        return tuple(items)
+
+    def _score_flights(
+        self, flights: Mapping[str, dict[str, Any]]
+    ) -> tuple[float, dict[str, float], dict[str, bool]]:
         scores: dict[str, float] = {}
         oks: dict[str, bool] = {}
-        for name, kind, index, scenario in self._pool():
-            key = (kind, index, cache_key)
-            summary = self._cache.get(key)
-            if summary is None:
-                self.calls += 1
-                summary = _segment_call(kind, scenario, autopilot_def, self.aircraft_def)
-                self._cache[key] = summary
-            segments[name] = summary
-            score, ok = _segment_score(summary, self.weights)
-            scores[name] = score
-            oks[name] = ok
-        total = sum(scores[name] for name, _, _, _ in self._pool())
+        total = 0.0
+        for name in sorted(flights):
+            score, ok = _segment_score(flights[name], self.weights)
+            scores[name] = float(score)
+            oks[name] = bool(ok)
+            total += float(score)
+        return total, scores, oks
+
+    def evaluate(
+        self,
+        gains: Mapping[str, float],
+        eg: Mapping[str, float] | None = None,
+        loop_structure: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Adayı (kazanımlar + enerji + çevrim yapısı) tam görev havuzunda koşar."""
+        eg_vals = {
+            key: (float(_EG_DEFAULTS[key]) if eg is None or key not in eg else float(eg[key]))
+            for key in _EG_DEFAULTS
+        }
+        gains_vals = {str(key): float(value) for key, value in gains.items()}
+        cache_key = self._cache_key(gains_vals, eg_vals, loop_structure)
+        autopilot_def = self.candidate_definition(gains_vals, eg_vals, loop_structure)
+        names = self._names()
+        flights: dict[str, dict[str, Any]] = {}
+        missing: list[int] = []
+        for index, name in enumerate(names):
+            key = (name, cache_key)
+            cached = self._cache.get(key)
+            if cached is not None:
+                flights[name] = cached
+            else:
+                missing.append(index)
+        if missing:
+            cases = [
+                (self.scenarios[index], autopilot_def, self.aircraft_def) for index in missing
+            ]
+            self.calls += len(cases)
+            summaries = self.runner.run(cases)
+            for index, summary in zip(missing, summaries):
+                name = names[index]
+                self._cache[(name, cache_key)] = summary
+                flights[name] = summary
+        total, scores, oks = self._score_flights(flights)
+        ordered_flights = {name: flights[name] for name in names}
+        counts = _flight_class_counts(ordered_flights)
         return {
-            "objective": total,
+            "objective": float(total),
             "scores": scores,
             "ok": oks,
-            "segments": segments,
-            "gains": {key: float(gains[key]) for key in STRUCTURED_PARAMS},
-            "energy_guidance": dict(eg_vals),
+            "flights": ordered_flights,
+            "gains": gains_vals,
+            "energy_guidance": {key: eg_vals[key] for key in _EG_DEFAULTS},
+            "loop_structure": copy.deepcopy(dict(loop_structure)) if loop_structure is not None else None,
+            "full_successes": int(counts["full_success"]),
+            "pool_size": len(names),
+            "class_counts": counts,
         }
 
     def evaluate_definition(self, autopilot_def: dict[str, Any]) -> dict[str, Any]:
-        """Hazır bir tanımı (ör. LQR çizelgeli) önbelleksiz parça havuzunda koşar."""
-        segments: dict[str, dict[str, Any]] = {}
-        scores: dict[str, float] = {}
-        oks: dict[str, bool] = {}
-        for name, kind, _index, scenario in self._pool():
-            self.calls += 1
-            summary = _segment_call(kind, scenario, autopilot_def, self.aircraft_def)
-            segments[name] = summary
-            score, ok = _segment_score(summary, self.weights)
-            scores[name] = score
-            oks[name] = ok
+        """Hazır bir tanımı (ör. LQR çizelgeli) tam görev havuzunda önbelleksiz koşar."""
+        names = self._names()
+        cases = [
+            (scenario, autopilot_def, self.aircraft_def) for scenario in self.scenarios
+        ]
+        self.calls += len(cases)
+        summaries = self.runner.run(cases)
+        flights = {name: summary for name, summary in zip(names, summaries)}
+        total, scores, oks = self._score_flights(flights)
+        counts = _flight_class_counts(flights)
         return {
-            "objective": sum(scores.values()),
+            "objective": float(total),
             "scores": scores,
             "ok": oks,
-            "segments": segments,
+            "flights": flights,
+            "full_successes": int(counts["full_success"]),
+            "pool_size": len(names),
+            "class_counts": counts,
         }
 
 
@@ -787,12 +1113,7 @@ class _SegmentEvaluator:
 
 
 def _start_gains(base_autopilot: Mapping[str, Any]) -> dict[str, float]:
-    """Başlangıç kazanımları: taban tanım → ``DEFAULT_GAINS`` (taban değeri korunur).
-
-    Taban tanımda olan değer olduğu gibi başlangıçtır (bant dışı olsa bile
-    değiştirilmez — sentez tabanın dışına yalnız iyileşme görürse çıkar);
-    eksik anahtar ``DEFAULT_GAINS``'ten gelir.
-    """
+    """Başlangıç kazanımları: taban tanım → ``DEFAULT_GAINS`` (taban değeri korunur)."""
     raw_gains = base_autopilot.get("gains")
     source = raw_gains if isinstance(raw_gains, dict) else {}
     start: dict[str, float] = {}
@@ -805,9 +1126,23 @@ def _start_gains(base_autopilot: Mapping[str, Any]) -> dict[str, float]:
 
 
 def _clamp_param(key: str, value: float) -> float:
-    """Parametre değerini tanımlı [alt, üst] kutusuna kırpar (kazanım ya da eg)."""
-    lo, hi, _ = _EG_BOUNDS[key] if key in _EG_BOUNDS else _PARAM_BOUNDS[key]
+    """Parametre değerini tanımlı [alt, üst] kutusuna kırpar (kazanım/eg/loop)."""
+    if key in _LOOP_BOUNDS:
+        lo, hi, _ = _LOOP_BOUNDS[key]
+    elif key in _EG_BOUNDS:
+        lo, hi, _ = _EG_BOUNDS[key]
+    else:
+        lo, hi, _ = _PARAM_BOUNDS[key]
     return min(max(value, lo), hi)
+
+
+def _param_bounds(key: str) -> tuple[float, float, float]:
+    """Parametrenin (alt, üst, adım) üçlüsü (loop/eg/kazanım)."""
+    if key in _LOOP_BOUNDS:
+        return _LOOP_BOUNDS[key]
+    if key in _EG_BOUNDS:
+        return _EG_BOUNDS[key]
+    return _PARAM_BOUNDS[key]
 
 
 def _better(candidate: float, incumbent: float) -> bool:
@@ -815,119 +1150,210 @@ def _better(candidate: float, incumbent: float) -> bool:
     return candidate < incumbent - 1e-9
 
 
-def _clean_segments(segments: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Sonuçtaki segment özetlerinden duvar-saati alanlarını (``elapsed_s``) atar.
-
-    Determinizm sözleşmesi: aynı girdiyle ``elapsed_s`` dışındaki her alan
-    birebir aynıdır; segment özetlerinin kendi ``elapsed_s`` değeri duvar
-    saatine bağlı olduğundan rapor kopyasından çıkarılır.
-    """
-    cleaned: dict[str, dict[str, Any]] = {}
-    for name, summary in segments.items():
-        cleaned[name] = {
-            key: copy.deepcopy(value)
-            for key, value in summary.items()
-            if key != "elapsed_s"
-        }
-    return cleaned
-
-
 def _search_stage1(
-    evaluator: _SegmentEvaluator,
+    evaluator: _FullFlightEvaluator,
     base_autopilot: Mapping[str, Any],
     seed: int,
-    budget: int = SEGMENT_CALL_BUDGET,
+    call_limit: int,
 ) -> dict[str, Any]:
-    """Deterministik tohumlu koordinat inişi (W12 enerji bloğu + 14 kazanım).
+    """Yapı araması + seçilen yapı üzerinde deterministik koordinat inişi.
 
-    Öncelik sırası: önce ``ENERGY_PARAMS`` (13 enerji/flare parametresi; sabit
-    öncelik sırası), ardından ``STRUCTURED_PARAMS`` (14 eski kazanım;
-    tohumla karıştırılmış sıra). Her parametre için tohumla seçilen yön ±
-    adım; iyileşmezse ters yön. İkinci süpürme yalnız iyileşen parametrelere
-    yarım adım (bütçe kalırsa). Aday başına parça çağrısı havuz uzunluğudur
-    (5–7: 3–4 descent + 3 flare); önbellek tam (kazanım + enerji) anahtarıyla
-    çalışır. ``budget`` çağıranın verdiği arama bütçesidir (sentezde
-    ``SEGMENT_CALL_BUDGET - per_move``: marj onarımı için bir adaylık pay).
+    1. **Yapı araması:** ``base`` + ``random.Random(seed·7919+17)`` ile
+       karıştırılmış alternatif adaylardan ilk ``_LOOP_SEARCH_SLOTS`` tanesi
+       başlangıç değerleriyle tam görev havuzunda koşulur (8 havuz koşumu).
+       En düşük amaçlı yapı seçilir (eşitlikte ``base``).
+    2. **Koordinat inişi:** parametre sırası = seçilen yapının aktif çevrim
+       parametreleri (``LOOP_PARAMS`` sırası) + ``ENERGY_PARAMS`` (15) + tohumla
+       karıştırılmış ``STRUCTURED_PARAMS`` (14). Her parametre için tohumla
+       seçilen yön ± adım, iyileşmezse ters yön; 2. süpürme yalnız iyileşen
+       parametrelere yarım adım (çağrı limiti ``call_limit`` kalırsa).
     """
     rng = random.Random(int(seed))
-    # Enerji parametreleri SABİT öncelik sırasıyla denenir (bütçe kısıtlı;
-    # kritik flare/iniş parametreleri her zaman sıraya girer); tohum yalnız
-    # yönleri ve eski 14 kazanımın (STRUCTURED_PARAMS) sırasını belirler.
+    per_move = len(evaluator.scenarios)
+    start_gains = _start_gains(base_autopilot)
+    start_eg = {key: float(_EG_DEFAULTS[key]) for key in ENERGY_PARAMS}
+
+    # ---- 1. yapı araması ----
+    base_candidate = _LOOP_CANDIDATE_BY_ID["base"]
+    alternatives = [
+        item for item in _LOOP_CANDIDATE_POOL if item["id"] != "base"
+    ]
+    random.Random(int(seed) * 7919 + 17).shuffle(alternatives)
+    structure_candidates = [base_candidate] + alternatives[:_LOOP_SEARCH_SLOTS]
+    loop_records: list[dict[str, Any]] = []
+    selected_candidate: dict[str, Any] | None = None
+    selected_eval: dict[str, Any] | None = None
+    selected_loop_gains: dict[str, float] = {}
+    base_result_eval: dict[str, Any] | None = None
+    for candidate in structure_candidates:
+        if evaluator.calls + per_move > call_limit:
+            break
+        loop_gains = {
+            key: float(_LOOP_PARAM_DEFAULTS[key]) for key in candidate["loop_params"]
+        }
+        trial_gains = {**start_gains, **loop_gains}
+        result = evaluator.evaluate(
+            trial_gains, start_eg, loop_structure=candidate["structure"]
+        )
+        counts = result["class_counts"]
+        loop_records.append(
+            {
+                "id": str(candidate["id"]),
+                "structure": copy.deepcopy(candidate["structure"]),
+                "objective": float(result["objective"]),
+                "full_successes": int(result["full_successes"]),
+                "pool_size": int(result["pool_size"]),
+                "go_around": int(counts["go_around"]),
+                "hard_landing": int(counts["hard_landing"]),
+                "crash": int(counts["crash"]),
+                "no_touchdown_float": int(counts["no_touchdown_float"]),
+                "other_failure": int(counts["other_failure"]),
+                "scores": dict(result["scores"]),
+                "ok": dict(result["ok"]),
+                "loop_params": dict(loop_gains),
+            }
+        )
+        if candidate["id"] == "base":
+            base_result_eval = result
+        if selected_eval is None or _better(result["objective"], selected_eval["objective"]):
+            selected_candidate = candidate
+            selected_eval = result
+            selected_loop_gains = loop_gains
+    if selected_candidate is None or selected_eval is None:
+        raise _FlightsUnavailable("yapı araması hiç koşulamadı (uçuş çağrısı yok)")
+    base_record = loop_records[0] if loop_records else {}
+    selected_structure = copy.deepcopy(selected_candidate["structure"])
+    selected_id = str(selected_candidate["id"])
+
+    current_gains = {**start_gains, **selected_loop_gains}
+    current_eg = dict(start_eg)
+    best_gains = dict(current_gains)
+    best_eg = dict(current_eg)
+    best_eval = selected_eval
+
+    # ---- 2. koordinat inişi (seçilen yapı üzerinde) ----
+    loop_order = [key for key in LOOP_PARAMS if key in selected_candidate["loop_params"]]
     eg_order = list(ENERGY_PARAMS)
     gain_order = list(STRUCTURED_PARAMS)
     rng.shuffle(gain_order)
-    order: list[tuple[str, str]] = [("eg", key) for key in eg_order] + [
-        ("gain", key) for key in gain_order
-    ]
+    order: list[tuple[str, str]] = (
+        [("loop", key) for key in loop_order]
+        + [("eg", key) for key in eg_order]
+        + [("gain", key) for key in gain_order]
+    )
     directions: dict[tuple[str, str], tuple[int, int]] = {}
     for kind, key in order:
         first = 1 if rng.random() < 0.5 else -1
         directions[(kind, key)] = (first, -first)
-
-    current = _start_gains(base_autopilot)
-    start_eg = {key: float(_EG_DEFAULTS[key]) for key in ENERGY_PARAMS}
-    base_eval = evaluator.evaluate(current, start_eg)
-    best_gains = dict(current)
-    best_eg = dict(start_eg)
-    best_eval = base_eval
     improved: list[str] = []
-    per_move = len(evaluator.descent_scenarios) + len(evaluator.flare_scenarios)
+    accepted_moves: list[dict[str, Any]] = []
 
     def try_move(kind: str, key: str, step_scale: float) -> bool:
-        """Mevcut en iyi üzerinden ± adımı dener; iyiyse kabul eder."""
         nonlocal best_gains, best_eg, best_eval
-        bounds = _EG_BOUNDS if kind == "eg" else _PARAM_BOUNDS
-        _, _, step = bounds[key]
+        _, _, step = _param_bounds(key)
         for sign in directions[(kind, key)]:
-            if evaluator.calls + per_move > budget:
+            if evaluator.calls + per_move > call_limit:
                 return False
             trial_gains = dict(best_gains)
             trial_eg = dict(best_eg)
             target = trial_eg if kind == "eg" else trial_gains
             raw = target[key] + sign * step * step_scale
-            if key == "fw_pitch_att_ki":
+            if key in ("fw_pitch_att_ki", "fw_pitch_rate_ki", "fw_flare_hddot_kp", "fw_vs_ki", "fw_throttle_accel_ff", "low_speed_thr_kp"):
                 raw = max(0.0, raw)
             value = _clamp_param(key, raw)
             if value == target[key]:
                 continue
+            old_value = target[key]
             target[key] = value
-            result = evaluator.evaluate(trial_gains, trial_eg)
+            result = evaluator.evaluate(
+                trial_gains, trial_eg, loop_structure=selected_structure
+            )
             if _better(result["objective"], best_eval["objective"]):
                 best_gains = trial_gains
                 best_eg = trial_eg
                 best_eval = result
+                accepted_moves.append(
+                    {
+                        "param": key,
+                        "kind": kind,
+                        "from": float(old_value),
+                        "to": float(value),
+                        "objective": float(result["objective"]),
+                        "full_successes": int(result["full_successes"]),
+                    }
+                )
                 return True
         return False
 
     for kind, key in order:
-        if evaluator.calls + per_move > budget:
+        if evaluator.calls + per_move > call_limit:
             break
         if try_move(kind, key, 1.0) and key not in improved:
             improved.append(key)
     second_wave = [(kind, key) for kind, key in order if key in improved]
     for kind, key in second_wave:
-        if evaluator.calls + per_move > budget:
+        if evaluator.calls + per_move > call_limit:
             break
         try_move(kind, key, 0.5)
 
     full_eg: dict[str, Any] = {"mode": "w12"}
     full_eg.update({key: float(value) for key, value in _EG_DEFAULTS.items()})
-    for key in ENERGY_PARAMS:
-        full_eg[key] = float(best_eg[key])
+    for key in _EG_DEFAULTS:
+        if key in best_eg:
+            full_eg[key] = float(best_eg[key])
+    loop_gains_final = {
+        key: float(best_gains[key]) for key in selected_candidate["loop_params"]
+    }
+    structured_gains_final = {key: float(best_gains[key]) for key in STRUCTURED_PARAMS}
+    best_flights = best_eval["flights"]
+    counts = best_eval["class_counts"]
     return {
-        "gains": {key: float(best_gains[key]) for key in STRUCTURED_PARAMS},
+        "gains": structured_gains_final,
+        "loop_gains": loop_gains_final,
         "energy_guidance": full_eg,
         "active_energy_guidance": {key: float(best_eg[key]) for key in ENERGY_PARAMS},
-        "objective": float(best_eval["objective"]),
-        "base_objective": float(base_eval["objective"]),
-        "base_gains": {key: float(current[key]) for key in STRUCTURED_PARAMS},
         "base_energy_guidance": start_eg,
+        "base_gains": {key: float(start_gains[key]) for key in STRUCTURED_PARAMS},
+        "base_loop_gains": {
+            key: float(_LOOP_PARAM_DEFAULTS[key]) for key in selected_candidate["loop_params"]
+        },
+        "loop_structure": selected_structure,
+        "loop_structure_id": selected_id,
+        "loop_search": {
+            "candidates": loop_records,
+            "selected": selected_id,
+            "slots": _LOOP_SEARCH_SLOTS,
+            "available": list(LOOP_CANDIDATES),
+            "base_objective": float(base_record.get("objective", best_eval["objective"])),
+        },
+        "objective": float(best_eval["objective"]),
+        "base_objective": float(base_record.get("objective", best_eval["objective"])),
         "scores": dict(best_eval["scores"]),
+        "base_scores": dict(base_record.get("scores", best_eval["scores"])),
         "ok": dict(best_eval["ok"]),
-        "segments": _clean_segments(best_eval["segments"]),
-        "base_scores": dict(base_eval["scores"]),
+        "base_ok": dict(base_record.get("ok", best_eval["ok"])),
+        "flights": dict(best_flights),
+        "base_flights": (
+            dict(base_result_eval["flights"]) if base_result_eval is not None else {}
+        ),
+        "full_successes": int(best_eval["full_successes"]),
+        "base_full_successes": int(base_record.get("full_successes", best_eval["full_successes"])),
+        "pool_size": int(best_eval["pool_size"]),
+        "class_counts": dict(counts),
+        "base_class_counts": {
+            key: int(base_record.get(key, 0))
+            for key in (
+                "go_around",
+                "hard_landing",
+                "crash",
+                "no_touchdown_float",
+                "other_failure",
+            )
+        },
         "improved": list(improved),
-        "segment_calls": evaluator.calls,
+        "accepted_moves": accepted_moves,
+        "segment_calls": 0,
+        "flight_calls": int(evaluator.calls),
     }
 
 
@@ -2057,48 +2483,75 @@ def _lqr_design_from_results(
 # --------------------------------------------------------------------------- ana giriş
 
 
+def _resolve_flight_workers(
+    flight_workers: int | None, pool_size: int, flight_fn: Any
+) -> int:
+    """İç paralellik işçi sayısı: param > ``W12_SYNTH_FLIGHT_WORKERS`` > min(8, cpu, havuz)."""
+    if flight_fn is not None:
+        return 1
+    raw: Any = flight_workers
+    if raw is None:
+        raw = os.environ.get("W12_SYNTH_FLIGHT_WORKERS")
+    workers = _DEFAULT_FLIGHT_WORKERS
+    if raw is not None and not isinstance(raw, bool):
+        try:
+            value = int(raw)
+            if value >= 1:
+                workers = value
+        except (TypeError, ValueError):
+            workers = _DEFAULT_FLIGHT_WORKERS
+    return max(1, min(workers, os.cpu_count() or 1, max(1, int(pool_size))))
+
+
 def synthesize_autopilot(
     aircraft_def: dict,
     base_autopilot: dict,
     *,
     weights: dict | None = None,
     seed: int = 0,
+    flight_workers: int | None = None,
+    flight_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict:
-    """Bir gövde tanımı için otopilot sentezler (yapısal ayar → LQR/TECS seçimi).
+    """Taban gövde için tam görev uçuşlarıyla otopilot sentezler (W12 D3.2/D3.3).
+
+    Akış: (1) tohumun 20'lik tam görev havuzundan 10 senaryoluk çeşitlilik
+    kapsayan havuz (``_tuning_pool``); (2) Aşama 1: çevrim yapısı adayları
+    (``base`` + tohumla seçilmiş 7 alternatif) tam görev havuzunda koşulur,
+    en iyisi seçilir; seçilen yapı üzerinde aktif çevrim parametreleri +
+    ``ENERGY_PARAMS`` + ``STRUCTURED_PARAMS`` koordinat inişi (toplam uçuş
+    çağrısı ``FLIGHT_CALL_BUDGET`` içinde; onarım ve LQR için 1'er adaylık pay
+    ayrılır); (3) Aşama 2: doğrusallaştırma + yapısal marjlar + gerekirse
+    kazanım onarımı (onarılan aday havuzda 1 adaylık bütçeyle koşulur) +
+    LQR/TECS tasarımı (marjlar geçer ve bütçe kalırsa aynı tam görev havuzunda
+    değerlendirilir; Aşama 1'i kesin geçerse seçilir).
 
     Args:
-        aircraft_def: ``aircraft_def`` sözleşme sözlüğü (doğrusallaştırma ve
-            parça uçuşlarında kullanılır; değiştirilmez).
+        aircraft_def: ``aircraft_def`` sözleşme sözlüğü (taban gövde; tüm
+            uçuşlarda ve doğrusallaştırmada kullanılır; değiştirilmez).
         base_autopilot: Taban ``autopilot_def`` sözlüğü; Aşama 1 kazanımları
             ``base_autopilot["gains"]`` üzerine merge edilir, diğer alanlar
-            korunur (üst düzey ``flare_authority`` sentez çıktısında
-            ``"twin"`` olarak yazılır — bkz. modül docstring).
+            korunur; çıktıda ``flare_authority="twin"``, ``energy_guidance``
+            (mode "w12") ve ``loop_structure`` yazılır.
         weights: Amaç ağırlıkları (``DEFAULT_WEIGHTS`` üzerine merge; 0 =
-            kapat); ``None`` → varsayılanlar. Doğrulama: negatif/sayısal
-            olmayan değer ``ValueError``/``TypeError``.
+            kapat); ``None`` → varsayılanlar. Eski ``no_touchdown`` anahtarı
+            ``no_touchdown_float``'a eşlenir. Negatif/sayısal olmayan değer
+            ``ValueError``/``TypeError``.
         seed: Arama tohumu ve ayar senaryosu tohumu
-            (``1000 + (seed mod 1000)``; deterministik).
+            (``1000 + (seed mod 1000)``); deterministik. Yapı adayı seçimi,
+            kazanım sırası ve adım yönleri tohuma bağlıdır.
+        flight_workers: İç havuz paralel işçi sayısı (``None`` → ortam
+            ``W12_SYNTH_FLIGHT_WORKERS`` ya da ``min(8, cpu, havuz)``;
+            ``1`` → seri, test dostu).
+        flight_fn: Test enjeksiyonu: ``flight_fn(scenario, autopilot_def,
+            aircraft_def) -> dict``; verilirse tüm uçuşlar süreç içinde seri
+            koşulur (işçi havuzu açılmaz).
 
     Returns:
         dict: ``ok``, ``autopilot_def``, ``method`` (``"structured"`` |
         ``"lqr"``), ``margins`` (SEÇİLEN yöntemin marjları; ``method`` alanlı),
         ``stage1_margins`` (structured), ``stage2_margins`` (LQR),
         ``trim_points``, ``reasons``, ``stage1``, ``stage2``, ``objective``,
-        ``elapsed_s``. ``stage1``: ``gains``, ``energy_guidance``,
-        ``active_energy_guidance``, ``base_energy_guidance``, ``scores``,
-        ``base_scores``, ``ok``, ``improved``, ``segment_calls``, ``segments``,
-        ``tuning_scenario_seed``, ``tuning_pool`` (``seed``, ``descent``,
-        ``flare``, ``sensor_noise``), ``scenarios`` (segment başına senaryo
-        kimliği/arıza/gürültü bilgisi), ``margin_repair`` (yapısal marj
-        onarımı kaydı ya da None). ``ok`` = Aşama 1 tamamlandı VE seçilen
-        otopilotun marj şartı tüm noktalarda geçti (bkz. docstring "Seçim ve
-        ok").
-
-    Raises:
-        TypeError: ``aircraft_def``/``base_autopilot`` sözlük değilse ya da
-            ``weights`` türü uyumsuzsa.
-        ValueError: ``weights`` değeri negatif/sonlu değilse ya da
-            ``base_autopilot`` zorunlu alanları taşımıyorsa.
+        ``elapsed_s``. Alan ayrıntıları modül docstring'indedir.
     """
     started = time.perf_counter()
     if not isinstance(aircraft_def, dict):
@@ -2144,231 +2597,331 @@ def synthesize_autopilot(
     }
     points = [dict(point) for point in LINEAR_POINTS]
 
-    # ---- parça havuzu (segments) ----
+    # ---- tam görev havuzu (tohumun 20'lik havuzundan 10 senaryo) ----
     try:
-        descent_scenarios, flare_scenarios = _tuning_pool(seed)
-        scenarios_meta = _pool_scenarios_meta(
-            descent_scenarios, flare_scenarios, _scenario_seed(seed)
-        )
+        scenarios = _tuning_pool(int(seed))
+        scenarios_meta = _pool_scenarios_meta(scenarios, _scenario_seed(int(seed)))
     except Exception as exc:  # noqa: BLE001
         reasons.append(f"Ayar senaryosu üretilemedi: {type(exc).__name__}: {exc}")
         result["elapsed_s"] = round(time.perf_counter() - started, 3)
         return result
-    evaluator = _SegmentEvaluator(
-        aircraft_def,
-        base_autopilot,
-        descent_scenarios,
-        flare_scenarios,
-        merged_weights,
-    )
-    per_move = len(descent_scenarios) + len(flare_scenarios)
-    # Yapısal marj onarımı uygulanırsa onarılmış adayın havuz değerlendirmesi
-    # için bir adaylık pay ayrılır (toplam stage1 çağrısı ≤ SEGMENT_CALL_BUDGET).
-    search_budget = max(per_move, SEGMENT_CALL_BUDGET - per_move)
-    try:
-        stage1_raw = _search_stage1(evaluator, base_autopilot, int(seed), search_budget)
-    except _SegmentsUnavailable as exc:
-        reasons.append(f"Aşama 1 yapılamadı: {exc}")
+    if not scenarios:
+        reasons.append("Ayar senaryosu havuzu boş (senaryo üretilemedi)")
         result["elapsed_s"] = round(time.perf_counter() - started, 3)
         return result
-    except Exception as exc:  # noqa: BLE001 — parça çökmesi sentezi çökertmesin
-        reasons.append(f"Aşama 1 parça değerlendirmesi hata verdi: {type(exc).__name__}: {exc}")
-        result["elapsed_s"] = round(time.perf_counter() - started, 3)
-        return result
-
-    stage1_gains = {key: float(stage1_raw["gains"][key]) for key in STRUCTURED_PARAMS}
-    stage1_eg_full = copy.deepcopy(dict(stage1_raw["energy_guidance"]))
-
-    # ---- Aşama 2: doğrusallaştırma (TEK çağrı) + seçilen yöntemin marjları ----
-    stage2_started = time.perf_counter()
-    linear_results, linear_attempted = _linearize_points(aircraft_def, reasons)
-
-    # Yapısal (structured) otopilotun kapalı çevrim marjları — uçan yasalar.
-    stage1_margins = _structured_margins(
-        linear_results, stage1_gains, stage1_eg_full, points
+    per_move = len(scenarios)
+    workers = _resolve_flight_workers(flight_workers, per_move, flight_fn)
+    # Arama, onarım ve LQR değerlendirmeleri için 1'er adaylık (per_move) pay
+    # ayrılır: arama çağrı limiti = bütçe − 2·per_move.
+    search_call_limit = max(per_move, FLIGHT_CALL_BUDGET - 2 * per_move)
+    runner = _FlightRunner(workers, flight_fn)
+    evaluator = _FullFlightEvaluator(
+        aircraft_def, base_autopilot, scenarios, merged_weights, runner
     )
-    repair_record: dict[str, Any] | None = None
-    if linear_results and not stage1_margins.get("ok", False):
-        repair = _repair_structured_gains(
-            linear_results, stage1_gains, stage1_eg_full, points, stage1_margins
-        )
-        repair_record = {
-            "attempted": True,
-            "trials": int(repair["trials"]),
-            "margin_ok": bool(repair["margins"].get("ok", False)),
-            "changed": {
-                key: [float(pair[0]), float(pair[1])]
-                for key, pair in repair["changed"].items()
-            },
-            "reason": repair.get("reason"),
-            "applied": False,
-        }
-        if repair.get("ok", False) and repair["changed"]:
-            objective_before = float(stage1_raw["objective"])
-            repaired_gains = {key: float(repair["gains"][key]) for key in STRUCTURED_PARAMS}
-            trial_eval = evaluator.evaluate(
-                repaired_gains, stage1_raw["active_energy_guidance"]
-            )
-            stage1_gains = repaired_gains
-            stage1_margins = repair["margins"]
-            repair_record["applied"] = True
-            repair_record["objective_before"] = objective_before
-            repair_record["objective_after"] = float(trial_eval["objective"])
-            repair_record["segment_calls"] = per_move
-            stage1_raw = dict(stage1_raw)
-            stage1_raw.update(
-                {
-                    "gains": dict(stage1_gains),
-                    "objective": float(trial_eval["objective"]),
-                    "scores": dict(trial_eval["scores"]),
-                    "ok": dict(trial_eval["ok"]),
-                    "segments": _clean_segments(trial_eval["segments"]),
-                    "improved": list(stage1_raw["improved"])
-                    + [f"repair:{key}" for key in repair["changed"]],
-                    "segment_calls": int(evaluator.calls),
-                }
-            )
-
-    stage1_def = copy.deepcopy(base_copy)
-    merged = stage1_def.get("gains")
-    merged = dict(merged) if isinstance(merged, dict) else {}
-    merged.update(stage1_gains)
-    stage1_def["gains"] = merged
-    stage1_def["flare_authority"] = "twin"
-    stage1_def["energy_guidance"] = copy.deepcopy(stage1_eg_full)
-    result["stage1_margins"] = stage1_margins
-    noise_ids = [item["scenario_id"] for item in scenarios_meta if item["sensor_noise"]]
-    result["stage1"] = {
-        "objective": float(stage1_raw["objective"]),
-        "base_objective": float(stage1_raw["base_objective"]),
-        "gains": {key: float(stage1_gains[key]) for key in STRUCTURED_PARAMS},
-        "base_gains": dict(stage1_raw["base_gains"]),
-        "energy_guidance": copy.deepcopy(stage1_eg_full),
-        "active_energy_guidance": dict(stage1_raw["active_energy_guidance"]),
-        "base_energy_guidance": dict(stage1_raw["base_energy_guidance"]),
-        "scores": {key: float(value) for key, value in stage1_raw["scores"].items()},
-        "base_scores": {key: float(value) for key, value in stage1_raw["base_scores"].items()},
-        "ok": {key: bool(value) for key, value in stage1_raw["ok"].items()},
-        "improved": list(stage1_raw["improved"]),
-        "segment_calls": int(stage1_raw["segment_calls"]),
-        "segments": stage1_raw["segments"],
-        "tuning_scenario_seed": _scenario_seed(int(seed)),
-        "tuning_pool": {
-            "seed": _scenario_seed(int(seed)),
-            "descent": [item["scenario_id"] for item in descent_scenarios],
-            "flare": [item["scenario_id"] for item in flare_scenarios],
-            "sensor_noise": noise_ids,
-        },
-        "scenarios": scenarios_meta,
-        "margin_repair": repair_record,
-    }
-    result["objective"]["stage1"] = float(stage1_raw["objective"])
-    result["autopilot_def"] = stage1_def
-
-    # ---- Aşama 2: LQR/TECS tasarımı (aynı doğrusallaştırma sonuçları) ----
-    if linear_results:
-        lqr = _lqr_design_from_results(linear_results, stage1_gains, reasons)
-    else:
-        lqr = {
-            "points": [],
-            "trim_points": [],
-            "margins": _empty_margins("lqr"),
-            "schedule": None,
-        }
-    stage2_margins = lqr["margins"]
-    result["stage2_margins"] = stage2_margins
-    result["trim_points"] = lqr["trim_points"]
-    schedule = lqr.get("schedule")
-    stage2_record: dict[str, Any] = {
-        "attempted": bool(linear_attempted),
-        "points_ok": sum(1 for point in lqr["points"] if point.get("ok")),
-        "points_total": len(lqr["points"]),
-        "points": lqr["points"],
-        "margin_ok": bool(stage2_margins.get("ok", False)),
-        "objective": None,
-        "selected": False,
-        "reason": None,
-        "segment_calls": 0,
-        "elapsed_s": 0.0,
-    }
-
-    selected_margins = copy.deepcopy(stage1_margins)
-    if schedule is not None and stage2_margins.get("ok", False):
-        lqr_def = copy.deepcopy(stage1_def)
-        lqr_def["gain_schedule"] = copy.deepcopy(schedule)
-        lqr_def["architecture"] = "px4_cascaded_pid_tecs_lqr"
-        lqr_def["fcs_blocks"] = [
-            {"id": "tecs_energy_guidance", "type": "tecs", "params": {"pitch": "total_energy", "throttle": "energy_distribution"}},
-            {"id": "lqr_gain_schedule", "type": "lqr", "params": {"points": float(len(schedule) - 1)}},
-            {"id": "flare_servo", "type": "flare", "params": {"authority": 1.0 if lqr_def.get("flare_authority") == "twin" else 0.0}},
-        ]
+    with runner:
         try:
-            calls_before = evaluator.calls
-            lqr_eval = evaluator.evaluate_definition(lqr_def)
-            stage2_record["segment_calls"] = evaluator.calls - calls_before
-            lqr_objective = float(lqr_eval["objective"])
-            stage2_record["objective"] = lqr_objective
-            stage2_record["scores"] = {
-                key: float(value) for key, value in lqr_eval["scores"].items()
+            stage1_raw = _search_stage1(
+                evaluator, base_autopilot, int(seed), search_call_limit
+            )
+        except _FlightsUnavailable as exc:
+            reasons.append(f"Aşama 1 yapılamadı: {exc}")
+            result["elapsed_s"] = round(time.perf_counter() - started, 3)
+            return result
+        except Exception as exc:  # noqa: BLE001 — uçuş çökmesi sentezi çökertmesin
+            reasons.append(
+                f"Aşama 1 uçuş değerlendirmesi hata verdi: {type(exc).__name__}: {exc}"
+            )
+            result["elapsed_s"] = round(time.perf_counter() - started, 3)
+            return result
+
+        stage1_gains = {key: float(stage1_raw["gains"][key]) for key in STRUCTURED_PARAMS}
+        stage1_loop_gains = {
+            str(key): float(value) for key, value in stage1_raw["loop_gains"].items()
+        }
+        stage1_structure = copy.deepcopy(dict(stage1_raw["loop_structure"]))
+        stage1_eg_full = copy.deepcopy(dict(stage1_raw["energy_guidance"]))
+
+        # ---- Aşama 2: doğrusallaştırma (TEK çağrı) + seçilen yöntemin marjları ----
+        stage2_started = time.perf_counter()
+        linear_results, linear_attempted = _linearize_points(aircraft_def, reasons)
+
+        stage1_margins = _structured_margins(
+            linear_results, stage1_gains, stage1_eg_full, points
+        )
+        repair_record: dict[str, Any] | None = None
+        if linear_results and not stage1_margins.get("ok", False):
+            repair = _repair_structured_gains(
+                linear_results, stage1_gains, stage1_eg_full, points, stage1_margins
+            )
+            repair_record = {
+                "attempted": True,
+                "trials": int(repair["trials"]),
+                "margin_ok": bool(repair["margins"].get("ok", False)),
+                "changed": {
+                    key: [float(pair[0]), float(pair[1])]
+                    for key, pair in repair["changed"].items()
+                },
+                "reason": repair.get("reason"),
+                "applied": False,
+                "segment_calls": 0,
             }
-            stage2_record["ok"] = {key: bool(value) for key, value in lqr_eval["ok"].items()}
-            stage2_record["segments"] = _clean_segments(lqr_eval["segments"])
-            result["objective"]["stage2"] = lqr_objective
-            if _better(lqr_objective, float(stage1_raw["objective"])):
-                result["method"] = "lqr"
-                result["autopilot_def"] = lqr_def
-                result["objective"]["selected"] = float(lqr_objective)
-                stage2_record["selected"] = True
-                stage2_record["reason"] = "LQR aynı havuzda Aşama 1'i geçti"
-                selected_margins = copy.deepcopy(stage2_margins)
+            if repair.get("ok", False) and repair["changed"]:
+                objective_before = float(stage1_raw["objective"])
+                repaired_gains = {
+                    key: float(repair["gains"][key]) for key in STRUCTURED_PARAMS
+                }
+                can_evaluate_repair = (
+                    evaluator.calls + per_move <= FLIGHT_CALL_BUDGET - per_move
+                )
+                repair_record["budget_available"] = bool(can_evaluate_repair)
+                if can_evaluate_repair:
+                    trial_eval = evaluator.evaluate(
+                        {**repaired_gains, **stage1_loop_gains},
+                        stage1_raw["active_energy_guidance"],
+                        loop_structure=stage1_structure,
+                    )
+                    stage1_gains = repaired_gains
+                    stage1_margins = repair["margins"]
+                    repair_record["applied"] = True
+                    repair_record["objective_before"] = objective_before
+                    repair_record["objective_after"] = float(trial_eval["objective"])
+                    repair_record["flight_calls"] = per_move
+                    repair_record["full_successes_before"] = int(
+                        stage1_raw["full_successes"]
+                    )
+                    repair_record["full_successes_after"] = int(
+                        trial_eval["full_successes"]
+                    )
+                    stage1_raw = dict(stage1_raw)
+                    stage1_raw.update(
+                        {
+                            "gains": dict(stage1_gains),
+                            "objective": float(trial_eval["objective"]),
+                            "scores": dict(trial_eval["scores"]),
+                            "ok": dict(trial_eval["ok"]),
+                            "flights": dict(trial_eval["flights"]),
+                            "full_successes": int(trial_eval["full_successes"]),
+                            "class_counts": dict(trial_eval["class_counts"]),
+                            "improved": list(stage1_raw["improved"])
+                            + [f"repair:{key}" for key in repair["changed"]],
+                            "accepted_moves": list(stage1_raw["accepted_moves"])
+                            + [
+                                {
+                                    "param": f"repair:{key}",
+                                    "kind": "repair",
+                                    "from": float(pair[0]),
+                                    "to": float(pair[1]),
+                                    "objective": float(trial_eval["objective"]),
+                                    "full_successes": int(trial_eval["full_successes"]),
+                                }
+                                for key, pair in repair["changed"].items()
+                            ],
+                            "flight_calls": int(evaluator.calls),
+                        }
+                    )
+                else:
+                    repair_record["reason"] = (
+                        "bütçe kalmadı: onarılan kazanım tam görev havuzunda değerlendirilemedi"
+                    )
+
+        stage1_def = copy.deepcopy(base_copy)
+        merged = stage1_def.get("gains")
+        merged = dict(merged) if isinstance(merged, dict) else {}
+        merged.update(stage1_gains)
+        merged.update(stage1_loop_gains)
+        stage1_def["gains"] = merged
+        stage1_def["flare_authority"] = "twin"
+        stage1_def["energy_guidance"] = copy.deepcopy(stage1_eg_full)
+        stage1_def["loop_structure"] = copy.deepcopy(stage1_structure)
+        result["stage1_margins"] = stage1_margins
+        noise_ids = [item["scenario_id"] for item in scenarios_meta if item["sensor_noise"]]
+        cleaned_flights = _clean_flights(stage1_raw["flights"])
+        cleaned_base_flights = _clean_flights(stage1_raw["base_flights"])
+        result["stage1"] = {
+            "objective": float(stage1_raw["objective"]),
+            "base_objective": float(stage1_raw["base_objective"]),
+            "gains": {key: float(stage1_gains[key]) for key in STRUCTURED_PARAMS},
+            "base_gains": dict(stage1_raw["base_gains"]),
+            "loop_gains": {key: float(value) for key, value in stage1_loop_gains.items()},
+            "base_loop_gains": dict(stage1_raw["base_loop_gains"]),
+            "energy_guidance": copy.deepcopy(stage1_eg_full),
+            "active_energy_guidance": dict(stage1_raw["active_energy_guidance"]),
+            "base_energy_guidance": dict(stage1_raw["base_energy_guidance"]),
+            "loop_structure": copy.deepcopy(stage1_structure),
+            "loop_structure_id": str(stage1_raw["loop_structure_id"]),
+            "loop_search": copy.deepcopy(stage1_raw["loop_search"]),
+            "scores": {key: float(value) for key, value in stage1_raw["scores"].items()},
+            "base_scores": {
+                key: float(value) for key, value in stage1_raw["base_scores"].items()
+            },
+            "ok": {key: bool(value) for key, value in stage1_raw["ok"].items()},
+            "base_ok": {key: bool(value) for key, value in stage1_raw["base_ok"].items()},
+            "improved": list(stage1_raw["improved"]),
+            "accepted_moves": copy.deepcopy(stage1_raw["accepted_moves"]),
+            "segment_calls": 0,
+            "flight_calls": int(stage1_raw["flight_calls"]),
+            "flight_call_budget": int(FLIGHT_CALL_BUDGET),
+            "flight_workers": int(workers),
+            "pool_size": int(stage1_raw["pool_size"]),
+            "full_successes": int(stage1_raw["full_successes"]),
+            "base_full_successes": int(stage1_raw["base_full_successes"]),
+            "full_rate": float(stage1_raw["full_successes"])
+            / max(1, int(stage1_raw["pool_size"])),
+            "class_counts": dict(stage1_raw["class_counts"]),
+            "base_class_counts": dict(stage1_raw["base_class_counts"]),
+            "flights": cleaned_flights,
+            "base_flights": cleaned_base_flights,
+            "segments": _clean_flights(stage1_raw["flights"]),
+            "tuning_scenario_seed": _scenario_seed(int(seed)),
+            "tuning_pool": {
+                "seed": _scenario_seed(int(seed)),
+                "size": len(scenarios),
+                "indices": [item["pool_index"] for item in scenarios_meta],
+                "scenarios": [str(item["scenario_id"]) for item in scenarios_meta],
+                "sensor_noise": noise_ids,
+            },
+            "scenarios": scenarios_meta,
+            "margin_repair": repair_record,
+        }
+        result["objective"]["stage1"] = float(stage1_raw["objective"])
+        result["autopilot_def"] = stage1_def
+
+        # ---- Aşama 2: LQR/TECS tasarımı (aynı doğrusallaştırma sonuçları) ----
+        if linear_results:
+            lqr = _lqr_design_from_results(linear_results, stage1_gains, reasons)
+        else:
+            lqr = {
+                "points": [],
+                "trim_points": [],
+                "margins": _empty_margins("lqr"),
+                "schedule": None,
+            }
+        stage2_margins = lqr["margins"]
+        result["stage2_margins"] = stage2_margins
+        result["trim_points"] = lqr["trim_points"]
+        schedule = lqr.get("schedule")
+        stage2_record: dict[str, Any] = {
+            "attempted": bool(linear_attempted),
+            "points_ok": sum(1 for point in lqr["points"] if point.get("ok")),
+            "points_total": len(lqr["points"]),
+            "points": lqr["points"],
+            "margin_ok": bool(stage2_margins.get("ok", False)),
+            "objective": None,
+            "selected": False,
+            "reason": None,
+            "segment_calls": 0,
+            "flight_calls": 0,
+            "elapsed_s": 0.0,
+        }
+
+        selected_margins = copy.deepcopy(stage1_margins)
+        if schedule is not None and stage2_margins.get("ok", False):
+            lqr_def = copy.deepcopy(stage1_def)
+            lqr_def["gain_schedule"] = copy.deepcopy(schedule)
+            lqr_def["architecture"] = "px4_cascaded_pid_tecs_lqr"
+            lqr_def["fcs_blocks"] = [
+                {
+                    "id": "tecs_energy_guidance",
+                    "type": "tecs",
+                    "params": {"pitch": "total_energy", "throttle": "energy_distribution"},
+                },
+                {
+                    "id": "lqr_gain_schedule",
+                    "type": "lqr",
+                    "params": {"points": float(len(schedule) - 1)},
+                },
+                {
+                    "id": "flare_servo",
+                    "type": "flare",
+                    "params": {"authority": 1.0 if lqr_def.get("flare_authority") == "twin" else 0.0},
+                },
+            ]
+            if evaluator.calls + per_move <= FLIGHT_CALL_BUDGET:
+                try:
+                    calls_before = evaluator.calls
+                    lqr_eval = evaluator.evaluate_definition(lqr_def)
+                    stage2_record["flight_calls"] = evaluator.calls - calls_before
+                    lqr_objective = float(lqr_eval["objective"])
+                    stage2_record["objective"] = lqr_objective
+                    stage2_record["scores"] = {
+                        key: float(value) for key, value in lqr_eval["scores"].items()
+                    }
+                    stage2_record["ok"] = {
+                        key: bool(value) for key, value in lqr_eval["ok"].items()
+                    }
+                    stage2_record["flights"] = _clean_flights(lqr_eval["flights"])
+                    stage2_record["full_successes"] = int(lqr_eval["full_successes"])
+                    stage2_record["class_counts"] = dict(lqr_eval["class_counts"])
+                    result["objective"]["stage2"] = lqr_objective
+                    if _better(lqr_objective, float(stage1_raw["objective"])):
+                        result["method"] = "lqr"
+                        result["autopilot_def"] = lqr_def
+                        result["objective"]["selected"] = float(lqr_objective)
+                        stage2_record["selected"] = True
+                        stage2_record["reason"] = "LQR aynı havuzda Aşama 1'i geçti"
+                        selected_margins = copy.deepcopy(stage2_margins)
+                    else:
+                        result["method"] = "structured"
+                        result["autopilot_def"] = stage1_def
+                        result["objective"]["selected"] = float(stage1_raw["objective"])
+                        stage2_record["selected"] = False
+                        stage2_record["reason"] = (
+                            f"LQR aynı havuzda Aşama 1'i geçemedi "
+                            f"(LQR {lqr_objective:.4f} ≥ Aşama 1 {stage1_raw['objective']:.4f})"
+                        )
+                        reasons.append(
+                            "LQR aynı havuzda Aşama 1'i geçemedi "
+                            f"(LQR {lqr_objective:.4f} ≥ Aşama 1 {stage1_raw['objective']:.4f}); "
+                            "Aşama 1 (yapısal ayar) seçildi"
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    reasons.append(
+                        f"Aşama 2 LQR uçuş değerlendirmesi hata verdi: {type(exc).__name__}: {exc}"
+                    )
+                    result["method"] = "structured"
+                    result["autopilot_def"] = stage1_def
+                    result["objective"]["selected"] = float(stage1_raw["objective"])
+                    stage2_record["reason"] = f"LQR değerlendirme hatası: {type(exc).__name__}"
             else:
                 result["method"] = "structured"
                 result["autopilot_def"] = stage1_def
                 result["objective"]["selected"] = float(stage1_raw["objective"])
                 stage2_record["selected"] = False
                 stage2_record["reason"] = (
-                    f"LQR aynı havuzda Aşama 1'i geçemedi "
-                    f"(LQR {lqr_objective:.4f} ≥ Aşama 1 {stage1_raw['objective']:.4f})"
+                    "LQR değerlendirmesi için uçuş bütçesi kalmadı; Aşama 1 (yapısal ayar) seçildi"
                 )
                 reasons.append(
-                    "LQR aynı havuzda Aşama 1'i geçemedi "
-                    f"(LQR {lqr_objective:.4f} ≥ Aşama 1 {stage1_raw['objective']:.4f}); "
+                    "LQR aynı tam görev havuzunda değerlendirilemedi (bütçe kalmadı); "
                     "Aşama 1 (yapısal ayar) seçildi"
                 )
-        except Exception as exc:  # noqa: BLE001
-            reasons.append(
-                f"Aşama 2 LQR parça değerlendirmesi hata verdi: {type(exc).__name__}: {exc}"
-            )
+        else:
             result["method"] = "structured"
             result["autopilot_def"] = stage1_def
             result["objective"]["selected"] = float(stage1_raw["objective"])
-            stage2_record["reason"] = f"LQR değerlendirme hatası: {type(exc).__name__}"
-    else:
-        result["method"] = "structured"
-        result["autopilot_def"] = stage1_def
-        result["objective"]["selected"] = float(stage1_raw["objective"])
-        if schedule is not None and not stage2_margins.get("ok", False):
-            stage2_record["reason"] = "Marj şartı geçmedi; LQR seçilmedi"
-        elif schedule is None:
-            stage2_record["reason"] = "LQR tasarımı yok"
-        if schedule is None and not any("Aşama 2" in text for text in reasons):
-            reasons.append("Aşama 2: LQR çizelgesi üretilemedi; Aşama 1 (yapısal ayar) seçildi")
+            if schedule is not None and not stage2_margins.get("ok", False):
+                stage2_record["reason"] = "Marj şartı geçmedi; LQR seçilmedi"
+            elif schedule is None:
+                stage2_record["reason"] = "LQR tasarımı yok"
+            if schedule is None and not any("Aşama 2" in text for text in reasons):
+                reasons.append(
+                    "Aşama 2: LQR çizelgesi üretilemedi; Aşama 1 (yapısal ayar) seçildi"
+                )
 
-    # Seçilen yöntemin marjları (``margins``) + ``ok`` = Aşama 1 tamam VE
-    # seçilen otopilotun marj şartı tüm noktalarda geçti.
-    selected_margins["method"] = result["method"]
-    result["margins"] = selected_margins
-    stage2_record["elapsed_s"] = round(time.perf_counter() - stage2_started, 3)
-    result["stage2"] = stage2_record
-    selected_ok = bool(selected_margins.get("ok", False))
-    result["ok"] = bool(stage1_raw is not None and selected_ok)
-    if not selected_ok:
-        if result["method"] == "structured":
-            if stage1_margins.get("points"):
-                reasons.append(_margin_failure_text(stage1_margins, "Aşama 1 (structured)"))
-        else:
-            reasons.append(_margin_failure_text(stage2_margins, "LQR"))
-        if not any("Marj" in text or "Aşama 2" in text for text in reasons):
-            reasons.append("Marj şartı geçmedi ya da doğrusal model çözülemedi")
-    result["elapsed_s"] = round(time.perf_counter() - started, 3)
-    return result
+        selected_margins["method"] = result["method"]
+        result["margins"] = selected_margins
+        stage2_record["elapsed_s"] = round(time.perf_counter() - stage2_started, 3)
+        result["stage2"] = stage2_record
+        selected_ok = bool(selected_margins.get("ok", False))
+        result["ok"] = bool(stage1_raw is not None and selected_ok)
+        if not selected_ok:
+            if result["method"] == "structured":
+                if stage1_margins.get("points"):
+                    reasons.append(
+                        _margin_failure_text(stage1_margins, "Aşama 1 (structured)")
+                    )
+            else:
+                reasons.append(_margin_failure_text(stage2_margins, "LQR"))
+            if not any("Marj" in text or "Aşama 2" in text for text in reasons):
+                reasons.append("Marj şartı geçmedi ya da doğrusal model çözülemedi")
+        result["elapsed_s"] = round(time.perf_counter() - started, 3)
+        return result

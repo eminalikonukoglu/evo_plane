@@ -30,10 +30,16 @@ import pytest
 
 from px4_twin.controller import (
     _EG_DEFAULTS,
+    _LOOP_CHOICES,
+    _LOOP_DEFAULTS,
+    _LOOP_KEY,
+    _LOOP_PARAM_DEFAULTS,
+    _RATE_INTEGRAL_LIMIT,
     KT2FPS,
     PX4Twin,
     _parse_energy_guidance,
     _parse_gain_schedule,
+    _parse_loop_structure,
 )
 from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
 
@@ -204,15 +210,17 @@ def test_legacy_unchanged_by_inert_extra_fields_and_inactive_new_fields() -> Non
 
 
 def test_parse_energy_guidance_defaults_and_invalid_fields_ignored() -> None:
-    # W12.1: 4 yeni flare ayarı (flare_td_sink_fps, flare_sched_agl_ft,
-    # flare_sched_agl_lo_ft, flare_hold_agl_ft) → 31 → 35 anahtar.
-    assert len(_EG_DEFAULTS) == 35
+    # W12.2: düşük-hız itki desteği (low_speed_thr_kp, low_speed_thr_margin_kt)
+    # eklendi → 35 → 37 anahtar.
+    assert len(_EG_DEFAULTS) == 37
     assert _EG_DEFAULTS["p5_speed_margin_kt"] == pytest.approx(20.0)
     assert _EG_DEFAULTS["flare_sink_fps"] == pytest.approx(7.0)
     assert _EG_DEFAULTS["flare_td_sink_fps"] == pytest.approx(2.0)
     assert _EG_DEFAULTS["flare_sched_agl_ft"] == pytest.approx(90.0)
     assert _EG_DEFAULTS["flare_sched_agl_lo_ft"] == pytest.approx(30.0)
     assert _EG_DEFAULTS["flare_hold_agl_ft"] == pytest.approx(0.0)
+    assert _EG_DEFAULTS["low_speed_thr_kp"] == pytest.approx(0.03)
+    assert _EG_DEFAULTS["low_speed_thr_margin_kt"] == pytest.approx(20.0)
     assert _parse_energy_guidance(None) is None
     assert _parse_energy_guidance("w12") is None
     assert _parse_energy_guidance({"mode": "eski"}) is None
@@ -639,19 +647,286 @@ def test_step_with_gain_schedule_changes_outputs_and_invalid_is_ignored() -> Non
 
 
 def test_to_definition_roundtrip_with_w12_fields() -> None:
+    loop_structure = {
+        "pitch_vertical": "cascade_vs",
+        "pitch_rate": "pi",
+        "flare": "sink_pi_hddot",
+        "speed": "pi_accel",
+        "low_alt_guard": True,
+    }
     full = _base_def(
         gain_schedule=_tecs_schedule(),
         architecture="px4_cascaded_pid_tecs_lqr",
         flare_authority="twin",
         energy_guidance={"mode": "w12", **{k: v for k, v in list(_EG_DEFAULTS.items())[:5]}},
+        loop_structure=loop_structure,
         fcs_blocks=[{"id": "flare_servo", "type": "flare", "params": {"authority": 1.0}}],
     )
     twin = PX4Twin.from_definition(full)
     roundtrip = twin.to_definition()
-    for key in ("gain_schedule", "architecture", "flare_authority", "energy_guidance", "fcs_blocks"):
+    for key in (
+        "gain_schedule", "architecture", "flare_authority", "energy_guidance",
+        "fcs_blocks", _LOOP_KEY,
+    ):
         assert roundtrip[key] == full[key], key
     assert roundtrip == full
+    assert twin._loop == loop_structure
+    assert PX4Twin.from_definition(roundtrip)._loop == loop_structure
     # eg bloğu olan tanımda _eg dolu; flare yetkisi twin.
     assert twin._eg is not None and twin._flare_twin is True
     assert twin._gsched is not None
     assert all(math.isfinite(value) for value in twin._eg.values())
+
+
+# ------------------------------------------------------------------ W12.2 çevrim yapısı (loop_structure)
+
+
+def test_parse_loop_structure_defaults_invalid_and_case() -> None:
+    assert _LOOP_KEY == "loop_structure"
+    assert _LOOP_DEFAULTS == {
+        "pitch_vertical": "direct",
+        "pitch_rate": "p",
+        "flare": "sink_pi",
+        "speed": "pi",
+        "low_alt_guard": False,
+    }
+    assert set(_LOOP_CHOICES) == {"pitch_vertical", "pitch_rate", "flare", "speed"}
+    assert len(_LOOP_PARAM_DEFAULTS) == 12
+    from px4_twin.synthesis import LOOP_PARAMS
+
+    assert set(_LOOP_PARAM_DEFAULTS) == set(LOOP_PARAMS)
+    for raw in (None, "w12", 3, [], {}):
+        assert _parse_loop_structure(raw) == _LOOP_DEFAULTS
+    parsed = _parse_loop_structure(
+        {
+            "pitch_vertical": " Cascade_VS ",
+            "pitch_rate": " PI ",
+            "flare": " SINK_PI_HDDOT ",
+            "speed": "PI_ACCEL",
+            "low_alt_guard": True,
+            "bilinmeyen": 5,
+        }
+    )
+    assert parsed == {
+        "pitch_vertical": "cascade_vs",
+        "pitch_rate": "pi",
+        "flare": "sink_pi_hddot",
+        "speed": "pi_accel",
+        "low_alt_guard": True,
+    }
+    invalid = _parse_loop_structure(
+        {
+            "pitch_vertical": "x",
+            "pitch_rate": 123,
+            "flare": True,
+            "speed": "bogus",
+            "low_alt_guard": 1,
+        }
+    )
+    assert invalid == _LOOP_DEFAULTS
+    mixed = _parse_loop_structure(
+        {"pitch_vertical": "cascade_vs", "pitch_rate": "bad", "low_alt_guard": True}
+    )
+    assert mixed["pitch_vertical"] == "cascade_vs"
+    assert mixed["pitch_rate"] == "p" and mixed["low_alt_guard"] is True
+
+
+def test_loop_structure_absent_default_or_invalid_step_byte_equal() -> None:
+    states = LEGACY_REFERENCE["phase4"][0]
+    base_out = _run_steps(_twin(), states)
+    for block in (
+        {},
+        dict(_LOOP_DEFAULTS),
+        {"pitch_vertical": "bogus", "pitch_rate": 3, "flare": None, "speed": "x", "low_alt_guard": 1},
+        "bozuk",
+        None,
+    ):
+        twin = _twin(loop_structure=block)
+        assert twin._loop == _LOOP_DEFAULTS
+        assert _run_steps(twin, states) == base_out
+
+
+def test_cascade_vs_vertical_low_agl_and_low_alt_guard() -> None:
+    eg = {"mode": "w12"}
+    gains = {
+        "fw_vs_alt_kp": 0.05,
+        "fw_vs_kp": 0.008,
+        "fw_vs_ki": 0.0,
+        "fw_vs_hdot_max_fps": 80.0,
+        "fw_vs_low_agl_fps": 6.0,
+        "fw_vs_blend_agl_ft": 2500.0,
+    }
+    loop = {"pitch_vertical": "cascade_vs"}
+    low = _twin(energy_guidance=eg, loop_structure=loop, gains=dict(gains))
+    high = _twin(energy_guidance=eg, loop_structure=loop, gains=dict(gains))
+    theta_low = low._pitch_setpoint(5, 500.0, 0.0, 150.0 * KT2FPS, -5.0, False, False)
+    theta_high = high._pitch_setpoint(5, 500.0, 2500.0, 150.0 * KT2FPS, -5.0, False, False)
+    # Alçak AGL'de batış tavanı fw_vs_low_agl_fps (6 ft/s) → daha az burun-aşağı.
+    assert theta_low > theta_high
+    assert theta_low >= _EG_DEFAULTS["p5_flat_theta_min_rad"] - 1e-9
+    assert "vs_pitch" in low._integrals
+    low.reset()
+    assert "vs_pitch" not in low._integrals
+    # Aynı durumda düz (direct) yasayla fark ve zarf içi.
+    direct = _twin(energy_guidance=eg)
+    theta_direct = direct._pitch_setpoint(5, 500.0, 0.0, 150.0 * KT2FPS, -5.0, False, False)
+    assert theta_low != pytest.approx(theta_direct)
+    # low_alt_guard: faz 4, AGL 300 (<400), batış 13 ft/s (>12) → pitch-up ekler.
+    eg_loop = _twin(energy_guidance=eg, loop_structure={"low_alt_guard": True})
+    eg_plain = _twin(energy_guidance=eg)
+    guarded = eg_loop._pitch_setpoint(4, 2100.0, 300.0, 180.0 * KT2FPS, -13.0, False, False)
+    plain = eg_plain._pitch_setpoint(4, 2100.0, 300.0, 180.0 * KT2FPS, -13.0, False, False)
+    assert guarded > plain
+    assert guarded <= _EG_DEFAULTS["p4_theta_max_rad"] + 1e-9
+    # Koruma eşiği altında / yüksekte etkisiz.
+    assert eg_loop._pitch_setpoint(
+        4, 2100.0, 300.0, 180.0 * KT2FPS, -5.0, False, False
+    ) == pytest.approx(eg_plain._pitch_setpoint(4, 2100.0, 300.0, 180.0 * KT2FPS, -5.0, False, False))
+    assert eg_loop._pitch_setpoint(
+        4, 2100.0, 450.0, 180.0 * KT2FPS, -13.0, False, False
+    ) == pytest.approx(eg_plain._pitch_setpoint(4, 2100.0, 450.0, 180.0 * KT2FPS, -13.0, False, False))
+
+
+def test_pitch_rate_pi_anti_windup_and_reset() -> None:
+    states = [
+        {**STATE4, "t": 500.0 + i * 0.01, "theta": -0.15, "q": 0.0}
+        for i in range(60)
+    ]
+    base = _twin()
+    pi = _twin(loop_structure={"pitch_rate": "pi"}, gains={"fw_pitch_rate_ki": 0.06})
+    base_out = _run_steps(base, states)
+    pi_out = _run_steps(pi, states)
+    assert pi_out["fcs/elevator-cmd-norm"] != pytest.approx(base_out["fcs/elevator-cmd-norm"])
+    assert abs(pi._integrals.get("pitch_rate", 0.0)) <= _RATE_INTEGRAL_LIMIT + 1e-9
+    assert pi._integrals.get("pitch_rate", 0.0) != 0.0
+    pi.reset()
+    assert "pitch_rate" not in pi._integrals
+    fresh = _twin(loop_structure={"pitch_rate": "pi"}, gains={"fw_pitch_rate_ki": 0.06})
+    assert _run_steps(pi, states[:3]) == _run_steps(fresh, states[:3])
+
+
+def test_flare_hddot_loop_and_reset() -> None:
+    eg = {"mode": "w12"}
+    flare = {"energy_guidance": eg, "flare_authority": "twin"}
+    base = _twin(**flare)
+    hddot = _twin(
+        **flare,
+        loop_structure={"flare": "sink_pi_hddot"},
+        gains={"fw_flare_hddot_kp": 0.0036},
+    )
+    active_a, theta_a1 = base._flare_law(5, 50.0, -15.0, False, False, 0.01, 150.0 * KT2FPS)
+    active_b, theta_b1 = hddot._flare_law(5, 50.0, -15.0, False, False, 0.01, 150.0 * KT2FPS)
+    assert active_a is True and active_b is True
+    assert theta_a1 == pytest.approx(theta_b1)  # ilk adımda hddot yok
+    active_a, theta_a2 = base._flare_law(5, 50.0, -5.0, False, False, 0.01, 150.0 * KT2FPS)
+    active_b, theta_b2 = hddot._flare_law(5, 50.0, -5.0, False, False, 0.01, 150.0 * KT2FPS)
+    assert active_a is True and active_b is True
+    assert theta_b2 < theta_a2 - 1e-4  # hddot > 0 → çekişi azalt (negatif terim)
+    assert "flare_hddot" in hddot._filters and "flare_hdot_prev" in hddot._filters
+    # Yerde/faz dışında filtreler temizlenir; reset de temizler.
+    _, theta_ground = hddot._flare_law(5, 0.0, -5.0, True, False, 0.01, 150.0 * KT2FPS)
+    assert theta_ground == 0.0
+    assert "flare_hddot" not in hddot._filters and "flare_hdot_prev" not in hddot._filters
+    hddot._flare_law(5, 50.0, -15.0, False, False, 0.01, 150.0 * KT2FPS)
+    hddot.reset()
+    assert "flare_hddot" not in hddot._filters and not hddot._filters
+
+
+def test_speed_accel_forward_feed_and_low_speed_thr_support() -> None:
+    eg = {"mode": "w12"}
+    # negative vt_dot (yavaşlama) → gaz ileri beslemesi pozitif (gaz artar).
+    base = _twin(energy_guidance=eg)
+    accel = _twin(
+        energy_guidance=eg,
+        loop_structure={"speed": "pi_accel"},
+        gains={"fw_throttle_accel_ff": 0.05},
+    )
+    base_out: dict[str, float] = {}
+    accel_out: dict[str, float] = {}
+    for i in range(40):
+        v = (190.0 - 0.3 * i) * KT2FPS
+        st = {**STATE4, "t": 500.0 + i * 0.01, "vt": v, "vc": v}
+        base_out = base.step(dict(st), 0.01)
+        accel_out = accel.step(dict(st), 0.01)
+    assert accel_out["fcs/throttle-cmd-norm"] > base_out["fcs/throttle-cmd-norm"]
+    assert accel_out["fcs/throttle-cmd-norm"] <= 0.5 + 1e-12
+    assert "accel_vt_dot" in accel._filters
+    # Düşük hız itki desteği: hedef + marj altındaki hızda gaz artar.
+    on = _twin(
+        energy_guidance={
+            "mode": "w12",
+            "low_speed_thr_kp": 0.03,
+            "low_speed_thr_margin_kt": 5.0,
+        }
+    )
+    off = _twin(
+        energy_guidance={
+            "mode": "w12",
+            "low_speed_thr_kp": 0.0,
+            "low_speed_thr_margin_kt": 5.0,
+        }
+    )
+    st5 = {
+        "t": 700.0,
+        "alt": 330.0,
+        "agl": 300.0,
+        "vt": 152.0 * KT2FPS,
+        "vc": 152.0 * KT2FPS,
+        "hdot": -10.0,
+        "phi": 0.0,
+        "theta": -0.05,
+        "psi": 0.0,
+        "phase": 5.0,
+    }
+    out_on = {}
+    out_off = {}
+    for i in range(30):
+        st = {**st5, "t": 700.0 + i * 0.01}
+        out_on = on.step(dict(st), 0.01)
+        out_off = off.step(dict(st), 0.01)
+    assert out_on["fcs/throttle-cmd-norm"] > out_off["fcs/throttle-cmd-norm"]
+    assert out_on["fcs/throttle-cmd-norm"] <= 0.5 + 1e-12
+
+
+def test_eg_pitch_envelope_and_tecs_phase5_low_agl_skip() -> None:
+    twin = _twin(energy_guidance={"mode": "w12"})
+    lo0, hi0, excess0 = twin._eg_pitch_envelope(5, 0.0, 150.0 * KT2FPS)
+    assert lo0 == pytest.approx(_EG_DEFAULTS["p5_flat_theta_min_rad"])
+    assert hi0 == pytest.approx(_EG_DEFAULTS["p5_theta_max_rad"])
+    assert excess0 == 0.0
+    lo_mid, _, _ = twin._eg_pitch_envelope(5, 550.0, 150.0 * KT2FPS)
+    lo_hi, _, _ = twin._eg_pitch_envelope(5, 1100.0, 150.0 * KT2FPS)
+    assert lo_hi < lo_mid < lo0
+    assert lo_hi == pytest.approx(_EG_DEFAULTS["p5_theta_min_rad"])
+    # Hız tavanı aşımı excess_fps pozitif (faz 5 v_max = 170 kt varsayılan).
+    _, _, excess_fast = twin._eg_pitch_envelope(5, 500.0, 200.0 * KT2FPS)
+    assert excess_fast == pytest.approx(30.0 * KT2FPS, abs=1e-6)
+    # TECS faz 5'te AGL < p5_flat_agl_hi_ft (1100) iken devre dışı: gain_schedule
+    # varlığı çıktıyı değiştirmez (W12 yasası devralır); 1100 üstünde TECS etkin.
+    tecs = _twin(gain_schedule=_tecs_schedule(), energy_guidance={"mode": "w12"})
+    plain = _twin(energy_guidance={"mode": "w12"})
+
+    def _phase5_output(twin_x: PX4Twin, agl: float) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for i in range(5):
+            st = {
+                "t": 700.0 + i * 0.01,
+                "alt": agl + 30.0,
+                "agl": agl,
+                "vt": 170.0 * KT2FPS,
+                "vc": 170.0 * KT2FPS,
+                "hdot": -10.0,
+                "phi": 0.0,
+                "theta": -0.05,
+                "psi": 0.0,
+                "phase": 5.0,
+            }
+            out = twin_x.step(st, 0.01)
+        return out
+
+    low_tecs = _phase5_output(tecs, 900.0)
+    low_plain = _phase5_output(plain, 900.0)
+    assert low_tecs == low_plain
+    high_tecs = _phase5_output(_twin(gain_schedule=_tecs_schedule(), energy_guidance={"mode": "w12"}), 1200.0)
+    high_plain = _phase5_output(_twin(energy_guidance={"mode": "w12"}), 1200.0)
+    assert high_tecs != high_plain

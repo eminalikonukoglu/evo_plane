@@ -51,8 +51,9 @@ süre, son skorlar, şampiyon, kalan süre) basar; ``w12_state.json`` /
 
 W12 D3: ``run-gens --strategy {w12, legacy}`` (varsayılan **w12**). ``w12``
 yeni evrim döngüsünü (``orchestrator.w12_loop.run_w12_generations``: CMA-ES +
-arşiv/çeşitlilik adayları → ``propose_airframe`` → ekran → ``synthesize_autopilot``
-→ 4 finalist → 20 senaryo → w12-v1 güvenlik kapısı + 250/500 onay havuzu)
+arşiv/çeşitlilik adayları → ``propose_airframe`` → ekran → taban gövde için
+nesil başına tek ``synthesize_autopilot`` (adaylar aynı AP'yi paylaşır) → 4 finalist
+→ 20 senaryo → w12-v1 güvenlik kapısı + 250/500 onay havuzu)
 çağırır; ``--dry-run`` W12 planını basar. ``legacy`` eski W10
 ``orchestrator.multigen.run_generations`` yolunu birebir çağırır (rapor
 ``strategy="legacy"``, ``score_version="w10-v1"``). Her iki stratejide
@@ -985,8 +986,11 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
     from orchestrator.w12_loop import (
         CONFIRM_SEED_OFFSET_STRIDE,
         EVAL_SEED_OFFSET_STRIDE,
+        PRESCREEN_SEED_OFFSET_STRIDE,
         SYNTH_SEED_OFFSET_STRIDE,
         W12_LAYOUT,
+        W12_PRESCREEN_SEED_BASE,
+        W12_PRESCREEN_SEED_MAX,
         W12_SEED_OFFSET_MOD,
         W12_SYNTH_SEED_BASE,
         W12_SYNTH_SEED_MAX,
@@ -995,6 +999,7 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
         confirm_seed_for,
         eval_seed_for,
         max_generations_for_seed,
+        prescreen_seed_for,
         resolve_synth_workers,
         run_w12_generations,
         seed_offset_for,
@@ -1065,6 +1070,10 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
             f"gen_{gen:03d}:{eval_seed_for(gen, base_seed)}"
             for gen in range(min(n, 6))
         )
+        prescreen_seeds = ", ".join(
+            f"gen_{gen:03d}:{prescreen_seed_for(gen, base_seed)}"
+            for gen in range(min(n, 6))
+        )
         confirm_seeds = ", ".join(
             f"gen_{gen:03d}:{confirm_seed_for(gen, base_seed)}+"
             f"{confirm_seed2_for(gen, base_seed) - confirm_seed_for(gen, base_seed)}"
@@ -1079,7 +1088,8 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
         )
         print(
             "Aday akışı       : 16 aday = 8 CMA-ES + 4 arşiv/elit + 4 çeşitlilik → "
-            "screen → sentez (ortak havuz) → uçuş ön elemesi (ilk 4 senaryo) → 4 finalist"
+            "screen → sentez (TABAN GÖVDE, nesil başına 1 sentez; adaylar aynı AP'yi "
+            "paylaşır) → uçuş ön elemesi (ayrı havuz: 4 senaryo) → 4 finalist"
         )
         print(
             f"Tohum ofseti     : offset = base_seed mod {W12_SEED_OFFSET_MOD} = "
@@ -1088,7 +1098,7 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
         print(
             f"Sentez tohumları : {W12_SYNTH_SEED_BASE} + g + "
             f"{SYNTH_SEED_OFFSET_STRIDE}·offset (= {W12_SYNTH_SEED_BASE + seed_offset * SYNTH_SEED_OFFSET_STRIDE} + g; "
-            "nesil içi TÜM adaylar aynı ayar havuzu) → "
+            "taban gövde, nesil başına 1 sentez; adaylar aynı AP'yi paylaşır) → "
             f"{W12_SYNTH_SEED_MIN}–{W12_SYNTH_SEED_MAX} bandı"
         )
         print(
@@ -1096,14 +1106,22 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
             "ortak-havuz objective, aday sırası); bütçe n_ok×4 ≤ 64 uçuş/nesil"
         )
         print(
+            f"Ön eleme tohumu  : prescreen_seed = {W12_PRESCREEN_SEED_BASE} + g + "
+            f"{PRESCREEN_SEED_OFFSET_STRIDE}·offset "
+            f"(= {W12_PRESCREEN_SEED_BASE + seed_offset * PRESCREEN_SEED_OFFSET_STRIDE} + g; "
+            "ayrı havuz, eval'den bağımsız 4 senaryo; "
+            f"{W12_PRESCREEN_SEED_BASE}–{W12_PRESCREEN_SEED_MAX} bandı) "
+            f"({prescreen_seeds}{' …' if n > 6 else ''})"
+        )
+        print(
             f"Değerlendirme    : eval_seed = 1500 + g + {EVAL_SEED_OFFSET_STRIDE}·offset "
             f"(= {1500 + seed_offset * EVAL_SEED_OFFSET_STRIDE} + g) "
             f"({eval_seeds}{' …' if n > 6 else ''})"
         )
         print(
-            "Adil kıyas       : fair_incumbent = şampiyon gövde + adayın sentezli AP'si "
-            "(aynı otopilot; 4×count uçuş); onayda şampiyon tarafı da şampiyon gövde + "
-            "aday AP'si"
+            "Adil kıyas       : fair_incumbent = şampiyon gövde + ortak sentezli AP "
+            "(taban gövde sentezi; aynı otopilot; 4×count uçuş); onayda şampiyon tarafı "
+            "da şampiyon gövde + aynı AP"
         )
         print(
             "Onay havuzu      : confirm_seed = 5000 + 15g + "
@@ -1115,8 +1133,9 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
         else:
             print(f"Süre bütçesi     : {max_minutes:g} dk (nesil sınırında denetlenir)")
         print(
-            f"İşçiler          : uçuş {flight_workers} · sentez {synth_workers} "
-            "(sentez havuzu en fazla 8; W12_SYNTH_WORKERS/EVO_WORKERS)"
+            f"İşçiler          : uçuş {flight_workers} · sentez seri (taban gövde, "
+            f"nesil başına 1 sentez; synth_workers={synth_workers} geriye uyum, "
+            "kullanılmaz; W12_SYNTH_WORKERS/EVO_WORKERS)"
         )
         print(
             "Uçuş bütçesi     : nesil başına 100 (5×20: şampiyon + 4 finalist) + "
@@ -1141,9 +1160,9 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
             "<root>/w12_report.json; olaylar <root>/w12_events.jsonl"
         )
         print(
-            "Seçim kuralı     : w12-v1 — güvenlik kapısı (crash/hard_landing %1 "
-            "toleranslı/G≤3.0/temas≤15kt/hız takibi) → yakıt GA'sı (250 çift, "
-            "belirsizse 500) → terfi"
+            "Seçim kuralı     : w12-v1 — güvenlik kapısı (crash/hard_landing sayı "
+            "tabanlı tolerans: izin=max(1, %1·n)/G≤3.0/temas≤15kt/hız takibi) → "
+            "yakıt GA'sı (250 çift, belirsizse 500) → terfi"
         )
         print(
             f"Koşmak için      : python -m orchestrator.cli run-gens --strategy w12 "
@@ -1176,7 +1195,7 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
     reason = str(report.get("stopped_reason", ""))
     champion = report.get("champion") if isinstance(report.get("champion"), dict) else None
     safety_rate = report.get("safety_pass_rate")
-    print("W12 evrim koşumu tamamlandı (CMA-ES + otopilot sentezi + w12-v1 seçim)")
+    print("W12 evrim koşumu tamamlandı (CMA-ES + taban-gövde otopilot sentezi + w12-v1 seçim)")
     print(
         f"Strateji         : {report.get('strategy', 'w12')} "
         f"(score_version={report.get('score_version', '-')})"

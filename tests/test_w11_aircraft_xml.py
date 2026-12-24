@@ -569,7 +569,10 @@ def test_export_builds_complete_fdm_config_and_report(tmp_path: Path) -> None:
         assert mass_el.find(field).get("unit") == "SLUG*FT2"
     assert mass_el.find("emptywt").get("unit") == "LBS"
     assert float(mass_el.findtext("emptywt")) == pytest.approx(6400.0 / 0.45359237, abs=2e-3)
-    assert mass_el.findall("pointmass") == []
+    pointmasses = mass_el.findall("pointmass")
+    assert len(pointmasses) == 1
+    assert pointmasses[0].get("name") == "cg_trim"  # W12.2: sıfır-kütle trim pointmass
+    assert float(pointmasses[0].findtext("weight")) == pytest.approx(0.0)
     cg = mass_el.find("location[@name='CG']")
     assert cg is not None and cg.get("unit") == "IN"
     assert float(cg.findtext("z")) == 0.0
@@ -759,12 +762,13 @@ def test_payload_pointmass_and_reset_property(tmp_path: Path) -> None:
     assert report["payload"]["value_text"] == "250.000"
     root = _parse(Path(report["paths"]["aircraft"]))
     pointmasses = root.findall("mass_balance/pointmass")
-    assert len(pointmasses) == 1
-    assert pointmasses[0].get("name") == "payload-bay"
-    assert float(pointmasses[0].findtext("weight")) == pytest.approx(
+    assert len(pointmasses) == 2
+    assert [node.get("name") for node in pointmasses] == ["cg_trim", "payload-bay"]
+    assert float(pointmasses[0].findtext("weight")) == pytest.approx(0.0)
+    assert float(pointmasses[1].findtext("weight")) == pytest.approx(
         250.0 / 0.45359237, abs=2e-3
     )
-    payload_x = float(pointmasses[0].find("location").findtext("x"))
+    payload_x = float(pointmasses[1].find("location").findtext("x"))
     cg_x = float(root.find("mass_balance/location[@name='CG']/x").text)
     assert payload_x == pytest.approx(cg_x - 1.5 / 0.0254, abs=1e-3)
     reset_root = _parse(Path(report["paths"]["reset"]))
@@ -1612,7 +1616,7 @@ def test_sim_real_modules_export_jsbsim_xml_delegation(tmp_path: Path) -> None:
     fdm.set_property_value("propulsion/tank[0]/contents-lbs", 1000.0)
     fdm.set_property_value("propulsion/tank[1]/contents-lbs", 1000.0)
     fdm.run_ic()  # tek run_ic (stok akışı): tank yakıtı ağırlığa burada katılır
-    # pointmass yok → ağırlık = emptywt + tank (2000 lbs); tolerans yazım 3 ondalık
+    # cg_trim 0 lb (W12.2) → ağırlık = emptywt + tank (2000 lbs); tolerans yazım 3 ondalık
     weight = fdm.get_property_value("inertia/weight-lbs")
     assert weight == pytest.approx(emptywt + 2000.0, abs=0.05)
     fdm.set_dt(1.0 / 120.0)

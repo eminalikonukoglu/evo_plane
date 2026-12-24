@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "autopilot_def.schema.json",
-  "x-version": "1.1.0",
+  "x-version": "1.2.0",
   "title": "autopilot_def",
-  "description": "Otopilot adayı sözleşmesi: kazanç seti + yapı ağacı. Üretici: A5 (PX4 İkizi — ikiz kazançları ve PX4 parametre adayları). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur. v1.1.0: geriye uyumlu opsiyonel gain_schedule, limits, fcs_blocks ve architecture alanları eklendi; required listesi ve family/source enum'ları değişmedi.",
+  "description": "Otopilot adayı sözleşmesi: kazanç seti + yapı ağacı. Üretici: A5 (PX4 İkizi - ikiz kazançları ve PX4 parametre adayları). Tüketici: A4 (JSBSim Koşumcu), A6 (PX4 SITL Katmanı); A1 (Orkestratör) salt okur. v1.1.0: geriye uyumlu opsiyonel gain_schedule, limits, fcs_blocks ve architecture alanları eklendi. v1.2.0 (W12.2): geriye uyumlu opsiyonel loop_structure (kontrol çevrimi yapısı) eklendi; required listesi, family/source enum'ları ve mevcut alanlar değişmedi.",
   "type": "object",
   "required": [
     "name",
@@ -118,6 +118,37 @@
     "architecture": {
       "type": "string",
       "description": "Opsiyonel (v1.1.0): kontrol mimarisi etiketi (ör. 'px4_mc_cascaded_pid', 'lqr_augmented'); family enum'undan bağımsız serbest metindir."
+    },
+    "loop_structure": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opsiyonel (v1.2.0/W12.2): kontrol çevrimi yapısı (yapısal sentez seçimi: base, rate_pi, flare_hddot, cascade_vs, speed_accel, low_alt_guard kombinasyonları). Yoksa eski davranış bayt-eşittir; bilinmeyen/geçersiz değerler tüketicide varsayılana düşer. Çevrim kazanımları (fw_vs_*, fw_pitch_rate_ki, fw_flare_hddot_kp, fw_throttle_accel_ff, fw_sink_guard_* — 12 adet) gains serbest sözlüğünde taşınır.",
+      "properties": {
+        "pitch_vertical": {
+          "type": "string",
+          "enum": ["direct", "cascade_vs"],
+          "default": "direct"
+        },
+        "pitch_rate": {
+          "type": "string",
+          "enum": ["p", "pi"],
+          "default": "p"
+        },
+        "flare": {
+          "type": "string",
+          "enum": ["sink_pi", "sink_pi_hddot"],
+          "default": "sink_pi"
+        },
+        "speed": {
+          "type": "string",
+          "enum": ["pi", "pi_accel"],
+          "default": "pi"
+        },
+        "low_alt_guard": {
+          "type": "boolean",
+          "default": false
+        }
+      }
     }
   }
 }

@@ -78,8 +78,15 @@ def _payload(**overrides: Any) -> dict[str, Any]:
 
 
 def test_version_is_1_1_0(validator: Draft202012Validator) -> None:
-    """Şema sürümü 1.1.0'a yükseltilmiş olmalıdır."""
-    assert validator.schema.get("x-version") == "1.1.0"
+    """Şema sürümü sözleşme kaydıyla aynı olmalıdır (v1.1.0 → v1.2.0 additive; W12.2).
+
+    Dosya v1.1.0 test paketidir; W12.2'de şema additive olarak 1.2.0'a yükseldi
+    için pin artık ``contracts/versions.json`` güncel sürümüyle karşılaştırılır
+    (v1.1.0 alanları ve örnekleri geçerli kalır — bkz. ``test_w12_2_loop_structure``).
+    """
+    versions: dict[str, Any] = _load_json(REPO_ROOT / "contracts" / "versions.json")
+    assert validator.schema.get("x-version") == versions["autopilot_def"]["current"]
+    assert validator.schema.get("x-version") == "1.2.0"
 
 
 def test_required_unchanged_from_v100() -> None:

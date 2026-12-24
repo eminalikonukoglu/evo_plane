@@ -59,11 +59,12 @@ MORPH_EXPORT: dict[str, float] = {
     "tip_twist_deg": -2.0,
 }
 
-#: W10-PHYS öncesi ankraj (F16_GEN0_SOURCE: m0=7900 kg, b0=9.96 m, cs=1,
-#: tail=0.72, count=1) düz dışa aktarım XML imzası — yeni katmanlar ankrajda
-#: no-op olduğundan bayt-eşitlik pini korunur.
+#: Ankraj (F16_GEN0_SOURCE: m0=7900 kg, b0=9.96 m, cs=1, tail=0.72, count=1)
+#: düz dışa aktarım XML imzası — W12.2: her varyantta sıfır-kütleli ``cg_trim``
+#: pointmass'i ilk sırada (JSBSim indeksi 0; A1 senaryo cg_offset_m için);
+#: diğer katmanlar ankrajda no-op olduğundan bayt-eşitlik pini korunur.
 ANCHOR_XML_SHA256: str = (
-    "f106759c4061100b98bd611e7fce2ca1661791d251769cb60680dbd31a404489"
+    "60444ed884fa7eb77fc455ee5a0407cbdb395454f142410f0768ed21fb48fff8"
 )
 
 LIFT_ALPHA_FUNCTIONS: tuple[str, ...] = (

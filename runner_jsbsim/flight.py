@@ -196,6 +196,28 @@ TANK_EXT_LBS: float = 5_982.0
 #: f16 yakıt tankları (iç/dış); kütle enjeksiyonu yakıtla yapılır (yakıt=0 →
 #: itki=0 örnekleri bozmasın diye taban 3000 lb).
 
+CG_OFFSET_MAX_M: float = 0.5
+#: W12.2 senaryo ``cg_offset_m`` makul sınırı (m): |değer| > 0.5 → Türkçe
+#: ``ValueError`` (sessiz kırpma yok). Izgara ±0.05 m ve MC ±0.05 m bandı
+#: içindedir; sınır dışı değer veri hatasıdır.
+
+CG_TRIM_BALLAST_MAX_LBS: float = 800.0
+#: W12.2 CG kaydırma balastı üst sınırı (lb): ``m_p = min(800, fuel × 0.5)``.
+#: Balast yakıt tanklarından düşülüp sıfır-kütleli ``cg_trim`` pointmass'ine
+#: (JSBSim indeksi 0; A3 her varyant XML'ine ilk pointmass olarak ekler) konur;
+#: toplam ağırlık ``empty + fuel`` değişmez → senaryo ``mass_kg`` korunur.
+
+CG_TRIM_WEIGHT_TOL_LBS: float = 0.02
+#: W12.2 iki ``run_ic`` arasında ağırlık korunumu toleransı (lb): tanklardan
+#: −m_p, balast pointmass'ine +m_p; toplam birebir aynı kalmalı.
+
+CG_TRIM_CG_TOL_IN: float = 0.05
+#: W12.2 hedef CG (in) ile ikinci ``run_ic`` sonrası ``inertia/cg-x-in``
+#: arasındaki kabul toleransı (in).
+
+M_PER_INCH: float = 0.0254
+#: inç → metre (CG kayması m ↔ JSBSim yapısal X in).
+
 THR_MIL: float = 0.5
 #: fcs/throttle1 = cmd × 2 → cmd 0.5 = tam askeri güç (motor XML doğrulaması).
 
@@ -2498,6 +2520,38 @@ def _payload_margin_kg(scenario: dict[str, Any]) -> float:
     return margin
 
 
+def _cg_offset_m(scenario: dict[str, Any]) -> float:
+    """Senaryonun ``cg_offset_m`` alanını okur/doğrular (W12.2; metre).
+
+    Şema (scenario.schema.json 1.1.0): "Baz CG'ye göre ileri/geri kayma
+    (metre); işaret üretici kuralına göredir". W12.2 işareti:
+    **pozitif = CG İLERİ** (JSBSim yapısal X'te negatif yön), negatif = geri.
+    Üretici ızgarası −0.05/0/+0.05 m ve MC ±0.05 m üretir.
+
+    * Alan yok / ``None`` / ``bool`` → 0.0 (bool sayı değildir).
+    * Sayısal değil (ör. ``"0.05"``), NaN/inf ya da ``|değer| > 0.5 m`` →
+      Türkçe ``ValueError`` (sessiz kırpma/yok sayma yok).
+
+    Stok f16 yolunda (``variant is None``) geçerli ama sıfır olmayan değer
+    fiziksel olarak uygulanamaz; ``_setup_fdm`` bunu sessizce yok sayar
+    (varyant yolu üretim yoludur, geriye uyum korunur).
+    """
+    raw = scenario.get("cg_offset_m", 0.0)
+    if raw is None or isinstance(raw, bool):
+        return 0.0
+    if not isinstance(raw, (int, float)):
+        raise ValueError(f"cg_offset_m sayısal olmalı (metre): {raw!r}")  # noqa: TRY004
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"cg_offset_m sonlu olmalı (metre): {raw!r}")
+    if abs(value) > CG_OFFSET_MAX_M:
+        raise ValueError(
+            f"cg_offset_m makul sınırı aşıyor: {value!r} m "
+            f"(sınır ±{CG_OFFSET_MAX_M} m)"
+        )
+    return value
+
+
 def _load_variant_model(fdm: Any, jsbsim: Any, variant: dict[str, Any]) -> None:
     """Self-contained varyant dizinini JSBSim'e yükler: model + reset IC.
 
@@ -2581,6 +2635,151 @@ def _variant_empty_weight_lbs(fdm: Any, variant: dict[str, Any]) -> float:
             f"±{tolerance:.1f} lb)"
         )
     return empty_lbs
+
+
+def _tank_x_property(index: int) -> str:
+    """JSBSim yakıt tankı X konum özelliği (in; yapısal çerçeve).
+
+    JSBSim 1.3.3 kataloğunda 0 indeksi adsız (``propulsion/tank/x-position``),
+    1..3 ``propulsion/tank[i]/x-position`` biçimindedir; değer inçtir (stok
+    f16: −174.4 in; generated varyantlarda tank X'leri CG çevresinde farklı).
+    """
+    if index == 0:
+        return "propulsion/tank/x-position"
+    return f"propulsion/tank[{index}]/x-position"
+
+
+def _apply_cg_trim(
+    fdm: Any,
+    delta_m: float,
+    *,
+    weight_lbs: float,
+    fuel_lbs: float,
+    int_fuel_lbs: float,
+    ext_fuel_lbs: float,
+) -> dict[str, Any]:
+    """Senaryo ``cg_offset_m`` kaymasını ``cg_trim`` pointmass balastıyla uygular.
+
+    W12.2 fiziksel CG kaydırması (yalnız ``variant`` yolu; çağrı ``cg_offset_m
+    != 0`` iken yapılır):
+
+    1. İlk ``run_ic`` sonrası toplam ağırlık ``W`` ve CG ``x_cg`` (in) okunur.
+    2. Balast kütlesi ``m_p = min(800 lb, fuel × 0.5)``; yakıttan düşülür
+       (önce dış tanklar 2–3, sonra iç tanklar 0–1; her çift yarı yarıya).
+       Çıkarılan yakıtın momenti FDM'in kendi tank X konumlarıyla hesaplanır:
+       ``M_rem = Σ r_i · x_tank_i`` (stokta tüm tanklar −174.4 in; generated
+       varyantta tank X'leri farklıdır — bu yüzden sabit varsayılmaz).
+    3. Hedef CG: **pozitif ``delta_m`` = CG İLERİ** → yapısal X'te daha
+       negatif: ``x_target = x_cg − delta_m / 0.0254``.
+    4. Balast X konumu moment dengesinden (türetme):
+       tanklardan m_p yakıt çıkınca toplam ağırlık yine ``W`` kalır;
+       ``W·x_target = W·x_cg − M_rem + m_p·x_p`` →
+       ``x_p = (M_rem − W·delta_in) / m_p``.
+       (Tank çıkarımı ihmal edilseydi klasik ``x_cg − Δ·(W+m_p)/m_p``
+       bulunurdu; burada toplam ağırlık sabit tutulduğu ve yakıt belirli bir
+       X'ten çıktığı için üstteki tam ifade kullanılır.)
+    5. Tank içerikleri + ``inertia/pointmass-weight-lbs[0] = m_p`` +
+       ``inertia/pointmass-location-{X,Y,Z}-inches[0]`` yazılır; ikinci
+       ``run_ic()`` çağrılır (W12.2: bilinçli ikinci run_ic — yalnız
+       cg_offset_m != 0 yolunda; cg=0 tek run_ic bayt-eşit kalır).
+    6. Doğrulama: toplam ağırlık ilk değerle ±0.02 lb içinde aynı olmalı
+       (tank −m_p, balast +m_p); ``inertia/cg-x-in`` hedeften ±0.05 in
+       içinde olmalı. Sapma → Türkçe ``RuntimeError`` (sessiz hata yok).
+
+    Dönüş: ``cg_trim_ballast_lbs``, ``cg_trim_x_in`` (uygulanamadıysa None),
+    ``fuel_tank_lbs`` (tanklarda kalan yakıt = fuel − m_p), ``weight_lbs``
+    (ikinci run_ic sonrası), ``target_cg_x_in``, ``cg_x_in`` (ölçülen).
+    """
+    weight_prop = "inertia/pointmass-weight-lbs[0]"
+    x_prop = "inertia/pointmass-location-X-inches[0]"
+    y_prop = "inertia/pointmass-location-Y-inches[0]"
+    z_prop = "inertia/pointmass-location-Z-inches[0]"
+    pm_initial = float(fdm.get_property_value(weight_prop))
+    if not math.isfinite(pm_initial) or abs(pm_initial) > 1e-6:
+        raise RuntimeError(
+            "W12.2 cg_trim pointmass[0] hazır değil: beklenen 0 lb, okunan "
+            f"{pm_initial!r} lb (varyant XML'inde ilk pointmass 'cg_trim' "
+            "olmalı — A3 W12.2 export)"
+        )
+    x_cg_before = float(fdm.get_property_value("inertia/cg-x-in"))
+    if not math.isfinite(x_cg_before):
+        raise RuntimeError(
+            f"W12.2 başlangıç CG okunamadı: inertia/cg-x-in={x_cg_before!r}"
+        )
+    m_p = min(CG_TRIM_BALLAST_MAX_LBS, fuel_lbs * 0.5)
+    if m_p < 1.0:
+        return {
+            "cg_trim_ballast_lbs": 0.0,
+            "cg_trim_x_in": None,
+            "fuel_tank_lbs": float(fuel_lbs),
+            "weight_lbs": float(weight_lbs),
+            "target_cg_x_in": None,
+            "cg_x_in": x_cg_before,
+        }
+    # Yakıt telafisi: önce dış tanklar (2,3), sonra iç tanklar (0,1); her
+    # çift yarı yarıya. m_p <= fuel/2 olduğundan kapasite yeterlidir.
+    r_ext = min(ext_fuel_lbs, m_p)
+    r_int = m_p - r_ext
+    int_new = int_fuel_lbs - r_int
+    ext_new = ext_fuel_lbs - r_ext
+    if int_new < -1e-9 or ext_new < -1e-9:  # pragma: no cover — savunma
+        raise RuntimeError(
+            "W12.2 cg_trim yakıt telafisi tank içeriğini negatife düşürdü: "
+            f"int={int_new:.3f} lb, ext={ext_new:.3f} lb, m_p={m_p:.3f} lb"
+        )
+    removed = (r_int / 2.0, r_int / 2.0, r_ext / 2.0, r_ext / 2.0)
+    moment_removed = 0.0
+    for index, amount in enumerate(removed):
+        x_tank = float(fdm.get_property_value(_tank_x_property(index)))
+        if not math.isfinite(x_tank):
+            raise RuntimeError(
+                f"W12.2 tank[{index}] X konumu okunamadı: {x_tank!r} in"
+            )
+        moment_removed += amount * x_tank
+    delta_in = float(delta_m) / M_PER_INCH
+    target_cg_x = x_cg_before - delta_in
+    x_p = (moment_removed - weight_lbs * delta_in) / m_p
+    new_contents = (int_new / 2.0, int_new / 2.0, ext_new / 2.0, ext_new / 2.0)
+    for index, amount in enumerate(new_contents):
+        fdm.set_property_value(
+            f"propulsion/tank[{index}]/contents-lbs", amount
+        )
+    fdm.set_property_value(weight_prop, m_p)
+    fdm.set_property_value(x_prop, x_p)
+    fdm.set_property_value(y_prop, 0.0)
+    fdm.set_property_value(z_prop, 0.0)
+    fdm.run_ic()  # ikinci run_ic: balast + yeni tank dağılımı ağırlığa işlenir
+    fdm.set_dt(DT)
+    weight_after = float(fdm.get_property_value("inertia/weight-lbs"))
+    cg_after = float(fdm.get_property_value("inertia/cg-x-in"))
+    if (
+        not math.isfinite(weight_after)
+        or abs(weight_after - weight_lbs) > CG_TRIM_WEIGHT_TOL_LBS
+    ):
+        raise RuntimeError(
+            "W12.2 cg_trim sonrası ağırlık korunmadı: önce "
+            f"{weight_lbs:.4f} lb, sonra {weight_after:.4f} lb (fark "
+            f"{weight_after - weight_lbs:+.4f} lb, tolerans "
+            f"±{CG_TRIM_WEIGHT_TOL_LBS} lb; balast {m_p:.2f} lb, tank yakıtı "
+            f"{fuel_lbs - m_p:.2f} lb)"
+        )
+    if not math.isfinite(cg_after) or abs(cg_after - target_cg_x) > CG_TRIM_CG_TOL_IN:
+        raise RuntimeError(
+            "W12.2 cg_trim CG hedefi tutmadı: hedef "
+            f"inertia/cg-x-in={target_cg_x:.4f} in (başlangıç "
+            f"{x_cg_before:.4f} in, cg_offset_m={float(delta_m):+.4f} m = "
+            f"{delta_in:+.4f} in), okunan {cg_after:.4f} in, sapma "
+            f"{cg_after - target_cg_x:+.4f} in (tolerans "
+            f"±{CG_TRIM_CG_TOL_IN} in)"
+        )
+    return {
+        "cg_trim_ballast_lbs": float(m_p),
+        "cg_trim_x_in": float(x_p),
+        "fuel_tank_lbs": float(fuel_lbs - m_p),
+        "weight_lbs": float(weight_after),
+        "target_cg_x_in": float(target_cg_x),
+        "cg_x_in": float(cg_after),
+    }
 
 
 def _positive_engine_count(value: Any) -> int | None:
@@ -2695,9 +2894,27 @@ def _setup_fdm(
     ``mass_delta_kg`` ile açıkça raporlanır. Stok yol (``variant is None``)
     hiç değişmez: ``DRY_LBS``, kırpım ve ``mass_real`` formülü aynıdır;
     ``mass_info`` ``None`` döner.
+
+    W12.2 ``cg_offset_m`` (varyant yolu): senaryo CG kayması metre olarak
+    fiziksel uygulanır (pozitif = CG İLERİ → yapısal X'te daha negatif;
+    ``target = x_cg − delta_m/0.0254``). Yakıttan ``m_p = min(800 lb,
+    fuel × 0.5)`` düşülüp sıfır-kütleli ``cg_trim`` pointmass'ine (indeks 0)
+    konur; balast X konumu moment dengesinden ``x_p = (M_rem − W·Δin)/m_p``
+    (``M_rem``: tanklardan çıkarılan yakıtın FDM tank X konumlarıyla momenti;
+    önce dış tanklar 2–3, sonra iç tanklar 0–1). Toplam ağırlık ``empty+fuel``
+    sabit kalır; ikinci ``run_ic`` sonrası ağırlık ±0.02 lb, CG ±0.05 in
+    doğrulanır (sapma → Türkçe ``RuntimeError``). ``cg_offset_m == 0`` →
+    hiçbir ek yazım/run_ic yoktur (``cg_trim`` 0 kalır; davranış bayt-eşit).
+    ``mass_info`` yeni alanları: ``cg_offset_m``, ``cg_trim_ballast_lbs``,
+    ``cg_trim_x_in`` (uygulanmadıysa None), ``fuel_tank_lbs`` (= fuel − m_p;
+    ``fuel_lbs`` balast dâhil eski anlamı korur). Stok f16 yolunda
+    (``variant is None``) geçerli sıfır-dışı ``cg_offset_m`` fiziksel olarak
+    uygulanamaz ve sessizce yok sayılır (üretim yolu varyanttır; stok geriye
+    uyum korunur).
     Dönen değerler: fdm, psi0, lat0, lon0, gerçek kütle (kg), kütle kesri
     [0,1], varyant kütle bilgisi (stokta None).
     """
+    cg_offset_m = _cg_offset_m(scenario)  # W12.2: doğrula (stokta yok sayılır)
     fdm = jsbsim.FGFDMExec(None)  # None = tekerleğin paket-içi veri kökü
     fdm.set_debug_level(0)  # model yükleyici dökümünü susturur
     if variant is None:
@@ -2752,6 +2969,28 @@ def _setup_fdm(
                 f"{expected_total_lbs:.2f} lb (boş {empty_lbs:.2f} + yakıt "
                 f"{fuel:.2f})"
             )
+        cg_trim_ballast_lbs = 0.0
+        cg_trim_x_in: float | None = None
+        fuel_tank_lbs = fuel
+        if cg_offset_m != 0.0:
+            # W12.2: CG kayması yalnız varyant yolunda ve sıfır-dışı değerde;
+            # ikinci run_ic yalnız burada çağrılır (cg=0 tek run_ic bayt-eşit).
+            cg_result = _apply_cg_trim(
+                fdm,
+                cg_offset_m,
+                weight_lbs=weight_lbs,
+                fuel_lbs=fuel,
+                int_fuel_lbs=int_fuel,
+                ext_fuel_lbs=ext_fuel,
+            )
+            weight_lbs = float(cg_result["weight_lbs"])
+            cg_trim_ballast_lbs = float(cg_result["cg_trim_ballast_lbs"])
+            cg_trim_x_in = cg_result["cg_trim_x_in"]
+            fuel_tank_lbs = float(cg_result["fuel_tank_lbs"])
+            # İkinci run_ic IC'yi yeniden uygular: konum/psi'yi tazele.
+            psi0 = float(fdm.get_property_value("attitude/psi-rad"))
+            lat0 = float(fdm.get_property_value("position/lat-gc-deg"))
+            lon0 = float(fdm.get_property_value("position/long-gc-deg"))
         mass_real = weight_lbs * 0.45359237
         clamp: str | None = None
         if raw_fuel_lbs < MIN_FUEL_LBS:
@@ -2769,6 +3008,10 @@ def _setup_fdm(
             "mass_delta_kg": mass_real - mass_kg,
             "mass_clamped": clamp is not None,
             "mass_clamp": clamp,
+            "cg_offset_m": float(cg_offset_m),
+            "cg_trim_ballast_lbs": cg_trim_ballast_lbs,
+            "cg_trim_x_in": cg_trim_x_in,
+            "fuel_tank_lbs": fuel_tank_lbs,
         }
     mass_frac = _clamp((mass_real - 8000.0) / (13900.0 - 8000.0), 0.0, 1.0)
     return fdm, psi0, lat0, lon0, mass_real, mass_frac, mass_info
@@ -3957,6 +4200,7 @@ def run_flight(
         if variant_mass is not None:
             # Varyantta toplam kütle senaryo mass_kg'a eşitlenir (boş ağırlık
             # JSBSim'den): kırpım olduysa gerçek toplam + neden açıkça burada.
+            cg_trim_x_raw = variant_mass.get("cg_trim_x_in")
             result["aircraft_variant"]["mass"] = {
                 "empty_mass_kg": round(float(variant_mass["empty_mass_kg"]), 2),
                 "empty_mass_lbs": round(float(variant_mass["empty_mass_lbs"]), 2),
@@ -3966,6 +4210,18 @@ def run_flight(
                 "mass_delta_kg": round(float(variant_mass["mass_delta_kg"]), 2),
                 "clamped": bool(variant_mass["mass_clamped"]),
                 "clamp": variant_mass["mass_clamp"],
+                # W12.2 CG kayması (varyant yolu; cg=0'da 0 / 0 / None / fuel)
+                "cg_offset_m": round(float(variant_mass.get("cg_offset_m", 0.0)), 4),
+                "cg_trim_ballast_lbs": round(
+                    float(variant_mass.get("cg_trim_ballast_lbs", 0.0)), 2
+                ),
+                "cg_trim_x_in": (
+                    None if cg_trim_x_raw is None else round(float(cg_trim_x_raw), 3)
+                ),
+                "fuel_tank_lbs": round(
+                    float(variant_mass.get("fuel_tank_lbs", variant_mass["fuel_lbs"])),
+                    2,
+                ),
             }
     if touchdown_block is not None:
         result["touchdown"] = touchdown_block

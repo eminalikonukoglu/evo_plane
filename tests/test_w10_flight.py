@@ -703,7 +703,12 @@ def test_wow_property_state_reader_and_clean_sensor_channel() -> None:
 def test_real_flight_wow_touchdown_grace_rollout_and_tas_speed_track(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """W12.1 gerçek uçuş: WOW teması (AGL > 5,6 ft), grace içi rollout, TAS-rampa RMS."""
+    """W12.2 gerçek uçuş: WOW teması (AGL > 5,6 ft), grace içi rollout, TAS-rampa RMS.
+
+    W12.2 fiziksel CG: m44-000015 cg +0,0126 m ve m44-000000 cg −0,05 m artık
+    uçuşa etki eder (pinler bu gerçek davranışa göre güncel; taban otopilot
+    m44-000015'te hard_landing G 3,0494 üretir — A2 sentezinin konusu).
+    """
     if importlib.util.find_spec("jsbsim") is None or importlib.util.find_spec(
         "aerosandbox"
     ) is None:
@@ -730,20 +735,24 @@ def test_real_flight_wow_touchdown_grace_rollout_and_tas_speed_track(
     assert hover["touchdown"]["timestamp"] > MISSION_END_S  # grace içinde temas
     assert hover["touchdown"]["agl_ft"] > flight_mod.TD_FLOAT_BAND_TOP_FT
     assert hover["touchdown"]["agl_ft"] > flight_mod.TD_TOUCHDOWN_AGL_FT
-    assert hover["touchdown"]["agl_ft"] == pytest.approx(5.843, abs=0.05)
-    assert hover["touchdown"]["vc_kt"] == pytest.approx(195.5, abs=0.6)
+    # W12.2 fiziksel CG (m44-000015 cg +0,0126 m) pini: AGL 5,789 ft (yine > 5,6
+    # ve > 5,70 float bandı üstü → WOW teması), vc 195,7 kt; taban otopilot bu
+    # cg'de hard_landing G 3,0494 üretir (sentezli otopilotun konusu).
+    assert hover["touchdown"]["timestamp"] == pytest.approx(764.73, abs=0.1)
+    assert hover["touchdown"]["agl_ft"] == pytest.approx(5.789, abs=0.05)
+    assert hover["touchdown"]["vc_kt"] == pytest.approx(195.7, abs=0.6)
     assert hover["crashed"] is False
-    assert hover["outcome"] == "full_success"
-    assert hover["landing_distance_m"] == pytest.approx(529.13, abs=5.0)
-    assert hover["max_g_land"] == pytest.approx(2.6188, abs=0.03)
-    assert hover["max_g_land"] <= 3.0
+    assert hover["outcome"] == "failure"
+    assert "hard_landing" in hover["reasons"]
+    assert hover["landing_distance_m"] == pytest.approx(530.28, abs=5.0)
+    assert hover["max_g_land"] == pytest.approx(3.0494, abs=0.05)
     # TAS (vt) − sürekli faz rampası ekseni: eski CAS/basamak ölçümünden farklı
     # ~81 kt; alt_track_rms_ft rampadan etkilenmez.
-    assert hover["speed_track_rms_kt"] == pytest.approx(81.133, abs=0.5)
-    assert hover["alt_track_rms_ft"] == pytest.approx(7524.34, abs=10.0)
+    assert hover["speed_track_rms_kt"] == pytest.approx(80.913, abs=0.5)
+    assert hover["alt_track_rms_ft"] == pytest.approx(7519.18, abs=10.0)
 
-    # m44-000000: temas 775,02 sn (760 sn görev sonu + grace); rollout ile
-    # landing_distance_m ~452 m (eski kesimde 0,0 kalıyordu), max_g_land ~1,94.
+    # m44-000000 (cg −0,05 m): temas 782,62 sn (760 sn görev sonu + grace); rollout
+    # ile landing_distance_m ~440 m, max_g_land 2,9478, td hızı 174,6 kt.
     base = run_flight(
         copy.deepcopy(scenarios[0]),
         copy.deepcopy(dict(DEFAULT_AUTOPILOT_DEF)),
@@ -752,13 +761,13 @@ def test_real_flight_wow_touchdown_grace_rollout_and_tas_speed_track(
     )
     _assert_w10_summary_contract(base)
     assert base["touchdown"] is not None
-    assert base["touchdown"]["timestamp"] == pytest.approx(775.02, abs=0.1)
+    assert base["touchdown"]["timestamp"] == pytest.approx(782.62, abs=0.1)
     assert base["touchdown"]["timestamp"] > MISSION_END_S
-    assert base["landing_distance_m"] == pytest.approx(452.07, abs=5.0)
-    assert base["max_g_land"] == pytest.approx(1.9438, abs=0.03)
+    assert base["landing_distance_m"] == pytest.approx(440.39, abs=5.0)
+    assert base["max_g_land"] == pytest.approx(2.9478, abs=0.03)
     assert base["outcome"] == "full_success"
-    assert base["speed_track_rms_kt"] == pytest.approx(79.829, abs=0.5)
-    assert base["alt_track_rms_ft"] == pytest.approx(7329.22, abs=10.0)
+    assert base["speed_track_rms_kt"] == pytest.approx(80.289, abs=0.5)
+    assert base["alt_track_rms_ft"] == pytest.approx(7341.03, abs=10.0)
 
 
 def test_baseline_flare_servo_filters_hdot_with_lpf() -> None:

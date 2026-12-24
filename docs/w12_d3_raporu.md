@@ -446,3 +446,29 @@ sentez ayar havuzunun genişletilmesi / güvenlik-farkındalı ön eleme + 8-sen
 7. **D2 seçim testleri:** `test_w12_d2_selection.py` kalibrasyona göre güncellendi (göreli G
    artık veto değil; koşullu hız tavanı); D2 raporundaki "D2 ölçümü" geçmiş kayıt olarak
    durur, güncel kural D3'tür (`SCORE_VERSION="w12-v1"` kaldı).
+
+## 7. W12.2 güncellemesi — KAPI 3 seed 47 tekrarı (koordinatör, 2026-12-24)
+
+W12.2 iniş odaklı düzeltme turu sonrası (ara kapı GEÇTİ: 5 otopilot × 40 uçuş = 198/200 tam,
+`artifacts/w12_2_ap_gate/w12_2_autopilot_gate.json`) KAPI 3 aynı eşiklerle tekrarlandı:
+`python -m orchestrator.cli run-gens --strategy w12 --n 5 --count 20 --seed 47 --root artifacts\w12_gate3_seed47_d32 --max-minutes 0`
+(3033,34 sn = 50,6 dk, çıkış 0; `artifacts/w12_gate3_seed47_d32/w12_report.json`).
+
+| Ölçüt | Şart | Ölçüm | Durum |
+|---|---|---|---|
+| Nesil / altyapı | 5 nesil, `errors == []` | 5/5 nesil, 0 hata, `stopped_reason="completed"` | GEÇTİ |
+| Güvenlik geçen finalist | ≥ %50 (10/20) | **5/20 = %25,0** (3/4, 1/4, 0/4, 1/4, 0/4) | **KALDI** |
+| Uçan farklı gövde | ≥ 10 | 21 | GEÇTİ |
+| Uçuş bütçesi | `flights_total ≤ flight_budget` | 1308/1308 (`base 500, fair_incumbent 400, attribution 100, prescreen 308, confirm 0`) | GEÇTİ |
+| Terfi | — | 0 terfi (şampiyon gen_000 tabanı 6400 kg) | — |
+
+Sentez tohumları/yapıları: 1040 base, 1041 cascade_vs+flare_hddot+speed_accel, 1042 aynı,
+1043 rate_pi, 1044 low_alt_guard+speed_accel. Adil taban (şampiyon gövde + aynı AP) 388/400
+tam; aday gövde uçuşları 362/400 tam: 26 partial (25 `no_touchdown_float`, 1 `goaround_abort`),
+12 failure (5 `hard_landing`, 7 `crash`: 6 `early_touch`, 1 `nz>9`). Vetolar:
+`temas_hizi_hatasi` 13 (hepsi `touchdown_drop`; medyan |hata| 11,6–14,5 kt ≤ 15 kt; aday temas
+oranı 0,80–0,95 vs adil 1,00), `crash_artisi` 7; `hard_landing_artisi` 0, `inis_g_ihlali` 0,
+`hiz_takibi_yetersiz` 0. **Önceki koşularla karşılaştırma:** %35 → %45 → %0 → **%25**; hard
+landing ve pas geçme vetoları sıfırlandı, kalan engel aday gövdenin taban-gövde otopilotuyla
+iniş uyumu (float + erken temas kazaları). Eşikler gevşetilmedi; D4 başlatılmadı. Ayrıntı
+`docs/w12_2_inceleme_duzeltme_raporu.md` §4.3.

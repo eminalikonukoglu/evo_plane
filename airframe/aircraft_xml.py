@@ -1340,7 +1340,14 @@ def _metrics_lines(ctx: dict[str, Any]) -> list[str]:
 
 
 def _mass_balance_lines(ctx: dict[str, Any]) -> list[str]:
-    """``<mass_balance>``: atalet, ``emptywt`` (boş gövde payı), CG, payload."""
+    """``<mass_balance>``: atalet, ``emptywt`` (boş gövde payı), CG, cg_trim, payload.
+
+    W12.2: her zaman sıfır-kütleli ``cg_trim`` pointmass'i **ilk** sırada yazılır
+    (JSBSim indeksi 0) — senaryo ``cg_offset_m`` kayması A1 ``flight.py``'de
+    ``inertia/pointmass-weight-lbs[0]`` + ``inertia/pointmass-location-X-inches[0]``
+    ile fiziksel uygulanır. Payload pointmass'i (varsa) ondan sonra gelir.
+    Ağırlık 0 olduğundan kütle muhasebesi (emptywt + Σ pointmass) değişmez.
+    """
     mass_info = ctx["mass"]
     placed = ctx["placed"]
     inertia = mass_info["inertia_slug_ft2"]
@@ -1356,6 +1363,13 @@ def _mass_balance_lines(ctx: dict[str, Any]) -> list[str]:
         f'    <emptywt unit="LBS"> {_fmt(mass_info["emptywt_lbs"], 3)} </emptywt>',
     ]
     lines += _loc_lines("CG", x_cg_in, 0.0, 0.0)
+    # W12.2: sıfır-kütleli trim pointmass'i — ilk pointmass (JSBSim indeksi 0).
+    lines += [
+        '    <pointmass name="cg_trim">',
+        '      <weight unit="LBS"> 0.000 </weight>',
+    ]
+    lines += _loc_lines("cg_trim_loc", 0.0, 0.0, 0.0, indent="      ")
+    lines.append("    </pointmass>")
     if mass_info["payload_kg"] > 0.0:
         payload_x_in = x_cg_in - float(ctx["payload_station_m"]) * _IN_PER_M
         lines += [
@@ -2781,7 +2795,21 @@ def verify_generated_variant(report: dict[str, Any]) -> bool:
         "mass_balance emptywt + pointmass == empty_kg (lbs)",
     )
     payload_info = report.get("payload")
+    pointmass_nodes = mb.findall("pointmass")
+    if not pointmass_nodes or pointmass_nodes[0].get("name") != "cg_trim":
+        raise ValueError(
+            "mass_balance: pointmass[0] cg_trim olmalı (W12.2 sıfır-kütle trim "
+            "pointmass'i; JSBSim indeksi 0)"
+        )
+    cg_trim_weight = _node_number(
+        pointmass_nodes[0].find("weight"), "mass_balance/cg_trim/weight"
+    )
+    _close(cg_trim_weight, 0.0, 1e-9, "mass_balance cg_trim ağırlığı")
     if float(mb_info["payload_kg"]) > 0.0:
+        if [node.get("name") for node in pointmass_nodes] != ["cg_trim", "payload-bay"]:
+            raise ValueError(
+                "mass_balance: pointmass sırası [cg_trim, payload-bay] olmalı"
+            )
         payload_nodes = mb.findall("pointmass[@name='payload-bay']")
         if len(payload_nodes) != 1:
             raise ValueError("mass_balance: payload-bay pointmass yok/çoklu")
@@ -2793,8 +2821,8 @@ def verify_generated_variant(report: dict[str, Any]) -> bool:
         )
         if payload_info is None:
             raise ValueError("rapor payload_kg>0 iken payload bloğu yok")
-    elif mb.findall("pointmass"):
-        raise ValueError("payload_kg=0 iken <pointmass> beklenmezdi")
+    elif [node.get("name") for node in pointmass_nodes] != ["cg_trim"]:
+        raise ValueError("payload_kg=0 iken yalnız cg_trim <pointmass> beklenir")
     cg_loc = mb.find("location[@name='CG']")
     if cg_loc is None or cg_loc.get("unit") != "IN":
         raise ValueError("mass_balance/CG: location (IN birimli) yok")

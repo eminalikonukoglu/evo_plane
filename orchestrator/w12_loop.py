@@ -26,26 +26,44 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
    küçük gen jitter'ı (``JITTER_SIGMA`` = 0.03) ile BİR kez yeniden önerilir;
    hâlâ çakışıyorsa ``duplicate_fingerprint`` ile elenir (uçmaz; farklı gövde
    sayısını korur).
-2. **Sentez — ORTAK havuz (nesil içi karşılaştırılabilir objective)** — kalan
-   her adaya ``synthesize_autopilot(cand_def, DEFAULT_AUTOPILOT_DEF,
-   seed=synth_seed)``; **``synth_seed = 1000 + g + 10·offset``** (``offset =
-   base_seed mod 43``; D3.1 tohum ofseti). Varsayılan ``base_seed=43`` → ofset
-   0 → ``1000 + g``; ör. 47 → ofset 4 → ``1040 + g`` (A2 ayar havuzu
-   ``1000 + (seed mod 1000)`` = 1040–1044). Nesil içinde TÜM adaylar için AYNI
-   tohum; değerlendirme (``1500 + g + 5·offset``) ve onay (``5000 + 15·g +
-   2·offset``) tohumlarıyla çakışmaz; en büyük sentez tohumu 1486 ≤ 1999.
-   **Gerekçe (KAPI 3 düzeltmesi):**
-   eski aday başına ``(g·40 + j·3) mod 300`` tohumu her adaya FARKLI ayar
-   senaryosu veriyordu — kolay havuzda düşük ``objective`` alan aday finalist
-   oluyordu; ortak havuzda objective'ler kıyaslanabilir. Varsayılan iş parçacığı:
-   ``ProcessPoolExecutor``; işçi sayısı ``resolve_synth_workers()`` =
-   ``W12_SYNTH_WORKERS`` / ``EVO_WORKERS`` / ``min(8, max(1, cpu−4))`` (RAM
-   güvenliği için **≤ 8**). ``synth_workers=1`` ya da ``synthesize_fn`` verilirse
-   süreç havuzu açılmaz (seri, test dostu). ``not ok`` → ``synth_failed``.
+2. **Sentez — TABAN GÖVDE, nesil başına TEK sentez (W12.2)** — ekrandan geçen
+   (``screened``) en az 1 aday varsa nesil içinde **BİR KEZ**
+   ``synthesize_autopilot(base_def, DEFAULT_AUTOPILOT_DEF, seed=synth_seed)``
+   çağrılır: ``base_def = _default_base_aircraft_def()`` =
+   ``default_aircraft_definition().to_dict()`` (**TABAN GÖVDE**; adayın
+   ``aircraft_def``'i sentez girdisi DEĞİLDİR), ``synth_seed =
+   1000 + g + 10·offset`` (``offset = base_seed mod 43``; 43 → ``1000 + g``,
+   47 → ``1040 + g``; A2 ayar havuzu ``1000 + (seed mod 1000)``). Çağrı
+   **seridir** (ana süreç) — A2'nin
+   tam görev sentezi kendi içinde uçuşları koşar; dış ``ProcessPoolExecutor``
+   kullanılmaz (``synth_workers`` / ``W12_SYNTH_WORKERS`` API'de geriye uyum
+   için durur, sentezde kullanılmaz; ``_synthesis_worker`` /
+   ``_synthesize_entries`` yardımcıları da geriye uyum için modülde kalır).
+   ``synthesize_fn`` enjeksiyonu bu TEK çağrıda kullanılır. Sonuç
+   ``_normalize_synthesis`` ile normalize edilir; TÜM screened adaylar aynı
+   sentez kaydını (``candidate["synthesis"]`` ayrı kopya), aynı
+   ``autopilot_def``'i (ayrı kopya) ve ``autopilot_source = "base_airframe"``
+   alanını paylaşır → ``fair_incumbent`` (şampiyon gövde + aynı AP) tamamen
+   aynı-otopilot kıyası olur. **Gerekçe (W12.2 kullanıcı bulgusu):** otopilot
+   aday gövdeye özel sentezlendiğinde taban gövdeye genelleşmiyor, aynı taban
+   gövde seçilen ayara göre 20 uçuşta 5–20 tam başarı veriyordu; otopilot
+   yalnız taban gövdede geniş havuzlu tam görev uçuşlarıyla ayarlanır. Ortak
+   sentez ``not ok`` ise screened TÜM adaylar ``synth_failed`` olur
+   (``synth_ok = 0, synth_failed = n_screened``), ``errors``'a TEK kayıt
+   yazılır (``config = "base"``). ``candidates_synthesized`` olayı
+   ``airframe="base"``, ``synthesis_airframe_fingerprint``,
+   ``autopilot_source="base_airframe"``, ``synth_calls`` (0/1), ``synth_seed``
+   taşır. Nesil kaydında üst düzey ``autopilot_source`` + ``synthesis`` özeti
+   (tek çağrı) bulunur. Eski aday başına ``(g·40 + j·3) mod 300`` tohumu KAPI 3
+   düzeltmesiyle kaldırılmıştı; ortak havuz korunur. Tohum bantları ayrık:
+   sentez 1000–1486, değerlendirme 1500–1776, ön eleme 1800–1992, onay
+   5000–5999.
 3. **Uçuş ön elemesi (pre-screen) — finalist seçimi tam görev kanıtıyla** —
-   sentezi ``ok`` TÜM adaylar (≤ 16) için aynı değerlendirme havuzunun ilk
-   ``PRESCREEN_SCENARIOS`` (4) senaryosu (``gen_mission_scenarios(count,
-   eval_seed)[:4]``; ``eval_seed = 1500 + g + 5·offset``) tam görev slim
+   sentezi ``ok`` TÜM adaylar (≤ 16) için **değerlendirme havuzundan AYRI**
+   ``PRESCREEN_SCENARIOS`` (4) senaryosu (``gen_mission_scenarios(4,
+   prescreen_seed)``; **``prescreen_seed = 1800 + g + 3·offset``** — D3.2
+   sızıntı düzeltmesi: eskiden eval havuzunun ilk 4 senaryosu kullanılıyordu,
+   adaylar sonra puanlandıkları havuzun ilk 4'üyle seçiliyordu) tam görev slim
    uçuşlarıyla koşulur (``use_twin_commands=True``, telemetri/snapshot yok).
    Varsayılan ``_prescreen_candidates``: havuz öncesi her aday için
    ``prepare_aircraft_variant`` seri çağrılır (varyantlar sentezden zaten
@@ -60,7 +78,11 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
    açılmaz. Aday kaydı: ``prescreen = {flights, full, partial, failure,
    crash_count, hard_landing_count, full_rate, scenario_ids,
    scenarios_expected, error}``; ``full_rate = full / scenarios_expected``
-   (eksik/boş satır full sayılmaz). Bütçe: ``flight_budget_breakdown
+   (eksik/boş satır full sayılmaz). Rapor/olay: nesil kaydında
+   ``prescreen_seed`` (tohum) ve ``eval_seed`` AYRI alanlar; ön eleme kaydı
+   ``prescreen.seed = prescreen_seed``, ``prescreen.eval_seed = eval_seed``;
+   ``prescreen.scenario_ids = m{prescreen_seed}-...``; ``count`` ön eleme
+   senaryo sayısını etkilemez (hep 4). Bütçe: ``flight_budget_breakdown
    ["prescreen"]`` = ``n_ok × 4`` (gerçek koşulan satır sayısı
    ``flights_total``'a girer).
 4. **Finalistler (4) — yeni sıra** — sentezi ``ok`` adaylar arasında
@@ -73,8 +95,9 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
    senaryoda 3 full + 13 no_touchdown_float); önce tam görevde kaza/sert iniş
    yapmayanlar, sonra en çok full verenler, sonra segment objective'i gelir.
 5. **Değerlendirme uçuşları — ADİL kıyas (D3.1)** — ``eval_seed = 1500 + g +
-   5·offset`` (1000–1999 bandı); ``gen_mission_scenarios(count, eval_seed)`` bir
-   kez üretilir (CRN; ilk 4 senaryosu ön elemede kullanılır). Şampiyon = o an
+   5·offset``; ``gen_mission_scenarios(count, eval_seed)`` bir kez üretilir
+   (CRN; yalnız değerlendirme/fair/atıf havuzu — ön eleme AYRI tohum
+   havuzunda, ``prescreen_seed``). Şampiyon = o an
    mevcut ``(aircraft_def, autopilot_def)``; ilk nesil
    ``default_aircraft_definition()`` + ``DEFAULT_AUTOPILOT_DEF``. Aynı havuzda
    ``run0.run_generation(..., use_twin_commands=True, write_telemetry=False,
@@ -146,14 +169,17 @@ Uçuş bütçesi (nesil başına; varsayılan ``count=20``)
 beş kalemi taşır (``base, fair_incumbent, attribution, prescreen, confirm``);
 eski state'lerde eksik alanlar (``prescreen`` / ``fair_incumbent``) 0 okunur.
 
-Tohum ofseti (D3.1)
--------------------
+Tohum ofseti (D3.1; D3.2 ön eleme ayrık bandı)
+----------------------------------------------
 ``offset = base_seed mod 43`` (43 → 0: tüm eski tohumlar birebir korunur;
 47 → 4): ``synth_seed_for(g, i, base_seed) = 1000 + g + 10·offset``;
 ``eval_seed_for(g, base_seed) = 1500 + g + 5·offset``;
+**``prescreen_seed_for(g, base_seed) = 1800 + g + 3·offset``** (D3.2: ön eleme
+değerlendirme havuzundan ayrı; 43 → 1800+g, 47 → 1812+g, en büyük 1992);
 ``confirm_seed_for(g, base_seed) = 5000 + 15·g + 2·offset`` (+7 ikinci 250).
-Onay tohum bandı üst sınırı 5999 → ``max_generations_for_seed(base_seed)``
-(ofset 0: 67; ofset 4: 66).
+Bantlar ayrık: sentez 1000–1486 · değerlendirme 1500–1776 · ön eleme 1800–1992
+· onay 5000–5999. Onay tohum bandı üst sınırı 5999 →
+``max_generations_for_seed(base_seed)`` (ofset 0: 67; ofset 4: 66).
 
 Uygunluk (fitness) sabitleri (küçük iyi; D3.1 farklılaştırma)
 -------------------------------------------------------------
@@ -253,6 +279,7 @@ __all__ = [
     "JITTER_SIGMA",
     "MAX_STEP",
     "PRESCREEN_SCENARIOS",
+    "PRESCREEN_SEED_OFFSET_STRIDE",
     "PRESCREEN_TASK_TIMEOUT_S",
     "STOP_BASE_FAILED",
     "STOP_COMPLETED",
@@ -269,6 +296,8 @@ __all__ = [
     "W12_GENE_KEYS",
     "W12_LAYOUT",
     "W12_MAX_GENERATIONS",
+    "W12_PRESCREEN_SEED_BASE",
+    "W12_PRESCREEN_SEED_MAX",
     "W12_REPORT_FILENAME",
     "W12_SEED_OFFSET_MOD",
     "W12_STATE_FILENAME",
@@ -287,6 +316,7 @@ __all__ = [
     "eval_seed_for",
     "genes_from_definition",
     "max_generations_for_seed",
+    "prescreen_seed_for",
     "resolve_synth_workers",
     "run_w12_generations",
     "seed_offset_for",
@@ -354,8 +384,10 @@ W12_SEED_OFFSET_MOD: int = 43
 
 SYNTH_SEED_OFFSET_STRIDE: int = 10
 EVAL_SEED_OFFSET_STRIDE: int = 5
+PRESCREEN_SEED_OFFSET_STRIDE: int = 3
 CONFIRM_SEED_OFFSET_STRIDE: int = 2
-#: Ofset başına tohum kayması: sentez +10, değerlendirme +5, onay +2 (D3.1).
+#: Ofset başına tohum kayması: sentez +10, değerlendirme +5, ön eleme +3,
+#: onay +2 (D3.1; ön eleme D3.2'de ayrı banda alındı).
 
 W12_SYNTH_SEED_BASE: int = 1000
 W12_SYNTH_SEED_MIN: int = 1000
@@ -365,9 +397,11 @@ W12_SYNTH_SEED_MIN: int = 1000
 #: aşağıda (W12_MAX_GENERATIONS ve ofset moduna göre) hesaplanır (= 1486).
 
 PRESCREEN_SCENARIOS: int = 4
-#: Uçuş ön elemesi: her sentez-ok aday için değerlendirme havuzunun ilk 4
-#: senaryosu (aynı ``eval_seed``) tam görev slim uçuşu; finalist sırası bu
-#: kanıta dayanır (``prescreen`` kırılımı ``n_ok × 4`` uçuş).
+#: Uçuş ön elemesi: her sentez-ok aday için AYRI tohum havuzundan
+#: (``prescreen_seed = 1800 + g + 3·ofset``) 4 senaryo tam görev slim uçuşu;
+#: finalist sırası bu kanıta dayanır (``prescreen`` kırılımı ``n_ok × 4`` uçuş).
+#: D3.2 sızıntı düzeltmesi: değerlendirme havuzunun (``eval_seed``) ilk 4'ü
+#: KULLANILMAZ; ``count`` ile ön eleme senaryo sayısı ilişkisi yoktur (hep 4).
 
 PRESCREEN_TASK_TIMEOUT_S: float = 180.0
 #: Ön eleme havuzunda tek ``(aday, senaryo)`` görevi için bekleme sınırı (sn);
@@ -378,8 +412,13 @@ W12_SYNTH_WORKERS_MAX: int = 8
 #: Sentez süreç havuzu üst sınırı (RAM güvenliği; ~0,4–0,6 GB/işçi).
 
 W12_EVAL_SEED_BASE: int = 1500
-#: Değerlendirme tohumu ``1500 + g + 5·ofset`` (ayar/eleme bandı 1000–1999).
-#: 43 → 1500 + g; 47 → 1520 + g; en büyük (g=66, ofset 42) 1776 ≤ 1999.
+#: Değerlendirme tohumu ``1500 + g + 5·ofset`` (değerlendirme bandı 1500–1776).
+#: 43 → 1500 + g; 47 → 1520 + g; en büyük (g=66, ofset 42) 1776 ≤ 1799.
+
+W12_PRESCREEN_SEED_BASE: int = 1800
+#: Ön eleme havuzu tohumu ``1800 + g + 3·ofset`` (D3.2; ön eleme bandı
+#: 1800–1992, değerlendirme 1500–1776 ve onay 5000+ ile çakışmaz). 43 →
+#: 1800 + g; 47 (ofset 4) → 1812 + g; en büyük (g=66, ofset 42) 1992 ≤ 1999.
 
 W12_CONFIRM_SEED_BASE: int = 5000
 W12_CONFIRM_SEED_STRIDE: int = 15
@@ -404,6 +443,14 @@ W12_SYNTH_SEED_MAX: int = (
 )
 #: Sentez tohumu üst sınırı: 1000 + 66 + 42·10 = 1486 (A2 havuzu da 1000–1486;
 #: değerlendirme tohumları 1500+ ile çakışmaz).
+
+W12_PRESCREEN_SEED_MAX: int = (
+    W12_PRESCREEN_SEED_BASE
+    + (W12_MAX_GENERATIONS - 1)
+    + (W12_SEED_OFFSET_MOD - 1) * PRESCREEN_SEED_OFFSET_STRIDE
+)
+#: Ön eleme tohumu üst sınırı: 1800 + 66 + 42·3 = 1992 (değerlendirme 1500–1776,
+#: sentez 1000–1486 ve onay 5000–5999 ile çakışmaz; hepsi ayrık).
 
 # --------------------------------------------------------------- genom kutusu
 
@@ -533,9 +580,36 @@ def seed_offset_for(base_seed: int = DEFAULT_BASE_SEED) -> int:
 
 
 def eval_seed_for(generation: int, base_seed: int = DEFAULT_BASE_SEED) -> int:
-    """Değerlendirme havuzu tohumu: ``1500 + g + 5·ofset`` (1000–1999 bandı)."""
+    """Değerlendirme havuzu tohumu: ``1500 + g + 5·ofset`` (1500–1776 bandı)."""
     offset = seed_offset_for(base_seed)
     return int(W12_EVAL_SEED_BASE + int(generation) + offset * EVAL_SEED_OFFSET_STRIDE)
+
+
+def prescreen_seed_for(generation: int, base_seed: int = DEFAULT_BASE_SEED) -> int:
+    """Ön eleme havuzu tohumu: ``1800 + g + 3·ofset`` (ayrı havuz; 1800–1992).
+
+    D3.2 sızıntı düzeltmesi: ön eleme senaryoları değerlendirme havuzundan
+    (``eval_seed_for``) DEĞİL, ayrı tohum bandından çekilir. ``base_seed=43``
+    (ofset 0) → ``1800 + g``; ör. 47 (ofset 4) → ``1812 + g``; en büyük
+    (g=66, ofset 42) 1992 ≤ 1999. Sentez 1000–1486, değerlendirme 1500–1776
+    ve onay 5000–5999 bantlarından ayrıktır.
+
+    Raises:
+        ValueError: Tohum 1800–1992 bandı dışına çıkarsa ya da ``base_seed``
+            geçersizse.
+    """
+    offset = seed_offset_for(base_seed)
+    seed = int(
+        W12_PRESCREEN_SEED_BASE
+        + int(generation)
+        + offset * PRESCREEN_SEED_OFFSET_STRIDE
+    )
+    if not W12_PRESCREEN_SEED_BASE <= seed <= W12_PRESCREEN_SEED_MAX:
+        raise ValueError(
+            f"ön eleme tohumu {seed} {W12_PRESCREEN_SEED_BASE}–{W12_PRESCREEN_SEED_MAX} "
+            f"bandı dışında (nesil {generation}, base_seed {base_seed})"
+        )
+    return seed
 
 
 def confirm_seed_for(generation: int, base_seed: int = DEFAULT_BASE_SEED) -> int:
@@ -1032,6 +1106,9 @@ def _screen_candidate(
 def resolve_synth_workers(synth_workers: int | None = None) -> int:
     """Sentez süreç havuzu işçi sayısını çözer (1 … ``W12_SYNTH_WORKERS_MAX``=8).
 
+    Not (W12.2): sentez taban gövde için nesil başına tek ve seri çağrıdır;
+    bu çözümleyici API/ortam değişkeni doğrulaması geriye uyum için korunur.
+
     Öncelik: açık ``synth_workers`` → ``W12_SYNTH_WORKERS`` ortam değişkeni →
     ``resolve_workers()`` (``EVO_WORKERS`` ya da ``max(1, cpu−4)``). Sonuç her
     durumda 8 ile sınırlanır (RAM güvenliği: sentez işçisi ~0,4–0,6 GB). 1
@@ -1179,6 +1256,10 @@ def _synthesize_entries(
     aksi halde ``ProcessPoolExecutor`` (en fazla ``min(synth_workers, aday)``
     işçi). Sonuçlar aday sırasıyla toplanır (süreç tamamlanma sırası sonucu
     etkilemez).
+
+    Geriye uyum (W12.2): döngü artık aday başına sentez çağırmaz; sentez
+    taban gövde için nesil başına TEK ve seri çağrıdır (``_call_synthesis``).
+    Bu yardımcı ve ``_synthesis_worker`` eski testler/çağıranlar için korunur.
     """
     results: dict[int, dict[str, Any]] = {}
     if not entries:
@@ -1626,7 +1707,11 @@ def _candidate_fitness(
 
 
 def _default_base_aircraft_def() -> dict[str, Any]:
-    """Gen 0 şampiyon tanımı: ``default_aircraft_definition().to_dict()`` (D1 fallback)."""
+    """Taban gövde tanımı: ``default_aircraft_definition().to_dict()`` (D1 fallback).
+
+    Gen 0 şampiyonunun tanımıdır; W12.2'den itibaren sentez HER ZAMAN bu
+    taban gövdeyle çağrılır (adayın ``aircraft_def``'i sentez girdisi değil).
+    """
     from airframe.definition import default_aircraft_definition
 
     return copy.deepcopy(default_aircraft_definition().to_dict())
@@ -2582,6 +2667,7 @@ class _W12Loop:
         """Tek nesli yürütür ve rapor kaydını döndürür (durumu günceller)."""
         gen_t0 = time.perf_counter()
         eval_seed = eval_seed_for(generation, self.base_seed)
+        prescreen_seed = prescreen_seed_for(generation, self.base_seed)
         confirm_seed_for(generation, self.base_seed)  # tohum bandı doğrulaması
         gen_dir = self.root / "artifacts" / "w12" / f"gen_{generation:03d}"
         gen_dir.mkdir(parents=True, exist_ok=True)
@@ -2609,6 +2695,7 @@ class _W12Loop:
             {
                 "generation": f"{generation:03d}",
                 "eval_seed": str(eval_seed),
+                "prescreen_seed": str(prescreen_seed),
                 "count": str(self.count),
                 "champion_generation": f"{int(champ_before.get('generation', 0)):03d}",
                 "champion_fingerprint": str(champ_before.get("fingerprint", ""))[:16],
@@ -2642,6 +2729,7 @@ class _W12Loop:
                 "parent_fingerprint": spec.get("parent_fingerprint"),
                 "archive_fill": spec.get("archive_fill"),
                 "stage": "",
+                "autopilot_source": None,
                 "is_finalist": False,
                 "flown": False,
                 "promising": False,
@@ -2799,38 +2887,35 @@ class _W12Loop:
             )
         self.seen_aircraft_fps = seen_list
 
-        # ---- 2) sentez (paralel süreç havuzu; test dostu seri yol) -----------
-        synth_entries = [
-            {
-                "index": candidate["index"],
-                "aircraft_def": candidate["aircraft_def"],
-                "synth_seed": candidate["synth_seed"],
-            }
-            for candidate in candidates
-            if candidate["stage"] == "screened"
+        # ---- 2) sentez — TABAN GÖVDE, nesil başına TEK sentez (W12.2) --------
+        # Otopilot aday gövdeye değil TABAN GÖVDEYE (default_aircraft_definition)
+        # ayarlanır; screened en az 1 aday varsa nesil başına BİR kez seri
+        # çağrılır ve TÜM screened adaylar aynı AP'yi/sentez kaydını paylaşır.
+        screened_cands = [
+            candidate for candidate in candidates if candidate["stage"] == "screened"
         ]
+        base_aircraft = _default_base_aircraft_def()
+        base_airframe_fp = aircraft_fingerprint(base_aircraft)
+        synth_seed_generation = synth_seed_for(generation, 0, self.base_seed)
         base_autopilot = _default_autopilot_def()
         t_phase = time.perf_counter()
-        synth_results = _synthesize_entries(
-            synth_entries,
-            base_autopilot=base_autopilot,
-            synth_workers=self.synth_workers,
-            synthesize_fn=self.synthesize_fn,
-        )
+        synth_call_count = 0
+        synthesis_result: dict[str, Any] | None = None
+        if screened_cands:
+            synth_call_count = 1
+            synthesis_result = _call_synthesis(
+                base_aircraft,
+                base_autopilot,
+                synth_seed_generation,
+                synthesize_fn=self.synthesize_fn,
+            )
         timings["synth_s"] = time.perf_counter() - t_phase
         synth_ok = 0
         synth_failed = 0
-        for candidate in candidates:
-            if candidate["stage"] != "screened":
-                continue
-            result = synth_results.get(int(candidate["index"]))
-            if result is None:
-                result = _normalize_synthesis(
-                    {"ok": False, "reasons": ["sentez sonucu yok"]},
-                    candidate["synth_seed"],
-                )
-            candidate["synthesis"] = {
-                key: result[key]
+        shared_synthesis: dict[str, Any] | None = None
+        if synthesis_result is not None:
+            shared_synthesis = {
+                key: synthesis_result[key]
                 for key in (
                     "ok",
                     "method",
@@ -2843,30 +2928,73 @@ class _W12Loop:
                     "error",
                 )
             }
-            if result["ok"]:
-                candidate["autopilot_def"] = result["autopilot_def"]
-                candidate["autopilot_method"] = result["method"]
-                candidate["stage"] = "synthesized"
-                synth_ok += 1
-            else:
-                candidate["stage"] = STAGE_SYNTH_FAILED
-                synth_failed += 1
-                if result.get("error"):
-                    self.errors.append(
-                        {
-                            "generation": int(generation),
-                            "stage": "synthesis",
-                            "config": candidate["candidate_id"],
-                            "error": str(result["error"]),
-                        }
+            if synthesis_result.get("ok"):
+                for candidate in screened_cands:
+                    candidate["synthesis"] = copy.deepcopy(shared_synthesis)
+                    candidate["autopilot_def"] = copy.deepcopy(
+                        synthesis_result["autopilot_def"]
                     )
+                    candidate["autopilot_method"] = synthesis_result.get("method")
+                    candidate["autopilot_source"] = "base_airframe"
+                    candidate["stage"] = "synthesized"
+                    synth_ok += 1
+            else:
+                error_text = str(synthesis_result.get("error") or "").strip()
+                if not error_text:
+                    error_text = "; ".join(
+                        str(reason)
+                        for reason in (synthesis_result.get("reasons") or [])[:3]
+                    ) or "ortak sentez başarısız"
+                self.errors.append(
+                    {
+                        "generation": int(generation),
+                        "stage": "synthesis",
+                        "config": "base",
+                        "error": error_text,
+                    }
+                )
+                for candidate in screened_cands:
+                    candidate["synthesis"] = copy.deepcopy(shared_synthesis)
+                    candidate["autopilot_source"] = "base_airframe"
+                    candidate["stage"] = STAGE_SYNTH_FAILED
+                    synth_failed += 1
+        synthesis_summary = {
+            "autopilot_source": "base_airframe",
+            "airframe": "base",
+            "airframe_fingerprint": base_airframe_fp,
+            "seed": int(synth_seed_generation),
+            "calls": int(synth_call_count),
+            "eligible": len(screened_cands),
+            "ok": int(synth_ok),
+            "failed": int(synth_failed),
+            "method": (
+                synthesis_result.get("method")
+                if synthesis_result is not None and synthesis_result.get("ok")
+                else None
+            ),
+            "objective_selected": (
+                synthesis_result.get("objective_selected")
+                if synthesis_result is not None and synthesis_result.get("ok")
+                else None
+            ),
+            "reasons": (
+                list(synthesis_result.get("reasons") or [])[:6]
+                if synthesis_result is not None
+                else []
+            ),
+        }
         self._emit(
             "candidates_synthesized",
             {
                 "generation": f"{generation:03d}",
-                "eligible": str(len(synth_entries)),
+                "eligible": str(len(screened_cands)),
                 "ok": str(synth_ok),
                 "failed": str(synth_failed),
+                "airframe": "base",
+                "synthesis_airframe_fingerprint": base_airframe_fp,
+                "autopilot_source": "base_airframe",
+                "synth_seed": str(synth_seed_generation),
+                "synth_calls": str(synth_call_count),
                 "workers": str(self.synth_workers),
                 "wall_s": f"{timings['synth_s']:.2f}",
             },
@@ -2876,7 +3004,12 @@ class _W12Loop:
         from scenarios.mission import gen_mission_scenarios
 
         eval_scenarios = gen_mission_scenarios(int(self.count), int(eval_seed))
-        prescreen_scenarios = [dict(item) for item in eval_scenarios[:PRESCREEN_SCENARIOS]]
+        # D3.2 sızıntı düzeltmesi: ön eleme AYRI tohum havuzundan (prescreen_seed;
+        # 1800 + g + 3·ofset) 4 senaryo — eval havuzunun ilk 4'ü DEĞİL; count'tan
+        # bağımsız hep 4 senaryo.
+        prescreen_scenarios = gen_mission_scenarios(
+            PRESCREEN_SCENARIOS, int(prescreen_seed)
+        )
         synthesized_cands = [
             candidate for candidate in candidates if candidate["stage"] == "synthesized"
         ]
@@ -2958,6 +3091,7 @@ class _W12Loop:
                 "generation": f"{generation:03d}",
                 "n": str(len(synthesized_cands)),
                 "scenarios": str(len(prescreen_scenarios)),
+                "prescreen_seed": str(prescreen_seed),
                 "flights": str(prescreen_flights_total),
                 "full": str(prescreen_full_total),
                 "budget": str(len(synthesized_cands) * len(prescreen_scenarios)),
@@ -2967,6 +3101,8 @@ class _W12Loop:
         prescreen_record = {
             "candidates": len(synthesized_cands),
             "scenarios": len(prescreen_scenarios),
+            "seed": int(prescreen_seed),
+            "eval_seed": int(eval_seed),
             "scenario_ids": [str(item.get("scenario_id")) for item in prescreen_scenarios],
             "flights": int(prescreen_flights_total),
             "full": int(prescreen_full_total),
@@ -3021,6 +3157,7 @@ class _W12Loop:
                 "status": status,
                 "base_failed": bool(base_failed),
                 "eval_seed": int(eval_seed),
+                "prescreen_seed": int(prescreen_seed),
                 "count": int(self.count),
                 "wall_s": round(time.perf_counter() - gen_t0, 3),
                 "timings": {key: round(value, 3) for key, value in timings.items()},
@@ -3039,6 +3176,8 @@ class _W12Loop:
                 "candidates": [_candidate_record(item) for item in candidates],
                 "counts": _generation_counts(candidates, finalist_cands, synth_ok, synth_failed),
                 "prescreen": prescreen_record,
+                "autopilot_source": "base_airframe",
+                "synthesis": synthesis_summary,
                 "finalist_ids": [],
                 "promising": [],
                 "selected_candidate_id": None,
@@ -3449,6 +3588,7 @@ class _W12Loop:
             "generation": int(generation),
             "status": "ok",
             "eval_seed": int(eval_seed),
+            "prescreen_seed": int(prescreen_seed),
             "count": int(self.count),
             "wall_s": round(time.perf_counter() - gen_t0, 3),
             "timings": {key: round(value, 3) for key, value in timings.items()},
@@ -3467,6 +3607,8 @@ class _W12Loop:
             "candidates": [_candidate_record(item) for item in candidates],
             "counts": _generation_counts(candidates, finalist_cands, synth_ok, synth_failed),
             "prescreen": prescreen_record,
+            "autopilot_source": "base_airframe",
+            "synthesis": synthesis_summary,
             "finalist_ids": [item["candidate_id"] for item in finalist_cands],
             "promising": [item["candidate_id"] for item in promising],
             "selected_candidate_id": (
@@ -3539,6 +3681,9 @@ class _W12Loop:
                     "status": "error",
                     "base_failed": False,
                     "eval_seed": eval_seed_for(generation, self.base_seed),
+                    "prescreen_seed": prescreen_seed_for(generation, self.base_seed),
+                    "autopilot_source": "base_airframe",
+                    "synthesis": None,
                     "count": int(self.count),
                     "wall_s": 0.0,
                     "timings": {},
@@ -3639,6 +3784,7 @@ def _candidate_record(candidate: Mapping[str, Any]) -> dict[str, Any]:
         "synthesis": candidate.get("synthesis"),
         "prescreen": candidate.get("prescreen"),
         "is_finalist": bool(candidate.get("is_finalist", False)),
+        "autopilot_source": candidate.get("autopilot_source"),
         "flown": candidate.get("stage") == STAGE_FLOWN,
         "eval_flights": candidate.get("eval_flights"),
         "fair_flights": candidate.get("fair_flights"),
@@ -3759,8 +3905,8 @@ def run_w12_generations(
             20 = 180 değerlendirme uçuşu/nesil).
         base_seed: Tüm tohumların kökü (CMA/elit/çeşitlilik/jitter buradan
             türetilir; tohum ofseti ``base_seed mod 43``: sentez
-            ``1000+g+10·ofset``, değerlendirme ``1500+g+5·ofset``, onay
-            ``5000+15g+2·ofset``; 43 → ofset 0).
+            ``1000+g+10·ofset``, değerlendirme ``1500+g+5·ofset``, ön eleme
+            ``1800+g+3·ofset``, onay ``5000+15g+2·ofset``; 43 → ofset 0).
         max_minutes: Duvar süresi bütçesi (dakika; nesil sınırında denetlenir;
             ``<= 0`` sınırsız). Sayaç bu çağrının başından işler.
         out_root: Çıktı kökü (``w12_state.json``, ``w12_report.json``,
@@ -3773,17 +3919,24 @@ def run_w12_generations(
             ``"conventional"``); başka değer ``ValueError``.
         workers: Uçuş işçi sayısı (``None`` → ``resolve_workers()``: EVO_WORKERS
             ya da ``max(1, cpu−4)``).
-        synth_workers: Sentez süreç havuzu işçi sayısı (``None`` →
-            ``resolve_synth_workers()``; en fazla 8). 1 = süreç havuzu yok (seri).
+        synth_workers: Geriye uyum (W12.2): sentez taban gövde için nesil
+            başına TEK ve seridir (ana süreç); bu parametre yalnız aralık
+            doğrulaması için kabul edilir, sentezde kullanılmaz. Varsayılan
+            ``resolve_synth_workers()`` (1…8) yalnız state/raporda bilgi olarak
+            durur.
         cruise_speedup: SEYIR fazı sıkıştırma çarpanı (> 0; tüm uçuş koşumlarına).
         propose_fn / screen_fn / synthesize_fn / run_fn: Test enjeksiyonu için
             isteğe bağlı fonksiyonlar (``None`` → gerçek A3/A2/run0 fonksiyonları;
-            ``synthesize_fn`` verilirse süreç havuzu açılmaz, seri çağrılır).
+            ``synthesize_fn`` verilirse nesil başına tek sentez çağrısında
+            kullanılır, seri koşar).
         prescreen_fn: Uçuş ön elemesi enjeksiyonu:
             ``prescreen_fn(configs, scenarios, *, workers) -> {candidate_id:
             [row, ...]}`` (``configs``: ``[{candidate_id, aircraft_def,
-            autopilot_def}]``; ``scenarios``: değerlendirme havuzunun ilk
-            ``PRESCREEN_SCENARIOS`` = 4 senaryosu). Verilirse gerçek
+            autopilot_def}]``; ``scenarios``: AYRI ön eleme havuzundan
+            ``PRESCREEN_SCENARIOS`` = 4 senaryo —
+            ``gen_mission_scenarios(4, prescreen_seed_for(g, base_seed))``;
+            ``prescreen_seed = 1800 + g + 3·offset``; değerlendirme havuzundan
+            (``eval_seed``) bağımsız). Verilirse gerçek
             ``multiprocessing.Pool`` + JSBSim uçuşları açılmaz. Varsayılan
             ``_prescreen_candidates`` (``worker_entry`` ile tam görev slim
             uçuşları; işçi sayısı = ``workers``).

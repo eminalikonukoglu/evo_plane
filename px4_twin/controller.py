@@ -577,6 +577,8 @@ _EG_DEFAULTS: dict[str, float] = {
     "flare_hold_ki": 0.004,      # W12 flare/hold-off PI: rad per ((ft/s)·sn)
     "flare_engage_agl_ft": 200.0,  # W12 modda flare kapısı AGL (ft; taban 45)
     "flare_sink_fps": 7.0,         # W12 modda üst (AGL ≥ flare_sched_agl_ft) batış hedefi (ft/s)
+    "low_speed_thr_kp": 0.03,      # W12 D3.2: faz-5 düşük hız itki desteği (gaz/kt açık; 0 = kapalı)
+    "low_speed_thr_margin_kt": 20.0,  # W12 D3.2: itki desteği eşiği = yaklaşma hedefi + bu (kt)
     "gear_guard_agl_ft": 400.0,    # gear-up faz-5 batış koruması üst AGL (ft)
     "gear_guard_sink_fps": 12.0,   # gear-up faz-5 batış eşiği (ft/s)
     "gear_guard_kp": 0.02,         # rad per (ft/s) aşım — gear-up batış koruması
@@ -611,6 +613,88 @@ def _parse_energy_guidance(block: object) -> dict[str, float] | None:
         number = float(raw)
         if math.isfinite(number):
             parsed[key] = number
+    return parsed
+
+
+# --- W12 D3.3: çevrim yapısı kütüphanesi (``loop_structure``) -----------------
+# Opsiyonel üst düzey ``autopilot_def["loop_structure"]`` bloğu; YOKKEN (ya da
+# tamamen varsayılan değerlerdeyken) tüm yeni çevrimler kapalıdır ve ``step``
+# önceki davranışla bayt-eşittir. Blok, aşağıdaki beş çevrim ailesinden birer
+# seçim taşır; bilinmeyen/geçersiz değerler sessizce varsayılana düşer:
+#
+# * ``pitch_vertical``: ``"direct"`` (W12 doğrudan alt→pitch yasası) |
+#   ``"cascade_vs"`` (dış alt→dikey hız hedefi, iç VS PI → pitch; hdot hedefi
+#   alt hatasından oransal, faz-5'te AGL ile sınırlanan batış tavanı; kendi
+#   integrali ``_integrals["vs_pitch"]``, kazanımlar ``fw_vs_*``).
+# * ``pitch_rate``: ``"p"`` (mevcut oransal rate iç çevrimi) | ``"pi"``
+#   (``fw_pitch_rate_ki`` ile koşullu anti-windup'lı rate PI — kalıcı rate/trim
+#   hatasını nil'ler; ``_pid("pitch_rate")`` slotu, limit
+#   ``_RATE_INTEGRAL_LIMIT``).
+# * ``flare``: ``"sink_pi"`` (mevcut W12 batış PI'ı + AGL programı + hold-off) |
+#   ``"sink_pi_hddot"`` (ek hddot = d(hdot)/dt sönümleme/önsezi iç çevrimi:
+#   ``theta -= fw_flare_hddot_kp · hddot_lpf``; batışı hızla keserken çekişi
+#   yumuşatır, rüzgâr kaymasında batış artışına erken burun kaldırır).
+# * ``speed``: ``"pi"`` (mevcut hız PI'ı) | ``"pi_accel"`` (faz 4-5'te
+#   ``-fw_throttle_accel_ff · vt_dot`` ivme ileri beslemesi; yavaşlamayı gazla
+#   önceden karşılar).
+# * ``low_alt_guard``: ``False`` | ``True`` (faz 4-5'te AGL <
+#   ``fw_sink_guard_agl_ft`` ve batış > ``fw_sink_guard_sink_fps`` iken
+#   ``fw_sink_guard_kp`` ile pitch-up koruması; 150 ft'te 6 m/s batış
+#   go-around eşiğine yaklaşmadan sınırlar).
+_LOOP_KEY: str = "loop_structure"
+_LOOP_DEFAULTS: dict[str, object] = {
+    "pitch_vertical": "direct",
+    "pitch_rate": "p",
+    "flare": "sink_pi",
+    "speed": "pi",
+    "low_alt_guard": False,
+}
+_LOOP_CHOICES: dict[str, tuple[str, ...]] = {
+    "pitch_vertical": ("direct", "cascade_vs"),
+    "pitch_rate": ("p", "pi"),
+    "flare": ("sink_pi", "sink_pi_hddot"),
+    "speed": ("pi", "pi_accel"),
+}
+#: Çevrim kütüphanesi kazanımlarının başlangıç/varış noktası değerleri
+#: (``gains`` sözlüğünde ``fw_*`` anahtarlarıyla taşınır; sentez yapı adaylarını
+#: bu değerlerle koşar ve koordinat inişinde arar).
+_LOOP_PARAM_DEFAULTS: dict[str, float] = {
+    "fw_vs_alt_kp": 0.05,
+    "fw_vs_kp": 0.008,
+    "fw_vs_ki": 0.0005,
+    "fw_vs_hdot_max_fps": 80.0,
+    "fw_vs_low_agl_fps": 12.0,
+    "fw_vs_blend_agl_ft": 2500.0,
+    "fw_pitch_rate_ki": 0.06,
+    "fw_flare_hddot_kp": 0.0012,
+    "fw_throttle_accel_ff": 0.02,
+    "fw_sink_guard_kp": 0.02,
+    "fw_sink_guard_agl_ft": 400.0,
+    "fw_sink_guard_sink_fps": 12.0,
+}
+
+
+def _parse_loop_structure(block: object) -> dict[str, object]:
+    """``autopilot_def["loop_structure"]`` bloğunu güvenli iç biçime çevirir.
+
+    Blok sözlük değilse ya da boş/yalnız varsayılan değerler içeriyorsa bile
+    sözlük döner; geçersiz seçim (bilinmeyen dizge, bool olmayan bayrak)
+    sessizce varsayılana düşer (opsiyonel alan disiplini — koşum
+    ``twin_fault``'a itilmez). Blok yokken/``None`` iken tüm değerler
+    varsayılandır → ``step`` bayt-eşit eski yoldadır.
+    """
+    parsed: dict[str, object] = dict(_LOOP_DEFAULTS)
+    if not isinstance(block, dict):
+        return parsed
+    for key, choices in _LOOP_CHOICES.items():
+        raw = block.get(key)
+        if isinstance(raw, str):
+            value = raw.strip().lower()
+            if value in choices:
+                parsed[key] = value
+    raw_guard = block.get("low_alt_guard")
+    if isinstance(raw_guard, bool):
+        parsed["low_alt_guard"] = raw_guard
     return parsed
 
 
@@ -841,6 +925,11 @@ class PX4Twin:
     )
     #: ``_extra["energy_guidance"]`` (mode "w12") çözümü
     #: (``_parse_energy_guidance``); yoksa ``None`` → eski yol (bayt-eşit).
+    _loop: dict[str, object] = field(
+        default_factory=lambda: dict(_LOOP_DEFAULTS), init=False, repr=False, compare=False
+    )
+    #: ``_extra["loop_structure"]`` çözümü (``_parse_loop_structure``);
+    #: blok yoksa tüm çevrimler varsayılan (eski davranış bayt-eşit).
     _flare_twin: bool = field(default=False, init=False, repr=False, compare=False)
     #: ``_extra["flare_authority"] == "twin"`` ise True: ikiz flare yasası
     #: (W12 D2) faz 5 alçak irtifada devrede; değilse eski yol.
@@ -984,6 +1073,7 @@ class PX4Twin:
         # flare_authority yalnız tam "twin" dizgesiyle devreye girer.
         twin._gsched = _parse_gain_schedule(extra.get("gain_schedule"))
         twin._eg = _parse_energy_guidance(extra.get(_EG_KEY))
+        twin._loop = _parse_loop_structure(extra.get(_LOOP_KEY))
         raw_authority = extra.get(_FLARE_AUTHORITY_KEY)
         twin._flare_twin = (
             isinstance(raw_authority, str)
@@ -1159,6 +1249,19 @@ class PX4Twin:
         """Kazanç okur: ``self.gains`` öncelikli, yoksa Gen-0 varsayılanı."""
         value = self.gains.get(key)
         return DEFAULT_GAINS[key] if value is None else float(value)
+
+    def _optional_gain(self, key: str, default: float) -> float:
+        """Çevrim kütüphanesi kazancını okur; yoksa/geçersizse ``default``.
+
+        ``DEFAULT_GAINS`` dağarcığında olmayan yeni ``fw_*`` anahtarları
+        (``loop_structure`` çevrimleri) için güvenli okuma: tanımda yoksa
+        varsayılan; bool/NaN sonsuz değilse varsayılan (asla yükseltmez).
+        """
+        value = self.gains.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return float(default)
+        number = float(value)
+        return number if math.isfinite(number) else float(default)
 
     def _pid(
         self,
@@ -1427,6 +1530,61 @@ class PX4Twin:
         self._vc_ref = ref
         return ref
 
+    def _cascade_vs_raw(
+        self,
+        phase: int,
+        alt_target: float,
+        alt: float,
+        agl: float,
+        vc: float,
+        hdot: float,
+        dt_f: float,
+    ) -> float:
+        """``pitch_vertical="cascade_vs"``: dış alt→hdot_sp, iç VS PI → pitch.
+
+        Dış çevrim: ``hdot_sp = clamp(fw_vs_alt_kp·(alt_target−alt),
+        −max_desc, +30)``. Faz 5'te ``max_desc`` AGL ile harmanlanır
+        (``fw_vs_low_agl_fps`` → ``fw_vs_hdot_max_fps``, ``fw_vs_blend_agl_ft``
+        üstünde tam; alçak irtifada batış hedefi ~4 m/s'yi geçmez → 150 ft'te
+        6 m/s go-around eşiği korunur). İç çevrim: ``theta_raw = fw_vs_kp·err +
+        ∫fw_vs_ki·err dt`` (``err = hdot_sp − hdot``); integral
+        ``_integrals["vs_pitch"]`` slotunda, W12 zarf sınırında doyma yönünde
+        DONAR (koşullu anti-windup, kıskaç ±0.35 rad). Dönüş ``theta_raw``;
+        W12 zarfı (p4/p5 kırpımı, faz-5 sığlaştırma, hız tavanı) çağıran
+        ``_pitch_setpoint`` içinde aynen uygulanır.
+        """
+        k_alt = self._optional_gain(
+            "fw_vs_alt_kp", float(_LOOP_PARAM_DEFAULTS["fw_vs_alt_kp"])
+        )
+        hdot_max = self._optional_gain(
+            "fw_vs_hdot_max_fps", float(_LOOP_PARAM_DEFAULTS["fw_vs_hdot_max_fps"])
+        )
+        hdot_low = self._optional_gain(
+            "fw_vs_low_agl_fps", float(_LOOP_PARAM_DEFAULTS["fw_vs_low_agl_fps"])
+        )
+        blend_agl = self._optional_gain(
+            "fw_vs_blend_agl_ft", float(_LOOP_PARAM_DEFAULTS["fw_vs_blend_agl_ft"])
+        )
+        max_desc = hdot_max
+        if phase == 5 and blend_agl > 0.0:
+            frac = saturation(agl / blend_agl, 0.0, 1.0)
+            max_desc = hdot_low + frac * max(0.0, hdot_max - hdot_low)
+        hdot_sp = saturation(k_alt * (alt_target - alt), -max(0.0, max_desc), 30.0)
+        err = hdot_sp - hdot
+        kp = self._optional_gain("fw_vs_kp", float(_LOOP_PARAM_DEFAULTS["fw_vs_kp"]))
+        ki = self._optional_gain("fw_vs_ki", float(_LOOP_PARAM_DEFAULTS["fw_vs_ki"]))
+        integral = self._integrals.get("vs_pitch", 0.0)
+        raw = kp * err + integral
+        if self._eg is not None and phase in _EG_PHASE_CLAMP_KEYS:
+            lo, hi, _ = self._eg_pitch_envelope(phase, agl, vc)
+        else:
+            lo, hi = _THETA_CLAMP[min(max(phase, 0), PHASE_COUNT - 1)]
+        freeze = (raw >= hi and err > 0.0) or (raw <= lo and err < 0.0)
+        if not freeze and dt_f > 0.0:
+            integral = saturation(integral + ki * err * dt_f, -0.35, 0.35)
+            self._integrals["vs_pitch"] = integral
+        return kp * err + integral
+
     def _pitch_setpoint(
         self,
         phase: int,
@@ -1436,6 +1594,7 @@ class PX4Twin:
         hdot: float,
         on_ground: bool,
         gear_up: bool = False,
+        dt_f: float = 0.01,
     ) -> float:
         """Position_ctrl pitch setpoint'ini üretir (faz profili + korumalar).
 
@@ -1467,6 +1626,16 @@ class PX4Twin:
         raw = self._gain("fw_pitch_alt_kp") * (alt_target - alt)
         raw -= self._gain("fw_pitch_vs_kp") * hdot
         if (
+            self._loop.get("pitch_vertical") == "cascade_vs"
+            and phase in (4, 5)
+            and not gear_up
+            and "alt_ft" not in self._override
+        ):
+            # W12 D3.3 çevrim kütüphanesi: kaskad alt→dikey hız→pitch dış/iç
+            # çevrimi (doğrudan alt→pitch yasasının alternatifi). Kırpım/hız
+            # tavanı zarfı aşağıda aynen uygulanır.
+            raw = self._cascade_vs_raw(phase, alt_target, alt, agl, vc, hdot, dt_f)
+        if (
             phase == 5
             and gear_up
             and "alt_ft" not in self._override
@@ -1496,28 +1665,7 @@ class PX4Twin:
             and phase in _EG_PHASE_CLAMP_KEYS
             and "alt_ft" not in self._override
         ):
-            eg = self._eg
-            vmax_kt = self._eg_vmax_kt(phase, agl, self._approach_target_kt(4))
-            if vmax_kt is not None:
-                eg_excess_fps = max(0.0, vc - vmax_kt * KT2FPS)
-            lo_key, hi_key = _EG_PHASE_CLAMP_KEYS[phase]
-            lo, hi = eg[lo_key], eg[hi_key]
-            if hi < lo:
-                lo, hi = hi, lo
-            if phase == 5:
-                # Alçak irtifada sığlaştırma: 150 ft altında batış > 6 m/s
-                # go-around (sink_rate) tetiklemesin diye pitch alt kırpımı
-                # p5_flat_agl_hi→p5_flat_agl_lo bandında p5_flat_theta_min'e
-                # harmanlanır (yüksekte derin dalış korunur). Blok yoksa yok.
-                flat_hi = eg["p5_flat_agl_hi_ft"]
-                flat_lo = eg["p5_flat_agl_lo_ft"]
-                flat_min = eg["p5_flat_theta_min_rad"]
-                if flat_hi > flat_lo:
-                    flat_frac = saturation((agl - flat_lo) / (flat_hi - flat_lo), 0.0, 1.0)
-                else:
-                    flat_frac = 1.0
-                lo_blend = flat_min + flat_frac * (lo - flat_min)
-                lo = max(lo, lo_blend)
+            lo, hi, eg_excess_fps = self._eg_pitch_envelope(phase, agl, vc)
         if phase == 5 and gear_up:
             lo = min(lo, _PHASE5_GEAR_UP_THETA_MIN_RAD)
         theta_sp = min(max(raw, lo), hi)
@@ -1552,6 +1700,31 @@ class PX4Twin:
                 self._eg["speed_cap_max_rad"],
             )
             theta_sp = min(theta_sp + correction, hi)
+        if (
+            self._loop.get("low_alt_guard") is True
+            and phase in (4, 5)
+            and not on_ground
+            and agl < self._optional_gain(
+                "fw_sink_guard_agl_ft", float(_LOOP_PARAM_DEFAULTS["fw_sink_guard_agl_ft"])
+            )
+        ):
+            # W12 D3.3 alçak irtifa koruma çevrimi: 150 ft'teki 6 m/s go-around
+            # (sink_rate) eşiğine yaklaşmadan oransal pitch-up; zarf üst
+            # kırpımı ``hi`` aşılmaz.
+            sink_fps_guard = max(0.0, -hdot)
+            guard_sink_fps = self._optional_gain(
+                "fw_sink_guard_sink_fps",
+                float(_LOOP_PARAM_DEFAULTS["fw_sink_guard_sink_fps"]),
+            )
+            if sink_fps_guard > guard_sink_fps:
+                theta_sp = min(
+                    theta_sp
+                    + self._optional_gain(
+                        "fw_sink_guard_kp", float(_LOOP_PARAM_DEFAULTS["fw_sink_guard_kp"])
+                    )
+                    * (sink_fps_guard - guard_sink_fps),
+                    hi,
+                )
         if phase == 1:
             # W7-C1 kalkış→tırmanış devri (bumpless): faz 1 sabit zamanlı
             # başlar; uçak hâlâ yerdeyse veya 200 ft altındaysa kalkış/rotasyon
@@ -1914,6 +2087,41 @@ class PX4Twin:
             return app_target_kt + margin
         return app_target_kt + eg["p5_speed_margin_kt"]
 
+    def _eg_pitch_envelope(self, phase: int, agl: float, vc: float) -> tuple[float, float, float]:
+        """W12 enerji zarfı: ``(lo, hi, speed_cap_excess_fps)`` — yalnız ``_eg`` varken.
+
+        ``_pitch_setpoint`` ve TECS (``gain_schedule``) pitch komutunun ortak
+        güvenlik zarfıdır: faz 3-5 pitch alt/üst kırpımı (``_EG_DEFAULTS``),
+        faz 5'te alçak irtifada ``p5_flat_agl_hi→p5_flat_agl_lo`` bandında
+        ``p5_flat_theta_min_rad``'e harmanlanan alt kırpım (150 ft altında
+        batış > 6 m/s go-around tetiklemesini önler) ve ``v_max`` üzerindeki
+        hız aşımı (fps; hız tavanı düzeltmesi için). Sıra/kırpım matematiği
+        W12 D2'den beri aynıdır (TECS dâhil tüm pitch yolları bunu kullanır;
+        aksi hâlde LQR seçilen otopilot faz-4/5'te bu zarfı atlayıp dalışa
+        giriyordu — KAPI 3 seed 47 go-around kök nedeni).
+        """
+        eg = self._eg
+        assert eg is not None
+        lo_key, hi_key = _EG_PHASE_CLAMP_KEYS[phase]
+        lo, hi = eg[lo_key], eg[hi_key]
+        if hi < lo:
+            lo, hi = hi, lo
+        if phase == 5:
+            flat_hi = eg["p5_flat_agl_hi_ft"]
+            flat_lo = eg["p5_flat_agl_lo_ft"]
+            flat_min = eg["p5_flat_theta_min_rad"]
+            if flat_hi > flat_lo:
+                flat_frac = saturation((agl - flat_lo) / (flat_hi - flat_lo), 0.0, 1.0)
+            else:
+                flat_frac = 1.0
+            lo_blend = flat_min + flat_frac * (lo - flat_min)
+            lo = max(lo, lo_blend)
+        excess_fps = 0.0
+        vmax_kt = self._eg_vmax_kt(phase, agl, self._approach_target_kt(4))
+        if vmax_kt is not None:
+            excess_fps = max(0.0, vc - vmax_kt * KT2FPS)
+        return lo, hi, excess_fps
+
     def _speedbrake_target_w12(
         self, phase: int, agl: float, vc: float, on_ground: bool
     ) -> float:
@@ -2119,6 +2327,8 @@ class PX4Twin:
             self._flare_latched = False
             self._flare_used = False
             self._flare_int = 0.0
+            self._filters.pop("flare_hdot_prev", None)
+            self._filters.pop("flare_hddot", None)
             return False, 0.0
         current = self._filters.get("flare_hdot")
         if current is None:
@@ -2147,6 +2357,8 @@ class PX4Twin:
             # bayrağı TUTULUR (yeniden silahlanma dik batış şartına döner).
             self._flare_latched = False
             self._flare_int = 0.0
+            self._filters.pop("flare_hdot_prev", None)
+            self._filters.pop("flare_hddot", None)
             return False, 0.0
         self._flare_used = True
         sink_fps = max(0.0, -hdot_filt)
@@ -2194,9 +2406,25 @@ class PX4Twin:
                 theta_max = min(theta_max, eg["flare_hold_theta_max_rad"])
             if theta_max < theta_min:
                 theta_min, theta_max = theta_max, theta_min
+            hddot_term = 0.0
+            if self._loop.get("flare") == "sink_pi_hddot":
+                # W12 D3.3 flare hddot iç çevrimi (PD batış sönümü): hddot =
+                # d(hdot)/dt (LPF tau 0.12 sn). Batış hızla kesilirken (hddot>0,
+                # yüksek çekiş G'si) çekişi azaltır; rüzgâr kaymasında batış
+                # artarken (hddot<0) erken burun kaldırır. Terim sıfırken eski
+                # ifade bayt-eşittir.
+                prev_hdot = self._filters.get("flare_hdot_prev")
+                hddot_raw = 0.0
+                if prev_hdot is not None and dt_f > 1e-6:
+                    hddot_raw = min(max((hdot - prev_hdot) / dt_f, -80.0), 80.0)
+                self._filters["flare_hdot_prev"] = hdot
+                hddot_lpf = self._filter("flare_hddot", hddot_raw, dt_f, 0.12)
+                hddot_term = -self._optional_gain(
+                    "fw_flare_hddot_kp", float(_LOOP_PARAM_DEFAULTS["fw_flare_hddot_kp"])
+                ) * hddot_lpf
             err = saturation(sink_fps - sink_target, -12.0, 12.0)
             integral = self._flare_int
-            candidate = eg["flare_hold_kp"] * err + integral
+            candidate = eg["flare_hold_kp"] * err + integral + hddot_term
             if not (
                 (candidate >= theta_max and err > 0.0)
                 or (candidate <= theta_min and err < 0.0)
@@ -2206,7 +2434,7 @@ class PX4Twin:
                 )
             self._flare_int = integral
             theta = saturation(
-                eg["flare_hold_kp"] * err + integral, theta_min, theta_max
+                eg["flare_hold_kp"] * err + integral + hddot_term, theta_min, theta_max
             )
             return True, theta
         if prop < theta_max:
@@ -2346,7 +2574,7 @@ class PX4Twin:
         psi_err_filt = self._filter("psi_err", psi_err, dt_f, _ERR_FILTER_TAU)
         gear_up = self._read_gear_up(state)
         theta_sp = self._pitch_setpoint(
-            phase, alt, agl, vc, hdot, on_ground, gear_up
+            phase, alt, agl, vc, hdot, on_ground, gear_up, dt_f=dt_f
         )
         # W12 D2: ikiz flare yasası — YALNIZ flare_authority == "twin" bayrağı
         # varken çağrılır; bayrak yoksa bu blok hiç çalışmaz (eski yol bayt-eşit).
@@ -2361,6 +2589,19 @@ class PX4Twin:
         # faz >= 4 havada devrede; çizelge yoksa yeni duruma hiç dokunulmaz
         # (mevcut pitch/gaz yasaları bayt-eşit eski davranıştadır).
         tecs: tuple[float, float, float, float] | None = None
+        # W12 D3.2: enerji yönlendirmesi varken faz-5 alçak irtifada (AGL <
+        # p5_flat_agl_hi_ft) TECS pitch/gaz yasası devre dışıdır: W12 irtifa
+        # yasası (sığlaştırma harmanı + hız tavanı + düşük-hız itki desteği)
+        # devralır. TECS faz-5'te alt hedefi 0'a k_alt≈0.00135 rad/ft ile
+        # dalıp 200 ft'te ~10 m/s batışa giriyordu; W12 zarfı yalnız kırpım
+        # olarak uygulandığında bile batış 150 ft'te > 6 m/s kalıp sink_rate
+        # go-around tetikliyordu (m1522-000008 vb.). LQR faz-4'te (yaklaşma,
+        # yüksek AGL) etkin kalır.
+        tecs_low_agl = (
+            self._eg is not None
+            and phase == 5
+            and agl < self._eg["p5_flat_agl_hi_ft"]
+        )
         if (
             self._gsched is not None
             and phase >= 4
@@ -2368,6 +2609,7 @@ class PX4Twin:
             and not flare_active
             and "pitch_rad" not in self._override
             and not (phase == 5 and gear_up and "alt_ft" not in self._override)
+            and not tecs_low_agl
         ):
             alt_target_tecs = self._override.get("alt_ft", self._phase_alt_ft[phase])
             theta_raw_tecs, e_dist, k_dist_p, k_dist_i = self._tecs_law(
@@ -2375,6 +2617,24 @@ class PX4Twin:
             )
             lo_tecs, hi_tecs = _THETA_CLAMP[phase]
             theta_tecs = min(max(theta_raw_tecs, lo_tecs), hi_tecs)
+            if (
+                self._eg is not None
+                and phase in _EG_PHASE_CLAMP_KEYS
+                and "alt_ft" not in self._override
+            ):
+                # W12 D3.2: LQR/TECS pitch komutu da W12 enerji zarfına tabidir
+                # (p4/p5 kırpımı + faz-5 sığlaştırma + hız tavanı düzeltmesi).
+                # Zarf atlanınca TECS faz 5'te alt hedefi 0'a dalıp 16 m/s
+                # batışa giriyor ve 150-100 ft arasında sink_rate go-around
+                # tetikliyordu (KAPI 3 seed 47: 52/400 go-around, hepsi bu).
+                lo_eg, hi_eg, excess_fps = self._eg_pitch_envelope(phase, agl, vc)
+                theta_tecs = min(max(theta_tecs, lo_eg), hi_eg)
+                if excess_fps > 0.0:
+                    correction = min(
+                        self._eg["speed_cap_kp"] * excess_fps,
+                        self._eg["speed_cap_max_rad"],
+                    )
+                    theta_tecs = min(theta_tecs + correction, hi_eg)
             if vc < 160.0 * KT2FPS:  # stall dalış koruması (faz >= 4)
                 theta_tecs = max(theta_tecs, -0.02)
             theta_sp = theta_tecs
@@ -2456,12 +2716,19 @@ class PX4Twin:
         if phase == 0 and agl < _AILERON_TAKEOFF_AGL_FT:
             aileron_limit = min(aileron_limit, _AILERON_TAKEOFF_LIMIT)
         aileron = saturation(aileron_raw, -aileron_limit, aileron_limit)
+        pitch_rate_ki = (
+            self._optional_gain(
+                "fw_pitch_rate_ki", float(_LOOP_PARAM_DEFAULTS["fw_pitch_rate_ki"])
+            )
+            if self._loop.get("pitch_rate") == "pi"
+            else 0.0
+        )
         elevator_raw = self._pid(
             "pitch_rate",
             q_sp,
             q_est,
             self._gain("fw_pitch_rate_kp"),
-            0.0,
+            pitch_rate_ki,
             dt_f,
             _RATE_INTEGRAL_LIMIT,
         )
@@ -2588,6 +2855,53 @@ class PX4Twin:
                     _THR_INTEGRAL_LIMIT,
                 )
             throttle = saturation(throttle_base + throttle_pi, 0.0, _THR_MIL)
+        if (
+            self._loop.get("speed") == "pi_accel"
+            and phase in (4, 5)
+            and not on_ground
+            and override_spd is None
+        ):
+            # W12 D3.3 hız çevrimi: PI + ivme ileri beslemesi. vt_dot LPF'li
+            # sonlu farkla (tau 0.20 sn) kestirilir; yavaşlarken (vt_dot<0)
+            # gaz önceden artırılır (rüzgâr kayması önsezisi), hızlanırken
+            # kısılır. ``-fw_throttle_accel_ff·vt_dot``, kıskaç ±0.30.
+            prev_vt = self._filters.get("accel_vt_prev")
+            prev_vt_t = self._filters.get("accel_vt_prev_t")
+            self._filters["accel_vt_prev"] = vt
+            self._filters["accel_vt_prev_t"] = t
+            vt_dot_raw = 0.0
+            if prev_vt is not None and prev_vt_t is not None:
+                dt_true = t - prev_vt_t
+                if 0.0 < dt_true <= 0.5:
+                    vt_dot_raw = min(max((vt - prev_vt) / dt_true, -80.0), 80.0)
+            vt_dot_lpf = self._filter("accel_vt_dot", vt_dot_raw, dt_f, 0.20)
+            accel_ff = -self._optional_gain(
+                "fw_throttle_accel_ff",
+                float(_LOOP_PARAM_DEFAULTS["fw_throttle_accel_ff"]),
+            ) * vt_dot_lpf
+            accel_ff = min(max(accel_ff, -0.30), 0.30)
+            throttle = saturation(throttle + accel_ff, 0.0, _THR_MIL)
+        if (
+            self._eg is not None
+            and phase == 5
+            and not on_ground
+            and override_spd is None
+        ):
+            # W12 D3.2 düşük-hız itki desteği: rüzgâr kayması/flare çekişiyle
+            # hız (yaklaşma hedefi + pay) altına inince gaz oransal artırılır
+            # (hız tavanı korumasının aynadaki eşi). Yokken şiddetli shear'lı
+            # inişlerde uçak flare'da ~140 kt'ye düşüp 15° burunla "mush"
+            # oluyor ve 3-5 g sert iniş üretiyordu (m145-000011,
+            # m1041-000012, m1044-000010). 0 = kapalı → eski davranış bayt-eşit.
+            low_speed_target_fps = (
+                speed_target + self._eg["low_speed_thr_margin_kt"] * KT2FPS
+            )
+            deficit_kt = (low_speed_target_fps - vt) / KT2FPS
+            if deficit_kt > 0.0:
+                throttle = min(
+                    _THR_MIL,
+                    throttle + self._eg["low_speed_thr_kp"] * deficit_kt,
+                )
 
         # Speedbrake kıskacı gaz PI'ıyla AYNI yaklaşma hızı hedefini izler
         # (W9-B4): faz 4-5'te kazancın kıskanmış/tabanlı durağan hedefi

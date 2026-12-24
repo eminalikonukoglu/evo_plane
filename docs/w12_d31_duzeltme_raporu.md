@@ -267,3 +267,13 @@ başlatılmadı. Sıradaki iş: sentezin iniş-G sağlamlığını artırmak (ö
 parçası / daha geniş ayar havuzu / `hard_landing` cezası ve arama bütçesi ayarı / daha güvenli flare batış
 varsayılanı) ve KAPI 3'ü tekrar koşmak; ayrıca kullanıcı bulgusu 4 (süpürme/sivrilme duyarlılığı) yeni 129 kN
 itkiyle henüz ölçülmedi.
+
+## 9. W12.2 devam notu (2026-12-24)
+
+Kullanıcının `4a05996` incelemesi sonrası W12.2 iniş odaklı düzeltme turu başladı (ayrıntı:
+`docs/w12_2_inceleme_duzeltme_raporu.md`). Bu rapordaki A1/A2/A3/A4 düzeltmeleri W12.1
+tabanıdır; W12.2'de A1 fiziksel CG (`cg_offset_m`), A3 `cg_trim` pointmass, A4 ön eleme
+ayrı tohum bandı + sayı tabanlı sert iniş toleransı + taban gövde tek sentezi eklendi;
+A2 sentezi yeniden tasarlanıyor; A5 ara kapı betiği `scripts/w12_2_autopilot_gate.py`
+(5 tohum × 40 uçuş ≥ 38 tam) hazır. KAPI 1/KAPI 2/KAPI 3 sayıları W12.2 sonunda yeniden
+koşulacak; bu rapordaki W12.1 sayıları o koşular öncesi referanstır.
