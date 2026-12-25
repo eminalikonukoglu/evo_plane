@@ -2,6 +2,12 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [Unreleased] — W12 D4 (2026-12-25; **KAPI 4 KALDI — şart tutmadı**; sürüm/`main` yok)
+
+- **20 nesillik iki evrim koşusu (koordinatör):** seed 43 `artifacts\w12_gate4` — 20/20 nesil, `errors=[]`, **15 208/15 208 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 3708, onay 7500`), güvenlik **61/80 = %76,25**, 81 farklı gövde, **0 terfi**, süre 27 074,7 s (7,5 saat); seed 44 `artifacts\w12_gate4_seed44` — 20/20 nesil, `errors=[]`, **12 088/12 088 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 3588, onay 4500`), güvenlik **70/80 = %87,5**, 81 farklı gövde, **0 terfi**, süre 24 887,8 s (6,9 saat). Her iki koşuda da `promising` adaylar 250 onay havuzunda `need_more` (yakıt GA'sı sıfırı kesmiyor) ya da `held` (`temas_hizi_hatasi`/`inis_g_ihlali`) → şampiyon gen0 tabanı (6400 kg, `9b8ffda2d75f…`) kaldı.
+- **9000 son denetimi — tek kez (koordinatör, `artifacts\w12_gate4\w12_acceptance.json`, seed 9000, 100 senaryo, 4×100 = 400 uçuş, `--workers 24`, araç çıkışı 1):** dört config (`baseline`, `champion`, `champion_airframe_only`, `second_champion`) birebir aynı: **98/100 tam (%98)**, 0 kaza, 2 sert iniş, G p90 3,3072, temas hızı medyanı 56,81 kt, yakıt medyan 3,3591 kg/nm. **KAPI 4 KALDI** (`gate4_passed=false`): güvenlik KALDI (`inis_g_ihlali` + `temas_hizi_hatasi` vetoları), performans KALDI (`fuel_rel_delta=+0,0000`, GA `[0, 0]`), birlikte tasarım KALDI (`+0,0000`), tekrarlanabilirlik KALDI (`+0,0000`, GA `[0, 0]`). Eşikler gevşetilmedi; sürüm 0.20.0, README düzeltmeleri ve `main`'e birleştirme **yapılmadı** ("şart tutmadı").
+- **Doküman:** `docs/w12_d4_raporu.md` KAPI 4 tablosu/koşu künyesi gerçek ölçümlerle dolduruldu; `docs/w12_d3_raporu.md` §8 ve `docs/w12_3_inceleme_duzeltme_raporu.md` §6 KAPI 3 d33 sonucu (12/20 = %60) ile güncel.
+
 ## [Unreleased] — W12.3 (2026-12-25, KAPI 3 d32 sonrası iniş uyumlu aday seçimi; **KAPI 3 d33 GEÇTİ: 12/20 = %60**) 
 
 ### Added

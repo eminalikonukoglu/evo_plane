@@ -1,7 +1,7 @@
 # W12 D4 — Kabul ve Sürüm Raporu (KAPI 4)
 
 Tarih: 2026-12-23 · Dal: `w12-onarim` · Plan: [`docs/w12_duzeltme_plani_5_ajan.md`](w12_duzeltme_plani_5_ajan.md) §5 **D4** + §2 tohumlar + §9 kararlar
-Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 3 GEÇİLDİ (2026-12-25; d33 12/20 = %60); D4 koşuları başlatılacak — KAPI 4 ölçümü henüz yapılmadı**
+Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 4 KALDI — şart tutmadı (2026-12-25): iki 20 nesillik koşu 0 hata/0 terfi (şampiyon gen0 tabanı); 9000 son denetimi dört ölçütte de KALDI (`gate4_passed=false`); sürüm/`main` yok**
 
 > **W12.2 güncellemesi (2026-12-24):** KAPI 3 geçilmeden D4 başlatılmadı; W12.2 inceleme
 > düzeltme turunda ara kapı (`scripts/w12_2_autopilot_gate.py`:
@@ -25,50 +25,57 @@ Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 3 GEÇİLDİ (2026-1
 > `docs/w12_3_inceleme_duzeltme_raporu.md` §6.
 
 
-> **KAPI 4 ölçümü yapılmadı (dürüst durum).** Plan §5 kuralı: *"Bir kapı geçilmeden sonraki dalga
-> başlamaz."* KAPI 3 (D3) iki gerçek 5 nesillik koşuda da **güvenlik geçen finalist oranı** satırında
-> kaldı: ilk koşu `artifacts/w12_gate3_fail_safety` **7/20 = %35**; ön eleme + ortak sentez tohumu
-> düzeltmesinden sonraki koşu `artifacts/w12_gate3` **9/20 = %45 < %50** (diğer satırlar geçti: 5/5
-> nesil, 0 altyapı hatası, 21 farklı gövde, bütçe 1996/1996 — ayrıntı `docs/w12_d3_raporu.md` §5).
-> Eşikler sonuç görüldükten sonra gevşetilmedi; bu nedenle 20 nesillik iki evrim koşusu (seed 43 ve
-> seed 44) ve 9000'li tohumlardaki tek son denetim **başlatılmadı**; `main`'e birleştirme ve sürüm
-> yapılmadı (plan §9: "Yayın: main dalına birleştirme yalnız KAPI 4 sonrasında"). Aşağıdaki KAPI 4
-> tablosu, koşu komutları ve kabul aracı (`scripts/w12_acceptance.py`, 39 birim testi) KAPI 3
-> geçildiğinde koşuma hazırdır; "Ölçüm" sütunlarında ölçüm yoktur.
->
-> Bu belge D4'ün iskeletidir: kabul aracı `scripts/w12_acceptance.py`, birim testleri
-> `tests/test_w12_d4_acceptance.py` ve komutlar hazırdır. Aşağıdaki **KAPI 4 tablosu** ile **koşu
-> özeti** bölümleri, gerçek 20 nesillik iki evrim koşusu ve tek son denetim koşusundan gelen JSON
-> ile doldurulur. Eşikler sonuç görüldükten sonra **gevşetilmez**; şart tutmazsa bu rapor bunu açıkça
-> yazar (plan §5, §9).
+> **KAPI 4 sonucu (2026-12-25): KALDI — "şart tutmadı".** İki 20 nesillik evrim koşusu
+> (seed 43 `artifacts\w12_gate4`, seed 44 `artifacts\w12_gate4_seed44`) da 0 hata ile
+> tamamlandı ancak **hiç terfi çıkmadı** (şampiyon gen0 taban gövdesi + varsayılan otopilot:
+> 6400 kg, `9b8ffda2d75f…`). Bu nedenle 9000 son denetiminde (tek kez, 400 uçuş, 100 senaryo)
+> dört config (`baseline`, `champion`, `champion_airframe_only`, `second_champion`) birebir
+> aynı sonucu verdi: **98/100 tam (%98), yakıt medyan 3,3591 kg/nm, 0 kaza, 2 sert iniş, G p90
+> 3,3072, temas hızı medyanı 56,81 kt**. KAPI 4'ün dört ölçütü de KALDI:
+> güvenlik (`inis_g_ihlali`, `temas_hizi_hatasi` vetoları), performans (`fuel_rel_delta=+0,0000`,
+> GA `[0, 0]`), birlikte tasarım (`fuel_rel_delta=+0,0000`), tekrarlanabilirlik
+> (`fuel_rel_delta=+0,0000`, GA `[0, 0]`). `gate4_passed=false`, araç çıkışı 1; kanıt
+> `artifacts\w12_gate4\w12_acceptance.json`. Eşikler gevşetilmedi; `main`'e birleştirme,
+> sürüm 0.20.0 ve README iddia düzeltmeleri **yapılmadı** (plan §5: "Şart tutmazsa rapor bunu
+> açıkça yazar, eşik sonradan gevşetilmez"). Aşağıdaki tarihsel notlar (2026-12-23/24/25) D4
+> koşuları öncesindeki durumu belgeler; güncel KAPI 4 tablosu §1'dedir.
 
-## 1. KAPI 4 tablosu
+## 1. KAPI 4 tablosu (koşuldu — 2026-12-25)
 
-Ölçüm sütunu `artifacts\w12_gate4\w12_acceptance.json` (araç çıktısı) ve
-`w12_gate4` / `w12_gate4_seed44` koşularının `w12_report.json` dosyalarından
-doldurulur. "Durum" hücreleri koşu sonrası `GEÇTİ` / `KALDI` olarak yazılır.
+Ölçüm: `artifacts\w12_gate4\w12_acceptance.json` (`schema="w12_acceptance/1"`, seed 9000, count 100, workers 24, `generated_at=2026-12-25T15:21:59+00:00`, `gate4_passed=false`).
 
-| Ölçüt | Şart (plan §5) | Ölçüm (`w12_acceptance.json` alanı) | Durum |
+| Ölçüt | Şart (plan §5) | Ölçüm | Durum |
 |---|---|---|---|
-| **Güvenlik** | Şampiyon tabandan kötü değil; 100 uçuşta en az %97 tam başarı | koşu sonrası: `criteria.safety.ok`, `full`/`flights`/`full_rate` (≥ 0,97), `safety_ok`, `vetoes` ([evaluate_safety](../orchestrator/selection_w12.py): kaza/sert iniş artışı, iniş G p90 > 3,0 G, temas hızı > 15 kt, hız takibi), `baseline_full_rate` (tabanın kendi oranı) | koşu sonrası |
-| **Performans** | Mil başına yakıt en az %5 düşük, güven aralığı sıfırı içermiyor | koşu sonrası: `criteria.performance.fuel_rel_delta` (≤ −0,05), `fuel_ci95` (üst sınır < 0), `fuel_delta_kg_per_nm`, `n_pairs`, `n_fuel_pairs`, `fuel_per_nm_kg_median_champion` / `_baseline`; `decision` **bilgi amaçlı** (n=100 < 250 → `need_more` beklenir; kabul kriteri `decision` değil, `fuel_rel_delta` + GA üst sınırıdır) | koşu sonrası |
-| **Birlikte tasarım kanıtı** | Yeni gövde + yeni otopilot, yeni gövde + eski otopilotu geçer | koşu sonrası: `criteria.codesign.ok`; `fuel_median_champion` < `fuel_median_airframe_only` (ya da `fuel_rel_delta_vs_airframe_only` < 0); `fuel_ci95_vs_airframe_only`; `full_rate_champion` ≥ `full_rate_airframe_only`; `crash_count_*`, `hard_landing_count_*` ≤ | koşu sonrası |
-| **Tekrarlanabilirlik** | İkinci bir evrim tohumu da tabanı geçer | koşu sonrası: `criteria.reproducibility.ok`; `fuel_rel_delta` < 0; `fuel_ci95` (üst < 0); `safety_ok` / `safety_vetoes` ya da `full_rate` ≥ `baseline_full_rate`; `second_champion` (seed 44 şampiyonu) | koşu sonrası |
-| **KAPI 4 kapısı** | Dört ölçütün dördü de geçer | `gate4_passed` (`true` ⇔ dört `ok`), `failures` (boş olmalı), `warnings`, araç çıkış kodu `0` (geçti) / `1` (kaldı) / `2` (kullanım hatası) | koşu sonrası |
+| **Güvenlik** | Şampiyon tabandan kötü değil; 100 uçuşta en az %97 tam başarı | champion 98/100 (%98 ≥ %97) ama `evaluate_safety` vs baseline **veto**: `inis_g_ihlali` (G p90 3,3072 > 3,0) + `temas_hizi_hatasi`; `criteria.safety.ok=false` | **KALDI** |
+| **Performans** | Mil başına yakıt en az %5 düşük, güven aralığı sıfırı içermiyor | `fuel_rel_delta=+0,0000` (şampiyon = taban), `fuel_ci95=[0,0]`; medyan 3,3591 vs 3,3591 kg/nm; `decision=held` | **KALDI** |
+| **Birlikte tasarım kanıtı** | Yeni gövde + yeni otopilot, yeni gövde + eski otopilotu geçer | champion = champion_airframe_only = baseline (şampiyon gen0 tabanı); `fuel_rel_delta_vs_airframe_only=+0,0000`; `criteria.codesign.ok=false` | **KALDI** |
+| **Tekrarlanabilirlik** | İkinci bir evrim tohumu da tabanı geçer | second_champion (seed 44) = gen0 tabanı; `fuel_rel_delta=+0,0000`, `fuel_ci95=[0,0]`, `safety_vetoes=[inis_g_ihlali, temas_hizi_hatasi]`; `ok=false` | **KALDI** |
+| **KAPI 4 kapısı** | Dört ölçütün dördü de geçer | `gate4_passed=false`; `failures` 6 satır (aşağıda); `warnings=[]`; araç çıkışı 1 | **KALDI** |
 
-Koşu künyesi (koşu sonrası doldurulacak):
+**Hata listesi (`failures`):** güvenlik vetosu (`inis_g_ihlali`, `temas_hizi_hatasi`); performans yakıt düşüşü yetersiz (`fuel_rel_delta=+0,0000`, gereken ≤ −0,05); performans GA %95 sıfırı içeriyor (`[0,0]`); birlikte tasarım yakıtça üstün değil (3,3591 vs 3,3591); tekrarlanabilirlik ikinci şampiyon tabanı yakıtça geçemiyor (`+0,0000`); tekrarlanabilirlik GA `[0,0]`.
+
+**Config özeti (100 uçuş/config, aynı havuz seed 9000):**
+
+| Config | Tam | Kaza | Sert iniş | G p90 | Temas hızı med. \|hata\| | Yakıt medyan (kg/nm) | Süre |
+|---|---|---|---|---|---|---|---|
+| baseline | 98/100 (%98) | 0 | 2 | 3,3072 | 56,81 kt | 3,359115 | 42,0 s |
+| champion | 98/100 (%98) | 0 | 2 | 3,3072 | 56,81 kt | 3,359115 | 43,7 s |
+| champion_airframe_only | 98/100 (%98) | 0 | 2 | 3,3072 | 56,81 kt | 3,359115 | 45,0 s |
+| second_champion | 98/100 (%98) | 0 | 2 | 3,3072 | 56,81 kt | 3,359115 | 47,7 s |
+
+Koşu künyesi:
 
 | Alan | Değer |
 |---|---|
-| Denetim tohumu (`--seed`) | 9000 (bant 9000–9099; **yalnız burada, bir kez**) |
-| Havuz (`--count`) | 100 senaryo: `m9000-000000` … `m9000-000099` (CRN, dört konfigürasyonda aynı) |
-| Config'ler | `baseline` (varsayılan uçak + `DEFAULT_AUTOPILOT_DEF`), `champion` (seed 43 şampiyonu), `champion_airframe_only` (şampiyon gövde + `DEFAULT_AUTOPILOT_DEF`), `second_champion` (seed 44 şampiyonu) |
-| Uçuş sayısı | 4 × 100 = 400 uçuş (slim: `use_twin_commands=True`, telemetri/snapshot yazılmaz, `screen=False`) |
-| İşçi / süre | `--workers 24` (makineye göre) · `runs.*.wall_s` koşu sonrası |
-| Koşu tarihi / süre | koşu sonrası |
-| 1. evrim (seed 43) | `completed`/`failed`, `errors`, `flights_total`/`flight_budget`, `safety_pass_rate`, `distinct_airframes_flown`, şampiyon `candidate_id` / `autopilot_method` — koşu sonrası |
-| 2. evrim (seed 44) | aynı alanlar — koşu sonrası |
-| Karar | koşu sonrası: `gate4_passed` = … → sürüm çıkar / rapor "şart tutmadı" yazar |
+| Denetim tohumu (`--seed`) | 9000 (9000–9099 bandı; **yalnız burada, bir kez** koşuldu) |
+| Havuz (`--count`) | 100 senaryo: `m9000-000000` … `m9000-000099` (CRN, dört config'te aynı) |
+| Config'ler | `baseline`, `champion` (seed 43 şampiyonu = gen0 tabanı), `champion_airframe_only`, `second_champion` (seed 44 şampiyonu = gen0 tabanı) |
+| Uçuş sayısı | 4 × 100 = 400 uçuş (slim; hepsi `ok`, `infra_failure` yok) |
+| İşçi / süre | `--workers 24`; config süreleri 42,0 / 43,7 / 45,0 / 47,7 s |
+| 1. evrim (seed 43) | `completed` 20/20, `errors=[]`, **15 208 / 15 208 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 3708, onay 7500`), güvenlik **61/80 = %76,25**, 81 farklı gövde, 0 terfi, süre 27 074,7 s (7,5 saat); şampiyon gen0 tabanı (6400 kg) |
+| 2. evrim (seed 44) | `completed` 20/20, `errors=[]`, **12 088 / 12 088 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 3588, onay 4500`), güvenlik **70/80 = %87,5**, 81 farklı gövde, 0 terfi, süre 24 887,8 s (6,9 saat); şampiyon gen0 tabanı (6400 kg) |
+| Promising / onay | Seed 43: 15 nesilde promising → 250 onayları `held`/`need_more`; seed 44: 9 nesilde promising → 7 `need_more`, 2 `held` (`temas_hizi_hatasi`/`inis_g_ihlali`) → 0 terfi |
+| Karar | `gate4_passed=false` → **KAPI 4 KALDI, "şart tutmadı"**; sürüm çıkarılmadı, `main`'e birleştirme yapılmadı, README'ye dokunulmadı. |
 
 ## 2. Koşu komutları
 
@@ -167,25 +174,18 @@ yükleyici (rapor önceliği, state yedeği, hatalar) ve CLI (`--help`, eksik ar
 geçersiz değerler, eksik dosyalar, sahte `run_fn` ile 0/1/2 çıkışları, JSON anahtar
 şeması, dosyadan satır okuma, uyarılar) sınar. Ağır sim testi eklenmedi.
 
-## 4. KAPI 3 → D4 girdisi (koşu sonrası)
+## 4. KAPI 3 → D4 girdisi (tamamlandı)
 
-KAPI 3 (D3, `docs/w12_d3_raporu.md` §5): 5 nesillik gerçek koşu
-`artifacts\w12_gate3\` altında koordinatörce yürütülmektedir. Sonuçları D4
-girdisidir (KAPI 3 geçilmeden D4 koşuları başlatılmaz — plan §5 akışı):
-
-| Ölçüt (KAPI 3) | Şart | Ölçüm (koşu sonrası `w12_report.json`) | Durum |
-|---|---|---|---|
-| Altyapı hatası | 0 | `errors`, `completed`, `failed` | koşu sonrası |
-| Güvenlik | `safety_pass_rate ≥ 0,50` | `safety_finalists.passed/total` | koşu sonrası |
-| Çeşitlilik | `distinct_airframes_flown ≥ 10` | `distinct_airframes_flown` | koşu sonrası |
-| Bütçe | `flights_total ≤ flight_budget` | `flights_total`, `flight_budget`, `flight_budget_breakdown` | koşu sonrası |
+KAPI 3 (D3) sonucu `docs/w12_d3_raporu.md` §8 / `docs/w12_3_inceleme_duzeltme_raporu.md` §6:
+`artifacts\w12_gate3_seed47_d33` — **12/20 = %60 ≥ %50; GEÇTİ** (5/5 nesil, 0 hata, 3912/3912
+uçuş, 21 gövde, 4053,0 s). KAPI 3 geçildikten sonra D4 koşuları başlatıldı (§1).
 
 ## 5. README iddia taraması (sürüm kapanışı için — şimdi DOKUNULMADI)
 
 Plan §5: "Şart tutarsa README'deki LQR, MPC ve Tier-2 iddiaları gerçek duruma göre
 düzeltilir ve sürüm çıkar." Aşağıdaki tarama `Select-String -Path README.md -Pattern
 "LQR|MPC|Tier-2"` ile yapıldı; **gerçek durum** sütunu kod/rapor kanıtına dayanır.
-Bu hazırlıkta README'ye dokunulmadı; düzeltmeler KAPI 4 sonucundan sonra yapılır.
+KAPI 4 KALDI (2026-12-25) → plan §5 gereği README iddia düzeltmeleri ve sürüm **yapılmadı**; tarama kayıt olarak durur.
 
 | README satırı | Bugünkü iddia (özet) | Gerçek durum (kanıt) | Sürümde önerilen düzeltme |
 |---|---|---|---|
@@ -230,8 +230,12 @@ tablosuna W12 satırı (KAPI 1–4 ölçümleri).
 
 ## 7. Açık işler
 
-1. İki 20 nesillik evrim koşusu + son denetim koşusu (koordinatör; §2 komutları).
-2. §1 ve §4 tablolarının doldurulması; KAPI 4 kararı.
-3. KAPI 4 sonucuna göre README düzeltmeleri + sürüm kapanışı (veya "şart tutmadı"
-   duyurusu). Bu hazırlıkta README'ye ve sürüm numarasına dokunulmadı.
-4. KAPI 3 koşu sonucu (D3 raporu §5) — D4 girdisi.
+1. **KAPI 4 KALDI (2026-12-25, "şart tutmadı"):** iki 20 nesillik koşuda da 0 terfi (tüm
+   `promising` adaylar 250 onay havuzunda `need_more`/`held`); şampiyon gen0 tabanı kaldı;
+   9000 son denetimi dört ölçütte de KALDI. Eşikler gevşetilmedi; sürüm 0.20.0, README
+   düzeltmeleri ve `main`'e birleştirme yapılmadı.
+2. **Terfi/performans işi (sonraki tur):** yakıt kazancı ≥%5 + 250 çift onayda güvenlik
+   (float/crash vetosuz) + GA sıfırı kesen kanıt gerekiyor; aday gövde/AP iniş uyumu ve
+   onay havuzu güvenilirliği hâlâ sınırda.
+3. **Diğer açık işler:** 25 kt hız tavanı, iki motor hedefi, LQR seçilmemesi,
+   `loop_structure` marj kapsamı, KAPI 1/2 yeniden koşusu.
