@@ -1,7 +1,7 @@
 # W12 D4 — Kabul ve Sürüm Raporu (KAPI 4)
 
 Tarih: 2026-12-23 · Dal: `w12-onarim` · Plan: [`docs/w12_duzeltme_plani_5_ajan.md`](w12_duzeltme_plani_5_ajan.md) §5 **D4** + §2 tohumlar + §9 kararlar
-Rol: **A5** (kabul aracı, testler, rapor) · Durum: **BAŞLATILMADI — KAPI 3 GEÇİLMEDİ (2026-12-23)**
+Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 3 GEÇİLDİ (2026-12-25; d33 12/20 = %60); D4 koşuları başlatılacak — KAPI 4 ölçümü henüz yapılmadı**
 
 > **W12.2 güncellemesi (2026-12-24):** KAPI 3 geçilmeden D4 başlatılmadı; W12.2 inceleme
 > düzeltme turunda ara kapı (`scripts/w12_2_autopilot_gate.py`:
@@ -18,9 +18,11 @@ Rol: **A5** (kabul aracı, testler, rapor) · Durum: **BAŞLATILMADI — KAPI 3 
 > düzeltmesi yapıldı: 20'lik havuzdan **12 senaryo** (grid 0–9 + MC 12,17; ayrı tohum
 > 1800+g+3·ofset) ve iniş uyumlu sıra `(crash, no_touchdown, hard_landing, -full,
 > objective, index)`; 5 nesil retrospektifi **17/20 = %85** güvenli (eski düzende
-> 5/20 = %25). Gerçek KAPI 3 koşusu `artifacts/w12_gate3_seed47_d33` altında koşuluyor;
-> **sonuç koordinatörce eklenecek, D4 hâlâ başlatılmadı.** Ayrıntı
-> `docs/w12_3_inceleme_duzeltme_raporu.md`.
+> 5/20 = %25). Gerçek KAPI 3 koşusu `artifacts/w12_gate3_seed47_d33` tamamlandı ve
+> **GEÇTİ: 12/20 = %60 ≥ %50** (5/5 nesil 0 hata, 3912/3912 uçuş, 21 gövde, 0 terfi; 4053 s).
+> Eşikler değiştirilmedi. D4/KAPI 4 koşuları (20 nesillik iki tohum + 9000 son denetimi)
+> başlatılabilir; ölçümler yapılınca bu rapor güncellenecek. Ayrıntı
+> `docs/w12_3_inceleme_duzeltme_raporu.md` §6.
 
 
 > **KAPI 4 ölçümü yapılmadı (dürüst durum).** Plan §5 kuralı: *"Bir kapı geçilmeden sonraki dalga

@@ -2,7 +2,7 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
-## [Unreleased] — W12.3 (2026-12-25, KAPI 3 d32 sonrası iniş uyumlu aday seçimi)
+## [Unreleased] — W12.3 (2026-12-25, KAPI 3 d32 sonrası iniş uyumlu aday seçimi; **KAPI 3 d33 GEÇTİ: 12/20 = %60**) 
 
 ### Added
 - **A4 — iniş uyumlu ön eleme (`orchestrator/w12_loop.py`, `cli.py`):** KAPI 3 seed 47 d32
@@ -60,10 +60,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
   `PRESCREEN_SCENARIOS==12`, `PRESCREEN_POOL_SIZE==20`, `PRESCREEN_SCENARIO_INDICES` pinleri +
   `__all__`. Yeni `docs/w12_3_inceleme_duzeltme_raporu.md` (teşhis, A4 düzeltmesi, 5 nesil
   retrospektif tablosu, A5 değişiklikleri, dürüst notlar); `docs/w12_d4_raporu.md` W12.3 notu.
-- **KAPI 3 gerçek koşusu (`artifacts/w12_gate3_seed47_d33`) — koşuluyor:** koordinatör
-  tarafından seed 47, 5 nesil, 20 count, aynı eşiklerle çalıştırılıyor; **sonuç koordinatörce
-  eklenecek** (bu bölümdeki satır yer tutucudur). D4 (20 nesillik iki koşu + 9000 son denetimi)
-  KAPI 3 gerçek sonucu gelene kadar **başlatılmadı**.
+- **KAPI 3 gerçek koşusu (`artifacts/w12_gate3_seed47_d33`) — GEÇTİ (koordinatör, 2026-12-25; 4053,0 s = 67,6 dk, çıkış 0):** 5/5 nesil, 0 hata (`errors=[]`), **güvenlik geçen finalist 12/20 = %60,0 ≥ %50** (3/4, 3/4, 3/4, 1/4, 2/4; d32: %25), **3912/3912 uçuş** (`base 500, fair_incumbent 400, attribution 100, prescreen 912, confirm 2000`), **21 farklı gövde**, 0 terfi (şampiyon gen0 tabanı, 6400 kg, `9b8ffda2d75f…`). Aday gövde uçuşları 388/400 tam (%97; 8 float, 3 HL, 1 crash), adil taban 97/100 (%97; 1 float, 2 HL). Vetolar: `temas_hizi_hatasi` 7 (hepsi `touchdown_drop`), `crash_artisi` 1; `hard_landing_artisi` 0, `inis_g_ihlali` 0, `hiz_takibi_yetersiz` 0. Gen1–4'te `promising` adaylar (yakıt −%2,4…−%4,6, eval 19–20/20) 250 çift onay havuzunu 4 kez tetikledi (5023/5038/5053/5068; hepsi `held`; nedenler gen1 `crash_artisi`+`temas_hizi_hatasi`, gen2–4 `temas_hizi_hatasi`). **KAPI 3 GEÇİLDİ; eşikler değiştirilmedi.** Sıradaki dalga D4/KAPI 4 (20 nesillik iki koşu + 9000 son denetimi + sürüm 0.20.0) — henüz başlatılmadı.
 
 ### Verification (W12.3)
 - Hedefli: `pytest -q -o addopts="" tests/test_w12_d3_loop.py tests/test_w12_d2_selection.py`

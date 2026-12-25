@@ -472,3 +472,26 @@ oranı 0,80–0,95 vs adil 1,00), `crash_artisi` 7; `hard_landing_artisi` 0, `in
 landing ve pas geçme vetoları sıfırlandı, kalan engel aday gövdenin taban-gövde otopilotuyla
 iniş uyumu (float + erken temas kazaları). Eşikler gevşetilmedi; D4 başlatılmadı. Ayrıntı
 `docs/w12_2_inceleme_duzeltme_raporu.md` §4.3.
+
+## 8. W12.3 güncellemesi — KAPI 3 seed 47 d33 koşusu **GEÇTİ** (koordinatör, 2026-12-25)
+
+W12.3 iniş uyumlu ön eleme düzeltmesi (20'lik ayrı havuzdan 12 senaryo; finalist sırası
+`kaza, temas etmeyen, sert iniş, full, objective, index`; ayrıntı
+`docs/w12_3_inceleme_duzeltme_raporu.md`) sonrası KAPI 3 aynı eşiklerle tekrarlandı:
+`python -m orchestrator.cli run-gens --strategy w12 --n 5 --count 20 --seed 47 --root artifacts\w12_gate3_seed47_d33 --max-minutes 0`
+(4053,0 sn = 67,6 dk, çıkış 0; `artifacts/w12_gate3_seed47_d33/w12_report.json`).
+
+| Ölçüt | Şart | Ölçüm | Durum |
+|---|---|---|---|
+| Nesil / altyapı | 5 nesil, `errors == []` | 5/5 nesil, 0 hata, `completed` | GEÇTİ |
+| Güvenlik geçen finalist | ≥ %50 (10/20) | **12/20 = %60,0** (3/4, 3/4, 3/4, 1/4, 2/4) | **GEÇTİ** |
+| Uçan farklı gövde | ≥ 10 | 21 | GEÇTİ |
+| Uçuş bütçesi | `flights_total ≤ flight_budget` | 3912/3912 (`base 500, fair_incumbent 400, attribution 100, prescreen 912, confirm 2000`) | GEÇTİ |
+| Terfi | — | 0 terfi (şampiyon gen0 tabanı 6400 kg); 4×250 onay `held` | — |
+
+Nesil güvenlik: 3/4, 3/4, 3/4, 1/4, 2/4. Sentez tohumları/yapıları: 1040 base, 1041
+cascade_vs+flare_hddot+speed_accel, 1042 aynı, 1043 rate_pi, 1044 low_alt_guard+speed_accel.
+Aday gövde uçuşları 388/400 tam (%97; 8 float, 3 HL, 1 crash); adil taban 97/100 (%97; 1
+float, 2 HL). Vetolar: `temas_hizi_hatasi` 7 (hepsi `touchdown_drop`), `crash_artisi` 1;
+`hard_landing_artisi` 0, `inis_g_ihlali` 0, `hiz_takibi_yetersiz` 0. **KAPI 3 GEÇİLDİ**;
+eşikler değiştirilmedi; sıradaki dalga D4/KAPI 4 (`docs/w12_d4_raporu.md`).

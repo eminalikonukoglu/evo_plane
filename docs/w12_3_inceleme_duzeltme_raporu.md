@@ -1,11 +1,11 @@
 # W12.3 — İniş Uyumlu Ön Eleme Düzeltmesi (A5 raporu)
 
-Tarih: 2026-12-25 · Dal: `w12-onarim` · Taban: `efd48fb` + commit'siz çalışma ağacı
+Tarih: 2026-12-25 · Dal: `w12-onarim` · Taban: `efd48fb` + `19c2a76` (W12.3 kodu/tests)
 (koordinatörün W12.2 d32 doküman notu + **A4'ün `orchestrator/w12_loop.py` + `cli.py` W12.3
 değişiklikleri**; A5 testleri/dokümanı)
 Rol: **A5** (doğrulama / entegrasyon) · Durum: **A4 ön eleme düzeltmesi yerinde; A5 pinleri +
-doküman güncel; gerçek KAPI 3 seed 47 koşusu `artifacts/w12_gate3_seed47_d33` altında
-koordinatör tarafından koşuluyor — sonuç koordinatörce eklenecek.** A5 kaynak dosyalara
+doküman güncel; gerçek KAPI 3 seed 47 d33 koşusu tamamlandı ve GEÇTİ: 12/20 = %60 ≥ %50**
+(5/5 nesil, 0 hata, 3912/3912 uçuş, 21 gövde, 0 terfi; ayrıntı §6). A5 kaynak dosyalara
 yazmadı; `tests/*`, `docs/*`, `CHANGELOG.md` alanlarında çalıştı. `git add/commit/checkout/restore`
 kullanılmadı.
 
@@ -119,12 +119,14 @@ tarafından koşuluyor; **sonuç koordinatörce eklenecek** (bu raporun §6'sı 
    eşikler değiştirilmedi; 4→12 senaryoluk ön eleme + yeni sıra yalnız hangi 4 adayın finalist
    olacağını değiştirir. Retrospektifte 17/20 güvenli; **3/20 hâlâ crash/float** (gövde/AP
    uyumu tam değil, sınırda).
-2. **Retrospektif sınırı:** 17/20 kestirimi aynı AP'ler ve aynı adaylarla yapıldı; gerçek
-   KAPI 3 d33 koşusunda sentez/aday tohumları aynı formülle üretilecek ama uçuş koşumu yeni
-   koşu; ayrıca yeni sıra `promising`/yakıt/terfi akışını değiştirebilir — retrospektifte
-   fuel/promising etkisi ölçülmedi. Gerçek sonuç `artifacts/w12_gate3_seed47_d33` bekleniyor.
-3. **KAPI 3 d33 sonucu gelmeden D4 başlatılmamalı** (plan kuralı: bir kapı geçilmeden sonraki
-   dalga başlamaz); D4 20 nesillik iki koşu + 9000 son denetimi hâlâ yapılmadı.
+2. **Retrospektif sınırı — gerçek sonuç:** 17/20 kestirimi aynı AP'ler ve aynı adaylarla
+   yapıldı; gerçek KAPI 3 d33 koşusu **12/20 = %60** verdi (eşiğin üzerinde, kestirimden
+   düşük). Fark: ön eleme 4→12 senaryo olunca aday `full_rate` (fitness) değişti → arşiv/CMA
+   durumu ve gen1+ aday örneklemi retrospektifteki d32 adaylarından saptı (gen0 birebir
+   aynıydı: 3/4). Ders: seçim değişikliği evrim yörüngesini de değiştirir.
+3. **KAPI 3 d33 GEÇTİ (12/20 = %60 ≥ %50);** KAPI 4 / D4 (20 nesillik iki koşu + 9000 son
+   denetimi + sürüm 0.20.0) henüz başlatılmadı; bu raporun kapsamı dışında
+   (`docs/w12_d4_raporu.md`).
 4. **Açık işler (W12.2'den devam):** 25 kt mutlak hız tavanı karşılanmıyor (göreli +%10
    çalışıyor); iki motor (`example_two_engine` ayrı ölçülür; varsayılan 1×129000 N); LQR
    seçilmiyor; structured PM payı dar (~47° / eşik 45°); marj modeli `loop_structure`'ı
@@ -132,14 +134,35 @@ tarafından koşuluyor; **sonuç koordinatörce eklenecek** (bu raporun §6'sı 
 5. **A5 kaynak dosyalara yazmadı;** `w12_loop.py`/`cli.py` değişiklikleri A4'ündür; KAPI 3
    d33 çıktısına dokunulmadı.
 
-## 6. Durum / koordinatöre notlar
+## 6. KAPI 3 d33 gerçek koşusu — GEÇTİ (12/20 = %60 ≥ %50)
 
-- **KAPI 3 tekrarı:** koordinatör `artifacts/w12_gate3_seed47_d33` altında koşuyor (seed 47,
-  5 nesil, 20 count, aynı eşikler; W12.3 ön eleme 12 senaryo). **Sonuç:** koordinatör koşusu
-  sonrası eklenecek (`artifacts/w12_gate3_seed47_d33/w12_report.json`; `docs/w12_d3_raporu.md`
-  §5 tablosu ve bu raporun §6'sı). D4 sonuçtan önce başlatılmaz.
-- **Dosyalar:** A5 değişiklikleri `tests/test_w12_d3_loop.py`, `tests/test_w12_d2_selection.py`,
-  `docs/w12_3_inceleme_duzeltme_raporu.md`, `docs/w12_d4_raporu.md`, `CHANGELOG.md`; commit yok.
+Komut (koordinatör, 2026-12-25): `python -m orchestrator.cli run-gens --strategy w12 --n 5 --count 20 --seed 47 --root artifacts\w12_gate3_seed47_d33 --max-minutes 0` — **4053,0 sn = 67,6 dk**, çıkış 0; `artifacts/w12_gate3_seed47_d33/w12_report.json`.
+
+| Ölçüt | Şart | Ölçüm | Durum |
+|---|---|---|---|
+| Nesil / altyapı | 5 nesil, `errors == []` | 5/5 nesil, `failed=0`, `errors=[]`, `stopped_reason="completed"` | **GEÇTİ** |
+| Güvenlik geçen finalist | ≥ %50 (10/20) | **12/20 = %60,0** (3/4, 3/4, 3/4, 1/4, 2/4; d32: %25) | **GEÇTİ** |
+| Uçan farklı gövde | ≥ 10 | **21** | **GEÇTİ** |
+| Uçuş bütçesi | `flights_total ≤ flight_budget` | **3912 / 3912** (`base 500 + fair_incumbent 400 + attribution 100 + prescreen 912 + confirm 2000`) | **GEÇTİ** |
+| Terfi | — | 0 terfi (şampiyon gen_000 tabanı, 6400 kg, fp `9b8ffda2d75f…`); gen1–4'te 250 çift onay tetiklendi (4×500 = 2000 uçuş), hepsi `held` | — |
+
+**Nesil özeti (adil taban = şampiyon gövde + aynı AP; finalistler = aday gövde + aynı AP):**
+
+| Nesil | Süre / uçuş | AP tohumu / yapı | Ön eleme tam | Adil taban (20) | Finalist tam/20 | Veto (4 aday) | Güvenlik geçen |
+|---|---|---|---|---|---|---|---|
+| 0 | 576,4 s / 380 | 1040 / base | 129/180 | 19 + 1 float | 18, 20, 19, 20 | `crash_artisi` 1 | c09, c10, c12 → **3/4** |
+| 1 | 878,1 s / 880 | 1041 / cascade_vs+flare_hddot+speed_accel | 140/180 | 19 + 1 HL | 20, 19, 19, 19 | `temas_hizi_hatasi` 1 | c04, c05, c09 → **3/4** |
+| 2 | 873,9 s / 880 | 1042 / cascade_vs+flare_hddot+speed_accel | 160/180 | 20 tam | 19, 20, 20, 20 | `temas_hizi_hatasi` 1 | c01, c02, c07 → **3/4** |
+| 3 | 897,2 s / 892 | 1043 / rate_pi | 167/192 | 20 tam | 20, 19, 19, 19 | `temas_hizi_hatasi` 3 | c01 → **1/4** |
+| 4 | 827,3 s / 880 | 1044 / low_alt_guard+speed_accel | 151/180 | 19 + 1 HL | 19, 20, 20, 19 | `temas_hizi_hatasi` 2 | c08, c09 → **2/4** |
+| **Toplam** | **4053,0 s** | — | **747/912** | **97/100** (1 float + 2 HL) | **388/400 tam**; 8 float + 4 failure (3 HL + 1 crash) | `temas_hizi_hatasi` **7**, `crash_artisi` **1**; `hard_landing_artisi` 0, `inis_g_ihlali` 0, `hiz_takibi_yetersiz` 0 | **12/20 = %60** |
+
+**Notlar:**
+- Retrospektif kestirim 17/20 (%85) idi; gerçek koşu **12/20 (%60)** verdi — eşiğin (%50) üzerinde ama kestirimden düşük. Fark: ön eleme 4→12 senaryo olunca aday `full_rate` (fitness) değişti → arşiv/CMA durumu ve gen1+ aday örneklemi retrospektifteki d32 adaylarından saptı (gen0 birebir aynıydı: 3/4). Retrospektif yalnız gen0 için birebir kestirimdi.
+- Gen1–4'te `promising` adaylar çıktı (yakıt avantajı −%2,4…−%4,6, eval 19–20/20) ve 250 çift onay havuzu 4 kez tetiklendi (seed 5023, 5038, 5053, 5068; 4×500 uçuş = 2000), hepsi `held` → terfi yok, şampiyon gen0 tabanı kaldı. Onay `held` nedenleri: gen1 `crash_artisi` + `temas_hizi_hatasi`; gen2–4 `temas_hizi_hatasi`.
+- Kalan vetolar `temas_hizi_hatasi` 7 (hepsi `touchdown_drop`: 1 float uçuşu olan aday, adil taban 20/20 temas) ve `crash_artisi` 1; hard landing/pas geçme/iniş G'si/hız takibi vetoları **0**. Aday gövde uçuşları 388/400 tam (%97), adil taban 97/100 (%97) — float/kaza oranı düştü (d32: 362/400, 25 float + 7 kaza).
+- **KAPI 3 GEÇİLDİ** (5/5 nesil, 0 hata, %60 ≥ %50, 21 gövde, bütçe tam). Eşikler değiştirilmedi. Sıradaki dalga D4/KAPI 4 (20 nesillik iki koşu + 9000 son denetimi + sürüm 0.20.0) — henüz başlatılmadı; `docs/w12_d4_raporu.md` güncellenecek.
+- **Dosyalar:** W12.3 kodu/tests `19c2a76`'da; bu sonuç güncellemesi `docs/w12_3_inceleme_duzeltme_raporu.md`, `CHANGELOG.md`, `docs/w12_d3_raporu.md`, `docs/w12_d4_raporu.md`.
 
 ## 7. Doğrulama (A5 3. faz)
 
