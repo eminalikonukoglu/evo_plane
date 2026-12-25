@@ -1089,7 +1089,8 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
         print(
             "Aday akışı       : 16 aday = 8 CMA-ES + 4 arşiv/elit + 4 çeşitlilik → "
             "screen → sentez (TABAN GÖVDE, nesil başına 1 sentez; adaylar aynı AP'yi "
-            "paylaşır) → uçuş ön elemesi (ayrı havuz: 4 senaryo) → 4 finalist"
+            "paylaşır) → uçuş ön elemesi (ayrı havuz: 12 senaryo = grid 0–9 + MC 12,17) "
+            "→ 4 finalist"
         )
         print(
             f"Tohum ofseti     : offset = base_seed mod {W12_SEED_OFFSET_MOD} = "
@@ -1102,14 +1103,14 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
             f"{W12_SYNTH_SEED_MIN}–{W12_SYNTH_SEED_MAX} bandı"
         )
         print(
-            "Ön eleme         : finalist sırası = (kaza+sert iniş az, 4/4 full, "
-            "ortak-havuz objective, aday sırası); bütçe n_ok×4 ≤ 64 uçuş/nesil"
+            "Ön eleme         : finalist sırası = (kaza az, temas etmeyen az, sert iniş az, "
+            "12/12 full, ortak-havuz objective, aday sırası); bütçe n_ok×12 ≤ 192 uçuş/nesil"
         )
         print(
             f"Ön eleme tohumu  : prescreen_seed = {W12_PRESCREEN_SEED_BASE} + g + "
             f"{PRESCREEN_SEED_OFFSET_STRIDE}·offset "
             f"(= {W12_PRESCREEN_SEED_BASE + seed_offset * PRESCREEN_SEED_OFFSET_STRIDE} + g; "
-            "ayrı havuz, eval'den bağımsız 4 senaryo; "
+            "ayrı havuz, eval'den bağımsız 20'lik havuzdan 12 senaryo: grid 0–9 + MC 12,17; "
             f"{W12_PRESCREEN_SEED_BASE}–{W12_PRESCREEN_SEED_MAX} bandı) "
             f"({prescreen_seeds}{' …' if n > 6 else ''})"
         )
@@ -1140,7 +1141,7 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
         print(
             "Uçuş bütçesi     : nesil başına 100 (5×20: şampiyon + 4 finalist) + "
             "adil taban 80 (4×20 fair_incumbent) + atıf 20 (airframe_only) + "
-            "ön eleme ≤ 64 (n_ok×4) + onay 0/500/1000"
+            "ön eleme ≤ 192 (n_ok×12) + onay 0/500/1000"
         )
         if early_stop_flag:
             print("Not              : w12'de plateau erken duruşu yok; --no-early-stop yok sayılır")

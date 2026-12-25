@@ -13,6 +13,15 @@ Rol: **A5** (kabul aracı, testler, rapor) · Durum: **BAŞLATILMADI — KAPI 3 
 > gövdelerin taban-gövde AP'siyle float/erken temas sorunu). Eşik gevşetilmedi; KAPI 4 ölçümü
 > yapılmadı, `main`'e birleştirme/sürüm yok. Ayrıntı `docs/w12_2_inceleme_duzeltme_raporu.md` §4.3.
 
+> **W12.3 güncellemesi (2026-12-25):** KAPI 3 d32 sonucu (5/20 = %25 < %50; kalan
+> vetolar `temas_hizi_hatasi` 13 + `crash_artisi` 7, hard/GA 0) sonrası A4 ön eleme
+> düzeltmesi yapıldı: 20'lik havuzdan **12 senaryo** (grid 0–9 + MC 12,17; ayrı tohum
+> 1800+g+3·ofset) ve iniş uyumlu sıra `(crash, no_touchdown, hard_landing, -full,
+> objective, index)`; 5 nesil retrospektifi **17/20 = %85** güvenli (eski düzende
+> 5/20 = %25). Gerçek KAPI 3 koşusu `artifacts/w12_gate3_seed47_d33` altında koşuluyor;
+> **sonuç koordinatörce eklenecek, D4 hâlâ başlatılmadı.** Ayrıntı
+> `docs/w12_3_inceleme_duzeltme_raporu.md`.
+
 
 > **KAPI 4 ölçümü yapılmadı (dürüst durum).** Plan §5 kuralı: *"Bir kapı geçilmeden sonraki dalga
 > başlamaz."* KAPI 3 (D3) iki gerçek 5 nesillik koşuda da **güvenlik geçen finalist oranı** satırında

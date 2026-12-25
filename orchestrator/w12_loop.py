@@ -58,13 +58,16 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
    düzeltmesiyle kaldırılmıştı; ortak havuz korunur. Tohum bantları ayrık:
    sentez 1000–1486, değerlendirme 1500–1776, ön eleme 1800–1992, onay
    5000–5999.
-3. **Uçuş ön elemesi (pre-screen) — finalist seçimi tam görev kanıtıyla** —
-   sentezi ``ok`` TÜM adaylar (≤ 16) için **değerlendirme havuzundan AYRI**
-   ``PRESCREEN_SCENARIOS`` (4) senaryosu (``gen_mission_scenarios(4,
-   prescreen_seed)``; **``prescreen_seed = 1800 + g + 3·offset``** — D3.2
-   sızıntı düzeltmesi: eskiden eval havuzunun ilk 4 senaryosu kullanılıyordu,
-   adaylar sonra puanlandıkları havuzun ilk 4'üyle seçiliyordu) tam görev slim
-   uçuşlarıyla koşulur (``use_twin_commands=True``, telemetri/snapshot yok).
+3. **Uçuş ön elemesi (pre-screen) — finalist seçimi tam görev kanıtıyla
+   (W12.3 iniş uyumlu seçim)** — sentezi ``ok`` TÜM adaylar (≤ 16) için
+   **değerlendirme havuzundan AYRI** ``PRESCREEN_SCENARIOS`` (**12**) senaryosu
+   koşulur: **``prescreen_seed = 1800 + g + 3·offset``** (D3.2 sızıntı
+   düzeltmesi: eval havuzunun ilk 4'ü KULLANILMAZ) ile
+   ``gen_mission_scenarios(PRESCREEN_POOL_SIZE=20, prescreen_seed)`` havuzu
+   üretilir ve sabit **``PRESCREEN_SCENARIO_INDICES = (0,1,2,3,4,5,6,7,8,9,12,17)``**
+   seçilir (grid 0–9: sakin/ağır, arızasız/engine/flap_gear/cg_shift/sensor_noise
+   + MC 12,17: güçlü rüzgâr/shear/CG vb.; sınıf düzeni tüm tohumlarda sabit).
+   Tam görev slim uçuşları (``use_twin_commands=True``, telemetri/snapshot yok).
    Varsayılan ``_prescreen_candidates``: havuz öncesi her aday için
    ``prepare_aircraft_variant`` seri çağrılır (varyantlar sentezden zaten
    önbellekte), sonra tek ``multiprocessing.Pool(workers)`` ile ``(aday,
@@ -76,24 +79,39 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
    *, workers) -> {candidate_id: [row, ...]}`` (``configs`` öğesi
    ``{candidate_id, aircraft_def, autopilot_def}``); verilirse gerçek havuz
    açılmaz. Aday kaydı: ``prescreen = {flights, full, partial, failure,
-   crash_count, hard_landing_count, full_rate, scenario_ids,
-   scenarios_expected, error}``; ``full_rate = full / scenarios_expected``
-   (eksik/boş satır full sayılmaz). Rapor/olay: nesil kaydında
-   ``prescreen_seed`` (tohum) ve ``eval_seed`` AYRI alanlar; ön eleme kaydı
-   ``prescreen.seed = prescreen_seed``, ``prescreen.eval_seed = eval_seed``;
-   ``prescreen.scenario_ids = m{prescreen_seed}-...``; ``count`` ön eleme
-   senaryo sayısını etkilemez (hep 4). Bütçe: ``flight_budget_breakdown
-   ["prescreen"]`` = ``n_ok × 4`` (gerçek koşulan satır sayısı
+   crash_count, hard_landing_count, no_touchdown_count, goaround_count,
+   touchdown_count, touchdown_ratio, full_rate, scenario_ids,
+   scenarios_expected, error}``; ``crash_count`` = ``"crash"`` reason ya da
+   ``crash_cause`` dolu (``selection_w12`` ile aynı), ``hard_landing_count`` =
+   ``"hard_landing"`` reason; ``no_touchdown_count`` = ``td_speed_error_kt``
+   sonlu değil YA DA ``failure_reasons`` içinde ``no_touchdown_float`` /
+   ``goaround_abort`` / ``crash`` (W12.3); ``goaround_count`` =
+   ``goaround_abort``; ``touchdown_count`` = temas eden (no-touchdown olmayan)
+   satır; ``touchdown_ratio = touchdown_count / scenarios_expected`` (expected=0
+   → 0.0); ``full_rate = full / scenarios_expected`` (eksik/boş satır full
+   sayılmaz, touchdown sayılmaz; ``infra_failure`` satırlar hiçbir sayaca
+   girmez). Rapor/olay: nesil kaydında ``prescreen_seed`` (tohum) ve
+   ``eval_seed`` AYRI alanlar; ön eleme kaydı ``prescreen.seed = prescreen_seed``,
+   ``prescreen.eval_seed = eval_seed``, ``prescreen.pool_size = 20``,
+   ``prescreen.indices = [0..9,12,17]``; ``prescreen.scenario_ids =
+   m{prescreen_seed}-...`` (indeks sırası); ``count`` ön eleme senaryo sayısını
+   etkilemez (hep 12). Bütçe: ``flight_budget_breakdown["prescreen"]`` =
+   ``n_ok × 12`` (sentez-ok ≤ 16 → ≤ 192; gerçek koşulan satır sayısı
    ``flights_total``'a girer).
-4. **Finalistler (4) — yeni sıra** — sentezi ``ok`` adaylar arasında
-   ``(prescreen_crash_or_hard_landing_count asc, prescreen_full desc,
-   synthesis objective_selected asc, aday index asc)``; prescreen'de satırı
+4. **Finalistler (4) — iniş uyumlu sıra (W12.3)** — sentezi ``ok`` adaylar
+   arasında **``(prescreen_crash_count asc, prescreen_no_touchdown_count asc,
+   prescreen_hard_landing_count asc, prescreen_full desc, synthesis
+   objective_selected asc, aday index asc)``**; prescreen'de satırı
    olmayan/hatalı aday **EN SONA**. İlk ``FINALISTS`` (4) finalist; kalanlar
    ``not_in_top4``. Sentez-ok aday sayısı ≤ 4 ise hepsi finalist (prescreen yine
-   koşulur, raporlanır). **Gerekçe (KAPI 3 düzeltmesi):** segment objective'i
-   tam görev güvenliğini öngörmüyor (ör. en düşük objective'li aday 20
-   senaryoda 3 full + 13 no_touchdown_float); önce tam görevde kaza/sert iniş
-   yapmayanlar, sonra en çok full verenler, sonra segment objective'i gelir.
+   koşulur, raporlanır). **Gerekçe (KAPI 3 seed 47 d32 + retrospektif kanıt):**
+   eski 4 senaryoluk ön eleme 15/16 adaya 4/4 verip güvenli/güvensiz adayı
+   ayırt edemiyordu; seçilen ilk 4 finalistin 4'ü de güvenlik vetosu aldı
+   (temas etmeyen uçuşlar → ``temas_hizi_hatasi`` / ``crash_artisi``; gen2'de
+   16 adayın 5'i güvenli, hepsi ``not_in_top4`` kalmıştı). 12 senaryoluk havuz
+   iniş uyumluluğunu görüyor: aynı 16 adayda yeni sıra ile ilk 4 = c10, c11,
+   c05, c08 → 4/4 güvenli. Segment objective'i tek başına tam görev güvenliğini
+   öngörmüyor; önce kaza, temas etmeme, sert iniş, sonra full, en son objective.
 5. **Değerlendirme uçuşları — ADİL kıyas (D3.1)** — ``eval_seed = 1500 + g +
    5·offset``; ``gen_mission_scenarios(count, eval_seed)`` bir kez üretilir
    (CRN; yalnız değerlendirme/fair/atıf havuzu — ön eleme AYRI tohum
@@ -162,10 +180,11 @@ Uçuş bütçesi (nesil başına; varsayılan ``count=20``)
 -----------------------------------------------------
 ``base`` 5×20 = 100 (şampiyon 20 + 4 finalist 4×20) + **``fair_incumbent``**
 ``n_finalist × count`` = 4×20 = 80 (adil taban: şampiyon gövde + aday AP) +
-``attribution`` 1×20 = 20 (yalnız ``airframe_only``) + ``prescreen`` ``n_ok × 4``
-(sentez-ok aday sayısı ≤ 16 → ≤ 64) + ``confirm`` 0 / 500 / 1000 (250 → 500
-çift). Nesil başına en fazla 264 (onaysız), 764 (250 çift onaylı) ya da 1264
-(500 çift onaylı) planlı uçuş; gerçek uçuş = planlanan. ``flight_budget_breakdown``
+``attribution`` 1×20 = 20 (yalnız ``airframe_only``) + ``prescreen`` ``n_ok × 12``
+(sentez-ok aday sayısı ≤ 16 → ≤ 192; W12.3: 4 → 12 senaryo) + ``confirm``
+0 / 500 / 1000 (250 → 500 çift). Nesil başına en fazla 392 (onaysız), 892
+(250 çift onaylı) ya da 1392 (500 çift onaylı) planlı uçuş; gerçek uçuş =
+planlanan. ``flight_budget_breakdown``
 beş kalemi taşır (``base, fair_incumbent, attribution, prescreen, confirm``);
 eski state'lerde eksik alanlar (``prescreen`` / ``fair_incumbent``) 0 okunur.
 
@@ -278,7 +297,9 @@ __all__ = [
     "FINALISTS",
     "JITTER_SIGMA",
     "MAX_STEP",
+    "PRESCREEN_POOL_SIZE",
     "PRESCREEN_SCENARIOS",
+    "PRESCREEN_SCENARIO_INDICES",
     "PRESCREEN_SEED_OFFSET_STRIDE",
     "PRESCREEN_TASK_TIMEOUT_S",
     "STOP_BASE_FAILED",
@@ -396,12 +417,21 @@ W12_SYNTH_SEED_MIN: int = 1000
 #: ör. 47 (ofset 4) → 1040 + g → havuz 1040–1044. Üst sınır ``W12_SYNTH_SEED_MAX``
 #: aşağıda (W12_MAX_GENERATIONS ve ofset moduna göre) hesaplanır (= 1486).
 
-PRESCREEN_SCENARIOS: int = 4
-#: Uçuş ön elemesi: her sentez-ok aday için AYRI tohum havuzundan
-#: (``prescreen_seed = 1800 + g + 3·ofset``) 4 senaryo tam görev slim uçuşu;
-#: finalist sırası bu kanıta dayanır (``prescreen`` kırılımı ``n_ok × 4`` uçuş).
+PRESCREEN_POOL_SIZE: int = 20
+PRESCREEN_SCENARIO_INDICES: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 17)
+PRESCREEN_SCENARIOS: int = len(PRESCREEN_SCENARIO_INDICES)
+#: Uçuş ön elemesi (W12.3 iniş uyumlu seçim): her sentez-ok aday için AYRI
+#: tohum havuzundan (``prescreen_seed = 1800 + g + 3·ofset``) **20'lik** havuz
+#: ``gen_mission_scenarios(PRESCREEN_POOL_SIZE, prescreen_seed)`` üretilip sabit
+#: ``PRESCREEN_SCENARIO_INDICES`` ile **12 senaryo** seçilir: grid 0–9 (sakin/ağır,
+#: arızasız/engine/flap_gear/cg_shift/sensor_noise) + MC 12,17 (güçlü rüzgâr/
+#: shear/CG vb.; sınıf düzeni tüm tohumlarda sabit). Tam görev slim uçuşu;
+#: finalist sırası bu kanıta dayanır (``prescreen`` kırılımı ``n_ok × 12`` uçuş).
 #: D3.2 sızıntı düzeltmesi: değerlendirme havuzunun (``eval_seed``) ilk 4'ü
-#: KULLANILMAZ; ``count`` ile ön eleme senaryo sayısı ilişkisi yoktur (hep 4).
+#: KULLANILMAZ; ``count`` ile ön eleme senaryo sayısı ilişkisi yoktur (hep 12).
+#: Gerekçe (KAPI 3 seed 47 d32): 4 senaryoluk ön eleme 15/16 adaya 4/4 verip
+#: güvenli/güvensiz adayı ayırt edemiyordu; 12 senaryoluk havuz gen2'de ilk 4
+#: finalistin 4'ünü de güvenli adaylardan seçti (eskiden 0/4).
 
 PRESCREEN_TASK_TIMEOUT_S: float = 180.0
 #: Ön eleme havuzunda tek ``(aday, senaryo)`` görevi için bekleme sınırı (sn);
@@ -516,7 +546,7 @@ W12_FITNESS_NOT_FINALIST_OBJ_PENALTY: float = 6.0
 #: kalktı): ``60 + 25·(1 − prescreen.full_rate) + 8·(crash+hard_landing) +
 #: 6·obj_norm + 0.001·index``; ``obj_norm`` = adayın ``objective_selected``
 #: değerinin o nesil sentez-ok adaylar arasındaki [0,1] sıra-normalizasyonu
-#: (0 en iyi, 1 en kötü). En iyi ≈ 60 (4/4 full, 0 kaza, düşük objective), kötü
+#: (0 en iyi, 1 en kötü). En iyi ≈ 60 (12/12 full, 0 kaza, düşük objective), kötü
 #: ≈ 99+ (3/4, kazalı, yüksek objective); indeks tie-break'i tekil değer verir.
 
 W12_FITNESS_SYNTH_FAILED: float = 100.0
@@ -1309,22 +1339,46 @@ def _synthesize_entries(
 # --------------------------------------------------------------- uçuş ön elemesi
 
 
+_NO_TOUCHDOWN_REASONS: tuple[str, ...] = (
+    "no_touchdown_float",
+    "goaround_abort",
+    "crash",
+)
+#: Temas etmeyen (ya da kaza ile sonuçlanan) ön eleme satırı reason kodları (W12.3).
+
+
+def _row_reasons(row: Mapping[str, Any]) -> list[str]:
+    """Satırın ``failure_reasons`` listesi (yoksa boş liste; tür güvenli)."""
+    reasons = row.get("failure_reasons")
+    return [str(item) for item in reasons] if isinstance(reasons, (list, tuple)) else []
+
+
 def _row_is_crash(row: Mapping[str, Any]) -> bool:
     """Ön eleme satırı kaza mı (``crash`` reason ya da ``crash_cause`` dolu)?"""
-    reasons = row.get("failure_reasons")
-    reason_list = (
-        [str(item) for item in reasons] if isinstance(reasons, (list, tuple)) else []
-    )
-    return "crash" in reason_list or bool(row.get("crash_cause"))
+    return "crash" in _row_reasons(row) or bool(row.get("crash_cause"))
 
 
 def _row_is_hard_landing(row: Mapping[str, Any]) -> bool:
     """Ön eleme satırı sert iniş mi (``hard_landing`` reason)?"""
-    reasons = row.get("failure_reasons")
-    reason_list = (
-        [str(item) for item in reasons] if isinstance(reasons, (list, tuple)) else []
-    )
-    return "hard_landing" in reason_list
+    return "hard_landing" in _row_reasons(row)
+
+
+def _row_is_no_touchdown(row: Mapping[str, Any]) -> bool:
+    """Ön eleme satırı temas etmemiş mi (W12.3)?
+
+    ``td_speed_error_kt`` sonlu sayı DEĞİL (ölçüm yok / None) YA DA
+    ``failure_reasons`` içinde ``no_touchdown_float`` / ``goaround_abort`` /
+    ``crash`` var.
+    """
+    if _finite(row.get("td_speed_error_kt")) is None:
+        return True
+    reasons = _row_reasons(row)
+    return any(reason in reasons for reason in _NO_TOUCHDOWN_REASONS)
+
+
+def _row_is_goaround(row: Mapping[str, Any]) -> bool:
+    """Ön eleme satırı pas geçme mi (``goaround_abort`` reason)?"""
+    return "goaround_abort" in _row_reasons(row)
 
 
 def _prescreen_record(
@@ -1334,15 +1388,26 @@ def _prescreen_record(
 
     ``flights`` = dönen satır sayısı; ``full/partial/failure`` tüm satırlar
     üzerinden (``infra_failure`` dahil satırlar full/partial değildir → failure);
-    ``crash_count``/``hard_landing_count`` W10 tanımıyla; ``full_rate =
-    full / expected_scenarios`` (boş/eksik satır full sayılmaz); ``error``
-    satır sayısı beklenenden azsa ``"eksik_satir: x/y"``.
+    ``crash_count`` (``"crash"`` reason ya da ``crash_cause`` dolu —
+    ``selection_w12`` ile aynı) / ``hard_landing_count``
+    (``"hard_landing"`` reason) W10 tanımıyla; ``no_touchdown_count`` =
+    ``td_speed_error_kt`` sonlu değil YA DA ``failure_reasons`` içinde
+    ``no_touchdown_float`` / ``goaround_abort`` / ``crash`` olan satır sayısı
+    (W12.3 iniş uyumlu seçim); ``goaround_count`` = ``goaround_abort`` reason;
+    ``touchdown_count`` = temas eden (no-touchdown OLMAYAN) satır sayısı;
+    ``touchdown_ratio = touchdown_count / expected_scenarios`` (expected=0 →
+    0.0); ``full_rate = full / expected_scenarios`` (boş/eksik satır full
+    sayılmaz, touchdown sayılmaz); ``error`` satır sayısı beklenenden azsa
+    ``"eksik_satir: x/y"``. ``infra_failure`` satırlar hiçbir sayaca girmez.
     """
     raw_rows = [row for row in (rows or []) if isinstance(row, Mapping)]
     full = 0
     partial = 0
     crash_count = 0
     hard_landing_count = 0
+    no_touchdown_count = 0
+    goaround_count = 0
+    touchdown_count = 0
     present_ids: list[str] = []
     for row in raw_rows:
         scenario_id = row.get("scenario_id")
@@ -1359,9 +1424,19 @@ def _prescreen_record(
             crash_count += 1
         if _row_is_hard_landing(row):
             hard_landing_count += 1
+        if _row_is_no_touchdown(row):
+            no_touchdown_count += 1
+        else:
+            touchdown_count += 1
+        if _row_is_goaround(row):
+            goaround_count += 1
     flights = len(raw_rows)
-    expected = max(1, int(expected_scenarios))
+    raw_expected = int(expected_scenarios)
+    expected = max(1, raw_expected)
     failure = max(0, flights - full - partial)
+    touchdown_ratio = (
+        float(touchdown_count) / float(raw_expected) if raw_expected > 0 else 0.0
+    )
     return {
         "flights": int(flights),
         "full": int(full),
@@ -1369,6 +1444,10 @@ def _prescreen_record(
         "failure": int(failure),
         "crash_count": int(crash_count),
         "hard_landing_count": int(hard_landing_count),
+        "no_touchdown_count": int(no_touchdown_count),
+        "goaround_count": int(goaround_count),
+        "touchdown_count": int(touchdown_count),
+        "touchdown_ratio": float(touchdown_ratio),
         "full_rate": float(min(1.0, float(full) / float(expected))),
         "scenario_ids": present_ids,
         "scenarios_expected": int(expected),
@@ -1501,14 +1580,22 @@ def _prescreen_candidates(
     return result
 
 
-def _prescreen_sort_key(candidate: Mapping[str, Any]) -> tuple[int, int, int, float, int]:
-    """Finalist sırası (KAPI 3 düzeltmesi): önce tam görev kanıtı, sonra segment objective.
+def _prescreen_sort_key(
+    candidate: Mapping[str, Any],
+) -> tuple[int, int, int, int, int, float, int]:
+    """Finalist sırası (W12.3 iniş uyumlu seçim): iniş kanıtı önce, objective sonra.
 
     Sıra: (1) prescreen'de satırı olanlar önce — satırsız/hatalı aday **en
-    sona**; (2) ``crash_count + hard_landing_count`` artan (tam görevde kaza/sert
-    iniş yapmayanlar önce); (3) ``full`` azalan (4/4 → 3/4 → ...); (4)
-    ``synthesis.objective_selected`` artan (küçük iyi; ortak ayar havuzu →
-    kıyaslanabilir); (5) aday indeksi artan.
+    sona**; (2) ``crash_count`` artan; (3) ``no_touchdown_count`` artan (temas
+    etmeyen uçuşlar ``temas_hizi_hatasi`` / ``crash_artisi`` vetolarına yol
+    açıyor — KAPI 3 seed 47 d32 kanıtı); (4) ``hard_landing_count`` artan;
+    (5) ``full`` azalan (12/12 → 11/12 → ...); (6) ``synthesis.objective_selected``
+    artan (küçük iyi; ortak ayar havuzu → kıyaslanabilir); (7) aday indeksi artan.
+
+    Gerekçe (KAPI 3 d32 retrospektifi): gen2'de 16 adayın 5'i güvenliydi; eski
+    4 senaryoluk ön eleme 15/16 adaya 4/4 verip ayırt edemiyor, seçilen ilk 4
+    finalistin 4'ü de güvenlik vetosu alıyordu. 12 senaryoluk havuz (grid 0–9 +
+    MC 12,17) ve bu sıra ile ilk 4 = c10, c11, c05, c08 → 4/4'ü güvenli.
     """
     prescreen = (
         candidate.get("prescreen")
@@ -1517,9 +1604,9 @@ def _prescreen_sort_key(candidate: Mapping[str, Any]) -> tuple[int, int, int, fl
     )
     flights = int(prescreen.get("flights", 0) or 0)
     no_rows = 0 if flights > 0 else 1
-    crash_or_hard = int(prescreen.get("crash_count", 0) or 0) + int(
-        prescreen.get("hard_landing_count", 0) or 0
-    )
+    crash_count = int(prescreen.get("crash_count", 0) or 0)
+    no_touchdown_count = int(prescreen.get("no_touchdown_count", 0) or 0)
+    hard_landing_count = int(prescreen.get("hard_landing_count", 0) or 0)
     full = int(prescreen.get("full", 0) or 0)
     synthesis = candidate.get("synthesis") or {}
     objective = _finite(synthesis.get("objective_selected"))
@@ -1527,18 +1614,26 @@ def _prescreen_sort_key(candidate: Mapping[str, Any]) -> tuple[int, int, int, fl
         objective = _finite(synthesis.get("objective_stage1"))
     if objective is None:
         objective = math.inf
-    return (no_rows, crash_or_hard, -full, float(objective), int(candidate["index"]))
+    return (
+        no_rows,
+        crash_count,
+        no_touchdown_count,
+        hard_landing_count,
+        -full,
+        float(objective),
+        int(candidate["index"]),
+    )
 
 
 def _select_finalists(candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Sentezi ``ok`` adaylardan ilk 4 finalist (yeni sıra: ön eleme + objective).
+    """Sentezi ``ok`` adaylardan ilk 4 finalist (W12.3: iniş uyumlu ön eleme sırası).
 
-    Sıra ``_prescreen_sort_key``: satırı olanlar → kaza+sert iniş az → full çok
-    → ortak havuz objective küçük → aday indeksi. Döndürülen öğeler
-    ``candidates`` içindeki AYNI sözlük nesneleridir (kopya değil): uçuş/onay/
-    atıf alanları (``stage="flown"``, ``screening``, ...) böylece nesil
-    kaydındaki aday listesine de yansır. Sentez-ok aday sayısı ≤ 4 ise hepsi
-    döner (prescreen yine koşulur, raporlanır).
+    Sıra ``_prescreen_sort_key``: satırı olanlar → crash az → temas etmeyen az →
+    sert iniş az → full çok (12 üzerinden) → ortak havuz objective küçük → aday
+    indeksi. Döndürülen öğeler ``candidates`` içindeki AYNI sözlük nesneleridir
+    (kopya değil): uçuş/onay/atıf alanları (``stage="flown"``, ``screening``,
+    ...) böylece nesil kaydındaki aday listesine de yansır. Sentez-ok aday sayısı
+    ≤ 4 ise hepsi döner (prescreen yine koşulur, raporlanır).
     """
     synthesized = [
         candidate
@@ -1650,7 +1745,7 @@ def _candidate_fitness(
     ``60 + 25·(1 − prescreen.full_rate) + 8·(crash_count + hard_landing_count)
     + 6·obj_norm + 0.001·index``. ``obj_norm`` = adayın ``objective_selected``
     değerinin o nesil sentez-ok adaylar arasındaki [0,1] sıra-normalizasyonu
-    (0 en iyi, 1 en kötü). En iyi ≈ 60 (4/4 full, 0 kaza, düşük objective);
+    (0 en iyi, 1 en kötü). En iyi ≈ 60 (12/12 full, 0 kaza, düşük objective);
     kötü ≈ 99+ (3/4, kazalı, yüksek objective); indeks tie-break'i her adaya
     tekil değer verir.
 
@@ -3004,12 +3099,16 @@ class _W12Loop:
         from scenarios.mission import gen_mission_scenarios
 
         eval_scenarios = gen_mission_scenarios(int(self.count), int(eval_seed))
-        # D3.2 sızıntı düzeltmesi: ön eleme AYRI tohum havuzundan (prescreen_seed;
-        # 1800 + g + 3·ofset) 4 senaryo — eval havuzunun ilk 4'ü DEĞİL; count'tan
-        # bağımsız hep 4 senaryo.
-        prescreen_scenarios = gen_mission_scenarios(
-            PRESCREEN_SCENARIOS, int(prescreen_seed)
-        )
+        # D3.2 sızıntı düzeltmesi + W12.3 iniş uyumlu seçim: ön eleme AYRI tohum
+        # havuzundan (prescreen_seed; 1800 + g + 3·ofset) 20'lik havuz üretilir ve
+        # sabit 12 senaryo seçilir: grid 0–9 + MC 12,17. Eval havuzunun ilk 4'ü
+        # DEĞİL; count'tan bağımsız hep 12 senaryo.
+        prescreen_pool = gen_mission_scenarios(PRESCREEN_POOL_SIZE, int(prescreen_seed))
+        prescreen_scenarios = [
+            copy.deepcopy(prescreen_pool[int(index)])
+            for index in PRESCREEN_SCENARIO_INDICES
+            if 0 <= int(index) < len(prescreen_pool)
+        ]
         synthesized_cands = [
             candidate for candidate in candidates if candidate["stage"] == "synthesized"
         ]
@@ -3091,6 +3190,8 @@ class _W12Loop:
                 "generation": f"{generation:03d}",
                 "n": str(len(synthesized_cands)),
                 "scenarios": str(len(prescreen_scenarios)),
+                "pool_size": str(PRESCREEN_POOL_SIZE),
+                "indices": ",".join(str(i) for i in PRESCREEN_SCENARIO_INDICES),
                 "prescreen_seed": str(prescreen_seed),
                 "flights": str(prescreen_flights_total),
                 "full": str(prescreen_full_total),
@@ -3101,6 +3202,8 @@ class _W12Loop:
         prescreen_record = {
             "candidates": len(synthesized_cands),
             "scenarios": len(prescreen_scenarios),
+            "pool_size": int(PRESCREEN_POOL_SIZE),
+            "indices": [int(index) for index in PRESCREEN_SCENARIO_INDICES],
             "seed": int(prescreen_seed),
             "eval_seed": int(eval_seed),
             "scenario_ids": [str(item.get("scenario_id")) for item in prescreen_scenarios],
@@ -3933,10 +4036,13 @@ def run_w12_generations(
             ``prescreen_fn(configs, scenarios, *, workers) -> {candidate_id:
             [row, ...]}`` (``configs``: ``[{candidate_id, aircraft_def,
             autopilot_def}]``; ``scenarios``: AYRI ön eleme havuzundan
-            ``PRESCREEN_SCENARIOS`` = 4 senaryo —
-            ``gen_mission_scenarios(4, prescreen_seed_for(g, base_seed))``;
-            ``prescreen_seed = 1800 + g + 3·offset``; değerlendirme havuzundan
-            (``eval_seed``) bağımsız). Verilirse gerçek
+            ``PRESCREEN_SCENARIOS`` = **12 senaryo** (W12.3):
+            ``pool = gen_mission_scenarios(PRESCREEN_POOL_SIZE=20,
+            prescreen_seed_for(g, base_seed))``, ardından
+            ``[pool[i] for i in PRESCREEN_SCENARIO_INDICES]`` (indeksler
+            0–9,12,17: grid 0–9 + MC 12,17); ``prescreen_seed = 1800 + g +
+            3·offset``; değerlendirme havuzundan (``eval_seed``) bağımsız).
+            Verilirse gerçek
             ``multiprocessing.Pool`` + JSBSim uçuşları açılmaz. Varsayılan
             ``_prescreen_candidates`` (``worker_entry`` ile tam görev slim
             uçuşları; işçi sayısı = ``workers``).

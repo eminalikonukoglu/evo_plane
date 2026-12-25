@@ -2,6 +2,76 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [Unreleased] — W12.3 (2026-12-25, KAPI 3 d32 sonrası iniş uyumlu aday seçimi)
+
+### Added
+- **A4 — iniş uyumlu ön eleme (`orchestrator/w12_loop.py`, `cli.py`):** KAPI 3 seed 47 d32
+  sonucu 5/20 = %25 < %50 kaldı (hard landing/pas geçme vetoları 0; kalan vetolar
+  `temas_hizi_hatasi` 13 — hepsi `touchdown_drop`: aday temas oranı 0,80–0,95 vs adil 1,00;
+  medyan hız hatası 11,6–14,5 ≤ 15 kt — ve `crash_artisi` 7; aday gövde uçuşları 362/400 tam:
+  25 `no_touchdown_float` + 7 kaza [6 `early_touch`, 1 `nz>9`]; adil taban 388/400 tam). Kök
+  neden: aday gövde + taban-gövde AP'si float/erken temas üretiyor; eski 4 senaryoluk ön eleme
+  15/16 adaya 4/4 verip iniş uyumluluğunu ayırt edemiyordu (gen2'de 16 adayın 5'i güvenli,
+  eski 4 finalistin 4'ü de vetolu, güvenli 5 adayın tamamı `not_in_top4`). Düzeltme:
+  `PRESCREEN_POOL_SIZE=20`, `PRESCREEN_SCENARIO_INDICES=(0,1,2,3,4,5,6,7,8,9,12,17)`,
+  `PRESCREEN_SCENARIOS=12`; ön eleme `gen_mission_scenarios(20, prescreen_seed)` havuzundan
+  sabit 12 senaryo seçer (grid 0–9 + MC 12,17; tohum formülü aynı: `1800 + g + 3·offset`;
+  43→1800+g, 47→1812+g). `record["prescreen"]` + `pool_size: 20` + `indices: [0..9,12,17]`
+  (+`scenarios: 12`, `scenario_ids` 12 kimlik, `flights/full/budget = n_ok×12`);
+  `candidates_prescreened` olayı `scenarios="12"`, `pool_size="20"`, `indices` string. Aday
+  `candidate["prescreen"]` yeni alanları: `no_touchdown_count` (`td_speed_error_kt` sonlu
+  değil YA DA `failure_reasons` içinde `no_touchdown_float`/`goaround_abort`/`crash`),
+  `goaround_count` (`goaround_abort`), `touchdown_count` (temas eden = no-touchdown olmayan
+  satır), `touchdown_ratio = touchdown_count / scenarios_expected` (expected 0 → 0.0);
+  `crash_count` (`crash` reason ya da `crash_cause` dolu), `hard_landing_count` (`hard_landing`
+  reason); `infra_failure` satırlar hiçbir sayaca girmez. Finalist sırası **7'li**:
+  `(no_rows, crash_count, no_touchdown_count, hard_landing_count, -full, objective_selected,
+  index)` (satırsız sonda; objective yoksa `objective_stage1`, o da yoksa `inf`). Bütçe:
+  prescreen `n_ok×12` (≤192/nesil; önce ≤64); örnek 2 nesil (14+15 sentez-ok) 2016 → **2248**
+  (gen0 756→**868**, gen1 1260→**1380**), seed 47 (12 sentez-ok) 1128 → **1224**; onaysız
+  nesil ≤**392** (önce 264), 250 onaylı **892**, 500 onaylı **1392**. CLI dry-run metinleri
+  güncel (12 senaryo = grid 0–9 + MC 12,17; yeni finalist sırası; `n_ok×12 ≤ 192`; ön eleme
+  tohumu satırı). A4 sahte doğrulaması `fake_loop_check.py` **321/321**, `ruff check
+  orchestrator` temiz.
+- **Koordinatör — 5 nesil retrospektif kanıtı (yeni 12 senaryo + yeni sıra; aynı AP'ler
+  1040–1044 ve aynı adaylar/eval havuzları):** gen0 top4 `c09,c10,c12,c03` → 3/4 güvenli;
+  gen1 `c09,c10,c08,c00` → 3/4; gen2 `c10,c11,c05,c08` → 4/4; gen3 `c02,c09,c10,c11` → 4/4;
+  gen4 `c05,c07,c08,c10` → 3/4; **toplam 17/20 = %85 ≥ %50** (eski düzende 5/20 = %25;
+  gen2'de 0/4 → 4/4). Dosyalar: `%TEMP%\ivmex\w12\d33\coord\retro_all_gens_summary.json`,
+  `retro_all_gens.log`. Bu bir seçim düzeltmesidir; eşik değiştirilmedi; 17/20'nin 3'ü hâlâ
+  crash/float (gövde/AP uyumu sınırda).
+- **A5 — pin/test/doküman (W12.3):** `tests/test_w12_d3_loop.py` (39 test) W12.3 pinleri:
+  `PRESCREEN_POOL_SIZE=20`, `PRESCREEN_SCENARIO_INDICES=(0..9,12,17)`,
+  `PRESCREEN_SCENARIOS=12`; `_prescreen_row` `td_speed_error_kt=3.0`; aday `prescreen` tam
+  sözlük (yeni `no_touchdown_count/goaround_count/touchdown_count/touchdown_ratio`, 12 kimlik,
+  `scenarios_expected=12`); `record["prescreen"]` (scenarios 12, pool_size 20, indices,
+  `n_ok×12`); olay `scenarios="12"`/`pool_size="20"`/`indices`; tüm bütçe ve toplam literalleri
+  (2 nesil 2248 = 200+160+40+348+1500; gen0 868, gen1 1380; ladder 1368; direct promoted/held
+  868; bad 368; attribution 368; screen-fail 176; base_failed 168/208; resume eski state
+  868/1380/2248, özet breakdown 2000 fark 248; seed 47 1224 / prescreen 144);
+  `_prescreen_record` yeni alan testleri (td None / reason / goaround → no_touchdown; hard
+  reason temas sayılır; infra sayılmaz); `_prescreen_sort_key` 7'li tuple + crash →
+  no_touchdown → hard → full → objective → index; `test_prescreen_finalist_order_end_to_end`
+  (12 senaryo; full 152/156, bütçe 368, uçuş 356); `test_prescreen_few_synthesized_all_finalists`
+  (3×12=36; bütçe 108, uçuş 100); eksik satır tutarlılığı (`len(synth)*12`, 11/12);
+  `test_fitness_differentiation...` full 12; `test_prescreen_pool_separate_from_eval_and_always_twelve`
+  (eski `..._always_four`; count=2'de de 12 kimlik; seed 47 m1812 12 kimlik); CLI dry-run yeni
+  metin pinleri; modül docstring'leri. `tests/test_w12_d2_selection.py` (27 test):
+  `PRESCREEN_SCENARIOS==12`, `PRESCREEN_POOL_SIZE==20`, `PRESCREEN_SCENARIO_INDICES` pinleri +
+  `__all__`. Yeni `docs/w12_3_inceleme_duzeltme_raporu.md` (teşhis, A4 düzeltmesi, 5 nesil
+  retrospektif tablosu, A5 değişiklikleri, dürüst notlar); `docs/w12_d4_raporu.md` W12.3 notu.
+- **KAPI 3 gerçek koşusu (`artifacts/w12_gate3_seed47_d33`) — koşuluyor:** koordinatör
+  tarafından seed 47, 5 nesil, 20 count, aynı eşiklerle çalıştırılıyor; **sonuç koordinatörce
+  eklenecek** (bu bölümdeki satır yer tutucudur). D4 (20 nesillik iki koşu + 9000 son denetimi)
+  KAPI 3 gerçek sonucu gelene kadar **başlatılmadı**.
+
+### Verification (W12.3)
+- Hedefli: `pytest -q -o addopts="" tests/test_w12_d3_loop.py tests/test_w12_d2_selection.py`
+  → **66 passed in 98,44 s**; `tests/test_w12_2_gate_script.py` + `tests/test_w12_d4_acceptance.py`
+  → **50 passed in 4,93 s**.
+- `ruff check tests scripts` → **All checks passed!**
+- Tam paket (`.venv\Scripts\python -m pytest -q`, slow/sim dâhil; addopts `-q` nedeniyle çift sessiz mod): **2133 test collected; exit 0 — tümü geçti**, duvar süresi **950,8 s (15 dk 51 sn)** (KAPI 3 d33 koşusuyla CPU paylaşımı); hata/flake yok.
+
 ## [Unreleased] — W12.2 (2026-12-24, kullanıcı incelemesi sonrası iniş odaklı düzeltme; A1/A2/A3/A4 kaynak + A5 testler/şema/ara kapı/doküman; **A2 tamamlandı**, **gerçek ara kapı GEÇTİ (5/5 otopilot, 198/200)**, **KAPI 3 tekrarı KALDI: 5/20 = %25 < %50** (`artifacts/w12_gate3_seed47_d32`; eşik gevşetilmedi, D4 başlatılmadı) — ayrıntı `docs/w12_2_inceleme_duzeltme_raporu.md`)
 
 ### Added
@@ -21,7 +91,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
 - `ruff check tests scripts` — **All checks passed!** (`contracts/` altında Python dosyası yok; şema JSON doğrulaması testlerle).
 - 1. faz hedefli koşu (`pytest -q -o addopts="" -m "not slow and not sim"`; 14 dosya: yeni `test_w12_2_cg.py`/`test_w12_2_gate_script.py`, `test_w12_d3_loop.py`, `test_w12_d2_selection.py`, `test_w12_d4_acceptance.py`, `test_flight_variant.py`, `test_physics_w10.py`, `test_w11_aircraft_xml.py`, `test_w12_d1_engine_patch.py`, `test_w12_d1_multimotor.py`, `test_w11_integration.py`, `test_baseline_gate.py`, `test_w9_fixes.py`, `test_w10_flight.py`): **275 passed, 15 deselected in 419,76 s**. Yeni CG sim testleri (`pytest -m sim tests/test_w12_2_cg.py`): **2 passed in 12,32 s**. Ara kapı testleri (`tests/test_w12_2_gate_script.py`): **11 passed**. `tests/test_w12_d2_selection.py` + `test_w12_2_gate_script.py`: 38 passed (20,57 s). `tests/test_w12_d2_selection.py` tek başına 27 test; `test_w12_d3_loop.py` 39 test (75,39 s).
 - **2. faz hedefli koşu** (`pytest -q -o addopts="" -m "not slow"`; `test_w12_2_loop_structure.py`, `test_contracts.py`, `test_contract_compat.py`, `test_schema_autopilot_v110.py`, `test_w12_d2_controller.py`, `test_w12_d2_segments.py`, `test_w12_d2_dryden.py`, `test_w12_d2_synthesis.py`): **208 passed, 1 deselected in 47,74 s**; `test_w12_d2_synthesis.py` hızlı yol 14 passed (29,23 s); `test_w12_d2_controller.py` 27 passed (0,74 s); `test_w10_flight.py::test_real_flight_wow...` + segments + dryden: 36 passed (40,59 s). **Tam paket** (`pytest -q`, slow/sim dâhil; addopts `-q` → çift sessiz mod): 2133 test toplandı; ilk koşu 1 flaky `test_admin_auth.py::test_users_mode_public_routes_and_unauthenticated_401` (`ConnectionAbortedError [WinError 10053]`; izolasyonda 3/3, dosyada 25/25) → **2. koşu temiz: exit 0, 2133 passed**, duvar ~1040 s (17 dk 20 sn; KAPI 3 koşusuyla CPU paylaşımı).
-- **KAPI 3 tekrarı — KALDI (koordinatör, 2026-12-24; `artifacts/w12_gate3_seed47_d32`, 3033,34 s/50,6 dk, çıkış 0):** 5/5 nesil, 0 hata, **1308/1308 uçuş** (`base 500, fair_incumbent 400, attribution 100, prescreen 308, confirm 0`), 21 farklı gövde, 0 terfi (şampiyon gen_000 tabanı 6400 kg, fp `9b8ffda2d75f…`); **güvenlik geçen finalist 5/20 = %25,0 < %50 → KAPI 3 KALDI** (nesil başına 3/4, 1/4, 0/4, 1/4, 0/4). Adil taban (şampiyon gövde + aynı AP) 388/400 tam; aday gövde uçuşları 362/400 tam (%90,5): 26 partial (25 `no_touchdown_float`, 1 `goaround_abort`), 12 failure (5 `hard_landing`, 7 `crash`: 6 `early_touch`, 1 `nz>9`). Vetolar: `temas_hizi_hatasi` 13 (hepsi `touchdown_drop`; medyan |hata| 11,6–14,5 kt ≤ 15; aday temas oranı 0,80–0,95 vs adil 1,00), `crash_artisi` 7; `hard_landing_artisi` 0, `inis_g_ihlali` 0, `hiz_takibi_yetersiz` 0. Güvenlik geçen 5 adayın hiçbiri yakıt/Pareto'da adil tabanı geçemedi (fuel_rel +0,003…+0,056) → promising yok, 0 terfi. Float yapan finalistlerin çoğu büyük kanat açıklığı/alanı (11–14 m, 29–35 m²; taban 9,96 m / 27,87 m²), erken temas kazaları çoğunlukla düşük `control_surface_scale` (0,80–0,93) adaylarında. Eşik gevşetilmedi; D4 başlatılmadı. Ayrıntı `docs/w12_2_inceleme_duzeltme_raporu.md` §4.3.
+- **KAPI 3 tekrarı — KALDI (koordinatör, 2026-12-24; `artifacts/w12_gate3_seed47_d32`, 3033,34 s/50,6 dk, çıkış 0):** 5/5 nesil, 0 hata, **1308/1308 uçuş** (`base 500, fair_incumbent 400, attribution 100, prescreen 308, confirm 0`), 21 farklı gövde, 0 terfi (şampiyon gen_000 tabanı 6400 kg, fp `9b8ffda2d75f…`); **güvenlik geçen finalist 5/20 = %25,0 < %50 → KAPI 3 KALDI** (nesil başına 3/4, 1/4, 0/4, 1/4, 0/4). Adil taban (şampiyon gövde + aynı AP) 388/400 tam; aday gövde uçuşları 362/400 tam (%90,5): 26 partial (25 `no_touchdown_float`, 1 `goaround_abort`), 12 failure (5 `hard_landing`, 7 `crash`: 6 `early_touch`, 1 `nz>9`). Vetolar: `temas_hizi_hatasi` 13 (hepsi `touchdown_drop`; medyan |hata| 11,6–14,5 kt ≤ 15; aday temas oranı 0,80–0,95 vs adil 1,00), `crash_artisi` 7; `hard_landing_artisi` 0, `inis_g_ihlali` 0, `hiz_takibi_yetersiz` 0. Güvenlik geçen 5 adayın hiçbiri yakıt/Pareto'da adil tabanı geçemedi (fuel_rel +0,003…+0,056) → promising yok, 0 terfi. **Uçan gerçek geometri (düzeltme):** finalist `genes` alanı istenen (adım öncesi) değerlerdir; uçan gövde ±%10 adım bandında — kanat açıklığı 9,18–10,96 m, kanat alanı 26,3–30,0 m², sweep 35,5–41,4°, `control_surface_scale` 0,85–1,15 (taban 9,96 m / 27,87 m² / 40° / 1,0). Float/kaza bileşime bağlı (float'lı adaylarda 10,96 m + 29,6–30,0 m² + sweep 35,5° + cs 0,85 uçları sık; kazaların çoğu cs 0,85–0,94). Eşik gevşetilmedi; D4 başlatılmadı. Ayrıntı `docs/w12_2_inceleme_duzeltme_raporu.md` §4.3.
 
 ## [Unreleased] — W12.1 (2026-12-24, kullanıcı geri bildirimi sonrası düzeltme dalgası; A1/A2/A3/A4 kaynak + A5 pinler/yeni testler/CI/şema/doküman; KAPI 3 seed 47 koşusu koordinatörce yapılacak — ayrıntı `docs/w12_d31_duzeltme_raporu.md`)
 

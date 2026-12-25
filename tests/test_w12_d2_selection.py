@@ -612,8 +612,15 @@ def test_prescreen_seed_bands_disjoint_and_formula() -> None:
     assert w12_loop.W12_PRESCREEN_SEED_BASE == 1800
     assert w12_loop.W12_PRESCREEN_SEED_MAX == 1992
     assert w12_loop.PRESCREEN_SEED_OFFSET_STRIDE == 3
-    assert w12_loop.PRESCREEN_SCENARIOS == 4
-    for name in ("W12_PRESCREEN_SEED_BASE", "W12_PRESCREEN_SEED_MAX", "PRESCREEN_SEED_OFFSET_STRIDE"):
+    # W12.3: ön eleme 20'lik havuzdan 12 senaryo (grid 0–9 + MC 12,17).
+    assert w12_loop.PRESCREEN_POOL_SIZE == 20
+    assert w12_loop.PRESCREEN_SCENARIO_INDICES == (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 17)
+    assert w12_loop.PRESCREEN_SCENARIOS == 12 == len(w12_loop.PRESCREEN_SCENARIO_INDICES)
+    for name in (
+        "W12_PRESCREEN_SEED_BASE", "W12_PRESCREEN_SEED_MAX",
+        "PRESCREEN_SEED_OFFSET_STRIDE", "PRESCREEN_POOL_SIZE",
+        "PRESCREEN_SCENARIO_INDICES", "PRESCREEN_SCENARIOS",
+    ):
         assert name in w12_loop.__all__, name
     assert "prescreen_seed_for" in w12_loop.__all__
     # Yeni bantlar ayrık: sentez 1000–1486 · eval 1500–1776 · ön eleme 1800–1992 · onay 5000–5999.
