@@ -97,9 +97,16 @@ FAILURE_REASONS: tuple[str, ...] = (
 DEFAULT_WORKERS: int = 5
 # plan.md §2 karar 24: 5 çekirdek → 5 süreç (Windows Python + multiprocessing).
 
-DEFAULT_BATCH_SIZE: int = 512
-# İşçi başına porsiyon büyüklüğü; pickle/serileştirme maliyeti ile adil yük
-# dağılımı dengesi (plan.md §14.1 A4: Tier-1 toplu koşum).
+DEFAULT_BATCH_SIZE: int = 4
+# İşçi başına porsiyon büyüklüğü — W12.4 düzeltmesi: 512 → 4. Tam görev
+# uçuşu ~6–15 sn sürer; porsiyon başına 120 sn watchdog'a karşı 4'lük porsiyon
+# (~24–60 sn) güvenli marj bırakır. ``plan_batches`` işçilere bitişik dilim
+# verir; ``chunked`` küçük porsiyonlarla her dilimi ayrı havuz görevine böler
+# → havuzda dinamik yük dengeleme (ör. 250 senaryo / 12 işçi → 21'lik dilim
+# 4+4+4+4+4+1 görevleri; hiçbiri 120 sn'yi aşmaz). Eski 512'lik porsiyonla
+# 21 senaryoluk ilk dilim ~150–250 sn sürüp watchdog'a takılıyor ve ilk
+# dilimin tüm satırları ``infra_failure`` (infra_error None) oluyordu —
+# D4'te 0 terfinin (n_pairs 229 < CONFIRM_PAIRS 250 → need_more) kök nedeni.
 
 DEFAULT_TIMEOUT_S: float = 120.0
 # Porsiyon başına watchdog süresi (saniye); aşan porsiyon düşürülür (Faz 1).
@@ -372,7 +379,8 @@ class Tier1Runner:
     """Tier-1 hızlı eleme koşumcusu (plan.md §14.1 A4; huni: plan.md §4).
 
     Varsayılanlar plan kararlarına bağlıdır: 5 işçi süreç (plan.md §2 karar
-    24), 512 senaryoluk porsiyonlar ve porsiyon başına 120 s watchdog.
+    24), 4'lük porsiyonlar (W12.4: 512 → 4; 120 s watchdog'a karşı güvenli
+    marj ve havuzda dinamik yük dengeleme) ve porsiyon başına 120 s watchdog.
     ``run`` Faz 1'de etkinleşir; ``chunked``/``plan_batches``/``summarize``
     yardımcıları bugünden gerçek ve test edilebilirdir.
     """

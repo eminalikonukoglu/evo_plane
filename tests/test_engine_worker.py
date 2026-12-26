@@ -1275,8 +1275,11 @@ def test_persistent_runner_defaults_and_lazy_import() -> None:
 
     runner = _PersistentPoolRunner(3, pool=object())
     assert runner.workers == 3 and runner.mp_context == "spawn"
-    assert runner.batch_size == DEFAULT_BATCH_SIZE == 512
+    # W12.4: 512 → 4 (120 sn watchdog'a karşı güvenli porsiyon; confirm havuzu 0 infra).
+    assert runner.batch_size == DEFAULT_BATCH_SIZE == 4
     assert runner.timeout_s == DEFAULT_TIMEOUT_S == 120.0
+    # Tek işçili runner da aynı tembel varsayılanı çözer (DEFAULT_BATCH_SIZE = 4).
+    assert _PersistentPoolRunner(workers=1).batch_size == 4
     assert runner.entry is worker_entry
     fake_entry = _ok_entry
     custom = _PersistentPoolRunner(0, batch_size=7, timeout_s=2.5, entry=fake_entry,
@@ -1294,7 +1297,7 @@ def test_persistent_runner_defaults_and_lazy_import() -> None:
         "assert 'runner_jsbsim.runner' not in sys.modules\n"
         "r = w._PersistentPoolRunner(2)\n"
         "assert r._entry is None and 'runner_jsbsim.runner' not in sys.modules\n"
-        "assert r.batch_size == 512 and r.timeout_s == 120.0\n"
+        "assert r.batch_size == 4 and r.timeout_s == 120.0\n"
         "assert r.entry.__name__ == 'worker_entry'\n"
     )
     repo_root = Path(__file__).resolve().parents[1]
@@ -1303,6 +1306,122 @@ def test_persistent_runner_defaults_and_lazy_import() -> None:
         timeout=60, check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_default_batch_size_keeps_confirm_pool_chunks_within_watchdog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W12.4 regresyonu: 250 senaryo / 12 işçi onay havuzunda porsiyonlar ≤ 4 kalır.
+
+    Eski ``DEFAULT_BATCH_SIZE=512`` ile ``plan_batches(250, workers=12)``
+    11×21 + 19'luk dilimler tek havuz görevine düşüyordu; 21 tam uçuş
+    ~150–250 sn > ``DEFAULT_TIMEOUT_S=120`` → ilk dilim watchdog'a takılıp ilk
+    21 satır ``infra_failure`` (``infra_error: None``) yazılıyordu; ``n_pairs=229
+    < 250`` → ``need_more`` (D4'te 0 terfi). 4'lük porsiyonla 21'lik dilim
+    4+4+4+4+4+1 = 6 göreve bölünür (görev başına ≤ 4 uçuş ≈ 24–60 sn ≤ 120 sn).
+    Gerçek uçuş yoktur: yalnız bölme aritmetiği + sahte havuz.
+    """
+    from runner_jsbsim import profile as profile_mod
+    from runner_jsbsim import runner as runner_mod
+    from runner_jsbsim.runner import (
+        DEFAULT_BATCH_SIZE,
+        DEFAULT_TIMEOUT_S,
+        Tier1Runner,
+        chunked,
+        plan_batches,
+    )
+
+    # 1) Varsayılanlar pinli: porsiyon 4 (120 sn watchdog'a karşı güvenli aralık).
+    assert DEFAULT_BATCH_SIZE == 4
+    assert 1 <= DEFAULT_BATCH_SIZE <= 8  # 4 uçuş ≈ 24–60 sn; 120 sn'ye geniş marj
+    assert DEFAULT_TIMEOUT_S == 120.0
+    runner = Tier1Runner(workers=12)
+    assert runner.batch_size == DEFAULT_BATCH_SIZE == 4
+    assert runner.timeout_s == DEFAULT_TIMEOUT_S == 120.0
+    # profile.py aynı sabiti import eder → görev sayısı 4'lük porsiyonla hesaplanır.
+    assert profile_mod.DEFAULT_BATCH_SIZE == DEFAULT_BATCH_SIZE == 4
+    assert profile_mod._task_count(250) == 65  # 5 dilim × 50 → 5×13 (512'de 5 olurdu)
+
+    # 2) plan_batches(250, workers=12) → 11×21 + 19 (plan_batches değişmedi).
+    scenarios = _fake_scenarios(250)
+    batches = plan_batches(scenarios, workers=12)
+    assert [len(b) for b in batches] == [21] * 11 + [19]
+    tasks = [
+        list(chunk) for batch in batches for chunk in chunked(batch, DEFAULT_BATCH_SIZE)
+    ]
+    sizes = [len(task) for task in tasks]
+    assert len(tasks) == 71  # 11 dilim × 6 + 19'luk dilim × 5
+    assert max(sizes) == DEFAULT_BATCH_SIZE == 4
+    assert all(1 <= size <= 4 for size in sizes)
+    assert sizes[:6] == [4, 4, 4, 4, 4, 1]  # 21'lik ilk dilim: 4+4+4+4+4+1
+    assert sizes[-5:] == [4, 4, 4, 4, 3]  # 19'luk son dilim: 4×4+3
+    assert [s["scenario_id"] for task in tasks for s in task] == [
+        s["scenario_id"] for s in scenarios
+    ]
+    # Regresyonun kanıtı: eski 512'lik porsiyonla aynı dilimler tek göreve düşer
+    # (21 senaryo ≈ 150–250 sn > 120 sn watchdog; porsiyon 4'te 21'lik dilim 6 görev).
+    assert [len(list(chunked(b, 512))) for b in batches] == [1] * 12
+    assert max(len(b) for b in batches) == 21
+    assert max(len(b) for b in batches) > DEFAULT_BATCH_SIZE
+
+    # 3) Tier1Runner.run (workers=12, varsayılan porsiyon) sahte havuzda: 71 görev,
+    #    hepsi ≤ 4 senaryo, her görev get(timeout=120.0) ile beklenir.
+    class _Async:
+        def __init__(self, pool: _Pool, chunk: list[dict[str, Any]]) -> None:
+            self.pool = pool
+            self.chunk = chunk
+
+        def get(self, timeout: float | None = None) -> list[dict[str, Any]]:
+            self.pool.timeouts.append(timeout)
+            return [_fake_summary(s) for s in self.chunk]
+
+    class _Pool:
+        def __init__(self) -> None:
+            self.calls: list[tuple[Any, tuple[Any, ...]]] = []
+            self.timeouts: list[float | None] = []
+            self.processes: list[int] = []
+            self.terminated = 0
+            self.joined = 0
+
+        def apply_async(self, func: Any, args: tuple[Any, ...] = ()) -> _Async:
+            self.calls.append((func, args))
+            return _Async(self, list(args[0]))
+
+        def terminate(self) -> None:
+            self.terminated += 1
+
+        def join(self) -> None:
+            self.joined += 1
+
+    fake_pool = _Pool()
+
+    def _make_pool(processes: int) -> _Pool:
+        fake_pool.processes.append(processes)
+        return fake_pool
+
+    monkeypatch.setattr(runner_mod.multiprocessing, "Pool", _make_pool)
+    summaries = runner.run(scenarios, "", {"name": "ap"})
+    assert [s["scenario_id"] for s in summaries] == [s["scenario_id"] for s in scenarios]
+    assert fake_pool.processes == [12]  # min(workers=12, 71 görev)
+    assert len(fake_pool.calls) == 71
+    assert [len(args[0]) for _func, args in fake_pool.calls] == sizes
+    assert max(len(args[0]) for _func, args in fake_pool.calls) == 4
+    assert all(func is runner_mod.worker_entry for func, _args in fake_pool.calls)
+    assert fake_pool.timeouts == [120.0] * 71
+    assert fake_pool.terminated == 1 and fake_pool.joined == 1
+
+    # 4) engine.worker._PersistentPoolRunner (varsayılan porsiyon) aynı sınırı korur:
+    #    plan_batches(250) = 5 dilim × 50 → chunked(50, 4) = 13 görev/dilim → 65 görev.
+    worker_pool = _FakePool()
+    persistent = _PersistentPoolRunner(workers=12, pool=worker_pool, entry=_ok_entry)
+    assert persistent.batch_size == 4
+    out = persistent.run(scenarios, "f16.xml", {"name": "ap"})
+    assert [s["scenario_id"] for s in out] == [s["scenario_id"] for s in scenarios]
+    assert len(worker_pool.calls) == 65
+    worker_sizes = [len(args[0]) for _func, args in worker_pool.calls]
+    assert max(worker_sizes) == 4
+    assert sorted(set(worker_sizes)) == [2, 4]  # 50 = 12×4 + 2
+    assert worker_pool.timeouts == [120.0] * 65
 
 
 # ------------------------------------------------- W6.3: telemetri yaş politikası

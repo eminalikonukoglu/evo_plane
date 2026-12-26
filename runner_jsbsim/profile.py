@@ -168,7 +168,7 @@ def _execute_combo(
 ) -> tuple[float, dict[str, int], int]:
     """Tek kombinasyonun gerçek toplu koşumu; (duvar_sn, sonuçlar, düşen) döner.
 
-    ``Tier1Runner`` varsayılanlarıyla (batch_size=512, timeout_s=120)
+    ``Tier1Runner`` varsayılanlarıyla (batch_size=4 — W12.4, ``DEFAULT_BATCH_SIZE``; timeout_s=120)
     koşar; telemetri yazılmaz, ikiz ``fallback`` modundadır (Gen-0 v1
     tabanı — deterministik sonuç). "Düşen" sayacı, watchdog/istisna
     kapanışının sezgisel izidir: ``failure`` + ``max_g=0.0`` + boş sebep

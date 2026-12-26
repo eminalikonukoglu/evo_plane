@@ -1,7 +1,26 @@
 # W12 D4 — Kabul ve Sürüm Raporu (KAPI 4)
 
 Tarih: 2026-12-23 · Dal: `w12-onarim` · Plan: [`docs/w12_duzeltme_plani_5_ajan.md`](w12_duzeltme_plani_5_ajan.md) §5 **D4** + §2 tohumlar + §9 kararlar
-Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 4 KALDI — şart tutmadı (2026-12-25): iki 20 nesillik koşu 0 hata/0 terfi (şampiyon gen0 tabanı); 9000 son denetimi dört ölçütte de KALDI (`gate4_passed=false`); sürüm/`main` yok**
+Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 4 KALDI — şart tutmadı (2026-12-25): iki 20 nesillik koşu 0 hata/0 terfi (şampiyon gen0 tabanı); 9000 son denetimi dört ölçütte de KALDI (`gate4_passed=false`); sürüm/`main` yok** — **W12.4 notu: bu kayıt confirm havuzu chunk watchdog hatası nedeniyle hatalı/geçersizdir; D4 r2 koşuları (`artifacts\w12_gate4_r2`, `artifacts\w12_gate4_seed44_r2`) koşuluyor, güncel KAPI 4 tablosu yeni koşu sonrası koordinatörce güncellenecek.**
+
+> **W12.4 güncellemesi (2026-12-26): önceki KAPI 4 KALDI sonucu hatalıdır — chunk watchdog.** 2026-12-25
+> D4 koşularında (`--workers 12`) `runner_jsbsim/runner.py` `DEFAULT_BATCH_SIZE=512` iken
+> `plan_batches(250, workers=12)` → 11×21 + 19'luk dilimler `chunked(..., 512)` ile tek havuz görevine
+> düşüyor, 21 tam uçuş ~150–250 sn > `DEFAULT_TIMEOUT_S=120.0` → her `confirm250` havuzunun ilk 21
+> satırı (indeks 0..20) `infra_failure: true, infra_error: null` yazılıyor, `n_pairs=229 < 250` →
+> `need_more` oluyordu. Eski `confirmation` kayıtlarına göre seed 43'te 15 onaylı nesilden 8'i, seed
+> 44'te 9'dan 6'sı `fuel_ci95` tamamen negatif + veto yokken yalnız bu yüzden `need_more` kalmıştı
+> (`held` olanlar gerçek veto taşıyordu: `temas_hizi_hatasi`, `crash_artisi`, `inis_g_ihlali`).
+> A1 düzeltmesi: `DEFAULT_BATCH_SIZE: 512 → 4` (`DEFAULT_TIMEOUT_S=120.0` ve `plan_batches`
+> değişmedi); seed 43 gen1 `g001-c01` onay havuzu `Tier1Runner(workers=12)` ile 250 × 2 taraf
+> **0 infra** koşuldu (aday 138,37 s; adil taban 138,66 s), `evaluate_promotion` →
+> **`promoted`**, `n_pairs=250`, `fuel_rel_delta=-0,026974` (−2,70%), `fuel_ci95=[-0,095696,
+> -0,091815]`, `veto_reasons=[]`. **D4 yeniden koşuları `artifacts\w12_gate4_r2` (seed 43) ve
+> `artifacts\w12_gate4_seed44_r2` (seed 44) koordinatör tarafından koşuluyor; sonuç koordinatörce
+> eklenecek.** Nihai 9000 son denetimi yeni tohumla **ikinci kez** koşulup raporda açıkça "son
+> denetim ikinci kez koşuldu" yazılacak; eşikler değiştirilmedi; aşağıdaki 2026-12-25 KALDI bloğu
+> ve §1 tablosu **tarihsel kayıt** olarak korunur, geçerli KAPI 4 tablosu yeni koşu sonrası
+> koordinatörce güncellenecek. Ayrıntı `docs/w12_4_chunk_watchdog_duzeltmesi.md`.
 
 > **W12.2 güncellemesi (2026-12-24):** KAPI 3 geçilmeden D4 başlatılmadı; W12.2 inceleme
 > düzeltme turunda ara kapı (`scripts/w12_2_autopilot_gate.py`:
@@ -25,7 +44,7 @@ Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 4 KALDI — şart tu
 > `docs/w12_3_inceleme_duzeltme_raporu.md` §6.
 
 
-> **KAPI 4 sonucu (2026-12-25): KALDI — "şart tutmadı".** İki 20 nesillik evrim koşusu
+> **KAPI 4 sonucu (2026-12-25): KALDI — "şart tutmadı" (hatalı: chunk watchdog; W12.4'te düzeltildi — tarihsel kayıt).** İki 20 nesillik evrim koşusu
 > (seed 43 `artifacts\w12_gate4`, seed 44 `artifacts\w12_gate4_seed44`) da 0 hata ile
 > tamamlandı ancak **hiç terfi çıkmadı** (şampiyon gen0 taban gövdesi + varsayılan otopilot:
 > 6400 kg, `9b8ffda2d75f…`). Bu nedenle 9000 son denetiminde (tek kez, 400 uçuş, 100 senaryo)

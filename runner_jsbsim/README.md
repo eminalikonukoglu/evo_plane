@@ -29,7 +29,7 @@ yüksek sadakatli Python ikiziyle (A5) birlikte JSBSim'de headless uçurulur;
 
 | Dosya | İçerik |
 |---|---|
-| `runner.py` | `Tier1Runner` (`workers=5`, `batch_size=512`, `timeout_s=120.0`), `chunked`, `plan_batches`, `summarize`, `worker_entry`, `main` (CLI: `--smoke-gen --twin real|fallback`) |
+| `runner.py` | `Tier1Runner` (`workers=5`, `batch_size=4` — W12.4 varsayılanı, önce 512; `timeout_s=120.0`), `chunked`, `plan_batches`, `summarize`, `worker_entry`, `main` (CLI: `--smoke-gen --twin real|fallback`) |
 | `flight.py` | `run_flight` — gerçek tek-uçuş JSBSim koşumu (120 Hz fizik + ikiz mod-ayrıklı: `fallback` 100 Hz prob / `real` komut tüketimi + Gen-0 taban yedeği + `cruise_speedup` seyir sıkıştırması + opsiyonel `aircraft_def` tanım-bazlı varyant modeli), `prepare_aircraft_variant`, `variant_cache_key`, `variant_cache_root`, `VARIANT_CACHE_ENV`, `DEFAULT_AUTOPILOT_DEF`, `DRIVABLE_FCS_CHANNELS` |
 | `smoke.py` | `run_smoke` (f16 + reset00 yönetimsiz smoke koşumu), `Tier1CostEstimate`, CLI — Faz 1 hız ölçümü (plan.md §11) |
 | `profile.py` | `run_scaling_profile` (bütçe-farkındalıklı gerçek paralel ölçekleme eğrisi), `extrapolate` (1M saat + iyileşme % + doygunluk), CLI — plan.md §10 kalibrasyonu |
@@ -42,8 +42,10 @@ yüksek sadakatli Python ikiziyle (A5) birlikte JSBSim'de headless uçurulur;
 2. `Tier1Runner.run` `multiprocessing.Pool(processes=workers)` açar;
    giriş noktası modül seviyesindeki `worker_entry`'dir (pickle
    edilebilirlik şartı).
-3. Her işçi dilimini `chunked(dilim, batch_size=512)` ile porsiyonlar;
-   her porsiyon ayrı bir havuz görevi olur.
+3. Her işçi dilimini `chunked(dilim, batch_size=4)` ile porsiyonlar (W12.4:
+   varsayılan porsiyon 4, önce 512 — `plan_batches(250, workers=12)` dilimi
+   21 senaryo → 4+4+4+4+4+1 görevleri; 512'de 21 uçuşluk tek görev ~150–250 sn
+   sürüp 120 sn watchdog'a takılıyordu); her porsiyon ayrı bir havuz görevi olur.
 4. Watchdog: porsiyon `apply_async` + `result.get(timeout=timeout_s)`
    ile beklenir; aşan porsiyon düşürülüp `failure` olarak kapatılır —
    gece koşusu kilitlenmez (plan.md §2 karar 25: tam otomatik koşu).
@@ -688,8 +690,10 @@ paralellik derecesi.
 
 - **Anlamlı işçi sayısı (ölçülen): ~5** — 5→10 getiri, %10 eşiğinin
   altına iner (Amdahl + yapısal dilim kapak).
-- **1M ölçeğinde kapak açılır**: `batch_size=512` ile 1M senaryo ~1.955
-  görev üretir; 10+ işçi gerçekten devreye girer. 10 işçi idealde
+- **1M ölçeğinde kapak açılır**: ölçümdeki `batch_size=512` ile 1M senaryo
+  ~1.955 görev üretir (W12.4 notu: yeni varsayılan `batch_size=4` ile ~250.000
+  görev; 10+ işçi yük dengesi daha da iyidir, ölçülen duvar süreleri bu
+  tabloda değişmedi); 10+ işçi gerçekten devreye girer. 10 işçi idealde
   ~249 saate indirir — ama bu DOĞRUSAL VARSAYIMDIR (ölçülmemiş);
   bellek bant genişliği doymadan garanti edilmez.
 - **plan.md §10 karşılaştırması**: hedef 8-14 saat/nesil; ölçülen gerçek

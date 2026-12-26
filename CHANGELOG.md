@@ -2,7 +2,83 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
-## [Unreleased] — W12 D4 (2026-12-25; **KAPI 4 KALDI — şart tutmadı**; sürüm/`main` yok)
+## [Unreleased] — W12.4 (2026-12-26, confirm havuzu chunk watchdog düzeltmesi; D4 yeniden koşusu)
+
+### Fixed
+- **A1 — `DEFAULT_BATCH_SIZE: 512 → 4` (`runner_jsbsim/runner.py`):** 2026-12-25 D4 koşularının
+  (`artifacts\w12_gate4` seed 43, `artifacts\w12_gate4_seed44` seed 44, `--workers 12`) **0 terfi**
+  vermesinin nedeni altyapı hatasıydı: `plan_batches(250, workers=12)` → 11×21 + 19'luk dilimler;
+  `chunked(dilim, 512)` her dilimi **tek havuz görevine** düşürüyordu; 21 tam uçuş ~150–250 sn >
+  `DEFAULT_TIMEOUT_S=120.0` → `result.get(timeout=120)` gönderim sırasıyla beklendiğinden 0. dilim
+  (ilk 21 satır) watchdog'a takılıp `_dropped_summary` ile `infra_failure: true,
+  infra_error: null` yazılıyordu; `n_pairs=229 < 250` → `need_more`. `workers=24`'te dilim 10–11
+  olduğundan çoğu sığıyordu (KAPI 3 d33 gen1'de 11 satır düşmüş, `n_pairs=239`). Düzeltme:
+  `DEFAULT_BATCH_SIZE: int = 4` (yorum + `Tier1Runner` docstring güncel); `DEFAULT_TIMEOUT_S=120.0`
+  ve `plan_batches` değişmedi. 21'lik dilim 4+4+4+4+4+1 = 6 göreve bölünür (250 senaryo / 12 işçi
+  → 71 görev, en büyük porsiyon 4; porsiyon başına ~26 sn ≤ 120 sn). `engine/worker.py::
+  _PersistentPoolRunner` ve `runner_jsbsim/profile.py` `DEFAULT_BATCH_SIZE`'ı import ettiğinden
+  otomatik 4'e geçer. `ruff check runner_jsbsim` temiz (A1).
+- **Etki — eski D4'te kaç onay havuzu terfi ettiriciydi:** eski `confirmation` kayıtlarına göre
+  seed 43'te 15 onaylı nesilden **8'i**, seed 44'te 9'dan **6'sı** `fuel_ci95` tamamen negatif +
+  veto yokken yalnız `n_pairs=229` yüzünden `need_more` kalmıştı (ör. seed 43 gen1 `g001-c01`:
+  `fuel_rel=-2,69%`, GA `[-0,0956, -0,0916]`, veto yok; seed 44 gen02 `g002-c07`: `fuel_rel=-3,33%`,
+  GA `[-0,1209, -0,1147]`). `held` olanlar gerçek veto taşıyordu (`temas_hizi_hatasi`,
+  `crash_artisi`, `inis_g_ihlali`); seed 44 gen05'in GA'sı sıfırı kesiyordu. Yani "0 terfi" sonucu
+  teknik hatanın gölgesindeydi.
+- **A1 gerçek uçuş doğrulaması (seed 43 gen1 `g001-c01`, `gen_mission_scenarios(250, seed=5015)`
+  × 2 taraf, `Tier1Runner(workers=12)`, `batch_size=4`):** aday **250 satır 0 infra** (248 full,
+  1 failure, 1 partial; 138,37 s), adil taban **250 satır 0 infra** (239 full, 8 partial,
+  3 failure; 138,66 s); `batches` 11×21 + 19, `tasks=71`, `max_chunk=4`; `evaluate_promotion` →
+  **`decision="promoted"`**, `rung="confirm250"`, `n_pairs=250`, `fuel_rel_delta=-0,026974`
+  (−2,70%), `fuel_delta_kg_per_nm=-0,093712`, `fuel_ci95=[-0,095696, -0,091815]`,
+  `veto_reasons=[]`, `safety.ok=true`, `n_infra_excluded={candidate:0, incumbent:0}`. Aynı havuz
+  eski koşuda `n_pairs=229`, GA `[-0,095615, -0,091606]`, veto yok → `need_more` idi. Kanıt:
+  `%TEMP%\ivmex\w12\d34\a1\` (`rows_candidate.json`, `rows_fair_incumbent.json`,
+  `promotion_result.json`, `run_summary.json`, `verify.log`).
+
+### Added / Changed (A5)
+- **A5 — pin/test/doküman (W12.4):** `tests/test_engine_worker.py`: `DEFAULT_BATCH_SIZE == 4`
+  pini (önce 512), `_PersistentPoolRunner(workers=1).batch_size == 4` ek pini, alt süreç
+  snippet'i `r.batch_size == 4` (timeout 120.0 aynı); yeni regresyon testi
+  `test_default_batch_size_keeps_confirm_pool_chunks_within_watchdog` (gerçek uçuş yok):
+  `1 <= DEFAULT_BATCH_SIZE <= 8`, `DEFAULT_TIMEOUT_S == 120.0`, `Tier1Runner(workers=12)`
+  varsayılanları, `profile.DEFAULT_BATCH_SIZE == 4` + `profile._task_count(250) == 65`,
+  `plan_batches(250, workers=12)` → 11×21 + 19, `chunked(..., 4)` → 71 porsiyon (en büyük 4; ilk
+  dilim 4+4+4+4+4+1, son dilim 4×4+3), eski 512'lik porsiyonla 12 dilimin de tek göreve düştüğü
+  kanıtı, `Tier1Runner.run(workers=12)` sahte havuzda 71 görev / tümü ≤4 senaryo / `worker_entry`
+  hedefi / her `get(timeout=120.0)` / `terminate+join`, `_PersistentPoolRunner(workers=12)` sahte
+  havuzda 65 görev / tümü ≤4 / `get(timeout=120.0)`. Açıkça 512 veren testlere
+  (`tests/test_runner_cli.py:25`, `tests/test_runner_cancel.py:237,274`,
+  `tests/test_w10_flight.py:289`) dokunulmadı. Yeni `docs/w12_4_chunk_watchdog_duzeltmesi.md`
+  (bulgu, kök neden, etki analizi, A1 doğrulaması, dürüst notlar); `docs/w12_d4_raporu.md`
+  başına W12.4 notu (önceki KAPI 4 KALDI kaydı "hatalı: chunk watchdog; W12.4'te düzeltildi"
+  notuyla tarihsel kayıt olarak korunur); `runner_jsbsim/README.md` 32, 45 ve 691. satırlardaki
+  `batch_size=512` metinleri `batch_size=4` (varsayılan porsiyon 4, W12.4) olarak güncellendi.
+  `runner_jsbsim/profile.py:171` docstring'indeki "batch_size=512" metni kaynak dosyada
+  kalmıştır (davranış `DEFAULT_BATCH_SIZE=4`'ü izler; A5 kaynağa yazmadı — A1/koordinatör
+  güncellemeli).
+- **D4 yeniden koşuları (`artifacts\w12_gate4_r2` seed 43 + `artifacts\w12_gate4_seed44_r2`
+  seed 44) — koşuluyor:** koordinatör iki 20 nesillik evrimi (12 uçuş + 4 sentez işçisi) arka
+  planda koşuyor; **sonuç koordinatörce eklenecek** (bu satır yer tutucudur). Önceki 2026-12-25
+  D4 koşuları ve 9000 son denetimi bu hata nedeniyle **geçersizdir**; nihai 9000 denetimi yeni
+  tohumla **ikinci kez** koşulup raporda açıkça "son denetim ikinci kez koşuldu" yazılacak;
+  eşikler değişmedi, önceki KAPI 4 KALDI kaydı tarihseldir.
+
+### Verification (W12.4)
+- Hedefli: `pytest -q -o addopts="" tests/test_engine_worker.py tests/test_runner_cancel.py
+  tests/test_runner_cli.py tests/test_w12_d3_loop.py` → **100 passed in 371,13 s**;
+  `tests/test_w10_flight.py -m "not slow and not sim"` → **19 passed, 2 deselected in 2,08 s**.
+- `ruff check tests scripts` → **All checks passed!**
+- Tam paket (`.venv\Scripts\python -m pytest -q`, slow/sim dâhil; addopts `-q` nedeniyle çift
+  sessiz mod): **2134 test collected; exit 0 — tümü geçti**, duvar süresi **1894,8 s (31 dk
+  35 sn)** (iki D4 r2 evrimiyle CPU paylaşımı); hata/flake yok.
+
+## [Unreleased] — W12 D4 (2026-12-25; **KAPI 4 KALDI — şart tutmadı**; sürüm/`main` yok) — hatalı: chunk watchdog; W12.4'te düzeltildi (tarihsel kayıt)
+
+> **Not (W12.4):** Bu bölümdeki 0 terfi / KAPI 4 KALDI kaydı, confirm250 havuzlarının ilk 21
+> satırının chunk watchdog hatasıyla `infra_failure` yazılmasından (`DEFAULT_BATCH_SIZE=512`,
+> `n_pairs=229 < 250`) kaynaklanan hatalı koşulara dayanır; tarihsel kayıt olarak korunur.
+> Geçerli durum için W12.4 bölümüne ve D4 r2 koşularına bakın.
 
 - **20 nesillik iki evrim koşusu (koordinatör):** seed 43 `artifacts\w12_gate4` — 20/20 nesil, `errors=[]`, **15 208/15 208 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 3708, onay 7500`), güvenlik **61/80 = %76,25**, 81 farklı gövde, **0 terfi**, süre 27 074,7 s (7,5 saat); seed 44 `artifacts\w12_gate4_seed44` — 20/20 nesil, `errors=[]`, **12 088/12 088 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 3588, onay 4500`), güvenlik **70/80 = %87,5**, 81 farklı gövde, **0 terfi**, süre 24 887,8 s (6,9 saat). Her iki koşuda da `promising` adaylar 250 onay havuzunda `need_more` (yakıt GA'sı sıfırı kesmiyor) ya da `held` (`temas_hizi_hatasi`/`inis_g_ihlali`) → şampiyon gen0 tabanı (6400 kg, `9b8ffda2d75f…`) kaldı.
 - **9000 son denetimi — tek kez (koordinatör, `artifacts\w12_gate4\w12_acceptance.json`, seed 9000, 100 senaryo, 4×100 = 400 uçuş, `--workers 24`, araç çıkışı 1):** dört config (`baseline`, `champion`, `champion_airframe_only`, `second_champion`) birebir aynı: **98/100 tam (%98)**, 0 kaza, 2 sert iniş, G p90 3,3072, temas hızı medyanı 56,81 kt, yakıt medyan 3,3591 kg/nm. **KAPI 4 KALDI** (`gate4_passed=false`): güvenlik KALDI (`inis_g_ihlali` + `temas_hizi_hatasi` vetoları), performans KALDI (`fuel_rel_delta=+0,0000`, GA `[0, 0]`), birlikte tasarım KALDI (`+0,0000`), tekrarlanabilirlik KALDI (`+0,0000`, GA `[0, 0]`). Eşikler gevşetilmedi; sürüm 0.20.0, README düzeltmeleri ve `main`'e birleştirme **yapılmadı** ("şart tutmadı").
