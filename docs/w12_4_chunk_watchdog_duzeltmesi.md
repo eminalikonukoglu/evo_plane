@@ -142,20 +142,28 @@ Kanıt: `%TEMP%\ivmex\w12\d34\a1\` (`rows_candidate.json`, `rows_fair_incumbent.
 6. `--workers 24` ile 9000 son denetimi porsiyon 4'te 4×100 senaryo = 25 görev/konfig daha
    küçük porsiyonlarla koşar; sonuç değişmez, yalnız görev sayısı artar.
 
-## 7. Durum / koordinatöre notlar
+## 7. D4 r2 sonucu (koordinatör, 2026-12-28)
 
-- **D4 yeniden koşuları (koşuluyor):** koordinatör `artifacts\w12_gate4_r2` (seed 43) ve
-  `artifacts\w12_gate4_seed44_r2` (seed 44) altında iki 20 nesillik evrimi (12 uçuş + 4 sentez
-  işçisi) arka planda koşuyor. **Sonuç koordinatörce eklenecek** (`w12_report.json`,
-  `docs/w12_d4_raporu.md` KAPI 4 tablosu + koşu künyesi, `CHANGELOG.md` W12.4 satırı,
-  `docs/w12_d4_raporu.md`'deki "koşuluyor" yer tutucusu).
-- **Son denetim:** yeni evrim koşuları bittikten sonra 9000 denetimi yeni tohumla ikinci kez
-  koşulmalı; sonuç rapora "son denetim ikinci kez koşuldu" notuyla yazılmalı.
-- **`runner_jsbsim/profile.py:171` docstring'i:** "batch_size=512" metni kaynak dosyada
-  kalmıştır; davranış `DEFAULT_BATCH_SIZE=4`'ü izler. A1/koordinatör güncellemeli.
+- **D4 r2 koşuları tamamlandı:** seed 43 `artifacts\w12_gate4_r2` — 20/20 nesil, 0 hata,
+  **10 696/10 696 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 3696, onay 3000`), güvenlik
+  **65/80 = %81,25**, 81 gövde, **2 terfi** (gen1 `g001-c01` −%2,70; gen4 `g004-c00` −%0,08),
+  22 691,5 s (6,3 saat); şampiyon `g004-c00` (6385,9 kg). Seed 44 `artifacts\w12_gate4_seed44_r2`
+  — 20/20 nesil, 0 hata, **9 380/9 380 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 2880,
+  onay 2500`), güvenlik **68/80 = %85,0**, 81 gövde, **2 terfi** (gen2 `g002-c07` −%3,34;
+  gen19 `g019-c00` −%2,76), 20 791,5 s (5,8 saat); şampiyon `g019-c00` (6175,9 kg).
+- **Son denetim — ikinci kez koşuldu (seed 9001, 100 senaryo, 400 uçuş, `--workers 24`,
+  `artifacts\w12_gate4_r2\w12_acceptance.json`, `gate4_passed=false`):** ilk 9000 denetimi
+  (2026-12-25) hatalı/terfisiz D4 içindi ve geçersizdir; nihai denetim taze 9001 havuzuyla
+  ikinci kez koşuldu. Kriterler: **güvenlik GEÇTİ** (champion 100/100, 0 kaza/0 HL, G p90
+  1,9902 vs baseline 98/100, 2 HL, G p90 3,1826), **tekrarlanabilirlik GEÇTİ** (ikinci şampiyon
+  99/100, yakıt −%2,07, GA [−0,0784, −0,0598]); **performans KALDI** (champion 3,3177 vs
+  baseline 3,2903 kg/nm → +%1,11, GA [+0,0293, +0,0441] kg/nm); **birlikte tasarım KALDI**
+  (champion 3,3177 vs gövde-yalnız 3,2153 kg/nm → +%3,60; güvenlik 100/100 vs 32/100).
+  **KAPI 4 KALDI**; eşikler değişmedi; sürüm/`main` yok. Ayrıntı `docs/w12_d4_raporu.md` §1.
+- **`runner_jsbsim/profile.py:171` docstring'i:** `batch_size=4` olarak güncellendi (`debab35`).
 - **A5 dosyaları:** `tests/test_engine_worker.py`, `docs/w12_4_chunk_watchdog_duzeltmesi.md`,
-  `docs/w12_d4_raporu.md`, `runner_jsbsim/README.md`, `CHANGELOG.md`; commit yok, kaynak
-  değişiklik A1'in (`runner_jsbsim/runner.py`). Tam paket ve ruff sonuçları §8'de.
+  `docs/w12_d4_raporu.md`, `runner_jsbsim/README.md`, `CHANGELOG.md`; kaynak değişiklik A1'in
+  (`runner_jsbsim/runner.py`).
 
 ## 8. Doğrulama (A5)
 

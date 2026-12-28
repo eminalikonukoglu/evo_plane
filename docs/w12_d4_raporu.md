@@ -1,26 +1,31 @@
 # W12 D4 — Kabul ve Sürüm Raporu (KAPI 4)
 
 Tarih: 2026-12-23 · Dal: `w12-onarim` · Plan: [`docs/w12_duzeltme_plani_5_ajan.md`](w12_duzeltme_plani_5_ajan.md) §5 **D4** + §2 tohumlar + §9 kararlar
-Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 4 KALDI — şart tutmadı (2026-12-25): iki 20 nesillik koşu 0 hata/0 terfi (şampiyon gen0 tabanı); 9000 son denetimi dört ölçütte de KALDI (`gate4_passed=false`); sürüm/`main` yok** — **W12.4 notu: bu kayıt confirm havuzu chunk watchdog hatası nedeniyle hatalı/geçersizdir; D4 r2 koşuları (`artifacts\w12_gate4_r2`, `artifacts\w12_gate4_seed44_r2`) koşuluyor, güncel KAPI 4 tablosu yeni koşu sonrası koordinatörce güncellenecek.**
+Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 4 KALDI — şart tutmadı (geçerli sonuç 2026-12-28: D4 r2 + 9001 denetimi; güvenlik ✓, tekrarlanabilirlik ✓, performans ✗ (+%1,11 yakıt), birlikte tasarım ✗ (+%3,60 yakıt)); sürüm 0.20.0 / README / `main` birleştirmesi yok**
 
-> **W12.4 güncellemesi (2026-12-26): önceki KAPI 4 KALDI sonucu hatalıdır — chunk watchdog.** 2026-12-25
-> D4 koşularında (`--workers 12`) `runner_jsbsim/runner.py` `DEFAULT_BATCH_SIZE=512` iken
-> `plan_batches(250, workers=12)` → 11×21 + 19'luk dilimler `chunked(..., 512)` ile tek havuz görevine
-> düşüyor, 21 tam uçuş ~150–250 sn > `DEFAULT_TIMEOUT_S=120.0` → her `confirm250` havuzunun ilk 21
-> satırı (indeks 0..20) `infra_failure: true, infra_error: null` yazılıyor, `n_pairs=229 < 250` →
-> `need_more` oluyordu. Eski `confirmation` kayıtlarına göre seed 43'te 15 onaylı nesilden 8'i, seed
-> 44'te 9'dan 6'sı `fuel_ci95` tamamen negatif + veto yokken yalnız bu yüzden `need_more` kalmıştı
-> (`held` olanlar gerçek veto taşıyordu: `temas_hizi_hatasi`, `crash_artisi`, `inis_g_ihlali`).
-> A1 düzeltmesi: `DEFAULT_BATCH_SIZE: 512 → 4` (`DEFAULT_TIMEOUT_S=120.0` ve `plan_batches`
-> değişmedi); seed 43 gen1 `g001-c01` onay havuzu `Tier1Runner(workers=12)` ile 250 × 2 taraf
-> **0 infra** koşuldu (aday 138,37 s; adil taban 138,66 s), `evaluate_promotion` →
-> **`promoted`**, `n_pairs=250`, `fuel_rel_delta=-0,026974` (−2,70%), `fuel_ci95=[-0,095696,
-> -0,091815]`, `veto_reasons=[]`. **D4 yeniden koşuları `artifacts\w12_gate4_r2` (seed 43) ve
-> `artifacts\w12_gate4_seed44_r2` (seed 44) koordinatör tarafından koşuluyor; sonuç koordinatörce
-> eklenecek.** Nihai 9000 son denetimi yeni tohumla **ikinci kez** koşulup raporda açıkça "son
-> denetim ikinci kez koşuldu" yazılacak; eşikler değiştirilmedi; aşağıdaki 2026-12-25 KALDI bloğu
-> ve §1 tablosu **tarihsel kayıt** olarak korunur, geçerli KAPI 4 tablosu yeni koşu sonrası
-> koordinatörce güncellenecek. Ayrıntı `docs/w12_4_chunk_watchdog_duzeltmesi.md`.
+> **W12.4 / D4 r2 sonucu (geçerli — 2026-12-28): KAPI 4 KALDI ("şart tutmadı").** 2026-12-25
+> D4 koşularındaki chunk watchdog hatası (`DEFAULT_BATCH_SIZE=512 → 4`;
+> `docs/w12_4_chunk_watchdog_duzeltmesi.md`) düzeltildikten sonra iki 20 nesillik evrim yeniden
+> koşuldu:
+> - **Seed 43 r2 (`artifacts\w12_gate4_r2`):** 20/20 nesil, `errors=[]`, **10 696/10 696 uçuş**
+>   (`base 2000, fair 1600, atıf 400, ön eleme 3696, onay 3000`), güvenlik **65/80 = %81,25**,
+>   81 farklı gövde, **2 terfi** (gen1 `g001-c01` −%2,70; gen4 `g004-c00` −%0,08), süre
+>   22 691,5 s (6,3 saat); şampiyon **`g004-c00`** (gen4, 6385,9 kg).
+> - **Seed 44 r2 (`artifacts\w12_gate4_seed44_r2`):** 20/20 nesil, `errors=[]`, **9 380/9 380 uçuş**
+>   (`base 2000, fair 1600, atıf 400, ön eleme 2880, onay 2500`), güvenlik **68/80 = %85,0**,
+>   81 farklı gövde, **2 terfi** (gen2 `g002-c07` −%3,34; gen19 `g019-c00` −%2,76), süre
+>   20 791,5 s (5,8 saat); şampiyon **`g019-c00`** (gen19, 6175,9 kg).
+> - **Son denetim — ikinci kez koşuldu (2026-12-28, `--seed 9001 --count 100 --workers 24`,
+>   4×100 = 400 uçuş, `artifacts\w12_gate4_r2\w12_acceptance.json`):** ilk 9000 denetimi
+>   (2026-12-25) chunk watchdog hatalı/terfisiz D4 içindi ve geçersizdir; bu nihai denetim taze
+>   9001 havuzuyla **ikinci kez** koşuldu (D4 raporu kuralı: açıkça "son denetim ikinci kez
+>   koşuldu"). Eşikler değişmedi. **Sonuç: `gate4_passed=false`** — güvenlik **GEÇTİ**,
+>   tekrarlanabilirlik **GEÇTİ**; **performans KALDI** (şampiyon yakıt 3,3177 vs taban 3,2903
+>   kg/nm → **+%1,11**, GA [+0,0293, +0,0441] kg/nm) ve **birlikte tasarım KALDI** (şampiyon
+>   3,3177 vs gövde-yalnız 3,2153 kg/nm → **+%3,60**; oysa güvenlik 100/100 vs 32/100).
+>   Ayrıntı §1.
+> Eşikler gevşetilmedi; **sürüm 0.20.0, README iddia düzeltmeleri ve `main`'e birleştirme
+> yapılmadı** (plan §5). Aşağıdaki 2026-12-25 KALDI bloğu ve eski tablo tarihsel kayıttır.
 
 > **W12.2 güncellemesi (2026-12-24):** KAPI 3 geçilmeden D4 başlatılmadı; W12.2 inceleme
 > düzeltme turunda ara kapı (`scripts/w12_2_autopilot_gate.py`:
@@ -59,42 +64,42 @@ Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 4 KALDI — şart tu
 > açıkça yazar, eşik sonradan gevşetilmez"). Aşağıdaki tarihsel notlar (2026-12-23/24/25) D4
 > koşuları öncesindeki durumu belgeler; güncel KAPI 4 tablosu §1'dedir.
 
-## 1. KAPI 4 tablosu (koşuldu — 2026-12-25)
+## 1. KAPI 4 tablosu (geçerli — 2026-12-28; D4 r2 + son denetim 9001)
 
-Ölçüm: `artifacts\w12_gate4\w12_acceptance.json` (`schema="w12_acceptance/1"`, seed 9000, count 100, workers 24, `generated_at=2026-12-25T15:21:59+00:00`, `gate4_passed=false`).
+Ölçüm: `artifacts\w12_gate4_r2\w12_acceptance.json` (`schema="w12_acceptance/1"`, seed **9001**, count 100, workers 24, `generated_at=2026-12-28T08:03:53+00:00`, `gate4_passed=false`). Koşu kökleri: `artifacts\w12_gate4_r2` (seed 43), `artifacts\w12_gate4_seed44_r2` (seed 44).
 
 | Ölçüt | Şart (plan §5) | Ölçüm | Durum |
 |---|---|---|---|
-| **Güvenlik** | Şampiyon tabandan kötü değil; 100 uçuşta en az %97 tam başarı | champion 98/100 (%98 ≥ %97) ama `evaluate_safety` vs baseline **veto**: `inis_g_ihlali` (G p90 3,3072 > 3,0) + `temas_hizi_hatasi`; `criteria.safety.ok=false` | **KALDI** |
-| **Performans** | Mil başına yakıt en az %5 düşük, güven aralığı sıfırı içermiyor | `fuel_rel_delta=+0,0000` (şampiyon = taban), `fuel_ci95=[0,0]`; medyan 3,3591 vs 3,3591 kg/nm; `decision=held` | **KALDI** |
-| **Birlikte tasarım kanıtı** | Yeni gövde + yeni otopilot, yeni gövde + eski otopilotu geçer | champion = champion_airframe_only = baseline (şampiyon gen0 tabanı); `fuel_rel_delta_vs_airframe_only=+0,0000`; `criteria.codesign.ok=false` | **KALDI** |
-| **Tekrarlanabilirlik** | İkinci bir evrim tohumu da tabanı geçer | second_champion (seed 44) = gen0 tabanı; `fuel_rel_delta=+0,0000`, `fuel_ci95=[0,0]`, `safety_vetoes=[inis_g_ihlali, temas_hizi_hatasi]`; `ok=false` | **KALDI** |
-| **KAPI 4 kapısı** | Dört ölçütün dördü de geçer | `gate4_passed=false`; `failures` 6 satır (aşağıda); `warnings=[]`; araç çıkışı 1 | **KALDI** |
+| **Güvenlik** | Şampiyon tabandan kötü değil; 100 uçuşta en az %97 tam başarı | champion **100/100 (%100 ≥ %97)**, 0 kaza, 0 HL, G p90 **1,9902**; baseline 98/100, 2 HL, G p90 3,1826; `evaluate_safety` veto yok → `criteria.safety.ok=true` | **GEÇTİ** |
+| **Performans** | Mil başına yakıt en az %5 düşük, güven aralığı sıfırı içermiyor | champion 3,317715 vs baseline 3,290275 kg/nm → `fuel_rel_delta=+0,01107` (**+%1,11**), `fuel_ci95=[+0,02930, +0,04407]` kg/nm tamamen > 0; `ok=false` | **KALDI** |
+| **Birlikte tasarım kanıtı** | Yeni gövde + yeni otopilot, yeni gövde + eski otopilotu geçer | champion 3,317715 vs champion_airframe_only 3,2153 kg/nm → `fuel_rel_delta_vs_airframe_only=+0,03598` (**+%3,60**); güvenlik ise 100/100 vs 32/100 (3 kaza, 2 HL, 63 partial; G p90 3,9246) — yakıt şartı sağlanmadı → `ok=false` | **KALDI** |
+| **Tekrarlanabilirlik** | İkinci bir evrim tohumu da tabanı geçer | second_champion (seed 44 `g019-c00`) 99/100, 0 kaza, 0 HL, G p90 2,3043, yakıt 3,24603 vs baseline 3,290275 → `fuel_rel_delta=-0,02068` (**−%2,07**), `fuel_ci95=[-0,07839, -0,05976]` tamamen < 0; `safety_vetoes=['temas_hizi_hatasi']` ama `full_rate` %99 ≥ taban %98 (OR kuralı) → `ok=true` | **GEÇTİ** |
+| **KAPI 4 kapısı** | Dört ölçütün dördü de geçer | `gate4_passed=false`; 3 `failures` satırı (performans ×2 + birlikte tasarım); `warnings=[]`; araç çıkışı 1 | **KALDI** |
 
-**Hata listesi (`failures`):** güvenlik vetosu (`inis_g_ihlali`, `temas_hizi_hatasi`); performans yakıt düşüşü yetersiz (`fuel_rel_delta=+0,0000`, gereken ≤ −0,05); performans GA %95 sıfırı içeriyor (`[0,0]`); birlikte tasarım yakıtça üstün değil (3,3591 vs 3,3591); tekrarlanabilirlik ikinci şampiyon tabanı yakıtça geçemiyor (`+0,0000`); tekrarlanabilirlik GA `[0,0]`.
+**Hata listesi (`failures`):** performans yakıt düşüşü yetersiz (`fuel_rel_delta=+0,0111`, gereken ≤ −0,05); performans GA %95 sıfırı içermiyor / üst sınır < 0 değil (`[+0,02930, +0,04407]`); birlikte tasarım şampiyon yeni gövde + eski otopilottan yakıtça üstün değil (3,3177 vs 3,2153 kg/nm; `+0,0360`).
 
-**Config özeti (100 uçuş/config, aynı havuz seed 9000):**
+**Config özeti (100 uçuş/config, aynı havuz seed 9001):**
 
 | Config | Tam | Kaza | Sert iniş | G p90 | Temas hızı med. \|hata\| | Yakıt medyan (kg/nm) | Süre |
 |---|---|---|---|---|---|---|---|
-| baseline | 98/100 (%98) | 0 | 2 | 3,3072 | 56,81 kt | 3,359115 | 42,0 s |
-| champion | 98/100 (%98) | 0 | 2 | 3,3072 | 56,81 kt | 3,359115 | 43,7 s |
-| champion_airframe_only | 98/100 (%98) | 0 | 2 | 3,3072 | 56,81 kt | 3,359115 | 45,0 s |
-| second_champion | 98/100 (%98) | 0 | 2 | 3,3072 | 56,81 kt | 3,359115 | 47,7 s |
+| baseline (taban uçak + DEFAULT AP) | 98/100 (%98) | 0 | 2 | 3,1826 | 54,33 kt | 3,290275 | 60,8 s |
+| champion (seed 43 şampiyonu `g004-c00`) | **100/100 (%100)** | 0 | **0** | **1,9902** | **13,45 kt** | 3,317715 | 65,1 s |
+| champion_airframe_only (g004-c00 gövde + DEFAULT AP) | 32/100 (%32) | 3 | 2 | 3,9246 | 46,95 kt | 3,2153 | 63,0 s |
+| second_champion (seed 44 şampiyonu `g019-c00`) | 99/100 (%99) | 0 | 0 | 2,3043 | 13,35 kt | 3,24603 | 59,7 s |
 
-Koşu künyesi:
+**Koşu künyesi:**
 
 | Alan | Değer |
 |---|---|
-| Denetim tohumu (`--seed`) | 9000 (9000–9099 bandı; **yalnız burada, bir kez** koşuldu) |
-| Havuz (`--count`) | 100 senaryo: `m9000-000000` … `m9000-000099` (CRN, dört config'te aynı) |
-| Config'ler | `baseline`, `champion` (seed 43 şampiyonu = gen0 tabanı), `champion_airframe_only`, `second_champion` (seed 44 şampiyonu = gen0 tabanı) |
+| Denetim tohumu (`--seed`) | **9001** (9000–9099 bandı; **son denetim ikinci kez koşuldu**: ilk 9000 denetimi 2026-12-25'te hatalı/terfisiz D4 içindi, geçersiz) |
+| Havuz (`--count`) | 100 senaryo `m9001-000000` … `m9001-000099` (CRN, dört config'te aynı) |
 | Uçuş sayısı | 4 × 100 = 400 uçuş (slim; hepsi `ok`, `infra_failure` yok) |
-| İşçi / süre | `--workers 24`; config süreleri 42,0 / 43,7 / 45,0 / 47,7 s |
-| 1. evrim (seed 43) | `completed` 20/20, `errors=[]`, **15 208 / 15 208 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 3708, onay 7500`), güvenlik **61/80 = %76,25**, 81 farklı gövde, 0 terfi, süre 27 074,7 s (7,5 saat); şampiyon gen0 tabanı (6400 kg) |
-| 2. evrim (seed 44) | `completed` 20/20, `errors=[]`, **12 088 / 12 088 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 3588, onay 4500`), güvenlik **70/80 = %87,5**, 81 farklı gövde, 0 terfi, süre 24 887,8 s (6,9 saat); şampiyon gen0 tabanı (6400 kg) |
-| Promising / onay | Seed 43: 15 nesilde promising → 250 onayları `held`/`need_more`; seed 44: 9 nesilde promising → 7 `need_more`, 2 `held` (`temas_hizi_hatasi`/`inis_g_ihlali`) → 0 terfi |
-| Karar | `gate4_passed=false` → **KAPI 4 KALDI, "şart tutmadı"**; sürüm çıkarılmadı, `main`'e birleştirme yapılmadı, README'ye dokunulmadı. |
+| İşçi / süre | `--workers 24`; config süreleri 60,8 / 65,1 / 63,0 / 59,7 s |
+| 1. evrim (seed 43 r2) | 20/20 nesil, `errors=[]`, **10 696/10 696 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 3696, onay 3000`), güvenlik **65/80 = %81,25**, 81 gövde, **2 terfi** (gen1, gen4), süre 22 691,5 s (6,3 saat); şampiyon `g004-c00` (6385,87 kg) |
+| 2. evrim (seed 44 r2) | 20/20 nesil, `errors=[]`, **9 380/9 380 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 2880, onay 2500`), güvenlik **68/80 = %85,0**, 81 gövde, **2 terfi** (gen2, gen19), süre 20 791,5 s (5,8 saat); şampiyon `g019-c00` (6175,86 kg) |
+| Karar | `gate4_passed=false` → **KAPI 4 KALDI, "şart tutmadı"**; sürüm 0.20.0, README düzeltmeleri ve `main`'e birleştirme **yapılmadı**. |
+
+**Teşhis (dürüst):** İniş güvenliği ve tekrarlanabilirlik çözüldü (şampiyon %100/99 tam, 0 HL, G p90 1,99–2,30; aynı gövde + eski DEFAULT AP %32'de kalıyor: 3 kaza, 2 HL, 63 partial). KAPI 4'ü kaybettiren **yakıt**: sentezlenen yeni otopilot (enerji yönlendirmesi + `loop_structure`) aynı gövdede eski DEFAULT AP'ye göre **+%3,60 daha fazla yakıyor**; aday gövdenin adil tabana göre kazandığı ~%2,7 yakıt avantajını yiyor ve taban DEFAULT AP'ye karşı net **+%1,11**'e dönüşüyor (seed 44 şampiyonu ikinci tohumda −%2,07 ile tabanı geçebiliyor — tekrarlanabilirlik bu yüzden geçti). Sentez amaç ağırlıklarında `fuel_per_nm_kg=0.0` olduğundan sentez yakıtı optimize etmiyor; KAPI 4 performansı için sentez amaç fonksiyonuna/yapı seçimine yakıt terimi eklenmesi veya yakıt-dostu AP seçimi gerekir (eşik değişmeden).
 
 ## 2. Koşu komutları
 
@@ -204,7 +209,7 @@ uçuş, 21 gövde, 4053,0 s). KAPI 3 geçildikten sonra D4 koşuları başlatıl
 Plan §5: "Şart tutarsa README'deki LQR, MPC ve Tier-2 iddiaları gerçek duruma göre
 düzeltilir ve sürüm çıkar." Aşağıdaki tarama `Select-String -Path README.md -Pattern
 "LQR|MPC|Tier-2"` ile yapıldı; **gerçek durum** sütunu kod/rapor kanıtına dayanır.
-KAPI 4 KALDI (2026-12-25) → plan §5 gereği README iddia düzeltmeleri ve sürüm **yapılmadı**; tarama kayıt olarak durur.
+KAPI 4 KALDI (geçerli sonuç 2026-12-28: D4 r2 + 9001 denetimi) → plan §5 gereği README iddia düzeltmeleri ve sürüm **yapılmadı**; tarama kayıt olarak durur.
 
 | README satırı | Bugünkü iddia (özet) | Gerçek durum (kanıt) | Sürümde önerilen düzeltme |
 |---|---|---|---|
@@ -249,12 +254,6 @@ tablosuna W12 satırı (KAPI 1–4 ölçümleri).
 
 ## 7. Açık işler
 
-1. **KAPI 4 KALDI (2026-12-25, "şart tutmadı"):** iki 20 nesillik koşuda da 0 terfi (tüm
-   `promising` adaylar 250 onay havuzunda `need_more`/`held`); şampiyon gen0 tabanı kaldı;
-   9000 son denetimi dört ölçütte de KALDI. Eşikler gevşetilmedi; sürüm 0.20.0, README
-   düzeltmeleri ve `main`'e birleştirme yapılmadı.
-2. **Terfi/performans işi (sonraki tur):** yakıt kazancı ≥%5 + 250 çift onayda güvenlik
-   (float/crash vetosuz) + GA sıfırı kesen kanıt gerekiyor; aday gövde/AP iniş uyumu ve
-   onay havuzu güvenilirliği hâlâ sınırda.
-3. **Diğer açık işler:** 25 kt hız tavanı, iki motor hedefi, LQR seçilmemesi,
-   `loop_structure` marj kapsamı, KAPI 1/2 yeniden koşusu.
+1. **KAPI 4 KALDI (geçerli sonuç, 2026-12-28, D4 r2 + 9001 denetimi):** güvenlik ve tekrarlanabilirlik GEÇTİ; performans (+%1,11 yakıt) ve birlikte tasarım (+%3,60 yakıt) KALDI. Eşikler gevşetilmedi; sürüm 0.20.0, README düzeltmeleri ve `main`'e birleştirme yapılmadı.
+2. **Yakıt/performans işi (sonraki tur):** sentezlenen AP aynı gövdede DEFAULT AP'ye göre +%3,60 yakıt yakıyor; `DEFAULT_WEIGHTS["fuel_per_nm_kg"]=0` → sentez yakıtı optimize etmiyor. Öneri: sentez amaç fonksiyonuna/yapı seçimine yakıt terimi eklemek veya yakıt-dostu AP seçmek; gövde yakıt kazancı (adil tabana göre ~−%2,7) ve ikinci tohumda −%2,07 ile birlikte tabana karşı ≤ −%5 hedefi.
+3. **Diğer açık işler:** 25 kt hız tavanı, iki motor hedefi, LQR seçilmemesi, `loop_structure` marj kapsamı, KAPI 1/2 yeniden koşusu.

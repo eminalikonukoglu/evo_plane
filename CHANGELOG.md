@@ -28,7 +28,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
   uygulandığı taban komutlarını eziyor; bu senaryolar arızasız uçuşla birebir aynı. Düzeltilmedi
   (güvenlik kapısının anlamını değiştirir).
 
-## [Unreleased] — W12.4 (2026-12-26, confirm havuzu chunk watchdog düzeltmesi; D4 yeniden koşusu)
+## [Unreleased] — W12.4 (2026-12-26, confirm havuzu chunk watchdog düzeltmesi; D4 yeniden koşusu; **sonuç 2026-12-28: D4 r2 tamam, geçerli KAPI 4 denetimi 9001 → KALDI; güvenlik ✓, tekrarlanabilirlik ✓, performans ✗ (+%1,11 yakıt), birlikte tasarım ✗ (+%3,60 yakıt); sürüm/`main` yok**) 
 
 ### Fixed
 - **A1 — `DEFAULT_BATCH_SIZE: 512 → 4` (`runner_jsbsim/runner.py`):** 2026-12-25 D4 koşularının
@@ -83,12 +83,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
   `runner_jsbsim/profile.py:171` docstring'indeki "batch_size=512" metni kaynak dosyada
   kalmıştır (davranış `DEFAULT_BATCH_SIZE=4`'ü izler; A5 kaynağa yazmadı — A1/koordinatör
   güncellemeli).
-- **D4 yeniden koşuları (`artifacts\w12_gate4_r2` seed 43 + `artifacts\w12_gate4_seed44_r2`
-  seed 44) — koşuluyor:** koordinatör iki 20 nesillik evrimi (12 uçuş + 4 sentez işçisi) arka
-  planda koşuyor; **sonuç koordinatörce eklenecek** (bu satır yer tutucudur). Önceki 2026-12-25
-  D4 koşuları ve 9000 son denetimi bu hata nedeniyle **geçersizdir**; nihai 9000 denetimi yeni
-  tohumla **ikinci kez** koşulup raporda açıkça "son denetim ikinci kez koşuldu" yazılacak;
-  eşikler değişmedi, önceki KAPI 4 KALDI kaydı tarihseldir.
+- **D4 yeniden koşuları (tamamlandı — 2026-12-28) ve geçerli KAPI 4 sonucu — KALDI:** chunk watchdog düzeltmesi sonrası seed 43 `artifacts\w12_gate4_r2` — 20/20 nesil, 0 hata, **10 696/10 696 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 3696, onay 3000`), güvenlik **65/80 = %81,25**, 81 gövde, **2 terfi** (gen1 `g001-c01` −%2,70; gen4 `g004-c00` −%0,08), 22 691,5 s (6,3 saat); şampiyon `g004-c00` (6385,9 kg). Seed 44 `artifacts\w12_gate4_seed44_r2` — 20/20 nesil, 0 hata, **9 380/9 380 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 2880, onay 2500`), güvenlik **68/80 = %85,0**, 81 gövde, **2 terfi** (gen2 `g002-c07` −%3,34; gen19 `g019-c00` −%2,76), 20 791,5 s (5,8 saat); şampiyon `g019-c00` (6175,9 kg). **Son denetim ikinci kez koşuldu** (seed **9001**, 100 senaryo, 400 uçuş, 24 işçi, `artifacts\w12_gate4_r2\w12_acceptance.json`, araç çıkışı 1; ilk 9000 denetimi hatalı/terfisiz D4 içindi ve geçersizdir): `gate4_passed=false` — **güvenlik GEÇTİ** (champion 100/100, 0 kaza/0 HL, G p90 1,9902 vs baseline 98/100, 2 HL, G p90 3,1826), **tekrarlanabilirlik GEÇTİ** (ikinci şampiyon 99/100, yakıt −%2,07, GA [−0,0784, −0,0598]); **performans KALDI** (champion 3,3177 vs baseline 3,2903 kg/nm → **+%1,11**, GA [+0,0293, +0,0441] kg/nm); **birlikte tasarım KALDI** (champion 3,3177 vs gövde-yalnız 3,2153 kg/nm → **+%3,60**; güvenlik 100/100 vs 32/100). Eşikler gevşetilmedi; sürüm 0.20.0, README düzeltmeleri ve `main`'e birleştirme **yapılmadı** ("şart tutmadı"). Teşhis: yeni sentezlenen AP aynı gövdede DEFAULT AP'ye göre +%3,60 yakıt yakıyor; `DEFAULT_WEIGHTS["fuel_per_nm_kg"]=0` olduğundan sentez yakıtı optimize etmiyor; aday gövdenin ~%2,7 kazancı buna yeniliyor.
 
 ### Verification (W12.4)
 - Hedefli: `pytest -q -o addopts="" tests/test_engine_worker.py tests/test_runner_cancel.py
