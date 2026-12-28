@@ -1,14 +1,16 @@
 # W12.6 — Gerçek Arıza Fiziği, İki Motorlu Taban, Kritik Altyapı/Test ve Yakıt-Duyarlı Sentez
 
-Tarih: 2026-12-28 · Dal: `w12-onarim` · Taban: `9e73240` + çalışma ağacında A2
-(`px4_twin/synthesis.py`, `px4_twin/controller.py`) ve A3 ek2 (`airframe/definition.py` — taban
-2×76000 N) + A4 testleri
-Rol: **A5** (doküman / entegrasyon) · Durum: **KAPI 4 henüz yeniden koşulmadı.** W12.4/D4 r2 +
-9001 kaydı **w12-v1 çağında, A1 arıza fiziği düzeltmesi ve W12.5 `w12-v2` ölçütü öncesi, tek
-motorlu tabanla** üretildiğinden geçersizdir; yeni geçerli KAPI 4 W12.6 D4 koşuları
-(`artifacts\w12_gate4_w126_s43`, `artifacts\w12_gate4_w126_s44`) ve son denetim **9002** (üçüncü
-kez) sonrası bu raporun §6'sına eklenecek — **yer tutucu**. Eşikler değiştirilmedi; sürüm 0.20.0,
-README iddia düzeltmeleri ve `main`'e birleştirme yapılmadı.
+Tarih: 2026-12-28 · Dal: `w12-onarim` · Taban: `9e73240` (A1 + A3 + A4 + A6) + `d067678` (A3 ek2
+iki motorlu taban 2×76000 N + A5 2. tur) + `85b66aa` (A2 yakıt-duyarlı sentez finali); A4 test
+pin güncellemeleri 4. turda
+Rol: **A5** (doküman / entegrasyon) · Durum: **A1–A7 tamamlandı; D4/9002 beklemede — KAPI 4 henüz
+yeniden koşulmadı.** W12.4/D4 r2 + 9001 kaydı **w12-v1 çağında, A1 arıza fiziği düzeltmesi ve
+W12.5 `w12-v2` ölçütü öncesi, tek motorlu tabanla** üretildiğinden geçersizdir; yeni geçerli
+KAPI 4 W12.6 D4 koşuları (`artifacts\w12_gate4_w126_s43`, `artifacts\w12_gate4_w126_s44`) ve son
+denetim **9002** (üçüncü kez) sonrası bu raporun §6'sına eklenecek — **yer tutucu**. Eşikler
+değiştirilmedi (KAPI 4: performans ≤ −%5 + GA üst < 0, güvenlik %97/100, birlikte tasarım,
+tekrarlanabilirlik; KAPI 3 %50; ara kapı 38/40); sürüm 0.20.0, README iddia düzeltmeleri ve
+`main`'e birleştirme yapılmadı.
 
 > **W12.6 notu (kapsam):** Bu turda üretilen/revize edilen dokümanlar:
 > `docs/w12_6_duzeltme_raporu.md` (bu dosya), `docs/w12_d4_raporu.md` (W12.5 kapsam/geçersizlik
@@ -118,45 +120,73 @@ sim koleksiyonu, CI timeout). Kalan açıklar §3 sonunda listelendi; W12.5 tuta
 (w12-v1/v2 kapsamı, D4 r2 "koşuluyor" başlıkları, README iddiaları) bu turda A5 tarafından
 kapatıldı (README hariç — sürüm kapanışı).
 
-## 4. A2 — Yakıt-duyarlı otopilot sentezi (3. tur sürüyor)
+## 4. A2 — Yakıt-duyarlı otopilot sentezi (tamamlandı, `85b66aa`)
 
-**Tasarım (`px4_twin/synthesis.py`, `px4_twin/controller.py` — çalışma ağacı):**
-- Amaç fonksiyonuna **`fuel_route_kg` ağırlığı 0.10** eklendi (sabit-rota yakıtı, flight_summary
-  1.4.0; ham `fuel_per_nm_kg` ağırlığı 0.0'da kalır). Güvenlik terimleri (outcome_fail 100,
+**Tasarım (`px4_twin/synthesis.py`, `px4_twin/controller.py`):**
+- Amaç fonksiyonunda **`DEFAULT_WEIGHTS["fuel_route_kg"] = 0.10** (sabit-rota yakıtı, flight_summary
+  1.4.0); ham `fuel_per_nm_kg` ağırlığı 0.0'da kalır. İzleme RMS ağırlıkları:
+  `speed_track_rms_kt 0.005`, `alt_track_rms_ft 0.00012`. Güvenlik terimleri (outcome_fail 100,
   crash 60, go_around/hard_landing 40, no_touchdown_float 30...) yakıt terimine baskın kalır.
-- İzleme RMS ağırlıkları düşürüldü: `speed_track_rms_kt` 0.02 → 0.005, `alt_track_rms_ft`
-  0.0005 → 0.00012 (DEFAULT AP'nin yakıt-verimli süzülme profili cezalandırılmasın diye).
-- `ENERGY_PARAMS` 15 → **23** (yakıt kaldıraçları önce: `p3/p4/p5_theta_min_rad`,
-  `p3/p5_speed_margin_kt`, `sb_margin_kt`, `sb_off_kt`, `p5_flat_theta_min_rad`, ... ve düşük
-  itki tırmanış koruması **`climb_speed_guard_kt`** — varsayılan 0 = kapalı, eski tanımlar
-  bayt-eşit); adımlar kaba (tek hamlede yakıt-duyarlı uca ulaşmak için).
-- `FLIGHT_CALL_BUDGET` 240 → **300** uçuş çağrısı (30 adaylık); havuz uçuş işçisi varsayılanı
-  **`min(10, cpu, havuz)`** (önce 8).
-- Arıza-fazı havuz sınıfları: `engine_takeoff/climb/cruise/approach/landing`, `cg_shift_*`,
-  `flap_gear_*`, `engine_heavy/light` (greedy havuz aynı türün farklı faz/ağırlık varyantlarını
-  da kapsar).
+- **`ENERGY_PARAMS` 24** (yakıt kaldıraçları önce + `climb_speed_guard_kt`); `_EG_BOUNDS` kaba
+  adımlar; **`_EG_START`/`_GAIN_START` yakıt-duyarlı sıcak başlangıç** (`p3_theta_min −0.05`,
+  `low_speed_thr_kp 0`, `p4` margin 15/15, `sb_off 200`, `xtk 0.40`; throttle `kp 0.0015`,
+  `ki 0.0001`; `fw_throttle_ki` alt sınırı 0.0001).
+- **`FLIGHT_CALL_BUDGET` 360**; havuz uçuş işçisi varsayılanı **10** (`min(10, cpu, havuz)`).
+- Arıza-fazı havuz sınıfları: `gear_up_landing 9.0`, `engine_severe 5.0`, `engine_climb_severe 6.0`,
+  `engine_takeoff_severe 5.0`, `engine_climb_takeoff_heavy 4.0`, `engine_degraded_heavy 3.0`,
+  `flap_gear_landing 1.0` (`_SOURCE_POOL_SEEDS=1`); göbek inişi ve ciddi motor sınıfları havuzda.
+- `px4_twin/controller.py`: `_EG_DEFAULTS` 37 → **41** (`climb_speed_guard_kt 0.0`,
+  `climb_speed_guard_theta_max_rad 0.05`, `ground_rudder_kt 0.0`, `xtk_bank_limit_rad 0.20`;
+  eski tanımlar bayt-eşit). **`xtk_bank_limit_rad = 0.40` asimetrik itki trimini çözdü:**
+  `m145-000006` 40/40, `w12base+0.40` 40/40. Kök neden: tek motor kaybında yerde/yaklaşmada
+  yanal dönüş `_XTK_BANK_LIMIT=0.20 rad` ile sınırlıydı → 12,6 km sapma; geniş limit merkez
+  hattına dönüşü sağlar.
 
-**Mevcut sonuçlar (3. tur, `synth_v3`; koordinatör/A2 finaliyle güncellenecek):**
+**Ara kapı (44+145, 40 uçuş, eşik ≥ 38/40) ve yakıt — 5 tohum final (`synth_v7`, resmî `row_fuel_per_nm`):**
 
-| Tohum | Kapı (40 uçuş, eşik 38) | Sabit-rota yakıt farkı (DEFAULT'a göre) | Full D→AP | \|td hata\| med. (kt) | G iniş p90 | Durum |
-|---|---|---|---|---|---|---|
-| 1040 | 39/40 | +%0,34 | 35/40 → 39/40 | 4,53 | 2,67 | KALDI (yakıt) |
-| 1041 | 38/40 | +%1,06 | 35/40 → 38/40 | 4,95 | 2,85 | KALDI (yakıt) |
-| 1042 | 37/40 | +%1,07 | 35/40 → 37/40 | 1,99 | 2,61 | KALDI |
-| 1043 | 35/40 | +%1,30 | 35/40 → 35/40 | 5,21 | 3,16 | KALDI |
-| 1044 | 39/40 | +%0,40 | 35/40 → 39/40 | 2,88 | 2,81 | KALDI (yakıt) |
+| Tohum | Kapı | Resmî sabit-rota yakıt farkı | Ham rel | Full D→AP | \|td hata\| med. (kt) | G iniş p90 | Yapı (`loop_structure`) | Süre (s) |
+|---|---|---|---|---|---|---|---|---|
+| 1040 | **40/40** | **−%0,57** | −%1,13 | 35/40 → 40/40 | 8,25 | 2,699 | `cascade_vs+flare_hddot+speed_accel` | 366,2 |
+| 1041 | **39/40** | **−%0,85** | −%0,93 | 35/40 → 39/40 | 5,15 | 2,754 | `rate_pi+flare_hddot` | 359,3 |
+| 1042 | **39/40** | **−%0,68** | −%0,89 | 35/40 → 39/40 | 2,53 | 2,709 | `rate_pi` | 428,8 |
+| 1043 | **40/40** | **−%0,87** | −%0,88 | 35/40 → 40/40 | 4,28 | 2,738 | `low_alt_guard+flare_hddot` | 426,3 |
+| 1044 | **40/40** | **−%0,68** | −%0,08 | 35/40 → 40/40 | 3,35 | 2,762 | `base` | 297,1 |
 
-- Referans DEFAULT (aynı 44+145 × 20 yakıt havuzu): full **35/40 (%87,5)**, sabit-rota medyan
-  **3,7181 kg/nm** (ham 3,7367), |td hata| medyan 53,63 kt.
-- Önceki sentez tabanına (`w12base`) göre yakıt farkı **+%2,73 → +%0,34…+%1,30** aralığına indi;
-  ancak 5 tohumun hiçbiri **−%2 geliştirme hedefini** (ve KAPI 4'ün −%5'ini) karşılamadı
-  (`passed=false`, 0/5).
-- Açık sorunlar: **1042/1043'te göbek inişi crash** (güvenlik kapısı 37/40 ve 35/40 ile
-  kaldı), **`m145-000006` asimetrik itki goaround** (engine takeoff'ta tek motor kaybı),
-  yakıt hedefi −%2 henüz değil.
-- **Devam eden 3. tur:** havuz sınıfı genişletme, asimetrik itki trim (go-around), yakıt < DEFAULT
-  hedefi. **Bu satırlar koordinatör/A2 finaliyle güncellenecek**; nihai sentez ve 5 tohumluk
-  doğrulama `scripts/w12_6_ap_validation.py` ile yeniden koşulmalıdır.
+- **Ara kapı 5/5 ≥ 38/40** (1040/1043/1044 40/40; 1041/1042 39/40). Kalan 2 non-full:
+  **1041 `m145-000015` HL 3,074 g** (sınırda); **1042 `m145-000012` `no_touchdown_float`
+  partial**. Toplam 5 tohumda 0 crash, 1 HL, 1 float.
+- **Yakıt 5/5 tohum DEFAULT'ın ALTINDA** (resmî `row_fuel_per_nm`, 44+145): **−%0,57, −%0,85,
+  −%0,68, −%0,87, −%0,68**; ham rel −%1,13…−%0,08. Paired medyan (44/145): −%0,09/+%0,03,
+  −%0,35/−%0,22, −%0,39/−%0,16, −%0,15/−%0,06, −%0,03/+%0,06; birleşik ortalama −%0,06…−%0,39
+  (1044'te +%0,04 — sınırda).
+- Referans DEFAULT (aynı 44+145 yakıt havuzu): full **35/40 (%87,5)**, |td hata| medyan
+  **53,63 kt**, G iniş p90 **3,07**; AP'ler full **39–40/40**, |td hata| **2,53–8,25 kt**,
+  G iniş p90 **2,70–2,76**.
+- Tüm tohumlar `method="structured"`; `flight_calls=340 ≤ 360`; süre 297–429 s (10 işçi; iki
+  paralel koşuda 359–429 s); determinizm OK; `ruff check px4_twin` temiz; `px4_twin.verification`
+  29/29.
+
+**`scripts/w12_6_ap_validation.py` gerçek koşu (geliştirme aracı — KAPI 4 kabul aracı değil):**
+- Koordinatör `--fuel-max-rel -0.02` ile `artifacts/w12_6_ap_validation/ap_validation.json`:
+  **KALDI 0/5** — yalnız yakıt hedefi −%2'nin üstünde; ara kapı 5/5 geçti.
+- `--fuel-max-rel -0.005` (geliştirme eşiği −%0,5) ile aynı araç: **GEÇTİ 5/5** (scratch
+  `%TEMP%\ivmex\w12\d36\a2\validation_v7_m05.json`, 196,6 s).
+- **Not:** KAPI 4'ün −%5'i ve birlikte tasarım (şampiyon yakıtı < gövde-yalnız DEFAULT AP) ayrıca
+  D4/9002'de ölçülecek; AP'nin DEFAULT'a göre negatif olması co-design için gerekli ilk adımdır.
+
+**Dürüst riskler (A2):**
+- **−%2 hedefi tutmadı:** fizik gerekçesi — 2 motorlu rölanti 0,175 kg/s + rota kredisi
+  2,48 kg/nm, başabaş ~264 kt; DEFAULT rölantide 340 kt süzülüp ~200 kt'de temas ediyor; W12
+  zarfı 150 kt temas için 15–20 s daha uzun finâl → ~%0,3–0,5 maliyet.
+- Paired medyan 1044'te +%0,04 / 1040 seed 145'te +%0,03; sıcak başlangıç gövde profiline duyarlı;
+  `climb_speed_guard_kt` aranıyor ama açılmadı; kalan 2 non-full (yukarıda).
+- KAPI 4 performans şartı (≤ −%5 + GA üst < 0) bu sonuçlarla henüz karşılanmış sayılmaz;
+  D4/9002'de ölçülecek.
+
+> **Önceki tur (tarihsel):** 3. tur ara tablosu (`synth_v3`): kapı 39/38/37/35/39, yakıt
+> +%0,34…+%1,30, 1042/1043 göbek inişi crash ve `m145-000006` asimetrik itki goaround. Bu final
+> turda havuz sınıfları (`gear_up_landing`, `engine_*_severe`), `xtk_bank_limit_rad=0.40` ve
+> yakıt-duyarlı sıcak başlangıçla çözüldü; ara tablo tarihseldir.
 
 ## 5. W12.5 sözleşme/schema ve kapsam düzeltmeleri
 
@@ -183,10 +213,14 @@ kapatıldı (README hariç — sürüm kapanışı).
 
 ## 6. D4 / KAPI 4 — yer tutucu (henüz yeniden koşulmadı)
 
+**Durum:** A1–A7 tamamlandı (A2 finali `85b66aa`); sıradaki adım D4/9002 — koşular koordinatörde,
+henüz başlatılmadı.
+
 **Eşikler değiştirilmedi:** KAPI 4 performans `fuel_rel_delta ≤ −%0,05` + GA üst < 0; güvenlik
 `full_rate ≥ %97/100` + `evaluate_safety.ok`; birlikte tasarım şampiyon < `champion_airframe_only`
 (+ güvenlik); tekrarlanabilirlik ikinci şampiyon tabanı geçer. KAPI 3 güvenlik ≥ %50; ara kapı
-5 tohum × 40 uçuş ≥ 38/40. Geliştirme hedefi −%2 yalnız ara basamaktır, KAPI 4 eşiği değildir.
+5 tohum × 40 uçuş ≥ 38/40. Geliştirme hedefi −%2 ara basamaktı; A2 finalinde 5/5 tohum bu hedefi
+tutmadı (bkz. §4), −%0,5 geliştirme eşiği 5/5 geçti; KAPI 4 eşiği (−%5) değişmedi.
 
 **Geçersiz (tarihsel) kanıtlar:** `artifacts/w12_gate*`, `artifacts/w12_2_ap_gate`,
 `artifacts/w12_gate4`, `artifacts/w12_gate4_seed44`, `artifacts/w12_gate4_r2`,
@@ -217,10 +251,15 @@ kabul aracı w12-v1 köklerini reddeder (CLI çıkış 2).
 2. **A1 etkisi büyük:** gerçek arıza fiziğiyle 44+145 DEFAULT 34→27/40, eski seed 1040 AP
    39→33/40; tüm eski kapı/denetim sonuçları geçersizdir. KAPI 1/2/3 ve ara kapı yeniden
    koşulmadan D4 anlamsızdır; KAPI 1/2/3'ten biri düşerse D4 başlamaz.
-3. **A2 yakıt hedefinin uzağında:** mevcut 5 tohumda kapı 39/38/37/35/39 (3/5 geçti), yakıt
-   farkı +%0,34…+%1,30 (DEFAULT'a göre); KAPI 4 performans şartı ≤ −%5 ve GA üst < 0'dır —
-   aradaki açık ~5,3–6,3 puandır. 1042/1043 göbek inişi crash ve `m145-000006` asimetrik itki
-   goaround çözülmeden 5 tohumun tamamı ara kapıyı geçemez; 3. tur sürüyor.
+3. **A2 yakıt-duyarlı sentez tamamlandı (`85b66aa`):** 5 tohum ara kapıyı geçti
+   (40/39/39/40/40 ≥ 38/40; DEFAULT 35/40), resmî sabit-rota yakıtı DEFAULT'a göre 5/5 negatif
+   (−%0,57…−%0,87; ham −%1,13…−%0,08). `scripts/w12_6_ap_validation.py` −%2 hedefiyle 0/5
+   KALDI, −%0,5 geliştirme eşiğiyle 5/5 GEÇTİ. Dürüst sınır: −%2 hedefi fizik gerekçesiyle
+   tutmadı (rölanti/rota kredisi başabaş ~264 kt; W12 150 kt temas zarfı ~%0,3–0,5 maliyet);
+   paired medyan 1044'te +%0,04; kalan 2 non-full (1041 `m145-000015` HL 3,074 g sınırda;
+   1042 `m145-000012` `no_touchdown_float` partial); `climb_speed_guard_kt` açılmadı; sıcak
+   başlangıç gövde profiline duyarlı. KAPI 4 −%5 ve co-design D4/9002'de ölçülecek. Ayrıntı:
+   `docs/w12_6_duzeltme_raporu.md` §4.
 4. **Onay havuzu dedupe etkisi:** W12.5 dedupe'ı `count=250` onay havuzlarını 12–16 satır
    değiştirdi (aynı seed aynı havuz değil); `count=100` kabul ve `count=20` güvenlik havuzları
    yapısal olarak değişmedi. Eski/yeni onay kararları birebir aynı senaryo kümesiyle

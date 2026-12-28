@@ -27,7 +27,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
   (non-twin) sonuçlar tam sözlük **bayt-eşit**. Kalıcı regresyon:
   `tests/test_w12_6_failures.py` (sim) + `tests/test_flight_wiring.py`. **Tüm eski kapı
   sonuçları (KAPI 1/2/3, ara kapı, D4, D4 r2/9000/9001) bu düzeltmeyle geçersizdir.**
-- **İki motorlu taban (`airframe/definition.py`, A3 ek2 — çalışma ağacı):** tek motorlu
+- **İki motorlu taban (`airframe/definition.py`, A3 ek2 — `d067678`):** tek motorlu
   1×129000 N fallback terk edildi; `default_aircraft_definition()` artık
   `AircraftDefinition.example()` ile **birebir 2×76000 N = 152 kN** (plan hedefi "Hedef iki
   motor"). Gerekçe: gerçek arıza fiziğiyle 44/145 havuzunda 6 `engine` takeoff/climb düşük
@@ -59,8 +59,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
   regresyonları (`test_w12_6_failures.py` yeni, `test_flight_wiring.py` +115, `test_twin_step.py`,
   `test_w12_d1_multimotor.py`, `test_admin_evaluation.py` +84 parity, `test_queue_store.py`,
   `test_admin_server.py`, `test_admin_sql_eval.py`, `test_schema_flight_summary_v130.py` +
-  `fuel_route_kg` 1.4.0 testleri, `test_engine_worker.py` infra bayrağı). Tam paket 3./4. turda
-  koşulacak.
+  `fuel_route_kg` 1.4.0 testleri, `test_engine_worker.py` infra bayrağı). A2 test pin güncellemeleri
+  ve tam paket A4 4. turda koşulacak.
 
 ### Added
 - **A6 — `scripts/w12_6_ap_validation.py`:** otopilot yakıt/güvenlik **geliştirme** doğrulama
@@ -86,30 +86,64 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
   `docs/w6_queue_admin_report.md`, `plan.md`; yeni `docs/w12_6_duzeltme_raporu.md`. **Kök
   `README.md` değiştirilmedi** (sürüm kapanışı; öneri listesi `docs/w12_d4_raporu.md` §5).
 
-### Changed (A2 — yakıt-duyarlı otopilot sentezi; 3. tur sürüyor)
-- **Tasarım (`px4_twin/synthesis.py`, `px4_twin/controller.py` — çalışma ağacı):** amaç
-  fonksiyonuna **`fuel_route_kg` ağırlığı 0.10** (sabit-rota yakıtı; ham `fuel_per_nm_kg`
-  ağırlığı 0.0'da kalır); izleme RMS ağırlıkları düşürüldü (`speed_track_rms_kt` 0.02 → 0.005,
-  `alt_track_rms_ft` 0.0005 → 0.00012); **`ENERGY_PARAMS` 23** (yakıt kaldıraçları önce +
-  `climb_speed_guard_kt`, varsayılan 0 = kapalı → eski tanımlar bayt-eşit); **`FLIGHT_CALL_BUDGET`
-  240 → 300**; havuz uçuş işçisi varsayılanı **10** (`min(10, cpu, havuz)`); arıza-fazı havuz
-  sınıfları (`engine_takeoff/climb/cruise/approach/landing`, `cg_shift_*`, `flap_gear_*`,
-  `engine_heavy/light`).
-- **Mevcut sonuçlar (3. tur, `synth_v3`; koordinatör/A2 finaliyle güncellenecek):** 5 tohum
-  (1040–1044) ara kapı **39/38/37/35/39** (eşik 38/40; 3/5 geçti); sabit-rota yakıt farkı
-  **+%0,34 / +%1,06 / +%1,07 / +%1,30 / +%0,40** (DEFAULT'a göre; önceki `w12base` +%2,73 →
-  bu aralığa indi; hedef −%2 ve KAPI 4 −%5 henüz değil); full D→AP 35/40→39/38/37/35/39;
-  |td hata| medyan 4,53 / 4,95 / 1,99 / 5,21 / 2,88 kt; G iniş p90 2,67 / 2,85 / 2,61 / 3,16 /
-  2,81. DEFAULT referans: full 35/40 (%87,5), sabit-rota medyan 3,7181 kg/nm, |td hata| 53,63 kt.
-  Açık: **1042/1043 göbek inişi crash**, **`m145-000006` asimetrik itki goaround**, yakıt
-  hedefi −%2 değil. **Devam eden 3. tur:** havuz sınıfı, asimetrik itki trim, yakıt < DEFAULT —
-  sonuçlar koordinatör/A2 finaliyle güncellenecek; `scripts/w12_6_ap_validation.py` 0/5 geçti
-  (`passed=false`).
+### Changed (A2 — yakıt-duyarlı otopilot sentezi; tamamlandı, `85b66aa`)
+- **Tasarım (`px4_twin/synthesis.py`, `px4_twin/controller.py`):** amaç fonksiyonunda
+  **`DEFAULT_WEIGHTS["fuel_route_kg"] = 0.10** (sabit-rota yakıtı; ham `fuel_per_nm_kg` ağırlığı
+  0.0'da kalır); izleme RMS ağırlıkları `speed_track_rms_kt 0.005`, `alt_track_rms_ft 0.00012`;
+  **`ENERGY_PARAMS` 24** (yakıt kaldıraçları önce + `climb_speed_guard_kt`), `_EG_BOUNDS` kaba
+  adımlar, **`_EG_START`/`_GAIN_START` yakıt-duyarlı sıcak başlangıç** (`p3_theta_min −0.05`,
+  `low_speed_thr_kp 0`, `p4` margin 15/15, `sb_off 200`, `xtk 0.40`; throttle `kp 0.0015`,
+  `ki 0.0001`; `fw_throttle_ki` alt sınırı 0.0001); **`FLIGHT_CALL_BUDGET` 360**; havuz uçuş
+  işçisi varsayılanı **10** (`min(10, cpu, havuz)`). Arıza-fazı havuz sınıfları:
+  `gear_up_landing 9.0`, `engine_severe 5.0`, `engine_climb_severe 6.0`, `engine_takeoff_severe
+  5.0`, `engine_climb_takeoff_heavy 4.0`, `engine_degraded_heavy 3.0`, `flap_gear_landing 1.0`
+  (`_SOURCE_POOL_SEEDS=1`). `px4_twin/controller.py`: `_EG_DEFAULTS` 37 → **41**
+  (`climb_speed_guard_kt 0.0`, `climb_speed_guard_theta_max_rad 0.05`, `ground_rudder_kt 0.0`,
+  `xtk_bank_limit_rad 0.20`; eski tanımlar bayt-eşit); **`xtk_bank_limit_rad = 0.40` asimetrik
+  itki trimini çözdü** (`m145-000006` 40/40; `w12base+0.40` 40/40; kök neden: tek motor kaybında
+  yerde/yaklaşmada yanal dönüş `_XTK_BANK_LIMIT=0.20 rad` ile sınırlı → 12,6 km sapma).
+- **Final sonuçlar (2×76000 taban, gerçek arızalar, w12-v2; `synth_v7`, resmî `row_fuel_per_nm`,
+  44+145):**
 
-### Verification (W12.6 — kısmi)
+  | Tohum | Kapı (eşik 38/40) | Resmî rota yakıt | Ham rel | Full D→AP | \|td\| med. kt | G iniş p90 | Yapı |
+  |---|---|---|---|---|---|---|---|
+  | 1040 | **40/40** | **−%0,57** | −%1,13 | 35/40 → 40/40 | 8,25 | 2,699 | `cascade_vs+flare_hddot+speed_accel` |
+  | 1041 | **39/40** | **−%0,85** | −%0,93 | 35/40 → 39/40 | 5,15 | 2,754 | `rate_pi+flare_hddot` |
+  | 1042 | **39/40** | **−%0,68** | −%0,89 | 35/40 → 39/40 | 2,53 | 2,709 | `rate_pi` |
+  | 1043 | **40/40** | **−%0,87** | −%0,88 | 35/40 → 40/40 | 4,28 | 2,738 | `low_alt_guard+flare_hddot` |
+  | 1044 | **40/40** | **−%0,68** | −%0,08 | 35/40 → 40/40 | 3,35 | 2,762 | `base` |
+
+  **Ara kapı 5/5 ≥ 38/40** (DEFAULT 35/40); kalan 2 non-full: 1041 `m145-000015` HL 3,074 g
+  (sınırda), 1042 `m145-000012` `no_touchdown_float` partial; toplam 5 tohumda 0 crash, 1 HL,
+  1 float. **Yakıt 5/5 tohum DEFAULT'ın ALTINDA:** −%0,57, −%0,85, −%0,68, −%0,87, −%0,68; ham
+  rel −%1,13…−%0,08; paired medyan (44/145) −%0,09/+%0,03, −%0,35/−%0,22, −%0,39/−%0,16,
+  −%0,15/−%0,06, −%0,03/+%0,06; birleşik ortalama −%0,06…−%0,39 (1044'te +%0,04 — sınırda).
+  DEFAULT: full 35/40 (%87,5), |td| 53,63 kt, G p90 3,07; AP'ler full 39–40/40, |td| 2,53–8,25 kt,
+  G iniş p90 2,70–2,76. Tüm tohumlar `method="structured"`, `flight_calls=340 ≤ 360`, süre
+  297–429 s (10 işçi; iki paralel koşuda 359–429 s); determinizm OK; `ruff check px4_twin` temiz;
+  `px4_twin.verification` 29/29.
+- **`scripts/w12_6_ap_validation.py` gerçek koşu:** koordinatör `--fuel-max-rel -0.02` ile
+  `artifacts/w12_6_ap_validation/ap_validation.json` → **KALDI 0/5** (yalnız yakıt hedefi −%2'nin
+  üstünde; ara kapı 5/5 geçti); `--fuel-max-rel -0.005` (−%0,5 geliştirme eşiği) ile aynı araç
+  **GEÇTİ 5/5** (`%TEMP%\ivmex\w12\d36\a2\validation_v7_m05.json`, 196,6 s). KAPI 4'ün −%5'i ve
+  co-design (şampiyon yakıtı < gövde-yalnız DEFAULT AP) ayrıca D4/9002'de ölçülecek; AP'nin
+  DEFAULT'a göre negatif olması co-design için gerekli ilk adımdır.
+- **Dürüst riskler (A2):** −%2 hedefi tutmadı (fizik gerekçesi: 2 motorlu rölanti 0,175 kg/s +
+  rota kredisi 2,48 kg/nm, başabaş ~264 kt; DEFAULT rölantide 340 kt süzülüp ~200 kt'de temas
+  ediyor, W12 zarfı 150 kt temas için 15–20 s daha uzun finâl → ~%0,3–0,5 maliyet); paired
+  medyan 1044'te +%0,04 / 1040 seed 145'te +%0,03; sıcak başlangıç gövde profiline duyarlı;
+  `climb_speed_guard_kt` aranıyor ama açılmadı; kalan 2 non-full. KAPI 4 performans şartı
+  (≤ −%5 + GA üst < 0) bu sonuçlarla henüz karşılanmış sayılmaz.
+  *(Önceki tur tarihsel: `synth_v3` kapı 39/38/37/35/39, yakıt +%0,34…+%1,30, 1042/1043 göbek
+  inişi crash, `m145-000006` goaround — bu final turda çözüldü.)*
+
+### Verification (W12.6 — A2 finali dahil; tam paket A4 4. turda)
 - A1: 52 + 53 hedefli hızlı test geçti; `ruff check runner_jsbsim` temiz (A1). A3/A4: hedefli
-  testler yeşil, ruff temiz (A3/A4/A6); tam paket A2 sonrası koşulacak. A5: `ruff check .` ve
-  sözleşme testleri (bkz. `docs/w12_6_duzeltme_raporu.md`).
+  testler yeşil, ruff temiz (A3/A4/A6). A2 finali (`85b66aa`): `ruff check px4_twin` temiz;
+  `px4_twin.verification` 29/29; determinizm OK; 5 tohum sentez + kapı + yakıt (44+145 × 20)
+  297–429 s; `scripts/w12_6_ap_validation.py` −%2 ile 0/5 KALDI, −%0,5 ile 5/5 GEÇTİ (196,6 s).
+  A5: `ruff check .` ve sözleşme testleri (bkz. `docs/w12_6_duzeltme_raporu.md`). A2 test pin
+  güncellemeleri ve tam paket A4 4. turda.
 
 ### A7 — bağımsız denetim özeti (`%TEMP%\ivmex\w12\d36\a7\A7_DENETIM_RAPORU.md`)
 - 38 bulgu: **19 D, 3 K, 16 A** (15:30 anlık görüntüsü); kritik 4/4 düzeltildi. Açık kalanlar:
@@ -119,6 +153,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
   temizliği.
 
 ### KAPI 4 / D4 (W12.6) — yer tutucu
+- **Durum:** A1–A7 tamamlandı (A2 finali `85b66aa`); sıradaki adım D4/9002 — koşular koordinatörde,
+  henüz başlatılmadı.
 - **KAPI 3 (seed 47, w12-v2, `artifacts\w12_gate3_seed47_w126`):** BEKLENİYOR — yeniden koşulmadı.
 - **D4 2×20 nesil (`artifacts\w12_gate4_w126_s43`, `artifacts\w12_gate4_w126_s44`):** BEKLENİYOR
   — yeniden koşulmadı.
