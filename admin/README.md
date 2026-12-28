@@ -248,8 +248,10 @@ durum/outcome/filtre 400),
 `/api/jobs/<id>/telemetry?format=json|csv` (JSON: 500 satıra seyreltilmiş; CSV: ham
 indirme), `/api/storage`, `/api/users` (admin, users modu),
 `/api/batches`, `/api/batches/<id>/csv`, `/api/batches/<id>/notes`,
-`/api/batches/<id>/evaluation` (`infra_failures`, `weighted`; kartlar tüm işler
-üzerinden; `rows` sayfalanmış: `rows_total`, `rows_offset`, `rows_limit`
+`/api/batches/<id>/evaluation` (`infra_failures`, `weighted`; **W12.6:**
+`outcomes`/`weighted`/`max_g`/`metrics` yalnız `status='done' AND
+COALESCE(infra_failure,0)=0` işlerden, `infra_failures`/`done`/`counts` tüm
+işlerden; `rows` sayfalanmış: `rows_total`, `rows_offset`, `rows_limit`
 [varsayılan 500], `rows_truncated`; satırlarda `cancel_requested`, `infra_failure`),
 `/api/batches/<id>/breakdown` (boyut/kova kırılımı),
 `/api/compare?a=<id>&b=<id>` (A/B özetleri + `deltas` = B − A);
@@ -273,7 +275,15 @@ outcome, `infra_failures`, `max_g` ve ağırlıklı toplamlar SQL tarafında
 1..5000, `rows_offset` ≥ 0; offset sınırsız), `rows_total` = `counts.total`,
 `rows_truncated` = `rows_offset + len(rows) < rows_total`. Eski
 `EVALUATION_MAX_ROWS = 250 000` sınırı kalktı: 250k üstü partilerde de
-agregatlar ve son sayfalar eksiksizdir. `/api/batches/<id>/breakdown` SQL
+agregatlar ve son sayfalar eksiksizdir. **W12.6 (A3) infra semantiği:**
+`infra_failure=1` işler uçuş sonucu sayılmaz; `evaluated`/`outcomes`/`max_g`/
+`weighted`/`metrics` ve `/breakdown` kova sayaç-oran-max_g-ağırlıklı alanları
+yalnız `status='done' AND COALESCE(infra_failure,0)=0` işleri kapsar
+(`metrics.evaluate` ile aynı payda); `infra_failures`, `counts.done` ve `rows`
+tüm işlerdir; kovada `n` ve `probability_sum` tüm işleri sayar.
+`done_summaries` de infra hariç geçerli `done` özetlerini döndürür;
+`admin/evaluation.py` (`weighted_metrics`, `breakdown`) aynı semantiği satır
+tabanlı yolda uygular. `/api/batches/<id>/breakdown` SQL
 kovalarından (`store.breakdown_aggregates`) üretilir; yanıt şekli aynıdır
 (boyut + `label` + eski kova alanları: `key`, `n`, `evaluated`, `full_success`,
 `partial_success`, `failure`, `full_success_rate`, `avg_max_g`,

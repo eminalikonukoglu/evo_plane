@@ -31,25 +31,27 @@ __all__ = [
     "default_aircraft_definition",
 ]
 
-#: W12 D1 KAPI 1 kararı (plan §5 D1 fallback): iki motorlu taban 36/40 (< 38/40)
-#: kaldı → **varsayılan tanım geçici olarak tek motorla** koşar (``engine.count``
-#: 2 → 1). W12.1 (kullanıcı bulgusu 3 + dürüst iniş ölçümü): motor yaması
-#: düzeltilip bant 0.30–1.60 yapılınca 1×76000 N (76 kN) artık gerçekten
-#: uygulanıyor ve taban kapısı 37/40'a düştü (< 38/40; sınırda 3 hard_landing:
-#: G 3.03 / 3.46 / 3.17) → tek motor itkisi stok F100-PW-229 sınıfı
-#: **129000 N** (``thrust_scale = 1.0``, motor dosyası kimlik/bayt-eşit;
-#: taban kapısı 39/40, passed). Böylece tanım da uçan motor da 129 kN'dir
-#: ("Tanım 76 kN diyor, uçak 129 kN ile uçuyor" bulgusu kapanır).
-#: ``None`` yapılınca ``default_aircraft_definition()`` donmuş sözleşme
-#: örneğini (2 motor) döndürür. İki motorlu uçuş açık iş olarak kalır
-#: (``AircraftDefinition.example()`` ve
-#: ``scripts/baseline_gate.py --aircraft example_two_engine``).
-DEFAULT_ENGINE_COUNT_OVERRIDE: int | None = 1
+#: W12.6 (A1 gerçek arıza fiziği): varsayılan taban gövde **iki motorlu** hedefe
+#: döner (plan kararı "Hedef iki motor"). W12 D1 KAPI 1 fallback'indeki tek
+#: motorlu varsayılan (1×129000 N) yalnızca A1 arıza fiziği maskelenirken
+#: seçilmişti; gerçek ``engine`` arızaları (takeoff/climb'de %5–45 kalıntı itki)
+#: tek motorlu tabanda mutlak güvenlik kapılarını fiziksel olarak ulaşılamaz
+#: kılıyordu (44+145 DEFAULT 27/40; en iyi eski sentezli AP 33/40; 100'lük
+#: denetim havuzlarında 4–9 engine arıza senaryosu → KAPI 4 güvenlik %97/100
+#: imkânsız). 2×76000 N ile ilk ölçüm (44+145, gerçek arızalarla): DEFAULT
+#: 35/40 (engine-fails 1, cg-fails 3); eski seed1040 AP 36/40 (engine-fails 4,
+#: cg-fails 0) — AP iyileştirmesi iki motorda da şarttır ama artık fiziksel
+#: olarak mümkündür. ``None`` = varsayılan (2 motor); değer yalnız ölçüm/deney
+#: amaçlı geçici geçersiz kılar (``1`` = eski tek motor 1×76000 N).
+DEFAULT_ENGINE_COUNT_OVERRIDE: int | None = None
 
-#: W12.1: tek motorlu varsayılan tabanın motor itkisi (N) — stok F100-PW-229
-#: sınıfı, Gen 0 ankajı 129000 N (ölçek 1.0 → motor dosyası bayt-bayt stok).
-#: ``AircraftDefinition.example()`` (2×76000 N = 152 kN) DEĞİŞMEZ.
-_DEFAULT_SINGLE_ENGINE_MAX_THRUST_N: float = 129000.0
+#: W12.6: varsayılan tabanın motor sayısı ve motor başına itkisi (N) —
+#: ``AircraftDefinition.example()`` ile birebir aynı: 2 × 76000 N = 152 kN
+#: (toplam itki ölçeği 152000/129000 = 1.178295, ``ENGINE_THRUST_SCALE_BAND``
+#: 0.30–1.60 içinde → motor yaması uygulanır; çok motorlu gaz fan-out'u
+#: ``flight.py``). ``AircraftDefinition.example()`` (2×76000 N) DEĞİŞMEZ.
+_DEFAULT_ENGINE_COUNT: int = 2
+_DEFAULT_ENGINE_MAX_THRUST_N: float = 76000.0
 
 _ENGINE_TYPES: tuple[str, ...] = ("turbofan", "turbojet", "piston")
 # Şema enum'u ile birebir: aircraft_def.schema.json → engine.type.
@@ -534,33 +536,39 @@ class AircraftDefinition:
 
 
 def default_aircraft_definition() -> AircraftDefinition:
-    """W12 varsayılan taban tanımı: ``example()`` + geçici tek motor düzeltmesi.
+    """W12 varsayılan taban tanımı: ``example()`` ile birebir **2×76000 N** (W12.6).
 
-    KAPI 1 (W12 D1) ölçümü iki motorlu ``example()`` ile 36/40 (< 38/40) kaldı;
-    plan §5 D1 fallback'i uygulandı: varsayılan tanım geçici olarak tek motor
-    (``engine.count=1``) ile koşar. W12.1 (kullanıcı bulgusu 3 + dürüst iniş
-    ölçümü): motor itki yaması bandı 0.30–1.60 olunca 1×76000 N (76 kN) gerçekten
-    uygulanır hâle geldi ve taban kapısı 37/40'a düştü (< 38/40; sınırda 3
-    hard_landing: G 3.03 / 3.46 / 3.17); bu yüzden tek motorun itkisi stok
-    F100-PW-229 sınıfı **129000 N**'dır (Gen 0 ankajı; ``thrust_scale = 1.0``,
-    motor dosyası kimlik/bayt-eşit). Taban kapısı 129000 N ile 39/40 (passed);
-    tanım da uçan motor da 129 kN'dir — "tanım 76 kN diyor, uçak 129 kN ile
-    uçuyor" bulgusu kapanır. Motor türü aynı ``turbofan``; ``spool_tau_s`` /
+    Plan kararı "Hedef iki motor"dur. W12 D1 KAPI 1 fallback'indeki tek motorlu
+    varsayılan (1×129000 N) yalnızca A1 arıza fiziği maskelenirken seçilmişti;
+    W12.6'da gerçek ``engine`` arızaları (takeoff/climb'de %5–45 kalıntı itki)
+    tek motorlu tabanda mutlak güvenlik kapılarını fiziksel olarak ulaşılamaz
+    kıldı (44+145 DEFAULT 27/40; en iyi eski sentezli AP 33/40; 100'lük denetim
+    havuzlarında 4–9 engine arıza senaryosu → KAPI 4 güvenlik %97/100 imkânsız).
+    Varsayılan taban bu yüzden yeniden iki motorlu hedefe döner:
+    ``engine.count=2``, ``max_thrust_n=76000.0`` (motor başına 76 kN, toplam
+    152 kN) — donmuş sözleşme örneği ``AircraftDefinition.example()`` ve
+    ``contracts/examples/aircraft_def.example.json`` ile birebir aynıdır; tek
+    fark motor bloğuydu. İlk ölçüm (44+145, gerçek arızalarla): 2×76000 DEFAULT
+    35/40 (engine-fails 1, cg-fails 3); eski seed1040 AP 36/40 (engine-fails 4,
+    cg-fails 0) — AP iyileştirmesi iki motorda da şarttır, ama artık fiziksel
+    olarak mümkündür. Motor türü aynı ``turbofan``; ``spool_tau_s`` /
     ``sfc_scale`` örnekteki gibi ``None`` (stok bypass, ölçeksiz SFC).
 
-    Donmuş sözleşme örneği ``AircraftDefinition.example()`` (2×76000 N = 152 kN)
-    ve ``contracts/examples/aircraft_def.example.json`` DEĞİŞMEZ; iki motorlu
-    yol açık iş olarak kalır (``DEFAULT_ENGINE_COUNT_OVERRIDE = None`` eski
-    davranışı geri getirir; gate betiğinde ``--aircraft example_two_engine``).
+    ``DEFAULT_ENGINE_COUNT_OVERRIDE`` yalnız ölçüm/deney amaçlıdır: ``None``
+    (varsayılan) 2×76000 N; ``1`` eski tek motoru (1×76000 N) geri getirir.
     """
     definition = AircraftDefinition.example()
-    if DEFAULT_ENGINE_COUNT_OVERRIDE is not None:
-        engine = definition.engine
-        definition.engine = Engine(
-            type=engine.type,
-            count=int(DEFAULT_ENGINE_COUNT_OVERRIDE),
-            max_thrust_n=_DEFAULT_SINGLE_ENGINE_MAX_THRUST_N,
-            spool_tau_s=engine.spool_tau_s,
-            sfc_scale=engine.sfc_scale,
-        )
+    count = (
+        _DEFAULT_ENGINE_COUNT
+        if DEFAULT_ENGINE_COUNT_OVERRIDE is None
+        else int(DEFAULT_ENGINE_COUNT_OVERRIDE)
+    )
+    engine = definition.engine
+    definition.engine = Engine(
+        type=engine.type,
+        count=count,
+        max_thrust_n=_DEFAULT_ENGINE_MAX_THRUST_N,
+        spool_tau_s=engine.spool_tau_s,
+        sfc_scale=engine.sfc_scale,
+    )
     return definition

@@ -172,7 +172,10 @@ def fingerprint_definition(aircraft_def: Mapping[str, Any]) -> str:
     """Gövde tanımının kanonik sha256 parmak izi (``aircraft_id``/``generation`` hariç).
 
     ``orchestrator.w12_loop.aircraft_fingerprint`` ile birebir aynı algoritma;
-    taban tanım için ``9b8ffda2d75f...`` verir (W12.2 sentezi bu tanımı kullanır).
+    güncel taban tanım (W12.6: ``default_aircraft_definition()`` = 2 × 76000 N)
+    için ``cb3cd636aed54b5f...`` verir (W12.6 sentezi bu tanımı kullanır); eski
+    1 × 129000 N tek motorlu taban ``9b8ffda2d75f...`` idi (W12 D1–W12.5,
+    tarihsel).
     """
     stripped = {
         str(key): value

@@ -1,5 +1,7 @@
 # W12.2 — İnceleme Sonrası İniş Odaklı Düzeltme Turu (A5 durum raporu)
 
+> **W12.6 notu:** Bu rapor 1×129000 tek motorlu taban, arıza maskeli twin mod ve w12-v1/v2 öncesi dönem koşullarıyla üretilmiştir; güncel taban 2×76000, arızalar twin'de gerçek; sonuçlar tarihseldir.
+
 Tarih: 2026-12-24 · Dal: `w12-onarim` · Taban: `4a05996` + commit'siz çalışma ağacı
 (A1/A3/A4 + A2 kaynak düzeltmeleri tamam; A5 testleri, `autopilot_def` şeması 1.2.0, ara kapı
 betiği ve dokümanı tamam; **gerçek ara kapı koordinatör koşusunda GEÇTİ (5/5 otopilot,

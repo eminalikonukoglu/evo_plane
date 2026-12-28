@@ -1,9 +1,23 @@
 # W12 D4 — Kabul ve Sürüm Raporu (KAPI 4)
 
 Tarih: 2026-12-23 · Dal: `w12-onarim` · Plan: [`docs/w12_duzeltme_plani_5_ajan.md`](w12_duzeltme_plani_5_ajan.md) §5 **D4** + §2 tohumlar + §9 kararlar
-Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 4 KALDI — şart tutmadı (geçerli sonuç 2026-12-28: D4 r2 + 9001 denetimi; güvenlik ✓, tekrarlanabilirlik ✓, performans ✗ (+%1,11 yakıt), birlikte tasarım ✗ (+%3,60 yakıt)); sürüm 0.20.0 / README / `main` birleştirmesi yok**
+Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 4 KALDI — şart tutmadı (tarihsel kayıt: 2026-12-28 D4 r2 + 9001 denetimi; w12-v1 çağı + A1 arıza fiziği düzeltmesi öncesi → artık "geçerli KAPI 4" DEĞİL; W12.6 D4 koşuları ve 9002 son denetimi bekleniyor); sürüm 0.20.0 / README / `main` birleştirmesi yok**
 
-> **W12.4 / D4 r2 sonucu (geçerli — 2026-12-28): KAPI 4 KALDI ("şart tutmadı").** 2026-12-25
+> **W12.6 kapsam notu (2026-12-28, güncel durum):** Bu rapordaki "geçerli KAPI 4" sonucu
+> **D4 r2 + 9001 denetimi** (aşağıdaki blok ve §1 tablosu) **w12-v1 çağında, W12.5 `w12-v2`
+> ölçütü ve A1 arıza fiziği düzeltmesi (`9e73240`) öncesinde** üretilmiştir; ayrıca tek motorlu
+> (`1×129000 N`) tabanla koşulmuştur. HEAD'in kabul aracı `scripts/w12_acceptance.py`,
+> `score_version="w12-v1"` koşu köklerini **reddeder**: `AcceptanceError: w12_report.json:
+> score_version 'w12-v1' (beklenen 'w12-v2')` (CLI çıkış 2; `artifacts\w12_gate4_r2`,
+> `artifacts\w12_gate4_seed44_r2`, `artifacts\w12_gate4`). A1 düzeltmesiyle `engine` ve
+> `cg_shift` arızaları twin modda gerçekten uygulandığından bu köklerin uçuş sonuçları da
+> geçersizdir. Bu nedenle D4 r2 + 9001 kaydı **tarihsel kayıt** olarak korunur; **yeni geçerli
+> KAPI 4 sonucu W12.6 D4 koşuları (`artifacts\w12_gate4_w126_s43`, `artifacts\w12_gate4_w126_s44`)
+> ve son denetim 9002 (üçüncü kez) sonrası eklenecek — yer tutucu: henüz yeniden koşulmadı.**
+> Güncel durum ve W12.6 ayrıntıları: [`docs/w12_6_duzeltme_raporu.md`](w12_6_duzeltme_raporu.md).
+> Eşikler değişmedi; sürüm 0.20.0, README düzeltmeleri ve `main`'e birleştirme yapılmadı.
+
+> **W12.4 / D4 r2 sonucu (tarihsel kayıt — w12-v1 çağı, A1 öncesi, tek motor; artık geçerli KAPI 4 değil): KAPI 4 KALDI ("şart tutmadı").** 2026-12-25
 > D4 koşularındaki chunk watchdog hatası (`DEFAULT_BATCH_SIZE=512 → 4`;
 > `docs/w12_4_chunk_watchdog_duzeltmesi.md`) düzeltildikten sonra iki 20 nesillik evrim yeniden
 > koşuldu:
@@ -25,7 +39,10 @@ Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 4 KALDI — şart tu
 >   3,3177 vs gövde-yalnız 3,2153 kg/nm → **+%3,60**; oysa güvenlik 100/100 vs 32/100).
 >   Ayrıntı §1.
 > Eşikler gevşetilmedi; **sürüm 0.20.0, README iddia düzeltmeleri ve `main`'e birleştirme
-> yapılmadı** (plan §5). Aşağıdaki 2026-12-25 KALDI bloğu ve eski tablo tarihsel kayıttır.
+> yapılmadı** (plan §5). **Geçersizlik notu (W12.6):** bu bloktaki ölçümler w12-v1 ham kg/nm
+> ölçütüyle ve A1 öncesi (motor/CG arızaları twin modda maskeli) fizikle alınmıştır; kabul aracı
+> w12-v1 köklerini reddeder (çıkış 2) ve W12.6'da tüm kapı koşuları yeniden yapılacaktır.
+> Aşağıdaki 2026-12-25 KALDI bloğu ve eski tablo da tarihsel kayıttır.
 
 > **W12.2 güncellemesi (2026-12-24):** KAPI 3 geçilmeden D4 başlatılmadı; W12.2 inceleme
 > düzeltme turunda ara kapı (`scripts/w12_2_autopilot_gate.py`:
@@ -62,11 +79,20 @@ Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 4 KALDI — şart tu
 > `artifacts\w12_gate4\w12_acceptance.json`. Eşikler gevşetilmedi; `main`'e birleştirme,
 > sürüm 0.20.0 ve README iddia düzeltmeleri **yapılmadı** (plan §5: "Şart tutmazsa rapor bunu
 > açıkça yazar, eşik sonradan gevşetilmez"). Aşağıdaki tarihsel notlar (2026-12-23/24/25) D4
-> koşuları öncesindeki durumu belgeler; güncel KAPI 4 tablosu §1'dedir.
+> koşuları öncesindeki durumu belgeler; §1'deki D4 r2 + 9001 tablosu da W12.6'da geçersiz
+> kalmıştır (tarihsel). Güncel durum ve W12.6 yer tutucusu §7 / `docs/w12_6_duzeltme_raporu.md` §6'dadır.
 
-## 1. KAPI 4 tablosu (geçerli — 2026-12-28; D4 r2 + son denetim 9001)
+## 1. KAPI 4 tablosu (tarihsel — 2026-12-28 D4 r2 + son denetim 9001; w12-v1 çağı + A1 öncesi + tek motor → GEÇERSİZ)
 
-Ölçüm: `artifacts\w12_gate4_r2\w12_acceptance.json` (`schema="w12_acceptance/1"`, seed **9001**, count 100, workers 24, `generated_at=2026-12-28T08:03:53+00:00`, `gate4_passed=false`). Koşu kökleri: `artifacts\w12_gate4_r2` (seed 43), `artifacts\w12_gate4_seed44_r2` (seed 44).
+> **Kapsam (W12.6):** Aşağıdaki tablo ve config özeti **w12-v1** ölçütü (ham `fuel_per_nm_kg`
+> medyanı), **A1 arıza fiziği düzeltmesi öncesi** fizik (motor/CG arızaları twin modda maskeli)
+> ve **tek motorlu 1×129000 N taban** ile üretilmiştir; bu nedenle artık geçerli KAPI 4 değildir ve
+> yalnız tarihsel kayıttır. HEAD'in kabul aracı `score_version="w12-v1"` köklerini reddeder
+> (`AcceptanceError`, CLI çıkış 2). **W12.6 geçerli KAPI 4 tablosu — BEKLENİYOR (yer tutucu):**
+> `artifacts\w12_gate4_w126_s43` (seed 43) + `artifacts\w12_gate4_w126_s44` (seed 44) + son denetim
+> **9002** (üçüncü kez) tamamlanınca bu bölüm JSON'dan doldurulacak; henüz yeniden koşulmadı.
+
+Ölçüm (tarihsel): `artifacts\w12_gate4_r2\w12_acceptance.json` (`schema="w12_acceptance/1"`, seed **9001**, count 100, workers 24, `generated_at=2026-12-28T08:03:53+00:00`, `gate4_passed=false`; `score_version="w12-v1"` — güncel araç w12-v2 bekler). Koşu kökleri: `artifacts\w12_gate4_r2` (seed 43), `artifacts\w12_gate4_seed44_r2` (seed 44).
 
 | Ölçüt | Şart (plan §5) | Ölçüm | Durum |
 |---|---|---|---|
@@ -101,7 +127,10 @@ Rol: **A5** (kabul aracı, testler, rapor) · Durum: **KAPI 4 KALDI — şart tu
 
 **Teşhis (dürüst):** İniş güvenliği ve tekrarlanabilirlik çözüldü (şampiyon %100/99 tam, 0 HL, G p90 1,99–2,30; aynı gövde + eski DEFAULT AP %32'de kalıyor: 3 kaza, 2 HL, 63 partial). KAPI 4'ü kaybettiren **yakıt**: sentezlenen yeni otopilot (enerji yönlendirmesi + `loop_structure`) aynı gövdede eski DEFAULT AP'ye göre **+%3,60 daha fazla yakıyor**; aday gövdenin adil tabana göre kazandığı ~%2,7 yakıt avantajını yiyor ve taban DEFAULT AP'ye karşı net **+%1,11**'e dönüşüyor (seed 44 şampiyonu ikinci tohumda −%2,07 ile tabanı geçebiliyor — tekrarlanabilirlik bu yüzden geçti). Sentez amaç ağırlıklarında `fuel_per_nm_kg=0.0` olduğundan sentez yakıtı optimize etmiyor; KAPI 4 performansı için sentez amaç fonksiyonuna/yapı seçimine yakıt terimi eklenmesi veya yakıt-dostu AP seçimi gerekir (eşik değişmeden).
 
-## 2. Koşu komutları
+## 2. Koşu komutları (W12.4 / w12-v1 dönemi — tarihsel)
+
+> W12.6 güncel komutları (yeni kökler `artifacts\w12_*_w126*`, son denetim 9002) ve güncel
+> `score_version="w12-v2"` akışı için [`docs/w12_6_duzeltme_raporu.md`](w12_6_duzeltme_raporu.md) §6'ya bakın.
 
 Repo kökünde (`C:\Users\108097\Desktop\KOVAN_2.0TEST\self_evolving_uav`), PowerShell:
 
@@ -126,8 +155,10 @@ Notlar:
 - Son denetim **arka planda** koşulmalı (~400 uçuş; `runs.<config>.wall_s` ile ölçülür).
   JSON, KAPI 4 **kalsa da** yazılır (çıkış 1); böylece kanıt korunur. `--out`
   verilmezse uçuş çıktıları `<run-root>\acceptance\<config>\` altına gider.
-- Araç yalnız `w12` koşu kökü kabul eder (`strategy="w12"`, `score_version="w12-v1"`;
-  legacy/w10 → çıkış 2). Şampiyon tanımları `w12_report.json` yoksa
+- Araç yalnız `w12` koşu kökü kabul eder ve güncel `score_version="w12-v2"` bekler
+  (`strategy="w12"`); `w12-v1` dahil farklı `score_version` taşıyan kökler `AcceptanceError`
+  ile reddedilir (çıkış 2; ör. `w12_report.json: score_version 'w12-v1' (beklenen 'w12-v2')`),
+  legacy/w10 da çıkış 2'dir. Şampiyon tanımları `w12_report.json` yoksa
   `w12_state.json`'dan okunur.
 - **Tohum disiplini:** `--seed` 9000–9099 dışında çıkış 2'dir. Son denetim "yalnız
   bir kez" yapılır (plan §2); araç her çalıştırmada aynı havuzu (seed 9000, 100
@@ -151,7 +182,8 @@ evaluate_acceptance(
 ) -> dict
 ```
 
-Dönüş: `schema="w12_acceptance/1"`, `score_version="w12-v1"`, `seed`, `count`,
+Dönüş: `schema="w12_acceptance/1"`, `score_version="w12-v2"` (w12-v2'de yakıt
+`row_fuel_per_nm` / `fuel_route_kg/80` üzerinden; eski w12-v1 kökleri reddedilir), `seed`, `count`,
 `configs` (`baseline`, `champion`; verilmişse `champion_airframe_only`,
 `second_champion` — her biri `{full, partial, failure, full_rate, crash_count,
 hard_landing_count, max_g_land_p90, td_speed_error_abs_median_kt,
@@ -198,18 +230,21 @@ yükleyici (rapor önceliği, state yedeği, hatalar) ve CLI (`--help`, eksik ar
 geçersiz değerler, eksik dosyalar, sahte `run_fn` ile 0/1/2 çıkışları, JSON anahtar
 şeması, dosyadan satır okuma, uyarılar) sınar. Ağır sim testi eklenmedi.
 
-## 4. KAPI 3 → D4 girdisi (tamamlandı)
+## 4. KAPI 3 → D4 girdisi (tarihsel — A1 öncesi; W12.6'da yeniden koşulacak)
 
 KAPI 3 (D3) sonucu `docs/w12_d3_raporu.md` §8 / `docs/w12_3_inceleme_duzeltme_raporu.md` §6:
 `artifacts\w12_gate3_seed47_d33` — **12/20 = %60 ≥ %50; GEÇTİ** (5/5 nesil, 0 hata, 3912/3912
-uçuş, 21 gövde, 4053,0 s). KAPI 3 geçildikten sonra D4 koşuları başlatıldı (§1).
+uçuş, 21 gövde, 4053,0 s). **W12.6 notu:** bu koşu tek motorlu taban, arıza maskeli twin mod ve
+w12-v1 ölçütüyle yapıldığından geçerliliği yoktur; KAPI 3 seed 47 W12.6'da yeni kökle
+(`artifacts\w12_gate3_seed47_w126`, w12-v2 + A1 sonrası fizik) yeniden koşulacaktır. KAPI 3
+geçildikten sonra D4 koşuları başlatılmıştı (§1, tarihsel).
 
 ## 5. README iddia taraması (sürüm kapanışı için — şimdi DOKUNULMADI)
 
 Plan §5: "Şart tutarsa README'deki LQR, MPC ve Tier-2 iddiaları gerçek duruma göre
 düzeltilir ve sürüm çıkar." Aşağıdaki tarama `Select-String -Path README.md -Pattern
 "LQR|MPC|Tier-2"` ile yapıldı; **gerçek durum** sütunu kod/rapor kanıtına dayanır.
-KAPI 4 KALDI (geçerli sonuç 2026-12-28: D4 r2 + 9001 denetimi) → plan §5 gereği README iddia düzeltmeleri ve sürüm **yapılmadı**; tarama kayıt olarak durur.
+KAPI 4 henüz geçerli sonuç vermedi (D4 r2 + 9001 kaydı w12-v1 çağı + A1 öncesi + tek motor olduğundan **geçersizdir**; W12.6 yeniden koşusu bekleniyor) → plan §5 gereği README iddia düzeltmeleri ve sürüm **yapılmadı**; tarama kayıt olarak durur.
 
 | README satırı | Bugünkü iddia (özet) | Gerçek durum (kanıt) | Sürümde önerilen düzeltme |
 |---|---|---|---|
@@ -231,29 +266,35 @@ Ek olarak sürüm kapanışında güncellenecekler: README üst durum satırı (
 eklenen `run-gens --strategy w12` zaten yeni varsayılanı anlatıyor), Mevcut Durum
 tablosuna W12 satırı (KAPI 1–4 ölçümleri).
 
-## 6. Sürüm kapanışı kontrol listesi
+## 6. Sürüm kapanışı kontrol listesi (W12.6 — w12-v2; yeniden koşular)
 
-- [ ] KAPI 3 geçti (D3 raporu §5 tablosu dolduruldu; 0 altyapı hatası, güvenlik
-      ≥ %50, ≥ 10 farklı gövde, bütçe aşılmadı) — KAPI 3 geçmeden D4 koşusu yok.
-- [ ] 1. evrim: `artifacts\w12_gate4\w12_report.json` → `completed=20`, `failed=0`,
-      `errors=[]`, `strategy="w12"`, `score_version="w12-v1"`.
-- [ ] 2. evrim: `artifacts\w12_gate4_seed44\w12_report.json` → aynı kontroller
-      (`base_seed=44`).
-- [ ] Son denetim: `scripts\w12_acceptance.py ... --seed 9000 --count 100` → çıkış 0,
-      `gate4_passed=true`, `failures=[]`; JSON `artifacts\w12_gate4\w12_acceptance.json`.
-- [ ] §1 tablosu JSON'dan dolduruldu; §4 KAPI 3 satırları gerçek sayılarla yazıldı.
-- [ ] KAPI 4 **geçtiyse**: README §5'teki LQR/MPC/Tier-2 satırları gerçek duruma göre
-      düzeltildi, sürüm kapanışı yapıldı (0.20.0 önerisi), `main`e birleştirme yapıldı
+- [ ] **W12.6 ön koşulları:** A1 arıza fiziği (`9e73240`) + iki motorlu taban (`2×76000 N`,
+      ağaçta A3 ek2) + A2 yakıt-duyarlı sentez finali yerinde; `ruff check .` temiz.
+- [ ] KAPI 3 (W12.6, w12-v2): `artifacts\w12_gate3_seed47_w126\w12_report.json` → 5/5 nesil,
+      0 hata, `score_version="w12-v2"`, güvenlik ≥ %50, ≥ 10 farklı gövde, bütçe aşılmadı.
+      (W12.3 d33 `artifacts\w12_gate3_seed47_d33` sonucu A1 öncesi olduğundan geçersizdir.)
+- [ ] 1. evrim: `artifacts\w12_gate4_w126_s43\w12_report.json` → `completed=20`, `failed=0`,
+      `errors=[]`, `strategy="w12"`, `score_version="w12-v2"` (`base_seed=43`).
+- [ ] 2. evrim: `artifacts\w12_gate4_w126_s44\w12_report.json` → aynı kontroller
+      (`base_seed=44`, `score_version="w12-v2"`).
+- [ ] Son denetim: `scripts\w12_acceptance.py --run-root artifacts\w12_gate4_w126_s43
+      --second-run-root artifacts\w12_gate4_w126_s44 --seed 9002 --count 100` → çıkış 0,
+      `gate4_passed=true`, `failures=[]`, `score_version="w12-v2"`; JSON
+      `artifacts\w12_gate4_w126_s43\w12_acceptance.json`. Raporda açıkça **"son denetim
+      üçüncü kez koşuldu (9000, 9001, 9002)"** yazılır (9000/9001 geçersiz kayıtlardır).
+- [ ] §1'deki W12.6 geçerli tablosu JSON'dan dolduruldu; §4 KAPI 3 W12.6 satırları gerçek
+      sayılarla yazıldı; D4 r2 + 9001 tablosu tarihsel kayıt olarak korunuyor.
+- [ ] KAPI 4 **geçtiyse**: README §5'teki LQR/MPC/Tier-2/aircraft_def satırları gerçek duruma
+      göre düzeltildi, sürüm kapanışı yapıldı (0.20.0 önerisi), `main`e birleştirme yapıldı
       (plan §9: birleştirme yalnız KAPI 4 sonrasında).
 - [ ] KAPI 4 **kalmadıysa**: bu rapor hangi kriterin hangi sayıyla kaldığını açıkça
       yazar, eşikler gevşetilmez, sürüm çıkarılmaz, README iddiaları düzeltilmez;
-      `failures` satırları buraya aynen taşınır ve "son denetim yalnız bir kez"
-      kuralı gereği havuz yeniden kullanılmaz (yeni koşu ancak yeni bir plan
-      kararıyla).
+      `failures` satırları buraya aynen taşınır ve "son denetim yalnız bir kez" kuralı
+      gereği 9002 havuzu yeniden kullanılmaz (yeni koşu ancak yeni bir plan kararıyla).
 - [ ] A5 doğrulaması: `ruff check .`, `pytest -q -o addopts=""` (tam paket) yeşil.
 
-## 7. Açık işler
+## 7. Açık işler (W12.6 durumu)
 
-1. **KAPI 4 KALDI (geçerli sonuç, 2026-12-28, D4 r2 + 9001 denetimi):** güvenlik ve tekrarlanabilirlik GEÇTİ; performans (+%1,11 yakıt) ve birlikte tasarım (+%3,60 yakıt) KALDI. Eşikler gevşetilmedi; sürüm 0.20.0, README düzeltmeleri ve `main`'e birleştirme yapılmadı.
-2. **Yakıt/performans işi (sonraki tur):** sentezlenen AP aynı gövdede DEFAULT AP'ye göre +%3,60 yakıt yakıyor; `DEFAULT_WEIGHTS["fuel_per_nm_kg"]=0` → sentez yakıtı optimize etmiyor. Öneri: sentez amaç fonksiyonuna/yapı seçimine yakıt terimi eklemek veya yakıt-dostu AP seçmek; gövde yakıt kazancı (adil tabana göre ~−%2,7) ve ikinci tohumda −%2,07 ile birlikte tabana karşı ≤ −%5 hedefi.
-3. **Diğer açık işler:** 25 kt hız tavanı, iki motor hedefi, LQR seçilmemesi, `loop_structure` marj kapsamı, KAPI 1/2 yeniden koşusu.
+1. **KAPI 4 henüz geçerli değil — D4 yeniden koşulacak:** W12.4/D4 r2 + 9001 kaydı w12-v1 çağında, A1 arıza fiziği düzeltmesi ve W12.5 `w12-v2` öncesi, tek motorlu tabanla üretildiğinden **geçersizdir** (kabul aracı `score_version="w12-v1"` köklerini reddeder: `AcceptanceError`, CLI çıkış 2; ayrıca `engine`/`cg_shift` arızaları twin modda maskeliydi). KAPI 3 d33 (`artifacts\w12_gate3_seed47_d33`, 12/20 = %60) da A1 öncesi olduğundan geçersizdir; KAPI 1/2/3 ve D4 W12.6'da yeni köklerle (`artifacts\w12_*_w126*`) yeniden koşulacak, nihai denetim taze tohum **9002** ile üçüncü kez yapılacak. Eşikler değişmedi (KAPI 4: performans ≤ −%5 + GA üst < 0, güvenlik %97/100, birlikte tasarım, tekrarlanabilirlik; KAPI 3 %50; ara kapı 38/40); sürüm 0.20.0, README düzeltmeleri ve `main`'e birleştirme yapılmadı.
+2. **A2 yakıt-duyarlı sentez — 3. tur sürüyor:** `fuel_route_kg` ağırlığı 0.10, `ENERGY_PARAMS` 23, bütçe 300, 10 işçi, arıza-fazı havuz sınıfları ve `climb_speed_guard_kt` ile mevcut 5 tohumluk ara sonuç: kapı 39/38/37/35/39 (eşik 38; 3/5 geçti), sabit-rota yakıt farkı +%0,34…+%1,30 (DEFAULT'a göre; hedef −%2 henüz değil; KAPI 4 −%5'in uzağında). 3. turda havuz sınıfı, asimetrik itki trim ve yakıt < DEFAULT hedefleniyor; satırlar koordinatör/A2 finaliyle güncellenecek (ayrıntı `docs/w12_6_duzeltme_raporu.md` §5).
+3. **Diğer açık işler:** 25 kt hız tavanı, LQR seçilmemesi, `loop_structure` marj kapsamı, `__version__` sabitleri (`0.1.0`), bağımlılık üst sınırı/lock ve action SHA pinleri, README sürüm kapanışı; ayrıntı `docs/w12_6_duzeltme_raporu.md`.

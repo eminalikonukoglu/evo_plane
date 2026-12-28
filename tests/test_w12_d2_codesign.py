@@ -238,9 +238,8 @@ def test_sim_base_shape_two_point_fuel_formula_mass_determinism_and_timing(
         "screen",
     ):
         assert constraints[name]["ok"] is True, name
-    # W12.1: varsayılan tek motor 129000 N (motor kütlesi bütçede ~1720 kg) →
-    # kütle bütçesi CG'si 0,309 (kutu içi [0.25, 0.40]); eski 2×76000'da CG alt
-    # sınıra (0,25) dayanıyor ve box_boundary uyarısı üretiyordu. Artık uyarı yok.
+    # W12.6: varsayılan taban yeniden iki motorlu hedef (2×76000 N = 152 kN);
+    # kütle bütçesi ve kutu sınırı bu tanımla hesaplanır, box_boundary uyarısı yok.
     box_boundary = constraints["box_boundary"]
     assert box_boundary["ok"] is True
     assert box_boundary["blocking"] is False

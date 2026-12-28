@@ -1,5 +1,7 @@
 # W12.3 — İniş Uyumlu Ön Eleme Düzeltmesi (A5 raporu)
 
+> **W12.6 notu:** Bu rapor 1×129000 tek motorlu taban, arıza maskeli twin mod ve w12-v1/v2 öncesi dönem koşullarıyla üretilmiştir; güncel taban 2×76000, arızalar twin'de gerçek; sonuçlar tarihseldir.
+
 Tarih: 2026-12-25 · Dal: `w12-onarim` · Taban: `efd48fb` + `19c2a76` (W12.3 kodu/tests)
 (koordinatörün W12.2 d32 doküman notu + **A4'ün `orchestrator/w12_loop.py` + `cli.py` W12.3
 değişiklikleri**; A5 testleri/dokümanı)
@@ -81,8 +83,11 @@ Yeni 12 senaryoluk ön eleme + yeni sıra ile 5 neslin ilk 4 finalisti (güvenli
 
 17/20 ≥ %50 eşiği (eşik değiştirilmedi; bu bir **seçim** düzeltmesidir). Kanıt dosyaları:
 `%TEMP%\ivmex\w12\d33\coord\retro_all_gens_summary.json`, `retro_all_gens.log`. Gerçek KAPI 3
-koşusu bu kestirimi doğrulamak için `artifacts/w12_gate3_seed47_d33` altında koordinatör
-tarafından koşuluyor; **sonuç koordinatörce eklenecek** (bu raporun §6'sı yer tutucu).
+koşusu `artifacts/w12_gate3_seed47_d33` altında koordinatör tarafından koşuldu ve
+**12/20 = %60 ≥ %50 ile GEÇTİ** (5/5 nesil 0 hata, 3912/3912 uçuş, 21 gövde, 4053,0 s); sonuç
+§6'dadır. W12.6 notu: bu koşu A1 arıza fiziği düzeltmesi öncesi tek motorlu taban ve w12-v1
+ölçütüyle yapıldığından geçerliliği yoktur; KAPI 3 W12.6'da yeniden koşulacaktır
+(`docs/w12_6_duzeltme_raporu.md`).
 
 ## 4. A5 3. faz test/doküman değişiklikleri
 

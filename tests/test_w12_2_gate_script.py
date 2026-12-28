@@ -12,7 +12,7 @@ Kapsam:
 * ``compose_autopilot_record`` + ``evaluate_overall_gate``: 5 AP × 40 uçuş
   ≥ 38 → passed; 1 AP 37 → failed; 4 AP < 5 → failed; sentez ``ok=False`` /
   ``autopilot_def`` yok → failed;
-* ``parse_int_list``, ``fingerprint_definition`` (taban parmak izi 9b8ffda2d75f),
+* ``parse_int_list``, ``fingerprint_definition`` (taban parmak izi cb3cd636aed54b5f),
   ``load_reused_autopilot`` / ``save_autopilot_def`` / ``extract_autopilot_def``;
 * CLI ``--help``, kullanım hataları (çıkış 2), sahte uçuşlarla geçen/kalan kapı,
   JSON şeması, ``autopilots/seed_<S>.json`` kaydı ve ``--reuse-dir`` ile sentez
@@ -294,7 +294,7 @@ def test_fingerprint_definition_and_default_base_fingerprint() -> None:
 
     base = default_aircraft_definition().to_dict()
     fp = gate.fingerprint_definition(base)
-    assert fp.startswith("9b8ffda2d75f")
+    assert fp.startswith("cb3cd636aed54b5f")
     # aircraft_id/generation parmak izini değiştirmez; geometri değiştirir.
     renamed = {**base, "aircraft_id": "baska", "generation": 9}
     assert gate.fingerprint_definition(renamed) == fp

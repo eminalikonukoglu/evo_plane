@@ -1,5 +1,7 @@
 # W12 D2 (Yapı Taşları) — A5 Doğrulama ve Entegrasyon Raporu
 
+> **W12.6 notu:** Bu rapor 1×129000 tek motorlu taban, arıza maskeli twin mod ve w12-v1/v2 öncesi dönem koşullarıyla üretilmiştir; güncel taban 2×76000, arızalar twin'de gerçek; sonuçlar tarihseldir.
+
 Tarih: 2026-12-23 · Dal: `w12-onarim` · Taban: `6ec2fba` (D1 kapandı) + D2 çalışma ağacı
 Plan: [w12_duzeltme_plani_5_ajan.md](w12_duzeltme_plani_5_ajan.md) §3–§5 D2 + **KAPI 2** + §8–§9
 Önceki rapor: [w12_d1_raporu.md](w12_d1_raporu.md)

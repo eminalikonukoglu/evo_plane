@@ -1809,10 +1809,12 @@ def _candidate_fitness(
 
 
 def _default_base_aircraft_def() -> dict[str, Any]:
-    """Taban gövde tanımı: ``default_aircraft_definition().to_dict()`` (D1 fallback).
+    """Taban gövde tanımı: ``default_aircraft_definition().to_dict()`` (W12.6: 2×76000 N).
 
     Gen 0 şampiyonunun tanımıdır; W12.2'den itibaren sentez HER ZAMAN bu
     taban gövdeyle çağrılır (adayın ``aircraft_def``'i sentez girdisi değil).
+    W12.6: W12 D1 tek motor fallback'i kaldırıldı; taban artık ``example()``
+    ile birebir iki motorlu 2×76000 N tanımıdır (parmak izi ``cb3cd636aed54b5f...``).
     """
     from airframe.definition import default_aircraft_definition
 

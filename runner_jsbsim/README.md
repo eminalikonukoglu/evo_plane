@@ -131,18 +131,21 @@ airframe evrimi uçuşu değiştiremiyordu. B1 bunu bağlar:
   `reset00` adına düşülür; model dosyası yoksa/`load_model` False → Türkçe
   `RuntimeError`). Varyant dizini self-contained'dır (uçak XML + reset +
   `engine/` + `Systems/`).
-- **Motor yaması kapısı (açık kayıt):** `export_f16_variant(engine_patch=True)`
-  motor kollarını `xml_export` evrim bantlarına karşı doğrular (itki ölçeği
-  0.7-1.3 × Gen 0 129 kN, spool 1.6-2.6 sn, sfc 0.7-1.4; yalnız turbofan).
-  Sözleşme örneği `AircraftDefinition.example()` (W8 `gen_000` tabanı:
-  2×76000 N) bant dışıdır (0.589). Bu tanımda **yalnız motor dosyası yaması
-  atlanır**: varyant yine tanım-bazlı üretilir (geometri/kütle/CG/gear +
-  VLM aero ölçekleme), `manifest.variant_cache.engine_patch_applied=false`
-  + `engine_patch_skip_reason` ve dönen `aircraft_variant`
-  `engine_patch=false` + `engine_patch_skip_reason` bunu açıkça yazar; stok
-  f16'ya dönüş YOKTUR. Bant içi itki (ör. 129000-167700 N) motor dosyasını
-  yamalar (`milthrust`/`maxthrust`, `tsfc`/`atsfc`, `bypassratio`) ve
-  manifest `engine_patch` bloğu kanıtlanır.
+- **Motor yaması kapısı:** `export_f16_variant(engine_patch=True)` motor
+  kollarını `xml_export` evrim bantlarına karşı doğrular (toplam itki ölçeği
+  `count × max_thrust_n / 129000 N`: **0.30–1.60** (W12.1; 38.7–206.4 kN),
+  spool 1.6–2.6 sn, sfc 0.7–1.4; yalnız turbofan). W12.6 güncel varsayılan
+  tanım `default_aircraft_definition()` = `AircraftDefinition.example()`
+  (2×76000 N = 152 kN) toplam ölçek **1.178295 ile bant içidir**; motor
+  dosyası motor başına 0.589147 ölçekle yamalanır (`milthrust`/`maxthrust`,
+  `tsfc`/`atsfc`, `bypassratio`; manifest `engine_patch` bloğu kanıtlanır).
+  Bant dışı tanımda (ör. tek motor 1×20000 N = 0.155039; eski 0.7–1.3 bandı
+  ve 1×76000 = 0.589 W12.1 döneminde bant dışıydı — tarihsel) **yalnız motor
+  dosyası yaması atlanır**: varyant yine tanım-bazlı üretilir
+  (geometri/kütle/CG/gear + VLM aero ölçekleme),
+  `manifest.variant_cache.engine_patch_applied=false` +
+  `engine_patch_skip_reason` ve dönen `aircraft_variant` `engine_patch=false`
+  + `engine_patch_skip_reason` bunu açıkça yazar; stok f16'ya dönüş YOKTUR.
 - **Hata felsefesi:** `aircraft_def is None` dışında stok `f16`'ya fallback
   YOKTUR. Export hatası (VLM/AeroSandbox yok, şablon bozuk, bağımlılık
   eksik), doğrulama hatası veya yükleme hatası açık Türkçe
@@ -647,6 +650,18 @@ python -m runner_jsbsim.profile --counts 10 --workers 1,5 --scenarios-per-gen 10
 
 ### Ölçülen eğri (Windows 11, 28 çekirdek, Python 3.14.6, jsbsim 1.3.3 — 2026-12-17)
 
+> **W12.6 notu (profil modeli):** Aşağıdaki ölçüm tablosu W12.4 öncesinde
+> `batch_size=512` (her dilim tek havuz görevi) ve eski `_task_count` modeliyle
+> alınmıştır; "5 (kapak)" ve "5→10 işçi sıfır getiri" sonuçları o dönemin sabit
+> 5 dilim varsayımına aittir ve tarihseldir. W12.6'da `profile.py`
+> `_task_count(count, batch_size, workers)` / `_effective_workers` /
+> `_projected_wall_s` işçi sayısını `plan_batches(..., workers=workers)`'a
+> geçirir (`Tier1Runner.run` ile birebir); `batch_size=4` ile görev sayısı
+> işçiyle ölçeklenir (ör. `_task_count(10, 4, 10)=10`, projeksiyon 13,0 sn;
+> `_task_count(250, 4, 10)=70`, `(250, 4, 12)=71`). Bu yüzden 1M senaryo
+> ekstrapolasyonundaki "5 işçi tavanı" güncel kod için geçerli değildir; yeni
+> ölçüm için `python -m runner_jsbsim.profile` yeniden koşulmalıdır.
+
 | Senaryo | İşçi | Efkt. işçi | Duvar (sn) | Uçuş/sn | İşçi başına (uçuş/sn) | Sonuç (tam/yarı/başarısız) |
 |---|---|---|---|---|---|---|
 | 10 | 1 | 1 | 89,64 | 0,1116 | 0,1116 | 1/1/8 |
@@ -671,11 +686,12 @@ paralellik derecesi.
 2. **1→3→5 işçi ~doğrusal ölçeklenir**: hızlanma 2,03× / 3,42×
    (getiri +%102,9 / +%93,3) — CPU-bağlı koşum 28 çekirdekte çekirdek
    başına beklenen getiriyi veriyor (aşırı yükleme yok).
-3. **5→10 işçi: sıfır getiri** (aynı count'ta −%6,0 = gürültü; en-iyi-
-   kademe karşılaştırmasında −%18,2): **yapısal kapak** — `plan_batches`
-   havuzu sabit **5 dilime** böler (plan.md §2 karar 24), küçük havuzda
-   görev sayısı 5'i aşamaz, havuz `min(workers, görev)` ile 5 süreçte
-   kalır. 10 işçi istemek 5 işçiyle aynı duvar süresini verir.
+3. **5→10 işçi: sıfır getiri (tarihsel ölçüm — eski sabit 5 dilim modeli)**
+   (aynı count'ta −%6,0 = gürültü; en-iyi-kademe karşılaştırmasında −%18,2):
+   o dönemde `plan_batches` havuzu sabit **5 dilime** bölüyordu (plan.md §2
+   karar 24), küçük havuzda görev sayısı 5'i aşamıyordu. W12.6'da `profile`
+   modeli `workers` dilim bölmesini kullanır (yukarıdaki W12.6 notu); bu
+   madde ve tablo tarihseldir.
 4. **Sonuç dağılımı deterministiktir**: count=10 → 1 tam / 1 yarı /
    8 başarısız (tüm işçi değerlerinde birebir aynı); count=30 → 2/3/25.
 
@@ -689,13 +705,16 @@ paralellik derecesi.
 | 10 | 0,3582 | 775,4 saat | ölçüm küçük-havuz kapağı altında; **doğrusal üst sınır 249,0 saat** |
 
 - **Anlamlı işçi sayısı (ölçülen): ~5** — 5→10 getiri, %10 eşiğinin
-  altına iner (Amdahl + yapısal dilim kapak).
+  altına iner (W12.4 öncesi ölçüm; Amdahl + eski sabit 5 dilim kapağı —
+  tarihsel).
 - **1M ölçeğinde kapak açılır**: ölçümdeki `batch_size=512` ile 1M senaryo
   ~1.955 görev üretir (W12.4 notu: yeni varsayılan `batch_size=4` ile ~250.000
   görev; 10+ işçi yük dengesi daha da iyidir, ölçülen duvar süreleri bu
-  tabloda değişmedi); 10+ işçi gerçekten devreye girer. 10 işçi idealde
-  ~249 saate indirir — ama bu DOĞRUSAL VARSAYIMDIR (ölçülmemiş);
-  bellek bant genişliği doymadan garanti edilmez.
+  tabloda değişmedi); W12.6'da `plan_batches` `workers` ile bölündüğünden
+  sabit 5 dilim kapağı yoktur; 10+ işçi gerçekten devreye girer. 10 işçi
+  idealde ~249 saate indirir — ama bu DOĞRUSAL VARSAYIMDIR (ölçülmemiş;
+  güncel modelle yeni ölçüm gerekir); bellek bant genişliği doymadan garanti
+  edilmez.
 - **plan.md §10 karşılaştırması**: hedef 8-14 saat/nesil; ölçülen gerçek
   634,6 saat (5 işçi) — hedefin **~45-79 katı**. Smoke kalibrasyonunun
   "~65 saat fizik taban üst sınır" tahmini gerçek havuz koşumunda

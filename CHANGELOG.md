@@ -2,7 +2,135 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [Unreleased] — W12.6 (2026-12-28, gerçek arıza fiziği + iki motorlu taban + yakıt-duyarlı sentez + kritik altyapı düzeltmeleri)
+
+> **Durum / kapsam:** **KAPI 4 henüz yeniden koşulmadı.** W12.4 bölümündeki D4 r2 + 9001 kaydı
+> ("geçerli KAPI 4 — KALDI") w12-v1 çağında, A1 arıza fiziği düzeltmesi ve W12.5 `w12-v2`
+> öncesi, tek motorlu tabanla üretildiğinden **W12.6'da geçersizdir**; HEAD'in kabul aracı
+> `score_version="w12-v1"` köklerini reddeder (`AcceptanceError`, CLI çıkış 2). A1 sonrası
+> KAPI 1/2/3, ara kapı, D4 ve D4 r2/9000/9001 sonuçlarının tamamı geçersizdir. Yeni koşular
+> `artifacts\w12_*_w126*` altında yapılacak; D4 sonucu ve 9002 son denetimi (**üçüncü kez**)
+> aşağıya eklenecek — **yer tutucu**. Eşikler değişmedi (KAPI 4: performans ≤ −%5 + GA üst < 0,
+> güvenlik %97/100, birlikte tasarım, tekrarlanabilirlik; KAPI 3 %50; ara kapı 38/40); sürüm
+> 0.20.0, README düzeltmeleri ve `main` birleştirmesi yok. Ayrıntı: `docs/w12_6_duzeltme_raporu.md`.
+
+### Fixed
+- **A1 — twin modda motor ve CG arızaları artık gerçekten uygulanıyor (`runner_jsbsim/flight.py`):**
+  `_apply_twin_commands` ham ikiz komutlarıyla `thr_cap`/`thr_limit` (tek motor) ve `cg_shift`
+  elevator bias'ını eziyordu; `engine` ve `cg_shift` senaryoları ikiz modda arızasız uçuşla
+  birebir aynıydı. Düzeltme: `_BaselineAutopilot._twin_failure_overlay(channel, value)`
+  `_apply_twin_commands` (fast-path + yavaş yol), flare gaz devri ve doygunluk ölçümüne
+  uygulanır; arıza yokken değer değişmez. **Kanıt:** `m1500-000001` (`engine`, approach, 1.0)
+  seed 1040 AP ile twin modda **`full_success` → `failure` (`hard_landing`)** (`max_g_land`
+  1,6432 → 3,2923, `td_speed_error_kt` 2,17 → −13,19); 44+145 DEFAULT AP **34/40 → 27/40**,
+  eski seed 1040 AP **39/40 → 33/40**; arızasız/klon/`flap_gear`/`sensor_noise` ve legacy
+  (non-twin) sonuçlar tam sözlük **bayt-eşit**. Kalıcı regresyon:
+  `tests/test_w12_6_failures.py` (sim) + `tests/test_flight_wiring.py`. **Tüm eski kapı
+  sonuçları (KAPI 1/2/3, ara kapı, D4, D4 r2/9000/9001) bu düzeltmeyle geçersizdir.**
+- **İki motorlu taban (`airframe/definition.py`, A3 ek2 — çalışma ağacı):** tek motorlu
+  1×129000 N fallback terk edildi; `default_aircraft_definition()` artık
+  `AircraftDefinition.example()` ile **birebir 2×76000 N = 152 kN** (plan hedefi "Hedef iki
+  motor"). Gerekçe: gerçek arıza fiziğiyle 44/145 havuzunda 6 `engine` takeoff/climb düşük
+  kalıntı itki senaryosu ve 100'lük denetimlerde 4–9 düşük irtifa `engine` senaryosu tek
+  motorda KAPI 4 güvenlik şartı %97/100'ü fiziksel olarak imkânsız kılıyordu. 2×76000 ile ilk
+  ölçüm (44+145, gerçek arızalarla): DEFAULT **35/40** (engine 1, cg 3), eski seed 1040 AP
+  **36/40** (engine 4, cg 0). Taban parmak izi **`cb3cd636aed54b5f…`**; statik itki
+  **151 978,55 N / 152 000 N = 0,999859**, simetri **0**; `DEFAULT_ENGINE_COUNT_OVERRIDE=None`
+  (2 motor; `1` yalnız deney), `example()` ve `F16_GEN0_SOURCE` (1×129000 ankoru) değişmedi;
+  `example` = `example_two_engine` birebir aynı.
+- **A3 — kritik altyapı ve admin parity (`9e73240`):** `engine/worker.py::_PersistentPoolRunner`
+  düşen dilimler/eksik özetler artık `summarize(..., infra_failure=True, infra_error=…)` yazar
+  (`_is_infra_failure` açık bayrağı tanır; `test_engine_worker.py` +32); `pyproject.toml`
+  `dependencies = ["numpy>=1.26,<3"]`; CI `timeout-minutes: 60`, `actions/setup-node@v4` (node
+  20), `actions/upload-artifact@v4` (`if: always()`, `gate_*.json`), pre-commit `ruff v0.17.7`;
+  `runner_jsbsim/profile.py` `_task_count(count, batch_size, workers)` / `_effective_workers` /
+  `_projected_wall_s` işçi bölmesini `plan_batches(..., workers=workers)` ile birebir modeller
+  (`_task_count(10,4,10)=10`, projeksiyon 13,0 sn; `(250,4,10)=70`, `(250,4,12)=71`);
+  `engine/store.py` (16 sorgu `COALESCE(infra_failure,0)=0`), `admin/evaluation.py`
+  (`weighted_metrics`, `breakdown`), `admin/server.py`: **`outcomes`/`weighted`/`max_g`/
+  `breakdown` kovaları/`done_summaries` `infra_failure=1` işleri dışarıda bırakır**
+  (`metrics.evaluate` ile aynı payda); `infra_failures`, `counts.done` ve `rows` tüm işlerdir;
+  `px4_twin/verification.py::_default_def` tek kaynak `DEFAULT_AUTOPILOT_DEF` (29 kazanç);
+  `.gitignore` `scratch/`, `.scratch/`, `tmp/`.
+- **A4 — test sağlığı:** `aerosandbox` üst düzey importları try/except + `pytest.mark.skipif`
+  (`test_w11_aero_model/families/screening`) → sim'siz koleksiyon güvenli (A4 turunda
+  **2152 collected**; bu turda A2 testleriyle **2178 collected**); duvar saati süre eşikleri
+  gevşetildi; `test_schema_v110` canlı artefakt bağımlılığı kaldırıldı; A1/A3 pin ve
+  regresyonları (`test_w12_6_failures.py` yeni, `test_flight_wiring.py` +115, `test_twin_step.py`,
+  `test_w12_d1_multimotor.py`, `test_admin_evaluation.py` +84 parity, `test_queue_store.py`,
+  `test_admin_server.py`, `test_admin_sql_eval.py`, `test_schema_flight_summary_v130.py` +
+  `fuel_route_kg` 1.4.0 testleri, `test_engine_worker.py` infra bayrağı). Tam paket 3./4. turda
+  koşulacak.
+
+### Added
+- **A6 — `scripts/w12_6_ap_validation.py`:** otopilot yakıt/güvenlik **geliştirme** doğrulama
+  aracı (KAPI 4 kabul aracı DEĞİL; JSON `is_kapi4_acceptance=false`, `schema="w12_6_ap_validation/1"`):
+  5 tohum (1040–1044) sentez (`--reuse-dir` önbellek), ara kapı 44+145 × 20 ≥ 38/40, sabit-rota
+  yakıt farkı hedefi ≤ −%2 (`--fuel-max-rel`) ve AP full_rate ≥ DEFAULT; çıkış 0/1/2, Türkçe
+  `reasons`.
+- **A5 — doküman/sözleşme (`contracts/*`, `docs/*`, docstring'ler):** `contracts/README.md`
+  `flight_summary` **1.4.0** bölümü + `fuel_route_kg` satırı (`number ≥ 0 | null`, 80 nm sabit
+  rota yakıtı; üretici `runner_jsbsim/flight.py::run_flight` → `runner.py::summarize`; tüketici
+  `orchestrator/selection_w12.py::row_fuel_per_nm`, `scripts/w12_acceptance.py`);
+  `contracts/schemas/flight_summary.schema.json` yalnız kök `description` metnine 1.4.0 cümlesi
+  (yapı/`x-version`/alanlar/donmuş örnekler değişmedi); `docs/w12_d4_raporu.md` W12.5 kapsam
+  düzeltmesi (D4 r2 + 9001 artık **geçersiz/tarihsel**: w12-v1 çağı + A1 öncesi + tek motor;
+  kabul aracı w12-v1 köklerini reddeder — `AcceptanceError`, çıkış 2; §3/§6 w12-v2, §7 W12.6),
+  `docs/w12_4_chunk_watchdog_duzeltmesi.md` giriş Durumu, `docs/w12_3_inceleme_duzeltme_raporu.md:85`
+  "koşuluyor" çelişkisi, `w12_2`/`w12_3`/`w12_d1`/`w12_d2`/`w12_d31` başlarına tarihsel W12.6
+  notu; iki motorlu taban + admin/infra semantiği için `scripts/baseline_gate.py`,
+  `scripts/w12_2_autopilot_gate.py` (fingerprint `cb3cd636aed54b5f…`), `orchestrator/run0.py`,
+  `orchestrator/w12_loop.py`, `airframe/xml_export.py`, `runner_jsbsim/flight.py` (yalnız
+  docstring/yorum), `airframe/README.md`, `runner_jsbsim/README.md` (motor yaması + profil
+  modeli), `scripts/README.md`, `engine/README.md`, `admin/README.md`,
+  `docs/w6_queue_admin_report.md`, `plan.md`; yeni `docs/w12_6_duzeltme_raporu.md`. **Kök
+  `README.md` değiştirilmedi** (sürüm kapanışı; öneri listesi `docs/w12_d4_raporu.md` §5).
+
+### Changed (A2 — yakıt-duyarlı otopilot sentezi; 3. tur sürüyor)
+- **Tasarım (`px4_twin/synthesis.py`, `px4_twin/controller.py` — çalışma ağacı):** amaç
+  fonksiyonuna **`fuel_route_kg` ağırlığı 0.10** (sabit-rota yakıtı; ham `fuel_per_nm_kg`
+  ağırlığı 0.0'da kalır); izleme RMS ağırlıkları düşürüldü (`speed_track_rms_kt` 0.02 → 0.005,
+  `alt_track_rms_ft` 0.0005 → 0.00012); **`ENERGY_PARAMS` 23** (yakıt kaldıraçları önce +
+  `climb_speed_guard_kt`, varsayılan 0 = kapalı → eski tanımlar bayt-eşit); **`FLIGHT_CALL_BUDGET`
+  240 → 300**; havuz uçuş işçisi varsayılanı **10** (`min(10, cpu, havuz)`); arıza-fazı havuz
+  sınıfları (`engine_takeoff/climb/cruise/approach/landing`, `cg_shift_*`, `flap_gear_*`,
+  `engine_heavy/light`).
+- **Mevcut sonuçlar (3. tur, `synth_v3`; koordinatör/A2 finaliyle güncellenecek):** 5 tohum
+  (1040–1044) ara kapı **39/38/37/35/39** (eşik 38/40; 3/5 geçti); sabit-rota yakıt farkı
+  **+%0,34 / +%1,06 / +%1,07 / +%1,30 / +%0,40** (DEFAULT'a göre; önceki `w12base` +%2,73 →
+  bu aralığa indi; hedef −%2 ve KAPI 4 −%5 henüz değil); full D→AP 35/40→39/38/37/35/39;
+  |td hata| medyan 4,53 / 4,95 / 1,99 / 5,21 / 2,88 kt; G iniş p90 2,67 / 2,85 / 2,61 / 3,16 /
+  2,81. DEFAULT referans: full 35/40 (%87,5), sabit-rota medyan 3,7181 kg/nm, |td hata| 53,63 kt.
+  Açık: **1042/1043 göbek inişi crash**, **`m145-000006` asimetrik itki goaround**, yakıt
+  hedefi −%2 değil. **Devam eden 3. tur:** havuz sınıfı, asimetrik itki trim, yakıt < DEFAULT —
+  sonuçlar koordinatör/A2 finaliyle güncellenecek; `scripts/w12_6_ap_validation.py` 0/5 geçti
+  (`passed=false`).
+
+### Verification (W12.6 — kısmi)
+- A1: 52 + 53 hedefli hızlı test geçti; `ruff check runner_jsbsim` temiz (A1). A3/A4: hedefli
+  testler yeşil, ruff temiz (A3/A4/A6); tam paket A2 sonrası koşulacak. A5: `ruff check .` ve
+  sözleşme testleri (bkz. `docs/w12_6_duzeltme_raporu.md`).
+
+### A7 — bağımsız denetim özeti (`%TEMP%\ivmex\w12\d36\a7\A7_DENETIM_RAPORU.md`)
+- 38 bulgu: **19 D, 3 K, 16 A** (15:30 anlık görüntüsü); kritik 4/4 düzeltildi. Açık kalanlar:
+  bağımlılık üst sınırı/lock, action SHA pinleri, `__version__="0.1.0"` sabitleri
+  (`snapshots/`, `px4_twin/`, `px4_sitl/`), README LQR/MPC/Tier-2/`aircraft_def` iddiaları
+  (sürüm kapanışı), `px4_sitl` test kapsamı, bazı test işaretleri/`slow` etiketi, atıl artifact
+  temizliği.
+
+### KAPI 4 / D4 (W12.6) — yer tutucu
+- **KAPI 3 (seed 47, w12-v2, `artifacts\w12_gate3_seed47_w126`):** BEKLENİYOR — yeniden koşulmadı.
+- **D4 2×20 nesil (`artifacts\w12_gate4_w126_s43`, `artifacts\w12_gate4_w126_s44`):** BEKLENİYOR
+  — yeniden koşulmadı.
+- **Son denetim (taze tohum 9002, **üçüncü kez**; 9000/9001 geçersiz):** BEKLENİYOR. Sonuç
+  gelince bu bölüme sayılar ve "son denetim üçüncü kez koşuldu" notu eklenecek; eşikler aynen
+  korunacak.
+
 ## [Unreleased] — W12.5 (2026-12-28, sabit rota yakıtı ve koşu sağlamlığı)
+
+> **W12.6 kapsam notu:** W12.4 bölümündeki D4 r2 + 9001 "geçerli KAPI 4 — KALDI" kaydı ve
+> W12.5'in bu ölçütle ilişkili değerlendirmeleri W12.6'da geçersizdir (w12-v1 + A1 öncesi +
+> tek motor); güncel durum W12.6 bölümündedir.
 
 ### Changed
 - **Yakıt ölçütü sabit rotaya bağlandı (`score_version` `w12-v1` → `w12-v2`):** görev saatle bittiği
@@ -26,9 +154,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
 ### Known issues
 - **Motor arızası ve CG kayması uçuşa işlenmiyor:** ikiz otopilot modunda ikizin komutları, arızanın
   uygulandığı taban komutlarını eziyor; bu senaryolar arızasız uçuşla birebir aynı. Düzeltilmedi
-  (güvenlik kapısının anlamını değiştirir).
+  (güvenlik kapısının anlamını değiştirir). **→ W12.6'da düzeltildi (A1):** bkz. W12.6 bölümü
+  (`_twin_failure_overlay`; tüm eski kapı sonuçları geçersiz).
 
 ## [Unreleased] — W12.4 (2026-12-26, confirm havuzu chunk watchdog düzeltmesi; D4 yeniden koşusu; **sonuç 2026-12-28: D4 r2 tamam, geçerli KAPI 4 denetimi 9001 → KALDI; güvenlik ✓, tekrarlanabilirlik ✓, performans ✗ (+%1,11 yakıt), birlikte tasarım ✗ (+%3,60 yakıt); sürüm/`main` yok**) 
+
+> **W12.6 kapsam notu:** Bu bölümdeki "geçerli KAPI 4" (D4 r2 + 9001) kaydı **w12-v1 çağında,
+> A1 arıza fiziği düzeltmesi ve W12.5 `w12-v2` öncesi, tek motorlu tabanla** üretildiğinden
+> W12.6'da **geçersizdir** (kabul aracı `score_version="w12-v1"` köklerini reddeder); tarihsel
+> kayıt olarak korunur. Güncel durum için W12.6 bölümüne bakın.
 
 ### Fixed
 - **A1 — `DEFAULT_BATCH_SIZE: 512 → 4` (`runner_jsbsim/runner.py`):** 2026-12-25 D4 koşularının

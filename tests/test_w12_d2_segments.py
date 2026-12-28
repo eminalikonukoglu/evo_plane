@@ -148,20 +148,21 @@ def test_sim_four_segments_shape_types_and_determinism() -> None:
 
     approach = results["approach"]
     assert approach["touchdown"] is True
-    # W12.2 (fiziksel CG: m44-000000 cg −0,05 m; taban otopilot 1×129000 N):
-    # yaklaşma pini: 178,7 kt; hata 28,75 kt; batış 0,672 m/s; max G 2,1236.
-    assert approach["touchdown_speed_kt"] == pytest.approx(178.7)
-    assert approach["td_speed_error_kt"] == pytest.approx(28.75)
-    assert approach["sink_rate_ms"] == pytest.approx(0.672)
-    assert approach["max_g"] == pytest.approx(2.1236)
+    # W12.6 (fiziksel CG: m44-000000 cg −0,05 m; taban otopilot 2×76000 N):
+    # yaklaşma pini: 181,3 kt; hata 31,32 kt; batış 0,642 m/s; max G 2,107.
+    assert approach["touchdown_speed_kt"] == pytest.approx(181.3)
+    assert approach["td_speed_error_kt"] == pytest.approx(31.32)
+    assert approach["sink_rate_ms"] == pytest.approx(0.642)
+    assert approach["max_g"] == pytest.approx(2.107)
     assert approach["outcome_ok"] is False
     assert "temas hızı hatası" in str(approach["reason"])
 
     flare = results["flare"]
     assert flare["touchdown"] is True
     assert flare["outcome_ok"] is False
-    assert flare["duration_s"] == pytest.approx(11.7, abs=1.5)
-    assert flare["touchdown_speed_kt"] == pytest.approx(179.8, abs=1.0)
+    # W12.6: iki motorlu tabanla flare süresi 11,7 → 13,0 sn; temas hızı 181,8 kt.
+    assert flare["duration_s"] == pytest.approx(13.0, abs=1.5)
+    assert flare["touchdown_speed_kt"] == pytest.approx(181.8, abs=1.0)
 
 
 @pytest.mark.sim
@@ -181,9 +182,9 @@ def test_sim_descent_m44_pin_metrics_and_wall() -> None:
     _assert_metric_types(result, "descent")
     assert result["touchdown"] is True
     assert result["crashed"] is False and result["go_around"] is False
-    # W12.2 fiziksel CG (m44-000000 cg −0,05 m) ile 185,0 → 180,4 kt; hata 30,45 kt.
-    assert result["touchdown_speed_kt"] == pytest.approx(180.4, abs=0.5)
-    assert result["td_speed_error_kt"] == pytest.approx(30.45, abs=0.6)
+    # W12.6 fiziksel CG (m44-000000 cg −0,05 m) + 2×76000 N taban ile 182,9 kt; hata 32,91 kt.
+    assert result["touchdown_speed_kt"] == pytest.approx(182.9, abs=0.5)
+    assert result["td_speed_error_kt"] == pytest.approx(32.91, abs=0.6)
     assert result["sink_rate_ms"] <= 3.0
     assert result["outcome_ok"] is False  # temas hızı hatası ±15 kt sınırı üstünde
     assert "temas hızı hatası" in str(result["reason"])

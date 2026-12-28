@@ -396,7 +396,7 @@ korunur, yalnız beş etiketin değeri değişir):
 
 | Tanım kolu | Motor XML etiketi(leri) | Kural |
 |---|---|---|
-| `engine.max_thrust_n` (sözleşme alanı) | `milthrust` + `maxthrust` | tek çarpan: `thrust_scale = max_thrust_n / 129000 N` (Gen 0 ankajı) |
+| `engine.max_thrust_n` (sözleşme alanı) | `milthrust` + `maxthrust` | toplam ölçek: `count × max_thrust_n / 129000 N` (Gen 0 ankajı); motor başına yazılan: `thrust_scale / count = max_thrust_n / 129000 N` |
 | `engine.spool_tau_s` (A2 içi kol*) | `bypassratio` | ölçülmüş FGSpoolUp yasası: `BPR = 68·τ/35 − 3`; `None` = stok bypass (0.4) |
 | `engine.sfc_scale` (A2 içi kol*) | `tsfc` + `atsfc` | çarpan; `None` = 1.0 |
 
@@ -413,9 +413,11 @@ edildi). Spool zaman ölçeği tanımı: **τ = N2 60→95% geçiş süresi =
 35/r sn** → Gen 0 **τ₀ = 1.75 sn**, A4'ün `ENGINE_SPOOL_TAU_S = 1.8` sn
 spool-down sabitiyle aynı ölçek. `spool_tau_from_bypass_ratio` /
 `bypass_ratio_from_spool_tau` dönüşümleri `xml_export`'tadır (tek kaynak:
-`ENGINE_THRUST_SCALE_BAND` 0.30–1.60 (W12.1: eski 0.7–1.3 bandı tek motor
-76000 N = 0.589'u dışarıda bırakıp stok 129 kN'un uçmasına yol açıyordu; yeni
-bant toplam 38.7–206.4 kN), `ENGINE_SPOOL_TAU_BAND_S` 1.6–2.6 sn,
+`ENGINE_THRUST_SCALE_BAND` 0.30–1.60 (W12.1: eski 0.7–1.3 bandı W12.1
+döneminin tek motor 76000 N = 0.589 tanımını dışarıda bırakıp stok 129 kN'un
+uçmasına yol açıyordu; yeni bant toplam 38.7–206.4 kN; W12.6 güncel varsayılan
+`default_aircraft_definition()` = `example()` 2×76000 N = 1.178295 bant içi →
+motor yaması uygulanır), `ENGINE_SPOOL_TAU_BAND_S` 1.6–2.6 sn,
 `ENGINE_SFC_SCALE_BAND` 0.7–1.4).
 
 **Kimlik ve determinizm:** kimlik denetimi sayısaldır — hesaplanan beş
@@ -496,6 +498,11 @@ Koşum: `artifacts/a2_engine_evidence/evidence_run.py` (çıktı:
 | Statik SL mil çalışma noktası (JSBSim koşumu, n1=n2=100'de oturmuş) | itki oranı gen1/gen0 = **1.018058** (istenen thrust_scale 1.018 — %0.006 sapma); `tsfc` özelliği oranı = **1.008000** (istenen 1.008 — birebir); rölanti itkisi oranı **1.018015** (milthrust ölçeğini izler) |
 | Spool koşumu | N2 60→95% geçişi: Gen 0 **1.75 sn** (τ₀ beklentisi 1.75), gen1 **1.80 sn** (istenen τ 1.8025; 1/120 sn çerçeve kuantizasyonu) |
 | Aykırı koruma | uçak XML `engine_patch=False/True` ile **bayt-eşit** (evrilmiş tanımda bile) — itki yalnız motor dosyasında |
+
+Kanıt satırları `F16_GEN0_SOURCE` çapasıyla (1×129000 N; motor dosyası
+bayt-eşit) alınmıştır. W12.6 güncel varsayılan taban `default_aircraft_definition()`
+= `example()` 2×76000 N'dir (toplam ölçek 1.178295, motor başına 0.589147;
+`engine_patch` uygulanır).
 
 ### Dürüst sınırlar
 

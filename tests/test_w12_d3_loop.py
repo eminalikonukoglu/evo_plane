@@ -3391,7 +3391,7 @@ def test_base_airframe_single_synthesis_and_shared_autopilot_contract(
     base_def = w12_loop._default_base_aircraft_def()
     base_fp = w12_loop.aircraft_fingerprint(base_def)
     assert "morph_genes" not in base_def
-    assert base_fp.startswith("9b8ffda2d75f")
+    assert base_fp.startswith("cb3cd636aed54b5f")
     assert base_def == w12_loop._default_base_aircraft_def()
     default_ap_name = w12_loop._default_autopilot_def().get("name")
     synth_calls: list[dict[str, Any]] = []

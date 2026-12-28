@@ -704,11 +704,11 @@ def test_wow_property_state_reader_and_clean_sensor_channel() -> None:
 def test_real_flight_wow_touchdown_grace_rollout_and_tas_speed_track(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """W12.2 gerçek uçuş: WOW teması (AGL > 5,6 ft), grace içi rollout, TAS-rampa RMS.
+    """W12.6 gerçek uçuş: WOW teması (AGL > 5,6 ft), grace içi rollout, TAS-rampa RMS.
 
-    W12.2 fiziksel CG: m44-000015 cg +0,0126 m ve m44-000000 cg −0,05 m artık
-    uçuşa etki eder (pinler bu gerçek davranışa göre güncel; taban otopilot
-    m44-000015'te hard_landing G 3,0494 üretir — A2 sentezinin konusu).
+    W12.6 iki motorlu taban (2×76000 N = 152 kN) + fiziksel CG: m44-000015 cg
+    +0,0126 m ve m44-000000 cg −0,05 m uçuşa etki eder; pinler bu davranışa göre
+    güncel (m44-000015 artık full_success, hard_landing yok; max_g_land 2,7311).
     """
     if importlib.util.find_spec("jsbsim") is None or importlib.util.find_spec(
         "aerosandbox"
@@ -719,11 +719,11 @@ def test_real_flight_wow_touchdown_grace_rollout_and_tas_speed_track(
     monkeypatch.setenv("EVO_VARIANT_CACHE", str(tmp_path / "variants"))
     scenarios = gen_mission_scenarios(20, 44)
     aircraft_def = default_aircraft_definition().to_dict()
-    assert aircraft_def["engine"]["count"] == 1
-    assert aircraft_def["engine"]["max_thrust_n"] == pytest.approx(129000.0)
+    assert aircraft_def["engine"]["count"] == 2
+    assert aircraft_def["engine"]["max_thrust_n"] == pytest.approx(76000.0)
 
-    # m44-000015: oturma AGL'si 5,6 ft eşiğinin ÜSTÜNDE (5,84 ft) → eski AGL kuralı
-    # hiç tetiklenmezdi; gear/wow teması 765,17 sn'de (grace içinde) yakalar ve
+    # m44-000015: oturma AGL'si 5,6 ft eşiğinin ÜSTÜNDE (5,794 ft) → eski AGL kuralı
+    # hiç tetiklenmezdi; gear/wow teması 764,86 sn'de (grace içinde) yakalar ve
     # LANDING_GRACE_ROLLOUT_S = 5 sn koşu tamamlanır (landing_distance_m > 0, max_g_land).
     hover = run_flight(
         copy.deepcopy(scenarios[15]),
@@ -736,24 +736,23 @@ def test_real_flight_wow_touchdown_grace_rollout_and_tas_speed_track(
     assert hover["touchdown"]["timestamp"] > MISSION_END_S  # grace içinde temas
     assert hover["touchdown"]["agl_ft"] > flight_mod.TD_FLOAT_BAND_TOP_FT
     assert hover["touchdown"]["agl_ft"] > flight_mod.TD_TOUCHDOWN_AGL_FT
-    # W12.2 fiziksel CG (m44-000015 cg +0,0126 m) pini: AGL 5,789 ft (yine > 5,6
-    # ve > 5,70 float bandı üstü → WOW teması), vc 195,7 kt; taban otopilot bu
-    # cg'de hard_landing G 3,0494 üretir (sentezli otopilotun konusu).
-    assert hover["touchdown"]["timestamp"] == pytest.approx(764.73, abs=0.1)
-    assert hover["touchdown"]["agl_ft"] == pytest.approx(5.789, abs=0.05)
-    assert hover["touchdown"]["vc_kt"] == pytest.approx(195.7, abs=0.6)
+    # W12.6 2×76000 + fiziksel CG (m44-000015 cg +0,0126 m) pini: AGL 5,794 ft (yine
+    # > 5,6 ve > 5,70 float bandı üstü → WOW teması), vc 197,1 kt; iki motorlu tabanla
+    # iniş yumuşadı → outcome full_success, hard_landing yok, max_g_land 2,7311.
+    assert hover["touchdown"]["timestamp"] == pytest.approx(764.86, abs=0.1)
+    assert hover["touchdown"]["agl_ft"] == pytest.approx(5.794, abs=0.05)
+    assert hover["touchdown"]["vc_kt"] == pytest.approx(197.1, abs=0.6)
     assert hover["crashed"] is False
-    assert hover["outcome"] == "failure"
-    assert "hard_landing" in hover["reasons"]
-    assert hover["landing_distance_m"] == pytest.approx(530.28, abs=5.0)
-    assert hover["max_g_land"] == pytest.approx(3.0494, abs=0.05)
-    # TAS (vt) − sürekli faz rampası ekseni: eski CAS/basamak ölçümünden farklı
-    # ~81 kt; alt_track_rms_ft rampadan etkilenmez.
-    assert hover["speed_track_rms_kt"] == pytest.approx(80.913, abs=0.5)
-    assert hover["alt_track_rms_ft"] == pytest.approx(7519.18, abs=10.0)
+    assert hover["outcome"] == "full_success"
+    assert hover["reasons"] == []
+    assert hover["landing_distance_m"] == pytest.approx(534.5, abs=5.0)
+    assert hover["max_g_land"] == pytest.approx(2.7311, abs=0.05)
+    # TAS (vt) − sürekli faz rampası ekseni: ~82,99 kt; alt_track_rms_ft rampadan etkilenmez.
+    assert hover["speed_track_rms_kt"] == pytest.approx(82.988, abs=0.5)
+    assert hover["alt_track_rms_ft"] == pytest.approx(7278.34, abs=10.0)
 
-    # m44-000000 (cg −0,05 m): temas 782,62 sn (760 sn görev sonu + grace); rollout
-    # ile landing_distance_m ~440 m, max_g_land 2,9478, td hızı 174,6 kt.
+    # m44-000000 (cg −0,05 m): temas 784,26 sn (760 sn görev sonu + grace); rollout
+    # ile landing_distance_m ~446,97 m, max_g_land 2,1566, td hızı 174,6 kt.
     base = run_flight(
         copy.deepcopy(scenarios[0]),
         copy.deepcopy(dict(DEFAULT_AUTOPILOT_DEF)),
@@ -762,13 +761,13 @@ def test_real_flight_wow_touchdown_grace_rollout_and_tas_speed_track(
     )
     _assert_w10_summary_contract(base)
     assert base["touchdown"] is not None
-    assert base["touchdown"]["timestamp"] == pytest.approx(782.62, abs=0.1)
+    assert base["touchdown"]["timestamp"] == pytest.approx(784.26, abs=0.1)
     assert base["touchdown"]["timestamp"] > MISSION_END_S
-    assert base["landing_distance_m"] == pytest.approx(440.39, abs=5.0)
-    assert base["max_g_land"] == pytest.approx(2.9478, abs=0.03)
+    assert base["landing_distance_m"] == pytest.approx(446.97, abs=5.0)
+    assert base["max_g_land"] == pytest.approx(2.1566, abs=0.03)
     assert base["outcome"] == "full_success"
-    assert base["speed_track_rms_kt"] == pytest.approx(80.289, abs=0.5)
-    assert base["alt_track_rms_ft"] == pytest.approx(7341.03, abs=10.0)
+    assert base["speed_track_rms_kt"] == pytest.approx(84.252, abs=0.5)
+    assert base["alt_track_rms_ft"] == pytest.approx(7088.76, abs=10.0)
 
 
 def test_baseline_flare_servo_filters_hdot_with_lpf() -> None:

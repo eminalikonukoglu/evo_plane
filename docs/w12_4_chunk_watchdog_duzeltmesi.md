@@ -5,8 +5,13 @@ Tarih: 2026-12-26 · Dal: `w12-onarim` · Taban: `dab472f` + çalışma ağacın
 ve `plan_batches` değişmedi) + A5 test/doküman değişiklikleri
 Rol: **A5** (test / doküman / doğrulama) · Durum: **A1 düzeltmesi yerinde ve `g001-c01` onay
 havuzunda gerçek uçuşla doğrulandı (`promoted`, 250 çift, 0 infra); D4 yeniden koşuları
-`artifacts\w12_gate4_r2` ve `artifacts\w12_gate4_seed44_r2` altında koordinatör tarafından
-koşuluyor — sonuç koordinatörce eklenecek.** A5 kaynak dosyalara yazmadı; yalnız `tests/*`,
+`artifacts\w12_gate4_r2` ve `artifacts\w12_gate4_seed44_r2` altında tamamlandı — sonuç §7:
+seed 43 20/20 nesil, 2 terfi, şampiyon `g004-c00`; seed 44 20/20 nesil, 2 terfi, şampiyon
+`g019-c00`; 9001 son denetimi `gate4_passed=false` (güvenlik ✓, tekrarlanabilirlik ✓,
+performans ✗, birlikte tasarım ✗).** W12.6 notu: bu D4 r2 + 9001 sonucu **w12-v1 çağında,
+A1 arıza fiziği düzeltmesi ve W12.5 `w12-v2` öncesi, tek motorlu tabanla** üretildiğinden
+tarihseldir; HEAD'in kabul aracı w12-v1 köklerini reddeder (AcceptanceError, çıkış 2) —
+güncel KAPI 4 W12.6 koşularıyla belirlenecek (`docs/w12_6_duzeltme_raporu.md`). A5 kaynak dosyalara yazmadı; yalnız `tests/*`,
 `docs/*`, `CHANGELOG.md` ve `runner_jsbsim/README.md` (doküman) alanlarında çalıştı.
 `git add/commit/checkout/restore` kullanılmadı; `artifacts\w12_gate4_r2*` dizinlerine
 dokunulmadı.

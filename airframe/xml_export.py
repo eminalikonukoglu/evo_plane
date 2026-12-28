@@ -2046,12 +2046,15 @@ _GEN0_MAX_THRUST_N: float = float(F16_GEN0_SOURCE["engine"]["max_thrust_n"])
 #: modülün üretim doğrulaması TEK kaynak kullanır (kopya sabit yasaktır):
 #: ``thrust_scale`` stok itkiye oran, ``spool_tau_s`` N2 60→95% geçiş süresi
 #: (sn), ``sfc_scale`` tsfc/atsfc çarpanı. Gen 0 ankajında üçü de kimliktir.
-#: W12.1 (kullanıcı bulgusu): bant 0.7–1.3 iken varsayılan tek motorlu tanım
-#: (1×76000 N → 0.589147) bant dışı sayılıyor, motor dosyası yamalanmıyor ve
-#: stok F100-PW-229 (129 kN) uçuyordu — tanım itkisi sonucu değiştirmiyordu.
-#: Fiziksel aralık 0.30–1.60 (toplam 38700–206400 N): 1×76000 = 0.589147,
-#: 2×76000 = 1.178295, 1×129000 = 1.0, 1×60000 = 0.465116, 1×48000 = 0.372093
-#: bant içi; 1×20000 = 0.155039 hâlâ bant dışı (sessiz kırpma yok, yama atlanır).
+#: W12.1 (kullanıcı bulgusu): bant 0.7–1.3 iken W12.1 döneminin tek motorlu
+#: varsayılan tanımı (1×76000 N → 0.589147) bant dışı sayılıyor, motor dosyası
+#: yamalanmıyor ve stok F100-PW-229 (129 kN) uçuyordu — tanım itkisi sonucu
+#: değiştirmiyordu. Fiziksel aralık 0.30–1.60 (toplam 38700–206400 N):
+#: 1×76000 = 0.589147, 2×76000 = 1.178295, 1×129000 = 1.0, 1×60000 = 0.465116,
+#: 1×48000 = 0.372093 bant içi; 1×20000 = 0.155039 hâlâ bant dışı (sessiz kırpma
+#: yok, yama atlanır). W12.6 güncel varsayılan tanım ``example()`` ile birebir
+#: 2×76000 N = 1.178295 (bant içi → motor yaması uygulanır); tek motorlu
+#: 1×129000/1×76000 yalnız tarihsel/ölçüm amaçlıdır.
 ENGINE_THRUST_SCALE_BAND: tuple[float, float] = (0.30, 1.60)
 ENGINE_SPOOL_TAU_BAND_S: tuple[float, float] = (1.6, 2.6)
 ENGINE_SFC_SCALE_BAND: tuple[float, float] = (0.7, 1.4)
@@ -2097,8 +2100,10 @@ def total_thrust_scale(count: int, max_thrust_n: float) -> float:
     ``count × max_thrust_n``'dir ve evrim bant denetimi
     (``ENGINE_THRUST_SCALE_BAND`` 0.30–1.60; W12.1) bu **toplam** oran
     üzerinden yapılır. Örnek: ``example()`` 2 × 76000 N = 152000 N → 1.178
-    (bant içi); varsayılan tek motor 1 × 76000 N → 0.589 (bant içi; W12.1
-    öncesi 0.7–1.3 bandında dışarıdaydı ve stok 129 kN uçuyordu).
+    (bant içi) ve W12.6 güncel varsayılan ``default_aircraft_definition()``
+    bununla birebirdir; W12.1 döneminin tek motorlu tanımları 1 × 76000 N →
+    0.589 ve 1 × 129000 N → 1.0 da bant içiydi (tarihsel; 0.7–1.3 bandında
+    1 × 76000 dışarıdaydı ve stok 129 kN uçuyordu).
     Motor dosyasına yazılan motor-başı ölçek ``total_thrust_scale / count``
     (= ``max_thrust_n / 129000``)'tur.
 

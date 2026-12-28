@@ -6,15 +6,16 @@ tek betikte toplanır; her biri JSON üretir ve eşik altında sıfırdan farkl�
 
 * ``--mode gate`` (varsayılan): tohum başına ``--count`` görev senaryosu
   (varsayılan 44 ve 145 × 20 = 40 uçuş). Varsayılan tanım
-  ``default_aircraft_definition()`` = ``AircraftDefinition.example()`` +
-  **W12 D1 KAPI 1 fallback'i** (geçici ``engine.count=1``; iki motorlu ölçüm
-  36/40 < 38/40 kaldı, tek motorla 39/40) + ``DEFAULT_AUTOPILOT_DEF``,
+  ``default_aircraft_definition()`` = ``AircraftDefinition.example()``
+  (**W12.6: 2 × 76000 N = 152 kN iki motorlu taban**, parmak izi
+  ``cb3cd636aed54b5f...``; W12 D1 KAPI 1 fallback'indeki geçici tek motor
+  1 × 129000 N kaldırıldı) + ``DEFAULT_AUTOPILOT_DEF``,
   ``use_twin_commands=True``, gerçek JSBSim. Eşik: toplam
-  ``full_success >= --min-full`` (varsayılan 38/40). İki motorlu sözleşme
-  örneği açık iş olarak ``--aircraft example_two_engine`` ile ölçülür
-  (2 × 76000 N); ``symmetry`` ve ``static-thrust`` kipleri iki motorlu
-  itkiyi ölçtüğünden ``--aircraft example`` verildiğinde bu iki kipte
-  otomatik ``example_two_engine`` kullanılır.
+  ``full_success >= --min-full`` (varsayılan 38/40). ``--aircraft example``
+  ve ``example_two_engine`` artık birebir aynı 2 × 76000 N tanımıdır (alias
+  korunur); ``symmetry`` ve ``static-thrust`` kipleri bu iki motorlu itkiyi
+  ölçer (W12.6: statik itki 151 978.55 N / 152 000 N = 0.999859, simetri
+  farkı 0).
 * ``--mode continuity``: aynı ``--count`` (varsayılan 20, tohum ``--seeds``
   ilk değeri = 44) senaryoda seyir 450 kt vs 449 kt profili karşılaştırılır
   (senaryolar yalnız ``phases[2].speed_kt`` ile ayrılır). Fark = outcome ya
@@ -153,10 +154,10 @@ def aircraft_definition(name: str) -> dict[str, Any]:
     """``--aircraft`` adını ``aircraft_def`` sözlüğüne çevirir.
 
     ``"example"`` → ``default_aircraft_definition().to_dict()`` (varsayılan;
-    W12 D1 KAPI 1 fallback'i: ``example()`` + geçici ``engine.count=1``,
-    legacy yol). ``"example_two_engine"`` (alias ``"example2"``) → donmuş
-    sözleşme örneği ``AircraftDefinition.example().to_dict()`` (2 × 76000 N,
-    iki motorlu açık iş). Diğer adlar ``airframe.families`` aile
+    W12.6: ``example()`` ile birebir aynı 2 × 76000 N iki motorlu taban).
+    ``"example_two_engine"`` (alias ``"example2"``) → donmuş sözleşme
+    örneği ``AircraftDefinition.example().to_dict()`` (2 × 76000 N; artık
+    ``"example"`` ile birebir aynı). Diğer adlar ``airframe.families`` aile
     presetleridir (``conventional``, ``flying_wing``, ... — generated yol).
     """
     from airframe.definition import AircraftDefinition, default_aircraft_definition

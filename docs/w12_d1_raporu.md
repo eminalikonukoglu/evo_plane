@@ -1,5 +1,7 @@
 # W12 D1 (Onarım) — A5 Doğrulama ve Entegrasyon Raporu
 
+> **W12.6 notu:** Bu rapor 1×129000 tek motorlu taban, arıza maskeli twin mod ve w12-v1/v2 öncesi dönem koşullarıyla üretilmiştir; güncel taban 2×76000, arızalar twin'de gerçek; sonuçlar tarihseldir.
+
 Tarih: 2026-12-23 · Dal: `w12-onarim` · Taban: `b780837` (v0.19.0) + D1 çalışma ağacı
 Plan: [w12_duzeltme_plani_5_ajan.md](w12_duzeltme_plani_5_ajan.md) §5 D1 (A5 maddeleri + KAPI 1)
 

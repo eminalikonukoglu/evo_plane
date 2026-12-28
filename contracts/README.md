@@ -15,7 +15,7 @@ sürüm/geriye-uyum makine denetimi `tests/test_contract_compat.py`;
 (`loop_structure`) için `tests/test_w12_2_loop_structure.py`;
 `scenario` için `tests/test_schema_v110.py`, `tests/test_schema_scenario_v120.py` ve
 `tests/test_schema_scenario_v130.py`; `flight_summary` için `tests/test_schema_v120.py` ve
-`tests/test_schema_flight_summary_v130.py`).
+`tests/test_schema_flight_summary_v130.py` — 1.4.0 `fuel_route_kg` dahil).
 
 ## Sözleşme Listesi
 
@@ -88,6 +88,39 @@ Notlar:
   yeni alanlar `None` iken v1.0.0 örneğiyle bayt-bayt aynı kalır.
 
 ## Sürüm Geçmişi
+
+### `flight_summary` 1.3.0 → 1.4.0 (geriye-uyumlu; 2026-12-28, W12.5)
+
+W12.5 (sabit rota yakıtı ve koşu sağlamlığı) dalgasında `flight_summary` şeması
+**minor** sürüm artışıyla 1.4.0'a yükseltildi (`contracts/versions.json`:
+`{"current": "1.4.0", "min_accepted": "1.0.0"}`). Değişiklik **additive ve
+opsiyoneldir**; `required` listesi, mevcut alanlar ve `contracts/examples/*`
+altındaki donmuş v1.0.0 örnekleri değişmedi (donmuş örneklere dokunulmadı).
+
+**`flight_summary` 1.4.0 — yeni opsiyonel alan (W12.5 w12-v2 ölçütü):**
+
+| Alan | Tip / sınır | Anlam (üretici: `runner_jsbsim/flight.py::run_flight`, `runner.py::summarize`) |
+|---|---|---|
+| `fuel_route_kg` | number ≥ 0 \| null | Sabit rota yakıtı (kg): temas noktası **80 nm**'de olsaydı yanacak yakıt; mesafe farkı uçağın seyir sonundaki kg/nm tüketimiyle kapatılır. Temas ya da seyir ölçümü yoksa `null`. |
+
+- `fuel_route_kg` `required` listesine eklenmedi; alan yokken (v1.0.0–v1.3.0)
+  özetler değişmeden geçerlidir.
+- `runner.py::summarize(..., fuel_route_kg=...)` kw-only alanı doğrular
+  (negatif/NaN/Inf/bool → Türkçe `ValueError`); ölçüm yoksa `null` yazılır.
+- Tüketici: `orchestrator/selection_w12.py::row_fuel_per_nm` (w12-v2'de
+  `fuel_route_kg/80` öncelikli; alan yoksa eski `fuel_per_nm_kg`'ye düşer;
+  `score_version` `w12-v1` → `w12-v2`) ve `scripts/w12_acceptance.py`
+  (`summarize_config` / `evaluate_acceptance`; `fuel_per_nm_kg_median` artık
+  sabit-rota değerinden hesaplanır). Eski `w12-v1` koşuları `--resume` ile
+  sürdürülemez; kabul aracı `score_version="w12-v1"` köklerini reddeder
+  (`AcceptanceError`, CLI çıkış 2).
+- Kanıt testleri: `tests/test_schema_flight_summary_v130.py` (1.4.0 şema şekli,
+  geçerli/geçersiz değerler, `summarize` doğrulaması),
+  `tests/test_contract_compat.py` (`flight_summary` 1.4.0 `required`
+  büyümemesi, donmuş örneklerin geçerliliği), `tests/test_w12_d2_summary_fields.py`,
+  `tests/test_w12_5_infra.py`, `tests/test_w12_d4_acceptance.py`.
+- `contracts/examples/flight_summary.example.json` **DONMUZ dokunulmadı**
+  (v1.0.0-era örnek 1.4.0'da da geçerlidir).
 
 ### `autopilot_def` 1.1.0 → 1.2.0 (geriye-uyumlu; 2026-12-24, W12.2)
 

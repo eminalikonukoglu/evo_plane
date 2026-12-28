@@ -1,5 +1,7 @@
 # W12 D3.1 — Düzeltme Dalgası Raporu (kullanıcı geri bildirimi sonrası)
 
+> **W12.6 notu:** Bu rapor 1×129000 tek motorlu taban, arıza maskeli twin mod ve w12-v1/v2 öncesi dönem koşullarıyla üretilmiştir; güncel taban 2×76000, arızalar twin'de gerçek; sonuçlar tarihseldir.
+
 Tarih: 2026-12-24 · Dal: `w12-onarim` · Taban: `603f27f` + commit'siz çalışma ağacı (A1/A2/A3/A4 kaynak düzeltmeleri + A5 test/CI/şema/doküman)
 Rol: **A5** (doğrulama ve entegrasyon) · Durum: kaynak düzeltmeler yerinde, pinler + yeni davranış testleri güncel, KAPI 1/2 yeniden doğrulandı; **KAPI 3 seed 47 koşusu koordinatörce yapılacak** (§6).
 

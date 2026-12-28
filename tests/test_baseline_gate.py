@@ -51,24 +51,24 @@ def test_default_and_effective_workers(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_aircraft_definition_example_and_family() -> None:
-    # W12 D1 KAPI 1 fallback: varsayılan "example" tek motor; W12.1: motor itkisi
-    # stok F100-PW-229 sınıfı 129000 N (1×76000 = 76 kN motor yaması artık bant
-    # içi olunca taban 37/40'a düşmüştü → 1×129000 = 39/40; tanım = uçan motor).
-    # Donmuş sözleşme örneği 2 motorlu example_two_engine alias'ı ile ölçülür.
+    # W12.6: varsayılan taban yeniden iki motorlu hedefe döndü (2×76000 N = 152 kN).
+    # "example" = default_aircraft_definition() = donmuş sözleşme örneği
+    # (example_two_engine); tek motorlu fallback kalktı.
     example = bg.aircraft_definition("example")
     assert example["aircraft_id"] == "jet_f16class_g000"
-    assert example["engine"]["count"] == 1
-    assert example["engine"]["max_thrust_n"] == pytest.approx(129000.0)
+    assert example["engine"]["count"] == 2
+    assert example["engine"]["max_thrust_n"] == pytest.approx(76000.0)
     from airframe.definition import default_aircraft_definition
 
     default_def = default_aircraft_definition()
-    assert default_def.engine.count == 1
-    assert default_def.engine.max_thrust_n == pytest.approx(129000.0)
+    assert default_def.engine.count == 2
+    assert default_def.engine.max_thrust_n == pytest.approx(76000.0)
     assert "topology" not in example
     two_engine = bg.aircraft_definition("example_two_engine")
     assert two_engine["engine"]["count"] == 2
     assert two_engine["engine"]["max_thrust_n"] == pytest.approx(76000.0)
     assert bg.aircraft_definition("example2") == two_engine
+    assert example == two_engine  # W12.6: iki alias artık birebir aynı tanım
     tandem = bg.aircraft_definition("tandem")
     assert tandem["aircraft_id"] == "jet_tandem_g000"
     assert "topology" in tandem
@@ -76,29 +76,31 @@ def test_aircraft_definition_example_and_family() -> None:
         bg.aircraft_definition("olmayan_aile")
 
 
-def test_default_aircraft_definition_single_engine_129000_matches_flying_engine() -> None:
-    """W12.1: varsayılan tanım 1×129000 N (stok F100 sınıfı; ölçek 1.0 → motor bayt-eşit);
-    ``example()`` 2×76000 donmuş sözleşme örneği değişmedi; geometri/kütle aynı."""
+def test_default_aircraft_definition_two_engine_76000_matches_flying_engine() -> None:
+    """W12.6: varsayılan tanım 2×76000 N (152 kN; toplam ölçek 152000/129000 bant içi →
+    motor yaması uygulanır); ``example()`` ile birebir aynı; geometri/kütle aynı."""
     from airframe import xml_export
     from airframe.definition import AircraftDefinition, default_aircraft_definition
 
     default_def = default_aircraft_definition()
     example = AircraftDefinition.example()
     assert default_def.engine.type == example.engine.type == "turbofan"
-    assert default_def.engine.count == 1
-    assert default_def.engine.max_thrust_n == pytest.approx(129000.0)
+    assert default_def.engine.count == 2
+    assert default_def.engine.max_thrust_n == pytest.approx(76000.0)
     assert default_def.engine.spool_tau_s is None and default_def.engine.sfc_scale is None
     assert example.engine.count == 2
     assert example.engine.max_thrust_n == pytest.approx(76000.0)
+    # W12.6: varsayılan artık sözleşme örneğiyle (2×76000) birebir aynı; tek fark motor bloğuydu.
+    assert default_def.to_dict() == example.to_dict()
     assert default_def.to_dict()["geometry"] == example.to_dict()["geometry"]
     assert default_def.to_dict()["mass"] == example.to_dict()["mass"]
-    # Toplam itki ölçeği 1.0 → motor yaması gerekmez (stok motor kimlik/bayt-eşit).
-    assert xml_export.total_thrust_scale(1, 129000.0) == pytest.approx(1.0)
+    # Toplam itki ölçeği 2×76000 / 129000 = 1.178295 (bant 0.30–1.60 içi) → motor yaması açılır.
+    assert xml_export.total_thrust_scale(2, 76000.0) == pytest.approx(152000.0 / 129000.0)
     assert xml_export.engine_patch_blocker(default_def) is None
     example_engine = bg.aircraft_definition("example")["engine"]
     assert example_engine["type"] == "turbofan"
-    assert example_engine["count"] == 1
-    assert example_engine["max_thrust_n"] == pytest.approx(129000.0)
+    assert example_engine["count"] == 2
+    assert example_engine["max_thrust_n"] == pytest.approx(76000.0)
     assert example_engine.get("spool_tau_s") is None
     assert example_engine.get("sfc_scale") is None
 

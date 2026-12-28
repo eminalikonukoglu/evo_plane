@@ -941,9 +941,9 @@ def _load_source_aircraft_def(
     if not path.is_file():
         return default_aircraft_definition(), {
             "source": (
-                "default: default_aircraft_definition() (W12 D1 KAPI 1 fallback: "
-                "example() + geçici engine.count=1; kaynak run dizininde "
-                "aircraft_def.json yok — geriye uyum)"
+                "default: default_aircraft_definition() (W12.6: example() ile "
+                "birebir 2×76000 N; kaynak run dizininde aircraft_def.json yok — "
+                "geriye uyum)"
             ),
             "path": "",
         }

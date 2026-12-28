@@ -771,12 +771,13 @@ def _engine_patch_blocker(definition: Any) -> str | None:
     ``scale = total_thrust_scale(engine.count, engine.max_thrust_n) =
     count × max_thrust_n / 129000 N``; bant ``ENGINE_THRUST_SCALE_BAND``
     (0.30–1.60; W12.1) bu toplam orana uygulanır — toplam itki 38.700–206.400
-    N aralığına karşılık gelir. Sözleşme örneği
-    ``AircraftDefinition.example()`` (2 motor × 76000 N = 152000 N) toplam
-    ölçek 1.178294 ile bant İÇİNDEDİR; varsayılan tek motor 1 × 76000 N
-    (toplam ölçek 0.589147) da W12.1'de bant İÇİNDEDİR (motor yaması uygulanır;
-    motor dosyasına yazılan motor-başı ölçek ``thrust_scale / count = 76000 /
-    129000 = 0.589147``'dir; W10/W11 export'u bunu zaten böyle yazar). Bant
+    N aralığına karşılık gelir. Sözleşme örneği ve W12.6 güncel varsayılan
+    ``AircraftDefinition.example()`` = ``default_aircraft_definition()``
+    (2 motor × 76000 N = 152000 N) toplam ölçek 1.178294 ile bant İÇİNDEDİR
+    (motor yaması uygulanır; motor başına yazılan ölçek ``thrust_scale / count =
+    76000 / 129000 = 0.589147``'dir). W12.1 döneminin tek motorlu tanımları
+    1 × 76000 N (toplam ölçek 0.589147) ve 1 × 129000 N (1.0) da bant İÇİNDE
+    kalır (W10/W11 export'u bunu böyle yazar; tarihsel). Bant
     dışı örnek tek motor 20000 N → toplam ölçek 0.155039'dur; bu tanımda yalnız
     motor dosyası yaması atlanır — varyant YİNE tanım-bazlı üretilir
     (geometri/kütle/CG/gear/aero ölçekleme) ve atlama nedeni varyant
