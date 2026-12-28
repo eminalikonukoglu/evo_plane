@@ -4,15 +4,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
 
 ## [Unreleased] — W12.6 (2026-12-28, gerçek arıza fiziği + iki motorlu taban + yakıt-duyarlı sentez + kritik altyapı düzeltmeleri)
 
-> **Durum / kapsam:** **KAPI 4 henüz yeniden koşulmadı.** W12.4 bölümündeki D4 r2 + 9001 kaydı
-> ("geçerli KAPI 4 — KALDI") w12-v1 çağında, A1 arıza fiziği düzeltmesi ve W12.5 `w12-v2`
-> öncesi, tek motorlu tabanla üretildiğinden **W12.6'da geçersizdir**; HEAD'in kabul aracı
-> `score_version="w12-v1"` köklerini reddeder (`AcceptanceError`, CLI çıkış 2). A1 sonrası
-> KAPI 1/2/3, ara kapı, D4 ve D4 r2/9000/9001 sonuçlarının tamamı geçersizdir. Yeni koşular
-> `artifacts\w12_*_w126*` altında yapılacak; D4 sonucu ve 9002 son denetimi (**üçüncü kez**)
-> aşağıya eklenecek — **yer tutucu**. Eşikler değişmedi (KAPI 4: performans ≤ −%5 + GA üst < 0,
-> güvenlik %97/100, birlikte tasarım, tekrarlanabilirlik; KAPI 3 %50; ara kapı 38/40); sürüm
-> 0.20.0, README düzeltmeleri ve `main` birleştirmesi yok. Ayrıntı: `docs/w12_6_duzeltme_raporu.md`.
+> **Durum / kapsam:** **W12.6 doğrulama koşuları: KAPI 3 seed 47 KALDI (güvenlik 1/20 = %5,0 <
+> %50), KAPI 1 tazelemesi DEFAULT AP ile 35/40 (KALDI) → D4/9002 başlatılmadı; KAPI 4 yeniden
+> koşulmadı.** W12.4 bölümündeki D4 r2 + 9001 kaydı ("geçerli KAPI 4 — KALDI") w12-v1 çağında,
+> A1 arıza fiziği düzeltmesi ve W12.5 `w12-v2` öncesi, tek motorlu tabanla üretildiğinden
+> **W12.6'da geçersizdir**; HEAD'in kabul aracı `score_version="w12-v1"` köklerini reddeder
+> (`AcceptanceError`, CLI çıkış 2). A1 sonrası KAPI 1/2/3, ara kapı, D4 ve D4 r2/9000/9001
+> sonuçlarının tamamı geçersizdir. Yeni koşular `artifacts\w12_*_w126*` altındadır (§ Doğrulama
+> koşuları). Eşikler değişmedi (KAPI 4: performans ≤ −%5 + GA üst < 0, güvenlik %97/100, birlikte
+> tasarım, tekrarlanabilirlik; KAPI 3 %50; ara kapı 38/40); sürüm 0.20.0, README düzeltmeleri ve
+> `main` birleştirmesi yok. Ayrıntı: `docs/w12_6_duzeltme_raporu.md`.
 
 ### Fixed
 - **A1 — twin modda motor ve CG arızaları artık gerçekten uygulanıyor (`runner_jsbsim/flight.py`):**
@@ -152,15 +153,27 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
   (sürüm kapanışı), `px4_sitl` test kapsamı, bazı test işaretleri/`slow` etiketi, atıl artifact
   temizliği.
 
-### KAPI 4 / D4 (W12.6) — yer tutucu
-- **Durum:** A1–A7 tamamlandı (A2 finali `85b66aa`); sıradaki adım D4/9002 — koşular koordinatörde,
-  henüz başlatılmadı.
-- **KAPI 3 (seed 47, w12-v2, `artifacts\w12_gate3_seed47_w126`):** BEKLENİYOR — yeniden koşulmadı.
-- **D4 2×20 nesil (`artifacts\w12_gate4_w126_s43`, `artifacts\w12_gate4_w126_s44`):** BEKLENİYOR
-  — yeniden koşulmadı.
-- **Son denetim (taze tohum 9002, **üçüncü kez**; 9000/9001 geçersiz):** BEKLENİYOR. Sonuç
-  gelince bu bölüme sayılar ve "son denetim üçüncü kez koşuldu" notu eklenecek; eşikler aynen
-  korunacak.
+### Doğrulama koşuları (W12.6) — KAPI 3 KALDI; D4 / KAPI 4 başlatılmadı
+- **Durum:** A1–A7 tamamlandı (A2 finali `85b66aa`, tam paket `fef5619`). Doğrulama: **KAPI 3
+  (seed 47, w12-v2, `artifacts\w12_gate3_seed47_w126`) KALDI — güvenlik geçen finalist 1/20 =
+  %5,0 < %50** (5/5 nesil, 0 hata, 2328/2328 uçuş, 21 farklı gövde → diğer satırlar geçti; terfi
+  yok; finalist uçuşları 301/400 tam; 99 başarısız: flap_gear@approach 21, none@cruise 15,
+  engine@climb 14, sensor_noise@approach 8, …; vetolar: inis_g_ihlali 18, hard_landing_artisi 16,
+  temas_hizi_hatasi 9, crash_artisi 5). Tanı: taban gövde için sentezlenen tek AP (A2 sıcak
+  başlangıç) dürüst arıza senaryolarında CMA mutasyonlu aday gövdelerde taşınmıyor; d33 AP'leriyle
+  karşı-olgu 4/20 = %20, yarım adım aday 13–17/20 tam — hiçbiri güvenli değil. Plan kuralı
+  ("bir kapı geçilmeden sonraki dalga başlamaz") gereği **D4 (20 nesil × 2 tohum) ve 9002 son
+  denetimi başlatılmadı**; eşikler gevşetilmedi.
+- **KAPI 1 tazelemesi (`artifacts\w12_gate1_w126\gate.json`, example 2×76000, DEFAULT AP, 44+145):**
+  gate **35/40 (%87,5) < 38 → KALDI** (m44-000003 cg_shift GA, m44-000012 sensor_noise HL 3,5165,
+  m145-000003 cg_shift GA, m145-000006 engine GA, m145-000019 cg_shift HL 3,0703); continuity 1
+  (≤1), symmetry %0, static-thrust 151 978,55 N / 152 000 = 0,999859 → GEÇTİ; tam paket
+  **2182 passed** (788,99 s). Sentezli AP ile "sağlam taban" (KAPI 2) 5/5 tohum: 40/39/39/40/40.
+- **KAPI 2 tazelemesi:** 18,6 m kanat sondası (2×76000 + A2 sentez, seed 5): sentezli **17/20**
+  (3 float, 0 failure; |td| medyan 2,49 kt) ≥ 15/20; DEFAULT AP 6/20. `w12_6_ap_validation`:
+  −%2 hedefiyle 0/5 KALDI, −%0,5 geliştirme eşiğiyle 5/5 GEÇTİ (yakıt −%0,57…−%0,87).
+- **D4 2×20 nesil (`artifacts\w12_gate4_w126_s43`, `artifacts\w12_gate4_w126_s44`) ve son denetim
+  (taze tohum 9002 — üçüncü kez):** başlatılmadı (KAPI 3 KALDI); eşikler aynen korunuyor.
 
 ## [Unreleased] — W12.5 (2026-12-28, sabit rota yakıtı ve koşu sağlamlığı)
 

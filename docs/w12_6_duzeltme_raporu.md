@@ -3,14 +3,13 @@
 Tarih: 2026-12-28 · Dal: `w12-onarim` · Taban: `9e73240` (A1 + A3 + A4 + A6) + `d067678` (A3 ek2
 iki motorlu taban 2×76000 N + A5 2. tur) + `85b66aa` (A2 yakıt-duyarlı sentez finali); A4 test
 pin güncellemeleri 4. turda
-Rol: **A5** (doküman / entegrasyon) · Durum: **A1–A7 tamamlandı; D4/9002 beklemede — KAPI 4 henüz
-yeniden koşulmadı.** W12.4/D4 r2 + 9001 kaydı **w12-v1 çağında, A1 arıza fiziği düzeltmesi ve
-W12.5 `w12-v2` ölçütü öncesi, tek motorlu tabanla** üretildiğinden geçersizdir; yeni geçerli
-KAPI 4 W12.6 D4 koşuları (`artifacts\w12_gate4_w126_s43`, `artifacts\w12_gate4_w126_s44`) ve son
-denetim **9002** (üçüncü kez) sonrası bu raporun §6'sına eklenecek — **yer tutucu**. Eşikler
-değiştirilmedi (KAPI 4: performans ≤ −%5 + GA üst < 0, güvenlik %97/100, birlikte tasarım,
-tekrarlanabilirlik; KAPI 3 %50; ara kapı 38/40); sürüm 0.20.0, README iddia düzeltmeleri ve
-`main`'e birleştirme yapılmadı.
+Rol: **A5** (doküman / entegrasyon) · Durum: **A1–A7 tamamlandı; doğrulama koşuları yapıldı
+(§6): KAPI 3 seed 47 (w12-v2) güvenlik satırında KALDI (1/20 = %5,0 < %50), KAPI 1 tazelemesi
+DEFAULT AP ile 35/40 (KALDI) → D4/9002 başlatılmadı, KAPI 4 yeniden koşulmadı.** W12.4/D4 r2 +
+9001 kaydı **w12-v1 çağında, A1 arıza fiziği düzeltmesi ve W12.5 `w12-v2` ölçütü öncesi, tek
+motorlu tabanla** üretildiğinden geçersizdir. Eşikler değiştirilmedi (KAPI 4: performans ≤ −%5 +
+GA üst < 0, güvenlik %97/100, birlikte tasarım, tekrarlanabilirlik; KAPI 3 %50; ara kapı 38/40);
+sürüm 0.20.0, README iddia düzeltmeleri ve `main`'e birleştirme yapılmadı.
 
 > **W12.6 notu (kapsam):** Bu turda üretilen/revize edilen dokümanlar:
 > `docs/w12_6_duzeltme_raporu.md` (bu dosya), `docs/w12_d4_raporu.md` (W12.5 kapsam/geçersizlik
@@ -211,10 +210,14 @@ kapatıldı (README hariç — sürüm kapanışı).
   `runner_jsbsim/README.md`, `scripts/README.md`, `engine/README.md`, `admin/README.md`,
   `docs/w6_queue_admin_report.md`, `plan.md`.
 
-## 6. D4 / KAPI 4 — yer tutucu (henüz yeniden koşulmadı)
+## 6. W12.6 doğrulama koşuları — KAPI 3 KALDI; D4 / KAPI 4 başlatılmadı
 
-**Durum:** A1–A7 tamamlandı (A2 finali `85b66aa`); sıradaki adım D4/9002 — koşular koordinatörde,
-henüz başlatılmadı.
+**Durum (2026-12-28):** A1–A7 tamamlandı (A2 finali `85b66aa`, tam paket `fef5619`). Doğrulama
+koşuları yapıldı: KAPI 1 tazelemesi DEFAULT AP ile **35/40 (KALDI)**, KAPI 2 satırları geçti,
+**KAPI 3 seed 47 (w12-v2) güvenlik satırında KALDI: güvenlik geçen finalist 1/20 = %5,0 < %50**.
+Plan kuralı ("bir kapı geçilmeden sonraki dalga başlamaz") gereği **D4 (20 nesil × 2 tohum) ve
+9002 son denetimi başlatılmadı**; eşikler değiştirilmedi; sürüm 0.20.0, README düzeltmeleri ve
+`main` birleştirmesi yapılmadı.
 
 **Eşikler değiştirilmedi:** KAPI 4 performans `fuel_rel_delta ≤ −%0,05` + GA üst < 0; güvenlik
 `full_rate ≥ %97/100` + `evaluate_safety.ok`; birlikte tasarım şampiyon < `champion_airframe_only`
@@ -227,21 +230,54 @@ tutmadı (bkz. §4), −%0,5 geliştirme eşiği 5/5 geçti; KAPI 4 eşiği (−
 `artifacts/w12_gate4_seed44_r2`, 9000/9001 denetimleri — w12-v1 + A1 öncesi fizik + tek motor;
 kabul aracı w12-v1 köklerini reddeder (CLI çıkış 2).
 
-**Yeni koşular (önerilen kökler, `artifacts\w12_*_w126*`):**
-- KAPI 3: `python -m orchestrator.cli run-gens --strategy w12 --n 5 --count 20 --seed 47 --root artifacts\w12_gate3_seed47_w126 --max-minutes 0`
-- D4 1. evrim: `... --n 20 --count 20 --seed 43 --root artifacts\w12_gate4_w126_s43 --max-minutes 0`
-- D4 2. evrim: `... --n 20 --count 20 --seed 44 --root artifacts\w12_gate4_w126_s44 --max-minutes 0`
-- Son denetim (**9002 — üçüncü kez**; raporda açıkça "son denetim üçüncü kez koşuldu (9000, 9001, 9002)" yazılacak):
-  `python scripts\w12_acceptance.py --run-root artifacts\w12_gate4_w126_s43 --second-run-root artifacts\w12_gate4_w126_s44 --seed 9002 --count 100 --workers 24 --json artifacts\w12_gate4_w126_s43\w12_acceptance.json`
+**W12.6 koşu sonuçları (`artifacts\w12_*_w126*`):**
+
+- **KAPI 1 tazelemesi** (`artifacts/w12_gate1_w126/gate.json`, `--mode all`, example = 2×76000,
+  DEFAULT AP, 44+145, 48,67 s): gate **35/40 (%87,5) < 38 → KALDI** (seed 44: 18/20 —
+  `m44-000003` cg_shift@climb goaround_abort, `m44-000012` sensor_noise@takeoff HL 3,5165;
+  seed 145: 17/20 — `m145-000003` cg_shift@landing GA, `m145-000006` engine@takeoff GA,
+  `m145-000019` cg_shift@climb HL 3,0703). continuity 450↔449: fark 1 (≤1) → GEÇTİ;
+  symmetry %0,0000 → GEÇTİ; static-thrust 151 978,55 N / 152 000 = 0,999859 → GEÇTİ;
+  tam paket **2182 passed** (788,99 s) → GEÇTİ. **Dürüst not:** W12.1'deki 39/40 (1×129000,
+  arıza maskeli) geçersizdir; A1 dürüst arıza fiziğiyle DEFAULT AP 2×76000 tabanda 35/40;
+  "Sentez, sağlam taban ≥38/40" (KAPI 2) satırı 5/5 tohumla (40/39/39/40/40) geçer.
+- **KAPI 2 tazelemesi:** sentezli AP 5 tohum (1040–1044) 44+145: 40/39/39/40/40 → 5/5 ≥ 38/40
+  GEÇTİ; resmî rota yakıtı DEFAULT'a göre −%0,57…−%0,87 (5/5 < 0); `w12_6_ap_validation` −%2
+  hedefiyle 0/5 KALDI (geliştirme hedefi), −%0,5 eşiğiyle 5/5 GEÇTİ. 18,6 m kanat sondası
+  (2×76000 + A2 sentez, seed 5, havuz 1005): sentezli **17/20** (3 `no_touchdown_float`,
+  0 failure; |td| medyan 2,49 kt) ≥ 15/20 GEÇTİ; DEFAULT AP 6/20.
+- **KAPI 3** (seed 47, 5 nesil, w12-v2, `artifacts/w12_gate3_seed47_w126`, 2805 s, 0 hata):
+  5/5 nesil, `errors=[]`, **2328/2328 uçuş**, **21 farklı gövde** → bu satırlar GEÇTİ;
+  **güvenlik geçen finalist 1/20 = %5,0 < %50 → KALDI** (d33 12/20 = %60, A1 öncesi ve arızalar
+  ikiz modda maskeliydi). Finalist değerlendirme uçuşları 301/400 tam (%75,3); 99 başarısız:
+  flap_gear@approach 21, none@cruise 15, engine@climb 14, sensor_noise@approach 8,
+  flap_gear@landing 7, engine@takeoff 6, cg_shift@cruise 5, engine@cruise 4, engine@approach 4,
+  diğer 15; vetolar: inis_g_ihlali 18, hard_landing_artisi 16, temas_hizi_hatasi 9, crash_artisi 5.
+  Terfi yok (şampiyon gen 0 tabanı 6400 kg, `cb3cd636aed5…`); gen 3'te `g003-c06` eval 20/20 +
+  yakıt −%3,83 ile `promising` oldu, 250'lik onay havuzunda `hard_landing_artisi` (3 vs 2;
+  izin 2,5) + `inis_g_ihlali` (p90 3,2577 > 3,0) → `held`.
+  **Tanı:** taban gövde için sentezlenen tek AP (A2 sıcak başlangıç: `low_speed_thr_kp=0`,
+  `p4_margin 15/15`, `sb_off=200`, `xtk 0,40` …) dürüst arıza senaryolarında (engine@climb/takeoff/
+  cruise, flap_gear@approach, cg_shift, sensor_noise) CMA ile mutasyona uğramış aday gövdelerde
+  taşınmıyor. Aday gövdesi g000-c12 + AP 1040 (eval 1520): yeni AP 15/20; `low_speed_thr_kp=0,03`
+  → 18/20; `p4_margin 170/215` → 18/20; eski d33 AP'si 17/20 (kalan 3 engine HL 3,35–3,45);
+  d33 AP'leriyle karşı-olgu (20 finalist, aynı havuzlar): 4/20 = %20; yarım adım aday gövde
+  (×0,5 delta, 4 finalist): 13–17/20 tam, hiçbiri güvenli değil. Yani A2'nin AP'si geri alınsa
+  bile KAPI 3 güvenlik satırı bu tabanla geçmiyor.
+- **KAPI 4 / D4:** başlatılmadı (KAPI 3 KALDI). D4 komutları (yeni bir plan kararı olmadan
+  koşulmaz; 9002 son denetimi yalnız bir kez kullanılabilir): `artifacts\w12_gate4_w126_s43` ve
+  `artifacts\w12_gate4_w126_s44` (`run-gens --strategy w12 --n 20 --count 20 --seed 43|44`),
+  ardından `scripts\w12_acceptance.py --run-root artifacts\w12_gate4_w126_s43 --second-run-root
+  artifacts\w12_gate4_w126_s44 --seed 9002 --count 100 --workers 24` (üçüncü kez notu).
 
 | Ölçüt | W12.6 ölçümü | Durum |
 |---|---|---|
-| KAPI 3 (seed 47, w12-v2) | **BEKLENİYOR** | yer tutucu |
-| KAPI 4 güvenlik | **BEKLENİYOR** | yer tutucu |
-| KAPI 4 performans | **BEKLENİYOR** | yer tutucu |
-| KAPI 4 birlikte tasarım | **BEKLENİYOR** | yer tutucu |
-| KAPI 4 tekrarlanabilirlik | **BEKLENİYOR** | yer tutucu |
-| KAPI 4 kapısı | **BEKLENİYOR — henüz yeniden koşulmadı** | yer tutucu |
+| KAPI 1 taban (44+145, DEFAULT AP) | 35/40 (%87,5) | **KALDI** (eşik 38/40; sentezli AP ile 5/5 ≥ 38/40) |
+| KAPI 1 continuity / symmetry / static-thrust / testler | 1 / %0 / 0,999859 / 2182 passed | GEÇTİ |
+| KAPI 2 sentez (5 tohum) / kanat 18,6 m / temas hızı | 40/39/39/40/40 / 17/20 / medyan 2,5–8,3 kt | GEÇTİ |
+| KAPI 3 (seed 47, w12-v2) | 5/5 nesil, 0 hata, 2328 uçuş, 21 gövde; **güvenlik 1/20 = %5** | **KALDI** |
+| KAPI 4 güvenlik / performans / birlikte tasarım / tekrarlanabilirlik | **başlatılmadı** (KAPI 3 KALDI) | — |
+| KAPI 4 kapısı | **başlatılmadı — yeniden koşulmadı** | — |
 
 ## 7. Dürüst notlar / riskler
 
