@@ -211,8 +211,9 @@ def test_legacy_unchanged_by_inert_extra_fields_and_inactive_new_fields() -> Non
 
 def test_parse_energy_guidance_defaults_and_invalid_fields_ignored() -> None:
     # W12.2: düşük-hız itki desteği (low_speed_thr_kp, low_speed_thr_margin_kt)
-    # eklendi → 35 → 37 anahtar.
-    assert len(_EG_DEFAULTS) == 37
+    # eklendi → 35 → 37 anahtar. W12.6: tırmanış hız koruması, yerde rudder ve
+    # enine-iz yatış tavanı (opt-in; varsayılanlar eski davranışı korur) → 41.
+    assert len(_EG_DEFAULTS) == 41
     assert _EG_DEFAULTS["p5_speed_margin_kt"] == pytest.approx(20.0)
     assert _EG_DEFAULTS["flare_sink_fps"] == pytest.approx(7.0)
     assert _EG_DEFAULTS["flare_td_sink_fps"] == pytest.approx(2.0)
@@ -221,6 +222,11 @@ def test_parse_energy_guidance_defaults_and_invalid_fields_ignored() -> None:
     assert _EG_DEFAULTS["flare_hold_agl_ft"] == pytest.approx(0.0)
     assert _EG_DEFAULTS["low_speed_thr_kp"] == pytest.approx(0.03)
     assert _EG_DEFAULTS["low_speed_thr_margin_kt"] == pytest.approx(20.0)
+    # W12.6 yeni anahtarlar: opt-in korumalar 0 = kapalı; xtk tavanı 0.20 = eski sabit.
+    assert _EG_DEFAULTS["climb_speed_guard_kt"] == pytest.approx(0.0)
+    assert _EG_DEFAULTS["climb_speed_guard_theta_max_rad"] == pytest.approx(0.05)
+    assert _EG_DEFAULTS["ground_rudder_kt"] == pytest.approx(0.0)
+    assert _EG_DEFAULTS["xtk_bank_limit_rad"] == pytest.approx(0.20)
     assert _parse_energy_guidance(None) is None
     assert _parse_energy_guidance("w12") is None
     assert _parse_energy_guidance({"mode": "eski"}) is None
@@ -247,6 +253,52 @@ def test_parse_energy_guidance_defaults_and_invalid_fields_ignored() -> None:
 
 
 # ------------------------------------------------------------------ enerji yönlendirmesi
+
+
+def test_xtk_bank_limit_rad_widens_cross_track_roll_cap() -> None:
+    """W12.6: ``xtk_bank_limit_rad`` 0.20 (varsayılan) eski davranış; 0.40 ile enine-iz yatış tavanı genişler."""
+    base = _twin()
+    eg = _twin(energy_guidance={"mode": "w12"})
+    wide = _twin(energy_guidance={"mode": "w12", "xtk_bank_limit_rad": 0.40})
+    # Büyük enine-iz hatasında (cross ±500 m) xtk PD doygunlaşır ve tavan devreye girer.
+    for cross, expected_sign in ((-500.0, 1.0), (500.0, -1.0)):
+        base_out = base._roll_setpoint(0.0, False, 0.01, 0.0, cross_m=cross, cross_rate=0.0)
+        eg_out = eg._roll_setpoint(0.0, False, 0.01, 0.0, cross_m=cross, cross_rate=0.0)
+        wide_out = wide._roll_setpoint(0.0, False, 0.01, 0.0, cross_m=cross, cross_rate=0.0)
+        assert base_out == pytest.approx(expected_sign * 0.20)
+        assert eg_out == pytest.approx(base_out)  # varsayılan 0.20 → eski davranış
+        assert wide_out == pytest.approx(expected_sign * 0.40)
+        assert abs(wide_out) > abs(eg_out)
+    # Küçük enine-iz hatasında (20 m) xtk doygun değil → iki tanım aynı sonuç.
+    small_eg = eg._roll_setpoint(0.0, False, 0.01, 0.0, cross_m=20.0, cross_rate=0.0)
+    small_wide = wide._roll_setpoint(0.0, False, 0.01, 0.0, cross_m=20.0, cross_rate=0.0)
+    assert small_eg == pytest.approx(small_wide)
+    assert abs(small_eg) < 0.20
+    # Açıkça 0.10 verilirse tavan daralır (max(_XTK_BANK_LIMIT, değer) = 0.20 tabanı korunur).
+    tight = _twin(energy_guidance={"mode": "w12", "xtk_bank_limit_rad": 0.10})
+    tight_out = tight._roll_setpoint(0.0, False, 0.01, 0.0, cross_m=-500.0, cross_rate=0.0)
+    assert tight_out == pytest.approx(0.20)
+
+
+def test_climb_speed_guard_opt_in_and_default_off() -> None:
+    """W12.6: ``climb_speed_guard_kt`` 0 = kapalı (eski davranış); >0 düşük hızda pitch üst sınırı uygular."""
+    base = _twin()
+    eg = _twin(energy_guidance={"mode": "w12"})
+    guard = _twin(energy_guidance={"mode": "w12", "climb_speed_guard_kt": 180.0})
+    # Faz 1 tırmanış, AGL 3000 ft: hız eşiğin (180 kt) altındayken guard pitch'i 0.05 rad'a sınırlar.
+    for vc_kt in (100.0, 140.0, 170.0):
+        vc = vc_kt * KT2FPS
+        base_out = base._pitch_setpoint(1, 5000.0, 3000.0, vc, 0.0, False)
+        eg_out = eg._pitch_setpoint(1, 5000.0, 3000.0, vc, 0.0, False)
+        guard_out = guard._pitch_setpoint(1, 5000.0, 3000.0, vc, 0.0, False)
+        assert guard_out == pytest.approx(_EG_DEFAULTS["climb_speed_guard_theta_max_rad"])
+        assert guard_out < eg_out == pytest.approx(base_out)
+    # Eşik üstünde (200 kt > 180 kt) guard devrede değil → eg ile aynı.
+    vc_high = 200.0 * KT2FPS
+    eg_high = eg._pitch_setpoint(1, 5000.0, 3000.0, vc_high, 0.0, False)
+    guard_high = guard._pitch_setpoint(1, 5000.0, 3000.0, vc_high, 0.0, False)
+    assert guard_high == pytest.approx(eg_high)
+    assert guard_high > _EG_DEFAULTS["climb_speed_guard_theta_max_rad"]
 
 
 def test_eg_vmax_kt_phase_margins_and_agl_blend() -> None:

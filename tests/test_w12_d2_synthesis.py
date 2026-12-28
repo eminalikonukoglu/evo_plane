@@ -3,25 +3,28 @@
 Kapsam:
 
 * hızlı birim testleri (sahte tam görev ``flight_fn`` / ``linearize_aircraft``):
-  çıktı şekli/şema/anahtarlar, determinizm, W12.2 tam görev bütçesi
-  (``FLIGHT_CALL_BUDGET = 240`` uçuş çağrısı; aşama 1 arama + onarım + LQR
+  çıktı şekli/şema/anahtarlar, determinizm, W12.6 tam görev bütçesi
+  (``FLIGHT_CALL_BUDGET = 360`` uçuş çağrısı; aşama 1 arama + onarım payı + LQR
   değerlendirmesi; ``segment_calls == 0``), 10 senaryoluk tam görev ayar havuzu
-  kimlikleri (``_tuning_pool(seed)`` liste; seed 0/3/5/1040–1044), yapı araması
-  (``loop_search``: base + 7 güvenli alternatif = 8 aday; seçilen yapı ve
-  ``loop_gains``), koordinat inişi / enerji adımları, LQR seçim kuralı (iyi
-  LQR → ``lqr``; kötü LQR → ``structured``; kararsız modelde LQR marjı düşer
-  ama yapısal otopilot marjları geçer → ``structured`` seçilir, ``ok=True``),
-  marj blokları (``margins`` seçilen yöntemin; ``stage1_margins`` structured +
+  kimlikleri (``_tuning_pool(seed)`` liste; seed 0/3/5/1040–1044; W12.6
+  ``gear_up_landing`` sınıfı garanti), yapı araması (``loop_search``: base + 7
+  güvenli alternatif = 8 aday; seçilen yapı ve ``loop_gains``), sıcak başlangıç
+  (``_EG_START`` / ``_GAIN_START``; EG 41 anahtar, ``ENERGY_PARAMS`` 24),
+  koordinat inişi / enerji adımları, LQR seçim kuralı (iyi LQR → ``lqr``;
+  kötü LQR → ``structured``; kararsız modelde LQR marjı düşer ama yapısal
+  otopilot marjları geçer → ``structured`` seçilir, ``ok=True``), marj blokları
+  (``margins`` seçilen yöntemin; ``stage1_margins`` structured +
   ``stage2_margins`` LQR ayrı), ``_structured_point_margins`` /
   ``_repair_structured_gains`` (gaz kanalı PM < 45° → onarım), doğrusallaştırma
-  hattı (5 nokta, kısmi nokta hatası), ``weights`` doğrulama,
-  ``_segment_score`` / ``_flight_score`` (sınıf cezaları + G payı 2,5/3,0 +
-  doğrusal alanlar; ``no_touchdown`` alias) / ``_merge_weights``,
+  hattı (5 nokta, kısmi nokta hatası), ``weights`` doğrulama (``fuel_route_kg``
+  0.10; ``fuel_per_nm_kg`` 0.0), ``_segment_score`` / ``_flight_score`` (sınıf
+  cezaları + G payı 2,5/3,0 + doğrusal alanlar; ``no_touchdown`` alias) /
+  ``_merge_weights``,
 * ``@pytest.mark.sim`` gerçek ``linearize_aircraft`` ile 1 nokta marj testi
   (GM ≥ 6 dB, PM ≥ 45°) + yapısal otopilot marjı (``fw_throttle_kp=0.002`` →
   gaz PM ≥ 45°),
 * ``@pytest.mark.slow`` + ``@pytest.mark.sim`` gerçek ``synthesize_autopilot``
-  (varsayılan uçak, seed=0; W12.2 ~340–420 s, timeout <900 s) — yalnız
+  (varsayılan uçak, seed=0; W12.6 ~5–7 dk, timeout <900 s) — yalnız
   ``-m slow`` ya da açık seçimle.
 """
 
@@ -36,6 +39,13 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from px4_twin.synthesis import (
+    _DEFAULT_FLIGHT_WORKERS,
+    _EG_BOUNDS,
+    _EG_START,
+    _GAIN_START,
+    _PARAM_BOUNDS,
+    _POOL_FEATURE_WEIGHTS,
+    _SOURCE_POOL_SEEDS,
     DEFAULT_WEIGHTS,
     ENERGY_PARAMS,
     FLIGHT_CALL_BUDGET,
@@ -56,6 +66,8 @@ from px4_twin.synthesis import (
     _repair_structured_gains,
     _scenario_seed,
     _segment_score,
+    _start_eg,
+    _start_gains,
     _structured_margins,
     _structured_point_margins,
     _tuning_pool,
@@ -233,10 +245,13 @@ def _autopilot_schema_errors(definition: dict[str, Any]) -> list[str]:
 
 
 def test_constants_and_defaults() -> None:
-    # W12.2: yeni tam görev sentezi — çağrı bütçesi FLIGHT_CALL_BUDGET 240,
-    # havuz 10 senaryo; SEGMENT_CALL_BUDGET 108 yalnız geriye uyum (kullanılmaz).
+    # W12.6: yakıt-duyarlı + arıza-dayanıklı sentez — çağrı bütçesi 360, havuz 10
+    # senaryo, tek kaynak tohumu (_SOURCE_POOL_SEEDS=1), 10 varsayılan uçuş işçisi;
+    # SEGMENT_CALL_BUDGET 108 yalnız geriye uyum (kullanılmaz).
     assert SEGMENT_CALL_BUDGET == 108
-    assert FLIGHT_CALL_BUDGET == 240
+    assert FLIGHT_CALL_BUDGET == 360
+    assert _DEFAULT_FLIGHT_WORKERS == 10
+    assert _SOURCE_POOL_SEEDS == 1
     assert TUNING_POOL_SIZE == 10
     assert MARGIN_GM_MIN_DB == 6.0 and MARGIN_PM_MIN_DEG == 45.0
     assert HARD_LANDING_MAX_G == pytest.approx(3.0)
@@ -254,31 +269,38 @@ def test_constants_and_defaults() -> None:
         "low_alt_guard+flare_hddot+speed_accel",
     )
     assert len(LOOP_CANDIDATES) == 8 and LOOP_CANDIDATES[0] == "base"
-    # W12.2: ENERGY_PARAMS 13 → 15 (low_speed_thr_kp, low_speed_thr_margin_kt).
-    assert len(ENERGY_PARAMS) == 15 and len(set(ENERGY_PARAMS)) == 15
-    for key in (
-        "flare_td_sink_fps",
-        "p5_speed_margin_kt",
-        "low_speed_thr_kp",
-        "low_speed_thr_margin_kt",
-        "flare_sched_agl_ft",
-        "flare_sched_agl_lo_ft",
-        "flare_sink_fps",
-        "flare_engage_agl_ft",
-        "flare_hold_kp",
-        "flare_hold_ki",
-    ):
-        assert key in ENERGY_PARAMS, key
-    # Enerji parametreleri controller varsayılanlarında tanımlı.
+    # W12.6: ENERGY_PARAMS 15 → 24 (yakıt-duyarlı/arıza-fazı EG parametreleri).
+    assert len(ENERGY_PARAMS) == 24 and len(set(ENERGY_PARAMS)) == 24
+    assert ENERGY_PARAMS == (
+        "p3_theta_min_rad", "low_speed_thr_kp", "p4_margin_lo_kt", "p4_margin_hi_kt",
+        "sb_off_kt", "p5_flat_theta_min_rad", "p4_theta_min_rad", "p5_theta_min_rad",
+        "speed_cap_max_rad", "flare_td_sink_fps", "flare_sched_agl_ft",
+        "flare_sched_agl_lo_ft", "flare_sink_fps", "sb_margin_kt",
+        "p3_speed_margin_kt", "p5_speed_margin_kt", "flare_engage_agl_ft",
+        "flare_hold_kp", "flare_hold_ki", "flare_hold_margin_kt",
+        "low_speed_thr_margin_kt", "p5_theta_max_rad", "xtk_bank_limit_rad",
+        "climb_speed_guard_kt",
+    )
+    # Enerji parametreleri controller varsayılanlarında tanımlı; EG_DEFAULTS 41 anahtar.
     from px4_twin.controller import _EG_DEFAULTS, _LOOP_PARAM_DEFAULTS
 
+    assert len(_EG_DEFAULTS) == 41
     for key in ENERGY_PARAMS:
         assert key in _EG_DEFAULTS
+    assert set(_EG_BOUNDS) == set(ENERGY_PARAMS)
+    assert _EG_BOUNDS["p3_theta_min_rad"] == pytest.approx((-0.35, -0.05, 0.30))
+    assert _EG_BOUNDS["low_speed_thr_kp"] == pytest.approx((0.0, 0.03, 0.03))
+    assert _EG_BOUNDS["xtk_bank_limit_rad"] == pytest.approx((0.20, 0.60, 0.20))
+    assert _EG_BOUNDS["climb_speed_guard_kt"] == pytest.approx((0.0, 300.0, 120.0))
+    assert _EG_BOUNDS["p5_theta_max_rad"] == pytest.approx((0.04, 0.22, 0.04))
+    # Yapısal kazanç sınırları: fw_throttle_ki alt sınırı 0.0002 → 0.0001 (sıcak başlangıç uyumu).
+    assert _PARAM_BOUNDS["fw_throttle_ki"] == pytest.approx((0.0001, 0.0008, 0.0001))
     assert set(LOOP_PARAMS) == set(_LOOP_PARAM_DEFAULTS)
     assert len(LINEAR_POINTS) == 5
     assert LINEAR_POINTS[0] == {"alt_ft": 8000.0, "vc_kt": 300.0}
     assert LINEAR_POINTS[-1] == {"alt_ft": 500.0, "vc_kt": 160.0}
-    # W12.2 tam görev amaç ağırlıkları (sınıf cezaları + G payı + doğrusal alanlar).
+    # W12.6 tam görev amaç ağırlıkları (sınıf cezaları + G payı + doğrusal alanlar;
+    # fuel_route_kg 0.10 sabit-rota yakıtı, fuel_per_nm_kg 0.0 kapalı; izleme ağırlıkları).
     assert set(DEFAULT_WEIGHTS) == {
         "td_speed_error_kt",
         "sink_rate_ms",
@@ -294,6 +316,7 @@ def test_constants_and_defaults() -> None:
         "no_touchdown_float",
         "other_failure",
         "fuel_per_nm_kg",
+        "fuel_route_kg",
     }
     assert DEFAULT_WEIGHTS["hard_landing"] == pytest.approx(40.0)
     assert DEFAULT_WEIGHTS["outcome_fail"] == pytest.approx(100.0)
@@ -304,6 +327,56 @@ def test_constants_and_defaults() -> None:
     assert DEFAULT_WEIGHTS["g_margin"] == pytest.approx(4.0)
     assert DEFAULT_WEIGHTS["g_excess"] == pytest.approx(20.0)
     assert DEFAULT_WEIGHTS["fuel_per_nm_kg"] == pytest.approx(0.0)
+    assert DEFAULT_WEIGHTS["fuel_route_kg"] == pytest.approx(0.10)
+    assert DEFAULT_WEIGHTS["speed_track_rms_kt"] == pytest.approx(0.005)
+    assert DEFAULT_WEIGHTS["alt_track_rms_ft"] == pytest.approx(0.00012)
+    assert DEFAULT_WEIGHTS["td_speed_error_kt"] == pytest.approx(0.20)
+    assert DEFAULT_WEIGHTS["sink_rate_ms"] == pytest.approx(4.0)
+    assert DEFAULT_WEIGHTS["control_saturation_frac"] == pytest.approx(2.0)
+
+
+def test_warm_start_eg_and_gain_values() -> None:
+    """W12.6 sıcak başlangıç: ``_EG_START``/``_GAIN_START`` ve ``_start_eg``/``_start_gains``."""
+    from px4_twin.controller import _EG_DEFAULTS, DEFAULT_GAINS
+
+    assert _EG_START == {
+        "p3_theta_min_rad": -0.05,
+        "low_speed_thr_kp": 0.0,
+        "p4_margin_lo_kt": 15.0,
+        "p4_margin_hi_kt": 15.0,
+        "sb_off_kt": 200.0,
+        "xtk_bank_limit_rad": 0.4,
+    }
+    assert _GAIN_START == {"fw_throttle_kp": 0.0015, "fw_throttle_ki": 0.0001}
+    start_eg = _start_eg()
+    assert set(start_eg) == set(ENERGY_PARAMS)
+    for key in ENERGY_PARAMS:
+        expected = float(_EG_START.get(key, _EG_DEFAULTS[key]))
+        assert start_eg[key] == pytest.approx(expected), key
+    assert start_eg["p3_theta_min_rad"] == pytest.approx(-0.05)
+    assert start_eg["low_speed_thr_kp"] == pytest.approx(0.0)
+    assert start_eg["p4_margin_lo_kt"] == pytest.approx(15.0)
+    assert start_eg["p4_margin_hi_kt"] == pytest.approx(15.0)
+    assert start_eg["sb_off_kt"] == pytest.approx(200.0)
+    assert start_eg["xtk_bank_limit_rad"] == pytest.approx(0.40)  # _EG_DEFAULTS 0.20'den farklı
+    # Kazanç başlangıcı: taban tanım değerleri korunur; _GAIN_START anahtarları sıcak değer alır.
+    base = _base_autopilot()
+    start_gains = _start_gains(base)
+    assert set(start_gains) == set(STRUCTURED_PARAMS)
+    assert start_gains["fw_throttle_kp"] == pytest.approx(0.0015)
+    assert start_gains["fw_throttle_ki"] == pytest.approx(0.0001)
+    for key in STRUCTURED_PARAMS:
+        if key not in _GAIN_START:
+            assert start_gains[key] == pytest.approx(float(base["gains"][key])), key
+    # Girdi mutasyona uğramaz; eksik kazanç sözlüğünde DEFAULT_GAINS'e düşer + sıcak başlangıç.
+    base_after = copy.deepcopy(base)
+    _start_gains(base)
+    assert base == base_after
+    fallback = _start_gains({})
+    assert fallback["fw_throttle_kp"] == pytest.approx(0.0015)
+    assert fallback["fw_throttle_ki"] == pytest.approx(0.0001)
+    assert fallback["fw_pitch_att_kp"] == pytest.approx(float(DEFAULT_GAINS["fw_pitch_att_kp"]))
+    assert set(fallback) == set(STRUCTURED_PARAMS)
 
 
 def test_scenario_seed_mapping_and_tuning_pool_identities() -> None:
@@ -316,15 +389,23 @@ def test_scenario_seed_mapping_and_tuning_pool_identities() -> None:
     # W12.2: _tuning_pool tohumun 20'lik havuzundan seçilen 10 TAM GÖREV senaryosu
     # (deterministik sınıf örtmesi; liste döner, artan havuz indeksi).
     expected_indices = {
-        0: [0, 1, 3, 4, 5, 10, 14, 16, 17, 18],
-        3: [0, 1, 2, 3, 9, 10, 13, 15, 16, 19],
-        5: [0, 3, 4, 6, 7, 11, 13, 16, 18, 19],
-        1040: [0, 1, 2, 3, 4, 14, 15, 16, 17, 18],
-        1041: [0, 2, 4, 5, 6, 7, 10, 12, 15, 18],
-        1042: [0, 3, 5, 9, 11, 12, 14, 15, 17, 19],
-        1043: [0, 1, 3, 5, 6, 8, 9, 12, 14, 19],
-        1044: [0, 2, 3, 4, 5, 6, 9, 10, 15, 19],
+        0: [0, 1, 3, 4, 8, 10, 13, 16, 17, 19],
+        3: [0, 1, 2, 3, 6, 7, 8, 9, 17, 19],
+        5: [0, 3, 4, 5, 7, 8, 14, 16, 17, 18],
+        1040: [0, 1, 2, 3, 6, 7, 15, 16, 17, 18],
+        1041: [0, 1, 3, 5, 6, 7, 8, 10, 12, 14],
+        1042: [0, 1, 2, 3, 6, 9, 12, 14, 17, 19],
+        1043: [0, 3, 5, 8, 9, 10, 12, 13, 17, 19],
+        1044: [0, 1, 2, 3, 5, 8, 10, 15, 16, 18],
     }
+    # W12.6 havuz sınıf ağırlıkları: göbek inisi + ciddi motor arızası fazları öncelikli.
+    assert _POOL_FEATURE_WEIGHTS["gear_up_landing"] == pytest.approx(9.0)
+    assert _POOL_FEATURE_WEIGHTS["engine_severe"] == pytest.approx(5.0)
+    assert _POOL_FEATURE_WEIGHTS["engine_climb_severe"] == pytest.approx(6.0)
+    assert _POOL_FEATURE_WEIGHTS["engine_takeoff_severe"] == pytest.approx(5.0)
+    assert _POOL_FEATURE_WEIGHTS["engine_climb_takeoff_heavy"] == pytest.approx(4.0)
+    assert _POOL_FEATURE_WEIGHTS["engine_degraded_heavy"] == pytest.approx(3.0)
+    assert _POOL_FEATURE_WEIGHTS["flap_gear_landing"] == pytest.approx(1.0)
     for seed, indices in expected_indices.items():
         pool = _tuning_pool(seed)
         assert len(pool) == TUNING_POOL_SIZE == 10
@@ -344,14 +425,19 @@ def test_scenario_seed_mapping_and_tuning_pool_identities() -> None:
         assert all(isinstance(m["cg_offset_m"], float) for m in meta)
         assert all(isinstance(m["wind_kt"], float) and isinstance(m["gust_kt"], float) for m in meta)
         assert all(isinstance(m["shear"], bool) for m in meta)
-    # Sensor_noise üyeleri: seed 5 → 3 kayıt; seed 1003 → 2 kayıt.
+        # W12.6 havuz sınıfı garantisi: her tohumda en az bir gear_up_landing (göbek inisi)
+        # ve en az bir ciddi motor arızası senaryosu seçilir.
+        pool_classes = {cls for m in meta for cls in m["classes"]}
+        assert "gear_up_landing" in pool_classes, seed
+        assert pool_classes & {"engine_severe", "engine_climb_severe", "engine_takeoff_severe"}, seed
+    # Sensor_noise üyeleri: seed 5 → 2 kayıt; seed 1003 → 1 kayıt (W12.6 havuzu).
     meta5 = _pool_scenarios_meta(_tuning_pool(5), 1005)
     assert [m["scenario_id"] for m in meta5 if m["sensor_noise"]] == [
-        "m1005-000004", "m1005-000018", "m1005-000019",
+        "m1005-000004", "m1005-000018",
     ]
     meta3 = _pool_scenarios_meta(_tuning_pool(3), 1003)
     assert [m["scenario_id"] for m in meta3 if m["sensor_noise"]] == [
-        "m1003-000009", "m1003-000016",
+        "m1003-000009",
     ]
     assert all("m1003-900003" != m["scenario_id"] for m in meta3)
     assert all(m["cloned"] is False for m in meta3)
@@ -436,8 +522,9 @@ def test_segment_score_penalties_and_extra_weight() -> None:
         "crashed": False,
         "go_around": False,
     }
-    # 0.2·4 + 4·1 + 0.02·10 + 0.0005·100 + 2·0.1 = 0.8 + 4 + 0.2 + 0.05 + 0.2.
-    base_score = 0.2 * 4.0 + 4.0 + 0.02 * 10.0 + 0.0005 * 100.0 + 2.0 * 0.1
+    # W12.6 ağırlıkları: 0.2·4 + 4·1 + 0.005·10 + 0.00012·100 + 2·0.1
+    # = 0.8 + 4 + 0.05 + 0.012 + 0.2.
+    base_score = 0.2 * 4.0 + 4.0 + 0.005 * 10.0 + 0.00012 * 100.0 + 2.0 * 0.1
     score, ok = _segment_score(good, weights)
     assert ok is True
     assert score == pytest.approx(base_score)
@@ -496,13 +583,52 @@ def test_segment_score_penalties_and_extra_weight() -> None:
     rich = {**good, "fuel_per_nm_kg": 1.5}
     score_custom, _ = _segment_score(rich, custom)
     assert score_custom == pytest.approx(
-        4.0 * 1.0 + 0.02 * 10.0 + 0.0005 * 100.0 + 2.0 * 0.1 + 2.0 * 1.5
+        4.0 * 1.0 + 0.005 * 10.0 + 0.00012 * 100.0 + 2.0 * 0.1 + 2.0 * 1.5
     )
     # no_touchdown eski anahtarı no_touchdown_float cezasını değiştirir.
     alias_w = _merge_weights({"no_touchdown": 5.0})
     assert _segment_score(float_summary, alias_w)[0] == pytest.approx(
         score + 100.0 + 5.0
     )
+
+
+def test_segment_score_fuel_route_weight_off_vs_on() -> None:
+    """W12.6: ``fuel_route_kg`` ağırlığı 0 → rota yakıtı skora girmez; 0.10 → skoru artırır."""
+    summary = {
+        "outcome": "full_success",
+        "reasons": [],
+        "failure_reasons": [],
+        "max_g_land": 2.0,
+        "td_speed_error_kt": 0.0,
+        "sink_rate_ms": 0.0,
+        "speed_track_rms_kt": 0.0,
+        "alt_track_rms_ft": 0.0,
+        "control_saturation_frac": 0.0,
+        "touchdown": {"agl_ft": 5.6},
+    }
+    weights_on = dict(DEFAULT_WEIGHTS)
+    weights_off = _merge_weights({"fuel_route_kg": 0.0})
+    assert weights_on["fuel_route_kg"] == pytest.approx(0.10)
+    assert weights_off["fuel_route_kg"] == pytest.approx(0.0)
+    low = {**summary, "fuel_route_kg": 240.0, "fuel_per_nm_kg": 3.0}
+    high = {**summary, "fuel_route_kg": 270.0, "fuel_per_nm_kg": 3.0}
+    # Ağırlık 0: rota yakıtı farkı skora yansımaz (ham fuel_per_nm_kg da varsayılan 0).
+    off_low, _ = _segment_score(low, weights_off)
+    off_high, _ = _segment_score(high, weights_off)
+    assert off_low == pytest.approx(0.0) and off_high == pytest.approx(off_low)
+    # Ağırlık 0.10: skor = 0.10 × fuel_route_kg; düşük rota yakıtı daha iyi (küçük skor).
+    on_low, _ = _segment_score(low, weights_on)
+    on_high, _ = _segment_score(high, weights_on)
+    assert on_low == pytest.approx(0.10 * 240.0)
+    assert on_high == pytest.approx(0.10 * 270.0)
+    assert on_high - on_low == pytest.approx(0.10 * 30.0)
+    assert on_low < on_high
+    # fuel_per_nm_kg varsayılan ağırlığı 0 → skora katkısı yok (yalnız rota yakıtı).
+    raw_changed = {**low, "fuel_per_nm_kg": 999.0}
+    assert _segment_score(raw_changed, weights_on)[0] == pytest.approx(on_low)
+    # Rota yakıtı olmayan özette fuel_route_kg terimi atlanır (None/eksik).
+    without = {k: v for k, v in low.items() if k != "fuel_route_kg"}
+    assert _segment_score(without, weights_on)[0] == pytest.approx(0.0)
 
 
 def test_loop_margins_canary_and_lqr_for_point_invalid() -> None:
@@ -621,31 +747,34 @@ def test_fake_structured_selection_budget_pool_and_no_mutation(fake_sim) -> None
     # Girdi mutasyona uğramaz.
     assert plane == plane_before and base == base_before
 
-    # Bütçe (W12.2 tam görev): Aşama 1 arama ≤ 220 (240 − 2·10 pay) + onarım 10
-    # = 230 uçuş çağrısı; Aşama 2 LQR değerlendirmesi 10 (toplam 240 = bütçe).
+    # Bütçe (W12.6 tam görev): Aşama 1 arama 340 = 360 − 2·10 (onarım + LQR payı);
+    # sıcak başlangıç marjı doğrudan geçtiği için onarım çağrısı yok; Aşama 2 LQR
+    # değerlendirmesi 10 → toplam 350 ≤ 360 bütçe.
     s1 = result["stage1"]
     s2 = result["stage2"]
     assert s1["segment_calls"] == 0 and s2["segment_calls"] == 0
-    assert s1["flight_calls"] == 230
-    assert s1["flight_call_budget"] == FLIGHT_CALL_BUDGET == 240
+    assert s1["flight_calls"] == 340
+    assert s1["flight_call_budget"] == FLIGHT_CALL_BUDGET == 360
     assert s1["flight_workers"] == 1  # flight_fn verilince seri (süreç havuzu yok)
     assert s2["flight_calls"] == 10
-    assert len(fake.flight_calls) == s1["flight_calls"] + s2["flight_calls"] == 240
+    assert len(fake.flight_calls) == s1["flight_calls"] + s2["flight_calls"] == 350
     assert len(fake.flight_calls) <= FLIGHT_CALL_BUDGET
+    assert s1["objective"] == pytest.approx(92.57152, abs=1e-6)
+    assert s1["base_objective"] == pytest.approx(104.26144, abs=1e-6)
 
-    # Havuz kimlikleri (W12.2): 10 tam görev senaryosu; tohum 1003.
+    # Havuz kimlikleri (W12.6): 10 tam görev senaryosu; tohum 1003.
     assert s1["tuning_scenario_seed"] == 1003
     pool_ids = [
         "m1003-000000", "m1003-000001", "m1003-000002", "m1003-000003",
-        "m1003-000009", "m1003-000010", "m1003-000013", "m1003-000015",
-        "m1003-000016", "m1003-000019",
+        "m1003-000006", "m1003-000007", "m1003-000008", "m1003-000009",
+        "m1003-000017", "m1003-000019",
     ]
     assert s1["tuning_pool"] == {
         "seed": 1003,
         "size": 10,
-        "indices": [0, 1, 2, 3, 9, 10, 13, 15, 16, 19],
+        "indices": [0, 1, 2, 3, 6, 7, 8, 9, 17, 19],
         "scenarios": pool_ids,
-        "sensor_noise": ["m1003-000009", "m1003-000016"],
+        "sensor_noise": ["m1003-000009"],
     }
     assert set(s1["flights"]) == {f"scenario_{i}" for i in range(10)}
     assert s1["segments"] == s1["flights"]
@@ -660,10 +789,10 @@ def test_fake_structured_selection_budget_pool_and_no_mutation(fake_sim) -> None
     assert all(item["kind"] == "full_mission" for item in s1["scenarios"])
     assert all(item["cloned"] is False for item in s1["scenarios"])
     assert [item["pool_index"] for item in s1["scenarios"]] == [
-        0, 1, 2, 3, 9, 10, 13, 15, 16, 19
+        0, 1, 2, 3, 6, 7, 8, 9, 17, 19
     ]
     noisy = [item for item in s1["scenarios"] if item["sensor_noise"]]
-    assert [item["scenario_id"] for item in noisy] == ["m1003-000009", "m1003-000016"]
+    assert [item["scenario_id"] for item in noisy] == ["m1003-000009"]
     assert all(item["noise_onset_phase"] is not None for item in noisy)
     assert s1["scenarios"][0]["calm"] is True and s1["scenarios"][0]["fault_free"] is True
     assert "calm_fault_free" in s1["scenarios"][0]["classes"]
@@ -674,9 +803,19 @@ def test_fake_structured_selection_budget_pool_and_no_mutation(fake_sim) -> None
     first_def = first_pool[0]["autopilot_def"]
     assert first_def["flare_authority"] == "twin"
     assert first_def["energy_guidance"]["mode"] == "w12"
-    assert len(first_def["energy_guidance"]) == 38  # mode + 37 parametre (W12.2)
+    assert len(first_def["energy_guidance"]) == 42  # mode + 41 parametre (W12.6)
     for key in ENERGY_PARAMS:
         assert key in first_def["energy_guidance"]
+    # İlk (base yapı) değerlendirmesi W12.6 sıcak başlangıç değerlerini taşır.
+    first_eg = first_def["energy_guidance"]
+    assert first_eg["p3_theta_min_rad"] == pytest.approx(-0.05)
+    assert first_eg["low_speed_thr_kp"] == pytest.approx(0.0)
+    assert first_eg["p4_margin_lo_kt"] == pytest.approx(15.0)
+    assert first_eg["p4_margin_hi_kt"] == pytest.approx(15.0)
+    assert first_eg["sb_off_kt"] == pytest.approx(200.0)
+    assert first_eg["xtk_bank_limit_rad"] == pytest.approx(0.40)
+    assert first_def["gains"]["fw_throttle_kp"] == pytest.approx(0.0015)
+    assert first_def["gains"]["fw_throttle_ki"] == pytest.approx(0.0001)
     assert first_def["loop_structure"] == _LOOP_DEFAULTS  # base adayı ilk sırada
 
     # Yapı araması (W12.2): base + 7 güvenli alternatif = 8 aday, hepsi koşuldu.
@@ -724,33 +863,37 @@ def test_fake_structured_selection_budget_pool_and_no_mutation(fake_sim) -> None
         s1["class_counts"][key] == 0
         for key in ("go_around", "hard_landing", "crash", "no_touchdown_float", "other_failure")
     )
-    # Enerji koordinat inişi: kabul edilen adımlar (W12.2 ölçümü).
-    assert s1["active_energy_guidance"]["flare_td_sink_fps"] == pytest.approx(1.75)
-    assert s1["active_energy_guidance"]["p5_speed_margin_kt"] == pytest.approx(15.0)
-    assert s1["active_energy_guidance"]["low_speed_thr_kp"] == pytest.approx(0.02)
-    assert s1["active_energy_guidance"]["low_speed_thr_margin_kt"] == pytest.approx(15.0)
+    # Enerji koordinat inişi (W12.6 FakeSim): sıcak başlangıç EG değerleri korunur;
+    # kabul edilen adımlar low_speed_thr_kp (0.0→0.03) ve flare_td_sink_fps (2.0→1.75).
+    active_eg = s1["active_energy_guidance"]
+    assert active_eg["p3_theta_min_rad"] == pytest.approx(-0.05)
+    assert active_eg["low_speed_thr_kp"] == pytest.approx(0.03)
+    assert active_eg["p4_margin_lo_kt"] == pytest.approx(15.0)
+    assert active_eg["p4_margin_hi_kt"] == pytest.approx(15.0)
+    assert active_eg["sb_off_kt"] == pytest.approx(200.0)
+    assert active_eg["xtk_bank_limit_rad"] == pytest.approx(0.40)
+    assert active_eg["flare_td_sink_fps"] == pytest.approx(1.75)
+    assert active_eg["p5_speed_margin_kt"] == pytest.approx(20.0)
+    assert active_eg["low_speed_thr_margin_kt"] == pytest.approx(20.0)
+    assert s1["base_energy_guidance"]["p3_theta_min_rad"] == pytest.approx(-0.05)
+    assert s1["base_energy_guidance"]["low_speed_thr_kp"] == pytest.approx(0.0)
+    assert s1["base_energy_guidance"]["xtk_bank_limit_rad"] == pytest.approx(0.40)
+    assert s1["base_gains"]["fw_throttle_kp"] == pytest.approx(0.0015)
+    assert s1["base_gains"]["fw_throttle_ki"] == pytest.approx(0.0001)
     accepted_params = [move["param"] for move in s1["accepted_moves"]]
-    for key in (
-        "flare_td_sink_fps", "p5_speed_margin_kt", "low_speed_thr_kp",
-        "low_speed_thr_margin_kt", "repair:fw_throttle_ki",
-    ):
+    assert accepted_params == ["low_speed_thr_kp", "flare_td_sink_fps"]
+    assert s1["improved"] == ["low_speed_thr_kp", "flare_td_sink_fps"]
+    for key in ("low_speed_thr_kp", "flare_td_sink_fps"):
         assert key in s1["improved"] and key in accepted_params
 
-    # Aşama 1 marj onarımı: gaz kanalı PM 45°'nin altında → _repair_structured_gains
-    # kp/ki merdiveniyle düzeltir (fw_throttle_ki 0.0004→0.0002, 9 deneme).
-    repair = s1["margin_repair"]
-    assert repair["attempted"] is True and repair["applied"] is True
-    assert repair["margin_ok"] is True and repair["reason"] is None
-    assert repair["trials"] == 9
-    assert list(repair["changed"].keys()) == ["fw_throttle_ki"]
-    assert tuple(repair["changed"]["fw_throttle_ki"]) == pytest.approx((0.0004, 0.0002))
-    assert repair["segment_calls"] == 0 and repair["flight_calls"] == 10
-    assert repair["budget_available"] is True
-    assert s1["gains"]["fw_throttle_ki"] == pytest.approx(0.0002)
-    assert result["autopilot_def"]["gains"]["fw_throttle_ki"] == pytest.approx(0.0002)
-    assert repair["objective_before"] == pytest.approx(s1["objective"])
-    assert repair["objective_after"] == pytest.approx(s1["objective"])
-    assert repair["full_successes_before"] == repair["full_successes_after"] == 10
+    # W12.6 sıcak başlangıç (fw_throttle_kp 0.0015, ki 0.0001) marj şartını doğrudan
+    # geçer → Aşama 1 marj onarımı gerekmez (margin_repair None, ek uçuş çağrısı yok).
+    assert s1["margin_repair"] is None
+    assert "repair:fw_throttle_ki" not in s1["improved"]
+    assert s1["gains"]["fw_throttle_kp"] == pytest.approx(0.0015)
+    assert s1["gains"]["fw_throttle_ki"] == pytest.approx(0.0001)
+    assert result["autopilot_def"]["gains"]["fw_throttle_kp"] == pytest.approx(0.0015)
+    assert result["autopilot_def"]["gains"]["fw_throttle_ki"] == pytest.approx(0.0001)
     # Seçilen yöntem structured → margins = structured bloğu (stage1_margins aynı);
     # LQR marjları ayrı blokta (stage2_margins, ok).
     s1m = result["stage1_margins"]
@@ -760,7 +903,7 @@ def test_fake_structured_selection_budget_pool_and_no_mutation(fake_sim) -> None
     assert s1m["method"] == "structured" and s2m["method"] == "lqr"
     assert s1m["ok"] is True and s2m["ok"] is True
     assert result["margins"]["worst_gain_margin_db"] == pytest.approx(100.0)
-    assert s1m["worst_phase_margin_deg"] == pytest.approx(54.552487913748124, abs=1e-6)
+    assert s1m["worst_phase_margin_deg"] == pytest.approx(59.090642758901424, abs=1e-6)
     assert s1m["worst_pm_deg"] == pytest.approx(s1m["worst_phase_margin_deg"])
     assert s1m["worst_gm_db"] == pytest.approx(100.0)
     assert s1m["worst_gain_margin_db"] >= MARGIN_GM_MIN_DB
@@ -772,11 +915,12 @@ def test_fake_structured_selection_budget_pool_and_no_mutation(fake_sim) -> None
     point0 = s1m["points"][0]
     assert point0["point"] == "point_0" and point0["alt_ft"] == 8000.0
     assert point0["vc_kt"] == 300.0 and point0["ok"] is True and point0["stable"] is True
-    # Kanal başına: elevator PM 59,09°, gaz (throttle) PM 54,58° → nokta marjı
-    # en dar kanal (gaz) = 54,58° ≥ 45°; iki kanalın kazanç marjı da 100 dB.
-    assert point0["phase_margin_db_elevator"] == pytest.approx(59.09064349673518, abs=1e-6)
-    assert point0["phase_margin_db_throttle"] == pytest.approx(54.580663796445734, abs=1e-6)
-    assert point0["phase_margin_db"] == pytest.approx(point0["phase_margin_db_throttle"])
+    # Kanal başına (W12.6 sıcak başlangıç kp=0.0015): elevator PM 59,09°, gaz
+    # (throttle) PM 81,90° → nokta marjı en dar kanal (elevator) = 59,09° ≥ 45°;
+    # iki kanalın kazanç marjı da 100 dB.
+    assert point0["phase_margin_db_elevator"] == pytest.approx(59.090727566568646, abs=1e-6)
+    assert point0["phase_margin_db_throttle"] == pytest.approx(81.90337914246399, abs=1e-6)
+    assert point0["phase_margin_db"] == pytest.approx(point0["phase_margin_db_elevator"])
     assert point0["gain_margin_db"] == pytest.approx(100.0)
     assert point0["gain_margin_db_elevator"] == pytest.approx(100.0)
     assert point0["gain_margin_db_throttle"] == pytest.approx(100.0)
@@ -856,7 +1000,9 @@ def test_fake_lqr_selected_when_beats_stage1(fake_sim) -> None:
     assert result["stage2"]["segment_calls"] == 0
     assert result["stage2"]["flight_calls"] == 10
     assert result["stage1"]["segment_calls"] == 0
-    assert len(fake.flight_calls) == result["stage1"]["flight_calls"] + 10 == 240
+    assert result["stage1"]["flight_calls"] == 340
+    assert result["stage1"]["flight_call_budget"] == FLIGHT_CALL_BUDGET == 360
+    assert len(fake.flight_calls) == result["stage1"]["flight_calls"] + 10 == 350
     assert result["autopilot_def"]["loop_structure"] == result["stage1"]["loop_structure"]
     assert result["objective"]["stage2"] < result["stage1"]["objective"]
     # Seçilen yöntem lqr → margins = LQR bloğu; stage1_margins structured ayrı kalır.
@@ -1046,7 +1192,7 @@ def test_sim_real_linearize_one_point_margins() -> None:
 
 @pytest.mark.sim
 def test_sim_structured_point_margins_throttle_pm_and_repair() -> None:
-    """W12.1 gerçek nokta: varsayılan gaz PM < 45° → onarım; kp=0.002 → PM ≥ 45°."""
+    """W12.6 iki motorlu taban: varsayılan gaz PM < 45° → onarım; kp=0.002 → PM ≥ 45°."""
     pytest.importorskip("jsbsim")
     from airframe.definition import default_aircraft_definition
     from px4_twin.controller import _EG_DEFAULTS
@@ -1058,21 +1204,22 @@ def test_sim_structured_point_margins_throttle_pm_and_repair() -> None:
     assert result["ok"] is True, result.get("reason")
     gains = {key: float(DEFAULT_AUTOPILOT_DEF["gains"][key]) for key in STRUCTURED_PARAMS}
     energy = {key: float(value) for key, value in _EG_DEFAULTS.items()}
-    # Varsayılan fw_throttle_kp=0.001: gaz kanalı PM ~33,7° < 45° → marj şartı geçmez.
+    # Varsayılan fw_throttle_kp=0.001 (2 motorlu taban): gaz kanalı PM ~33,95° < 45° →
+    # marj şartı geçmez (A3 probu 33.9476; koşuyla teyit edildi).
     base_design = _structured_point_margins(result, gains, energy)
     assert base_design["ok"] is True and base_design["stable"] is True
     assert base_design["margin_ok"] is False
     assert base_design["phase_margin_db"] == pytest.approx(
         base_design["phase_margin_db_throttle"]
     )
-    assert base_design["phase_margin_db_throttle"] == pytest.approx(33.699, abs=0.05)
+    assert base_design["phase_margin_db_throttle"] == pytest.approx(33.9476, abs=0.05)
     assert base_design["phase_margin_db"] < MARGIN_PM_MIN_DEG
     assert base_design["phase_margin_db_elevator"] >= MARGIN_PM_MIN_DEG
     assert base_design["gain_margin_db"] >= MARGIN_GM_MIN_DB
     base_block = _structured_margins([result], gains, energy, [point])
     assert base_block["ok"] is False and base_block["method"] == "structured"
     assert base_block["worst_phase_margin_deg"] < MARGIN_PM_MIN_DEG
-    # Onarım (gaz kanalı merdiveni): ilk geçen aday ≥ 45° PM verir.
+    # Onarım (gaz kanalı merdiveni): ilk geçen aday ≥ 45° PM verir (kp 0.001→0.00175, 3 deneme).
     repaired = _repair_structured_gains(
         [result], gains, energy, [point], base_margins=base_block
     )
@@ -1081,11 +1228,11 @@ def test_sim_structured_point_margins_throttle_pm_and_repair() -> None:
     assert repaired["margins"]["worst_phase_margin_deg"] >= MARGIN_PM_MIN_DEG
     assert repaired["margins"]["worst_gain_margin_db"] >= MARGIN_GM_MIN_DB
     assert repaired["margins"]["worst_phase_margin_deg"] > base_block["worst_phase_margin_deg"]
-    # fw_throttle_kp = 0.002 doğrudan geçer: gaz PM ~53,1° ≥ 45°, elevator ~103°.
+    # fw_throttle_kp = 0.002 doğrudan geçer: gaz PM ~52,46° ≥ 45°, elevator ~103,22°.
     kp002 = {**gains, "fw_throttle_kp": 0.002}
     fixed = _structured_point_margins(result, kp002, energy)
     assert fixed["ok"] is True and fixed["margin_ok"] is True
-    assert fixed["phase_margin_db_throttle"] == pytest.approx(53.132, abs=0.05)
+    assert fixed["phase_margin_db_throttle"] == pytest.approx(52.4570, abs=0.05)
     assert fixed["phase_margin_db_throttle"] >= MARGIN_PM_MIN_DEG
     assert fixed["phase_margin_db_elevator"] >= MARGIN_PM_MIN_DEG
     assert fixed["gain_margin_db"] >= MARGIN_GM_MIN_DB
@@ -1124,20 +1271,20 @@ def test_real_synthesis_default_aircraft_seed0() -> None:
     s1 = result["stage1"]
     s2 = result["stage2"]
     assert s1["segment_calls"] == 0 and s2["segment_calls"] == 0
-    assert 10 <= s1["flight_calls"] <= FLIGHT_CALL_BUDGET == 240
-    assert s1["flight_call_budget"] == 240
+    assert 10 <= s1["flight_calls"] <= FLIGHT_CALL_BUDGET == 360
+    assert s1["flight_call_budget"] == 360
     assert s2["flight_calls"] in (0, 10)
     assert s1["tuning_scenario_seed"] == 1000
     pool_ids = [
         "m1000-000000", "m1000-000001", "m1000-000003", "m1000-000004",
-        "m1000-000005", "m1000-000010", "m1000-000014", "m1000-000016",
-        "m1000-000017", "m1000-000018",
+        "m1000-000008", "m1000-000010", "m1000-000013", "m1000-000016",
+        "m1000-000017", "m1000-000019",
     ]
     assert s1["tuning_pool"]["seed"] == 1000
     assert s1["tuning_pool"]["size"] == 10
-    assert s1["tuning_pool"]["indices"] == [0, 1, 3, 4, 5, 10, 14, 16, 17, 18]
+    assert s1["tuning_pool"]["indices"] == [0, 1, 3, 4, 8, 10, 13, 16, 17, 19]
     assert s1["tuning_pool"]["scenarios"] == pool_ids
-    assert s1["tuning_pool"]["sensor_noise"] == ["m1000-000004", "m1000-000018"]
+    assert s1["tuning_pool"]["sensor_noise"] == ["m1000-000004"]
     assert [item["name"] for item in s1["scenarios"]] == [
         f"scenario_{i}" for i in range(10)
     ]
@@ -1158,7 +1305,7 @@ def test_real_synthesis_default_aircraft_seed0() -> None:
     out_def = result["autopilot_def"]
     assert out_def["flare_authority"] == "twin"
     assert out_def["energy_guidance"]["mode"] == "w12"
-    assert len(out_def["energy_guidance"]) == 38
+    assert len(out_def["energy_guidance"]) == 42  # mode + 41 parametre (W12.6)
     for key in ENERGY_PARAMS:
         assert key in out_def["energy_guidance"]
     assert out_def["loop_structure"] == s1["loop_structure"]
