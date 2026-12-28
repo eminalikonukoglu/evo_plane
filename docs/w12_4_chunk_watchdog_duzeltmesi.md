@@ -116,10 +116,10 @@ Kanıt: `%TEMP%\ivmex\w12\d34\a1\` (`rows_candidate.json`, `rows_fair_incumbent.
   başına W12.4 güncelleme notu (önceki KAPI 4 KALDI kaydı "hatalı: chunk watchdog; W12.4'te
   düzeltildi" notuyla tarihsel kayıt olarak korunur); `runner_jsbsim/README.md` 32, 45 ve 691.
   satırlardaki `batch_size=512` metinleri güncellendi.
-- **Kaynak dosyada kalan doküman metni (A5 dokunmadı):** `runner_jsbsim/profile.py:171`
-  docstring'i hâlâ "`Tier1Runner` varsayılanlarıyla (batch_size=512, timeout_s=120)" diyor;
-  kod `DEFAULT_BATCH_SIZE`'ı import ettiği için davranış 4, yalnız metin eski. `profile.py`
-  kaynak dosya olduğundan A5 yazmadı; A1/koordinatör güncellemeli.
+- **`runner_jsbsim/profile.py` docstring'i (güncellendi — `debab35`):** `profile.py`
+  `_execute_combo` docstring'indeki eski "batch_size=512" metni `debab35` ile
+  `batch_size=4 — W12.4, ``DEFAULT_BATCH_SIZE``; timeout_s=120` olarak güncellendi (o
+  commit'te satır 171; davranış `DEFAULT_BATCH_SIZE=4`'ü izler).
 
 ## 6. Dürüst notlar / riskler
 

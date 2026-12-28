@@ -41,7 +41,20 @@ from airframe import screening as sc
 from airframe.definition import AircraftDefinition
 from airframe.limit_box import LimitBox
 
-pytestmark = pytest.mark.sim
+#: AeroSandbox kurulu değilse (``[dev]`` ortamı) koleksiyon kırılmaz; testler
+#: ``skipif`` ile atlanır. Kuruluyken tüm testler aynı koşar (``airframe``
+#: modülleri asb'yi tembel import eder).
+try:
+    import aerosandbox as _aerosandbox
+except ImportError:  # pragma: no cover - aerosandbox kurulu değil
+    _aerosandbox = None  # type: ignore[assignment]
+
+pytestmark = [
+    pytest.mark.sim,
+    pytest.mark.skipif(
+        _aerosandbox is None, reason="aerosandbox kurulu değil: pip install '.[sim]'"
+    ),
+]
 
 CHECK_NAMES: tuple[str, ...] = (
     "schema", "limits", "mass", "aero", "stability", "control", "modes",

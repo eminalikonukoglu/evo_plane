@@ -1123,35 +1123,42 @@ def test_evaluation_aggregates_synthetic_batch(tmp_path: Path) -> None:
         assert agg["counts"] == {
             "total": 14, "pending": 2, "running": 2, "done": 8, "failed": 1, "canceled": 1,
         }
-        assert agg["outcomes"] == {"full_success": 3, "partial_success": 1, "failure": 4}
+        # W12.6: infra_failure=1 işler (s06) değerlendirme paydasına girmez; done=8 kalır.
+        assert agg["outcomes"] == {"full_success": 3, "partial_success": 1, "failure": 3}
         assert agg["infra_failures"] == 1 and agg["done"] == 8
-        assert agg["crash"] == 2  # s04, s08
+        assert agg["crash"] == 2  # s04, s08 (s06 infra sayılmaz)
         assert agg["tailstrikes"] == 1  # s03
         max_g = agg["max_g"]
         assert max_g is not None
         assert set(max_g) == {"min", "max", "mean", "p99", "count"}
-        assert max_g["count"] == 7  # s07 max_g=None hariç
-        assert max_g["min"] == pytest.approx(0.0)
+        assert max_g["count"] == 6  # s06 infra + s07 max_g=None hariç
+        assert max_g["min"] == pytest.approx(2.0)  # s06'nın 0.0'ı dışarıda
         assert max_g["max"] == pytest.approx(7.0)
-        assert max_g["mean"] == pytest.approx(27.0 / 7.0)
+        assert max_g["mean"] == pytest.approx(27.0 / 6.0)  # 2+3+4+6+5+7 = 27
         assert max_g["p99"] == pytest.approx(7.0)
-        assert agg["probability_mass_done"] == pytest.approx(0.90)
-        assert agg["probability_mass_all"] == pytest.approx(1.65)  # 0.90 + 0.75 (done olmayanlar)
+        assert agg["probability_mass_done"] == pytest.approx(0.80)  # s06 (0.10) hariç
+        assert agg["probability_mass_all"] == pytest.approx(1.65)  # tüm işler aynı
         assert agg["weighted"] == {
             "success": pytest.approx(0.30),
             "partial": pytest.approx(0.15),
-            "failure": pytest.approx(0.45),
+            "failure": pytest.approx(0.35),  # s04 0.05 + s05 0.25 + s08 0.05
             "max_g_sum": pytest.approx(3.30),
-            "max_g_mass": pytest.approx(0.90),
+            "max_g_mass": pytest.approx(0.80),
         }
 
-        # done_summaries: yalnız done özetleri, id ASC (s01..s08), s07 max_g None korunur.
+        # done_summaries: infra_failure=1 (s06) hariç geçerli done özetleri, id ASC
+        # (s01..s05, s07, s08); s07 max_g None korunur.
         summaries = store.done_summaries("AGG")
-        assert [s["scenario_id"] for s in summaries] == [f"s0{i}" for i in range(1, 9)]
-        assert [s["outcome"] for s in summaries] == [spec[0] for spec in _AGG_DONE]
-        assert summaries[6]["max_g"] is None and summaries[6]["scenario_id"] == "s07"
+        assert [s["scenario_id"] for s in summaries] == [
+            "s01", "s02", "s03", "s04", "s05", "s07", "s08",
+        ]
+        assert [s["outcome"] for s in summaries] == [
+            spec[0] for index, spec in enumerate(_AGG_DONE) if index != 5
+        ]
+        assert summaries[5]["max_g"] is None and summaries[5]["scenario_id"] == "s07"
         assert summaries[2]["tailstrike"] is True
         assert summaries[3]["failure_reasons"] == ["crash", "runway_exit"]
+        assert all(s["scenario_id"] != "s06" for s in summaries)
         # scenario_map: tüm işler (pending/failed dâhil), çözülmüş senaryo sözlükleri.
         mapping = store.scenario_map("AGG")
         assert len(mapping) == 14 and set(mapping) == {row[0] for row in _AGG_ROWS}
@@ -1226,10 +1233,12 @@ def test_breakdown_aggregates_buckets_boundaries_and_totals(tmp_path: Path) -> N
             "probability_sum": pytest.approx(0.40), "weighted_done_mass": pytest.approx(0.10),
             "weighted_success": pytest.approx(0.10),
         }
+        # s06 (10 kt, infra_failure=1) n ve probability_sum'da kalır; evaluated/outcome/
+        # max_g/weighted alanları dışarıda kalır.
         assert speed["10–20"] == {
-            "key": "10–20", "n": 3, "evaluated": 2, "full_success": 1, "partial_success": 0,
-            "failure": 1, "max_g_sum": pytest.approx(3.0), "max_g_count": 2,
-            "probability_sum": pytest.approx(0.40), "weighted_done_mass": pytest.approx(0.30),
+            "key": "10–20", "n": 3, "evaluated": 1, "full_success": 1, "partial_success": 0,
+            "failure": 0, "max_g_sum": pytest.approx(3.0), "max_g_count": 1,
+            "probability_sum": pytest.approx(0.40), "weighted_done_mass": pytest.approx(0.20),
             "weighted_success": pytest.approx(0.20),
         }
         assert speed["20–30"]["n"] == 2 and speed["20–30"]["evaluated"] == 1
@@ -1264,13 +1273,14 @@ def test_breakdown_aggregates_buckets_boundaries_and_totals(tmp_path: Path) -> N
         assert direction["yan (45–135 veya 225–315)"]["full_success"] == 1
         assert direction["yan (45–135 veya 225–315)"]["failure"] == 1
         assert direction["yan (45–135 veya 225–315)"]["probability_sum"] == pytest.approx(0.50)
+        # Kuyrukta s06 (135°, infra) dışarıda: s03 (partial 4.0) + s07 (full, max_g None).
         assert direction["kuyruk (135–225)"]["n"] == 3
-        assert direction["kuyruk (135–225)"]["evaluated"] == 3
+        assert direction["kuyruk (135–225)"]["evaluated"] == 2
         assert direction["kuyruk (135–225)"]["full_success"] == 1
         assert direction["kuyruk (135–225)"]["partial_success"] == 1
-        assert direction["kuyruk (135–225)"]["failure"] == 1
+        assert direction["kuyruk (135–225)"]["failure"] == 0
         assert direction["kuyruk (135–225)"]["max_g_sum"] == pytest.approx(4.0)
-        assert direction["kuyruk (135–225)"]["max_g_count"] == 2  # 4.0 + 0.0 (s07 None)
+        assert direction["kuyruk (135–225)"]["max_g_count"] == 1  # yalnız s03 (s07 None)
 
         # Kütle: 12000 → ≤ MTOW, 12000.5 → > MTOW (aşırı yük).
         mass = by["mass_kg"]
@@ -1282,11 +1292,12 @@ def test_breakdown_aggregates_buckets_boundaries_and_totals(tmp_path: Path) -> N
             "weighted_done_mass": pytest.approx(0.60),
             "weighted_success": pytest.approx(0.10),
         }
+        # > MTOW: s06 (13000 kg, infra) dışarıda; yalnız s02 (12000.5 kg) değerlendirilir.
         assert mass["> MTOW (aşırı yük)"] == {
-            "key": "> MTOW (aşırı yük)", "n": 3, "evaluated": 2, "full_success": 1,
-            "partial_success": 0, "failure": 1, "max_g_sum": pytest.approx(3.0),
-            "max_g_count": 2, "probability_sum": pytest.approx(0.40),
-            "weighted_done_mass": pytest.approx(0.30),
+            "key": "> MTOW (aşırı yük)", "n": 3, "evaluated": 1, "full_success": 1,
+            "partial_success": 0, "failure": 0, "max_g_sum": pytest.approx(3.0),
+            "max_g_count": 1, "probability_sum": pytest.approx(0.40),
+            "weighted_done_mass": pytest.approx(0.20),
             "weighted_success": pytest.approx(0.20),
         }
         # Özel MTOW sınırı: 9000 kg → s03 (9000) ve s08 (8000) ≤ MTOW, kalan 11 iş aşırı yük.
@@ -1298,11 +1309,12 @@ def test_breakdown_aggregates_buckets_boundaries_and_totals(tmp_path: Path) -> N
         failure_type = by["failure_type"]
         assert list(failure_type) == ["none", "engine", "cg_shift", "flap_gear", "sensor_noise"]
         assert [failure_type[k]["n"] for k in failure_type] == [7, 4, 1, 1, 1]
+        # none: s06 (infra) dışarıda → s01 full, s03 partial, s08 failure değerlendirilir.
         assert failure_type["none"] == {
-            "key": "none", "n": 7, "evaluated": 4, "full_success": 1, "partial_success": 1,
-            "failure": 2, "max_g_sum": pytest.approx(13.0), "max_g_count": 4,
+            "key": "none", "n": 7, "evaluated": 3, "full_success": 1, "partial_success": 1,
+            "failure": 1, "max_g_sum": pytest.approx(13.0), "max_g_count": 3,
             "probability_sum": pytest.approx(1.00),
-            "weighted_done_mass": pytest.approx(0.40),
+            "weighted_done_mass": pytest.approx(0.30),
             "weighted_success": pytest.approx(0.10),
         }
         assert failure_type["engine"]["n"] == 4 and failure_type["engine"]["evaluated"] == 2
@@ -1335,7 +1347,7 @@ def test_breakdown_aggregates_buckets_boundaries_and_totals(tmp_path: Path) -> N
         assert sum(b["n"] for b in mass.values()) == counts_total - 1  # s13 kütlesi null
         assert sum(b["n"] for b in failure_type.values()) == counts_total
         assert sum(b["n"] for b in phase.values()) == 7  # null/boş fazlı 7 iş atlandı
-        assert sum(b["evaluated"] for b in failure_type.values()) == 8
+        assert sum(b["evaluated"] for b in failure_type.values()) == 7  # s06 infra hariç
         assert sum(b["n"] for b in speed.values()) == 13
 
 

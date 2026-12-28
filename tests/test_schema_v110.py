@@ -25,12 +25,12 @@ from typing import Any
 import pytest
 from jsonschema import Draft202012Validator
 
+from scenarios.mission import gen_mission_scenarios
+
 REPO_ROOT: Path = Path(__file__).resolve().parents[1]
 SCHEMA_PATH: Path = REPO_ROOT / "contracts" / "schemas" / "scenario.schema.json"
 EXAMPLE_V100_PATH: Path = REPO_ROOT / "contracts" / "examples" / "scenario.example.json"
 SAMPLES_V100_PATH: Path = REPO_ROOT / "tests" / "data" / "scenarios_v100_samples.json"
-#: Canlı üretim çıktısı (gitignore'lu); varsa gerçek senaryolarla ek kanıt.
-ARTIFACT_SCENARIOS_PATH: Path = REPO_ROOT / "artifacts" / "gen0_run" / "scenarios.json"
 
 #: v1.0.0'daki ``failure.onset_phase`` enum değerleri (sürüm kuralı: enum
 #: genişletmesi geriye-uyumludur; eski değerlerin tamamı geçerli kalmalıdır).
@@ -168,18 +168,18 @@ def test_v100_artifact_samples_still_valid(
     _assert_valid(validator, samples[index], f"tests/data v1.0.0 örneği [{index}] ({scenario_id})")
 
 
-def test_v100_live_artifact_scenarios_still_valid(validator: Draft202012Validator) -> None:
-    """Canlı artifacts üretimi (varsa) 1.1.0 altında geçerli kalmalıdır.
+def test_generated_mission_scenarios_valid(validator: Draft202012Validator) -> None:
+    """Gerçek görev üreticisi çıktısı (deterministik tohum) güncel şemaya uymalıdır.
 
-    ``artifacts/`` gitignore'ludur; dizin yoksa test atlanır (kalıcı kanıt
-    yukarıdaki commit'lenmiş örneklerle verilir).
+    Önceden gitignore'lu ``artifacts/gen0_run/scenarios.json`` dosyasına bağlıydı
+    ve dosya yoksa atlanıyordu; artık aynı büyüklük/tohumla (20 kayıt, seed=43)
+    havuz test içinde ``gen_mission_scenarios`` ile deterministik üretilir.
+    Böylece D4 koşularının anlık çıktılarına bağımlılık ve skip yoktur.
     """
-    if not ARTIFACT_SCENARIOS_PATH.is_file():
-        pytest.skip(f"canlı artifacts yok: {ARTIFACT_SCENARIOS_PATH.relative_to(REPO_ROOT)}")
-    scenarios: list[Any] = _load_json(ARTIFACT_SCENARIOS_PATH)
-    assert scenarios, "artifacts senaryo listesi boş."
+    scenarios = gen_mission_scenarios(20, seed=43)
+    assert len(scenarios) == 20
     for index, scenario in enumerate(scenarios):
-        _assert_valid(validator, scenario, f"artifacts/gen0_run senaryosu [{index}]")
+        _assert_valid(validator, scenario, f"üretilmiş görev senaryosu [{index}]")
 
 
 @pytest.mark.parametrize("phase", ONSET_PHASES_V100)

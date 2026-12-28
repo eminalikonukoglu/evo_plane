@@ -64,8 +64,11 @@ Akış (her döngü):
    ve boş döngüde her ``telemetry_retention_interval_s`` saniyede
    ``engine.tools.prune_telemetry(..., dry_run=False)`` çağrılır (hatalar
    yutulur; ``interval_s <= 0`` yalnız başlangıçtaki taramayı yapar).
-7. Altyapı hatası: ``outcome == "failure"`` + ``failure_reasons`` boş +
+7. Altyapı hatası: özet ``infra_failure: True`` taşır ya da (bayrağı taşımayan
+   eski özetlerde) ``outcome == "failure"`` + ``failure_reasons`` boş +
    ``max_g == 0.0`` (watchdog/istisna düşmesi) → ``complete(infra_failure=True)``.
+   Kalıcı havuzun düşürdüğü dilimler de ``infra_failure=True`` ve kısa
+   ``infra_error`` metniyle kapatılır (``_dropped_summary`` eşdeğeri).
 8. İşçi havuzu (``pool_mode``): ``auto`` (varsayılan) ``workers > 1`` iken
    ``_PersistentPoolRunner`` (tek kalıcı ``multiprocessing.Pool``, parça
    başına yeni havuz yok), ``workers == 1`` iken süreç içi seri
@@ -355,9 +358,11 @@ class _PersistentPoolRunner:
     okunur, ``_accepts_positional_aircraft_def``).
     Sonuçlar ``async_result.get(timeout=timeout_s)`` ile beklenir; zaman aşımı
     ya da başka bir istisna o dilimdeki senaryolar için düşürülmüş
-    ``summarize(scenario, "failure", 0.0)`` özeti üretir (Tier1Runner'daki
-    ``_dropped_summary`` eşdeğeri). Özet dönmeyen senaryolar da aynı düşürülmüş
-    özetle kapatılır; sonuçlar ``scenario_id`` ile eşlenip giriş sırasıyla döner.
+    ``summarize(scenario, "failure", 0.0, infra_failure=True, infra_error=…)``
+    özeti üretir (Tier1Runner'daki ``_dropped_summary`` eşdeğeri; kısa hata
+    metni ``infra_error`` alanına yazılır). Özet dönmeyen senaryolar da aynı
+    düşürülmüş özetle kapatılır; sonuçlar ``scenario_id`` ile eşlenip giriş
+    sırasıyla döner.
 
     Zaman aşımında takılan görev havuzu zehirlediği için havuz ``terminate()``
     + ``join()`` ile kapatılır, bekleyen diğer dilimler düşürülür ve havuz
@@ -503,23 +508,27 @@ class _PersistentPoolRunner:
         if _accepts_positional_aircraft_def(entry):
             entry_args = (*entry_args, aircraft_def)
 
-        def _drop(chunk: Sequence[dict[str, Any]]) -> None:
+        def _drop(chunk: Sequence[dict[str, Any]], error: str | None = None) -> None:
             for scenario in chunk:
-                by_id[str(scenario["scenario_id"])] = summarize(scenario, "failure", 0.0)
+                by_id[str(scenario["scenario_id"])] = summarize(
+                    scenario, "failure", 0.0, infra_failure=True, infra_error=error
+                )
 
         pending: list[tuple[list[dict[str, Any]], Any]] = []
         broken = False
+        broken_error: str | None = None
         for chunk in tasks:
             if broken:
-                _drop(chunk)
+                _drop(chunk, broken_error)
                 continue
             try:
                 async_result = pool.apply_async(
                     entry,
                     (chunk, *entry_args),
                 )
-            except Exception:  # noqa: BLE001 — dilim hatası düşürülür, havuz asla kilitlenmez
-                _drop(chunk)
+            except Exception as exc:  # noqa: BLE001 — dilim hatası düşürülür, havuz kilitlenmez
+                broken_error = f"{type(exc).__name__}: {exc}"[:500]
+                _drop(chunk, broken_error)
                 # Havuz görev kabul edemiyorsa (kapalı/bozuk) tazele; kalan dilimler düşer.
                 self._discard_pool(terminate=True)
                 pool = None
@@ -530,20 +539,23 @@ class _PersistentPoolRunner:
         timeout_errors = (TimeoutError, multiprocessing.TimeoutError)
         for chunk, async_result in pending:
             if broken:
-                _drop(chunk)
+                _drop(chunk, broken_error)
                 self._pending_tasks = max(0, self._pending_tasks - 1)
                 continue
             try:
                 raw = async_result.get(timeout=timeout_s)
-            except timeout_errors:
+            except timeout_errors as exc:
                 # Takılan görev havuzu zehirler: terminate+join, sonraki run taze havuz kurar.
-                _drop(chunk)
+                broken_error = (
+                    f"{type(exc).__name__}: dilim {timeout_s:g} sn içinde tamamlanmadı"
+                )[:500]
+                _drop(chunk, broken_error)
                 self._discard_pool(terminate=True)
                 pool = None
                 broken = True
                 continue
-            except Exception:  # noqa: BLE001 — görev istisnası: yalnız dilim düşer, havuz sağlıklı
-                _drop(chunk)
+            except Exception as exc:  # noqa: BLE001 — görev istisnası: yalnız dilim düşer
+                _drop(chunk, f"{type(exc).__name__}: {exc}"[:500])
                 self._pending_tasks = max(0, self._pending_tasks - 1)
                 continue
             self._pending_tasks = max(0, self._pending_tasks - 1)
@@ -557,7 +569,13 @@ class _PersistentPoolRunner:
         for scenario in scenario_list:
             summary = by_id.get(str(scenario["scenario_id"]))
             if summary is None:
-                summary = summarize(scenario, "failure", 0.0)
+                summary = summarize(
+                    scenario,
+                    "failure",
+                    0.0,
+                    infra_failure=True,
+                    infra_error="havuz bu senaryo için flight_summary döndürmedi",
+                )
             out.append(summary)
         return out
 
@@ -612,9 +630,13 @@ def _resolve_telemetry_mode(telemetry: bool, telemetry_mode: str | None) -> str:
 def _is_infra_failure(summary: dict[str, Any]) -> bool:
     """Watchdog/istisna düşmesi (altyapı hatası) özeti mi?
 
-    Ölçüt: ``outcome == "failure"``, ``failure_reasons`` boş ve ``max_g``
-    sayısal olarak ``0.0`` (``runner_jsbsim.runner._dropped_summary`` imzası).
+    Ölçüt: ``summary["infra_failure"] is True`` (açık bayrak; ``summarize`` /
+    ``_dropped_summary`` sözleşmesi) ya da bayrağı taşımayan eski özetler için
+    ``outcome == "failure"``, ``failure_reasons`` boş ve ``max_g`` sayısal
+    olarak ``0.0`` (``runner_jsbsim.runner._dropped_summary`` imzası).
     """
+    if summary.get("infra_failure") is True:
+        return True
     if summary.get("outcome") != "failure":
         return False
     reasons = summary.get("failure_reasons")

@@ -138,7 +138,7 @@ Aşama 5  [koordinatör] kapanış: CHANGELOG 0.10.0, timelapse final,
 | 0 | Bu planı commit'le (docs/w4_five_agent_plan.md + plan.md işaretçisi) | git add docs/ plan.md |
 | 1 | A10 şema PR'ını entegre et (çift-şema koşumu teyit) | `python -c "jsonschema"` çift-VALID |
 | 2a-e | 5 ajanın teslimini sırayla bağımsız doğrula (her biri: ruff + pytest + gerçek koşum tekrarı) | her teslim için tablo |
-| 3 | Çapraz-uyum denetimi: enum adı a4↔a10↔a7 birebir (grep), `MAX_G_LIMIT` kopya sayısı 3→1 (a10 sabit modülü `metrics/constants.py`'ye taşımak a7 işi — plan güncellenecek: **2c'ye madde 3 eklendi: `metrics/constants.py` YENİ — G_LIMIT tek kaynak; a4/a2 import'a geçer**) | grep sayıları |
+| 3 | Çapraz-uyum denetimi: enum adı a4↔a10↔a7 birebir (grep), `MAX_G_LIMIT` kopya sayısı 3→1 (tek kaynak `metrics.strategy.MAX_G_LIMIT` — `metrics/strategy.py`; `metrics/__init__.py` dışa aktarır, ayrı sabit modülü açılmadı; a4/a2 lazy import'a geçer) | grep sayıları |
 | 4 | ZİNCİR 5: `python -m orchestrator.cli run-gens --n 5 --count 20 --seed 43` (~15 dk, arka plan) | outcomes tablosu |
 | 5 | Kapanış: CHANGELOG 0.10.0 + timelapse `--from-run` ×5 + plan/README senkron + push | linkler |
 
@@ -165,7 +165,7 @@ Aşama 5  [koordinatör] kapanış: CHANGELOG 0.10.0, timelapse final,
 | # | Kırılma | Neden | Telafi |
 |---|---------|-------|--------|
 | K1 | Eski koşum özetleri (max_g/reasons) yeni koşumda farklı | G-metriği kör noktası + reason üretimi kapanır | determinizm kanıtları yeni tabandan yeniden kurulur (çift-koşum içsel kıyas); eski artifacts arşivde kalır (`arch_*`) |
-| K2 | `metrics/constants.py` YENİ — G_LIMIT tek kaynak | 3-kopya sabit riski (Analiz-A) | a4/a2 import'a geçer; davranış sayısal olarak birebir (3.0) |
+| K2 | `metrics.strategy.MAX_G_LIMIT` (`metrics/strategy.py`) — G_LIMIT tek kaynak (`metrics/__init__.py` dışa aktarır; ayrı sabit modülü açılmadı) | 3-kopya sabit riski (Analiz-A) | a4/a2 lazy import'a geçer; davranış sayısal olarak birebir (3.0) |
 | K3 | pymavlink pyproject `[sim]` extra'sına girer | A6 telemetri spike'ı | CI kurmaz (hafif); README'de kurulum notu |
 | K4 | `flight_result` şemadaki "parquet" sözü JSON'da kalır | parquet üretimi yok | A10 docstring notu; parquet bu dalda hedef DEĞİL |
 

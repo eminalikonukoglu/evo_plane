@@ -54,6 +54,33 @@ def test_mixed_rows_fall_back_to_one_common_measure() -> None:
     assert row_fuel_per_nm(_row(240.0, 80.0, None)) == 3.0
 
 
+def test_summarize_rows_route_first_fuel_median_and_raw_fallback() -> None:
+    """``w12_loop.summarize_rows`` yakıt medyanı: rota yakıtı (``fuel_route_kg/80``) öncelikli, yoksa ham."""
+    from orchestrator import w12_loop
+
+    # Rota varsa: rota değerleri [3.0, 2.7, 2.8] → medyan 2.8; ham [3.25, 3.375, 3.0] → 3.25.
+    with_route = w12_loop.summarize_rows([
+        _row(273.0, 84.0, 240.0),
+        _row(270.0, 80.0, 216.0),
+        _row(240.0, 80.0, 224.0),
+    ])
+    assert with_route["fuel_per_nm_kg"] == pytest.approx(2.8)
+    assert with_route["fuel_per_nm_kg"] != pytest.approx(3.25)
+    # Rota yoksa ham ``fuel_per_nm_kg`` / ``fuel_used_kg / distance_nm`` medyanı.
+    without_route = w12_loop.summarize_rows([
+        _row(240.0, 80.0, None),
+        _row(280.0, 80.0, None),
+        _row(260.0, 80.0, None),
+    ])
+    assert without_route["fuel_per_nm_kg"] == pytest.approx(3.25)
+    # Infra satırı medyana girmez; yalnız rota yakıtı olan satırlar da rota değerini kullanır.
+    mixed_rows = [
+        _row(273.0, 84.0, 240.0),
+        {**_row(999.0, 1.0, 8.0), "infra_failure": True},
+    ]
+    assert w12_loop.summarize_rows(mixed_rows)["fuel_per_nm_kg"] == pytest.approx(3.0)
+
+
 # ------------------------------------------------------------ senaryolar
 
 

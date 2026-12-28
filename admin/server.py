@@ -1640,8 +1640,9 @@ class AdminApp:
         Tüm iş satırları belleğe yüklenmez: sayaçlar/outcome/``infra_failures``/
         ``max_g``/ağırlıklı toplamlar SQL tarafında (``evaluation_aggregates``),
         başarısızlık sebepleri ``json_each`` ile (``failure_reason_counts``)
-        hesaplanır. Yalnız ``done`` özetleri (``metrics.evaluate`` için zorunlu),
-        senaryo haritası (RCA bağlamı için tüm işlerin senaryosu) ve istenen
+        hesaplanır. Yalnız geçerli ``done`` özetleri (``infra_failure=0``;
+        ``metrics.evaluate`` için zorunlu), senaryo haritası (RCA bağlamı için
+        tüm işlerin senaryosu) ve istenen
         ``rows`` sayfası (``rows_limit`` / ``rows_offset``, SQL ``LIMIT/OFFSET``)
         okunur. ``rows_total`` partideki tüm iş sayısıdır (``counts.total``);
         ``rows_truncated`` sayfadan sonra iş kalıp kalmadığını gösterir.
@@ -1671,14 +1672,15 @@ class AdminApp:
             except ValueError as exc:
                 metrics_payload = {"error": str(exc)}
         # Ağırlıklı metrikler SQL toplamlarından kurulur (ek satır yüklemesi yok);
-        # ``weighted`` toplamları ``status='done' AND probability IS NOT NULL``
-        # satırlardandır. Normal ``complete()`` işlerinde eski
-        # ``weighted_metrics(summaries, {sid: p})`` çıktısıyla birebirdir; NULL/
-        # eksik olasılık p=0 katkısı verir. Dejenere durumlarda (negatif olasılık,
-        # aynı ``scenario_id``'li kopya satır, bool olasılık) bu bir agregat
-        # hesabıdır: SQL negatif değeri toplama katar ve kopya satırları ayrı
-        # sayar; satır-tabanlı eski hesap p'yi 0'a kırpar, senaryo kimliğiyle
-        # tek değere indirgerdi.
+        # ``weighted`` toplamları ``status='done' AND COALESCE(infra_failure,0)=0
+        # AND probability IS NOT NULL`` satırlardandır (``infra_failure=1`` uçuş
+        # sonucu sayılmaz; ``done_summaries`` de aynı satırları döndürür). Normal
+        # ``complete()`` işlerinde ``weighted_metrics(summaries, {sid: p})``
+        # çıktısıyla birebirdir; NULL/eksik olasılık p=0 katkısı verir. Dejenere
+        # durumlarda (negatif olasılık, aynı ``scenario_id``'li kopya satır, bool
+        # olasılık) bu bir agregat hesabıdır: SQL negatif değeri toplama katar ve
+        # kopya satırları ayrı sayar; satır-tabanlı hesap p'yi 0'a kırpar, senaryo
+        # kimliğiyle tek değere indirgerdi.
         w_agg = agg["weighted"]
         w_success = float(w_agg["success"])
         w_partial = float(w_agg["partial"])

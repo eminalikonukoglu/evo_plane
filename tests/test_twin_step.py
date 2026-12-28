@@ -391,6 +391,19 @@ def test_verification_public_api_exposes_runnable_summary() -> None:
     assert not inspect.signature(verification.main).parameters
 
 
+def test_verification_default_def_uses_single_source_contract() -> None:
+    """Gen-0 sözleşme tanımı tek kaynaktan (``DEFAULT_AUTOPILOT_DEF``/``DEFAULT_GAINS``) okunur."""
+    from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
+
+    default = verification._default_def()
+    assert default == DEFAULT_AUTOPILOT_DEF
+    assert default["gains"] == DEFAULT_GAINS
+    # Derin kopya: çağıranın mutasyonu tek kaynağı değiştirmez.
+    default["gains"]["fw_throttle_kp"] = -999.0
+    assert verification._default_def()["gains"] == DEFAULT_GAINS
+    assert verification._default_def() == DEFAULT_AUTOPILOT_DEF
+
+
 def test_verification_main_report_is_green(capsys: pytest.CaptureFixture[str]) -> None:
     """Sentetik bitki doğrulaması uçtan uca yeşil kapanmalı (rc=0).
 

@@ -31,6 +31,12 @@ classifiers = [
   "Programming Language :: Python :: 3.13",
   "Topic :: Scientific/Engineering",
 ]
+# Çekirdek çalışma zamanı bağımlılığı: airframe/orchestrator modülleri ve
+# testler numpy'ı üst düzeyde import eder (ör. airframe.morphology,
+# orchestrator.w12_cma, tests/test_morphology.py); `.[dev]` de numpy'ı çeker.
+dependencies = [
+  "numpy>=1.26,<3",
+]
 
 [project.urls]
 Homepage = "https://github.com/eminalikonukoglu/evo_plane"

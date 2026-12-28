@@ -36,7 +36,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import aerosandbox as asb
 import numpy as np
 import pytest
 
@@ -44,7 +43,18 @@ from airframe import aero_model as am
 from airframe import kulfan as kf
 from airframe.definition import AircraftDefinition
 
-pytestmark = pytest.mark.sim
+#: ``[sim]`` ekstrası kurulu değilse koleksiyon kırılmaz: AeroSandbox import'u
+#: güvenli denemeyle yapılır ve tüm testler ``skipif`` ile atlanır. Kuruluyken
+#: davranış değişmez (``airframe`` modülleri asb'yi zaten tembel import eder).
+try:
+    import aerosandbox as asb
+except ImportError:  # pragma: no cover - aerosandbox kurulu değil
+    asb = None  # type: ignore[assignment]
+
+pytestmark = [
+    pytest.mark.sim,
+    pytest.mark.skipif(asb is None, reason="aerosandbox kurulu değil: pip install '.[sim]'"),
+]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SAMPLE_V120 = REPO_ROOT / "tests" / "data" / "aircraft_def_v120_sample.json"

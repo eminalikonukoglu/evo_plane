@@ -270,6 +270,8 @@ def test_engine_failure_default_single_scope_stub() -> None:
     # Kalan toplam kapasite: (1 sağlam + 0.05) / 2 = 0.525 → thr_cap = 0.2625.
     assert ap.thr_cap == pytest.approx(THR_MIL * 0.525, abs=1e-12)
     assert ap.thr_cap == pytest.approx(0.2625, abs=1e-12)
+    # W12.6: çok motorluda ikiz gaz tavanı YOK (fan-out decay'i _write'ta zaten var).
+    assert ap._twin_thr_limit is None
 
 
 def test_engine_failure_all_scope_stub_and_alias() -> None:
@@ -298,6 +300,8 @@ def test_engine_failure_all_scope_stub_and_alias() -> None:
         # Kalan kapasite (0.05 + 0.05) / 2 = 0.05 → thr_cap = 0.025.
         assert ap.thr_cap == pytest.approx(THR_MIL * 0.05, abs=1e-12)
         assert ap.thr_cap == pytest.approx(0.025, abs=1e-12)
+        # W12.6: çok motorluda (all kapsamı dâhil) ikiz gaz tavanı yoktur.
+        assert ap._twin_thr_limit is None
 
 
 def test_engine_failure_before_onset_both_engines_full_command() -> None:
@@ -315,6 +319,7 @@ def test_engine_failure_before_onset_both_engines_full_command() -> None:
     assert fdm.props[f"{THROTTLE}[0]"] == pytest.approx(0.10)
     assert fdm.props[f"{THROTTLE}[1]"] == pytest.approx(0.20)
     assert ap.thr_cap == pytest.approx(THR_MIL)
+    assert ap._twin_thr_limit is None
 
 
 def test_engine_failure_single_engine_legacy_unchanged() -> None:
@@ -326,9 +331,14 @@ def test_engine_failure_single_engine_legacy_unchanged() -> None:
     fdm = _RecordingFdm()
     ap.step(60.0, state, fdm)
     assert ap.thr_cap == pytest.approx(THR_MIL * 0.05, abs=1e-12) == pytest.approx(0.025)
+    # W12.6: tek motorda ikiz gaz tavanı thr_cap ile aynıdır; _apply_twin_commands kısar.
+    assert ap._twin_thr_limit == pytest.approx(ap.thr_cap, abs=1e-12)
     assert THROTTLE in fdm.props
     assert f"{THROTTLE}[0]" not in fdm.props
     assert f"{THROTTLE}[1]" not in fdm.props
+    capped = _RecordingFdm()
+    _apply_twin_commands(capped, ap, {THROTTLE: 0.9})
+    assert capped.props[THROTTLE] == pytest.approx(ap._twin_thr_limit, abs=1e-12)
 
 
 @pytest.mark.parametrize("bad", ["both", "engine", "all_engines", 2, True, ["all"]])

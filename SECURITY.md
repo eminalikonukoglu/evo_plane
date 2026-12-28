@@ -13,5 +13,5 @@ Bildirimler 7 gün içinde değerlendirilir.
 ## Desteklenen Sürümler
 | Sürüm | Destek |
 |-------|--------|
-| 0.9.x | ✅ |
-| < 0.9 | ❌ |
+| 0.19.x | ✅ |
+| < 0.19 | ❌ |

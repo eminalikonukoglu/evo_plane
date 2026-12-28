@@ -24,11 +24,13 @@ from pathlib import Path
 
 import pytest
 
-from px4_twin.controller import COMMAND_CHANNELS, DEFAULT_GAINS, STATE_KEYS
+from px4_twin.controller import COMMAND_CHANNELS, DEFAULT_GAINS, KT2FPS, STATE_KEYS
 from runner_jsbsim import _lazy, flight
 from runner_jsbsim.flight import (
+    CG_SHIFT_TAU_S,
     DEFAULT_AUTOPILOT_DEF,
     DRIVABLE_FCS_CHANNELS,
+    THR_MIL,
     _apply_twin_commands,
     _BaselineAutopilot,
     _twin_state,
@@ -62,6 +64,34 @@ def _six_commands() -> dict[str, float]:
         "fcs/steer-cmd-norm": 0.5,
         "fcs/speedbrake-cmd-norm": 1.0,
     }
+
+
+def _step_state(**overrides: float) -> dict[str, float]:
+    """Faz-5 iniş durumu (t=60 sn, arıza t=0): gaz komutu 0.10, elevator nötr."""
+    state: dict[str, float] = {
+        "t": 60.0,
+        "alt": 500.0,
+        "agl": 500.0,
+        "vt": 200.0 * KT2FPS,
+        "vc": 200.0 * KT2FPS,
+        "hdot": -5.0,
+        "theta": 0.0,
+        "phi": 0.0,
+        "psi": 0.0,
+        "p": 0.0,
+        "q": 0.0,
+        "r": 0.0,
+        "cross": 0.0,
+        "mass_frac": 0.5,
+        "was_airborne": 1.0,
+        "td_time": -1.0,
+        "phase": 5.0,
+        "failure_phase": 0.0,
+        "failure_t": 0.0,
+        "nz": 1.0,
+    }
+    state.update(overrides)
+    return state
 
 
 # ------------------------------------------------------------------ imza/import
@@ -204,6 +234,89 @@ def test_apply_rejects_non_finite_command_values() -> None:
             )
 
         assert fdm.props == {}
+
+
+# ------------------------------------------------- W12.6 ikiz arıza overlay'i
+
+
+def test_twin_overlay_single_engine_failure_caps_throttle() -> None:
+    """Tek motorlu ``engine`` arızası ikiz gaz komutunu ``THR_MIL × decay`` tavanına kısar."""
+    failure = {"type": "engine", "onset_phase": "cruise", "severity": 1.0}
+    ap = _BaselineAutopilot(0.0, failure)  # engine_count=1 (tek motor)
+    ap.step(60.0, _step_state(), _RecordingFdm())
+    decay = 0.05 + 0.95 * math.exp(-60.0 / 1.8)
+    limit = THR_MIL * decay
+    assert ap._twin_thr_limit == pytest.approx(limit, abs=1e-12)
+    assert ap._twin_thr_limit == pytest.approx(ap.thr_cap, abs=1e-12)
+    assert ap._twin_thr_limit < THR_MIL
+    # _apply_twin_commands: tavan üstü gaz komutu tavanla kısılır.
+    over = _RecordingFdm()
+    _apply_twin_commands(over, ap, {"fcs/throttle-cmd-norm": 0.9})
+    assert over.props["fcs/throttle-cmd-norm"] == pytest.approx(limit, abs=1e-12)
+    # Tavanın altındaki komut değişmeden yazılır.
+    under = _RecordingFdm()
+    _apply_twin_commands(under, ap, {"fcs/throttle-cmd-norm": 0.01})
+    assert under.props["fcs/throttle-cmd-norm"] == pytest.approx(0.01)
+    # Arıza fazına gelinmeden (phase=5 < failure_phase=99) tavan yoktur; overlay no-op.
+    early = _BaselineAutopilot(0.0, failure)
+    early.step(60.0, _step_state(failure_phase=99.0), _RecordingFdm())
+    assert early._twin_thr_limit is None
+    early_fdm = _RecordingFdm()
+    _apply_twin_commands(early_fdm, early, {"fcs/throttle-cmd-norm": 0.9})
+    assert early_fdm.props["fcs/throttle-cmd-norm"] == pytest.approx(0.9)
+    # Faz eşiği geçilmiş ama arıza anından (failure_t) önce decay=1 → tavan THR_MIL.
+    pre_onset = _BaselineAutopilot(0.0, failure)
+    pre_onset.step(60.0, _step_state(failure_t=100.0), _RecordingFdm())
+    assert pre_onset._twin_thr_limit == pytest.approx(THR_MIL)
+
+
+def test_twin_overlay_cg_shift_adds_elevator_bias_and_clamps() -> None:
+    """``cg_shift`` arızası ikiz elevator komutuna bias ekler; sonuç [-1, 1]'e kırpılır."""
+    failure = {"type": "cg_shift", "onset_phase": "cruise", "severity": 1.0}
+    ap = _BaselineAutopilot(0.0, failure)
+    ap.step(60.0, _step_state(), _RecordingFdm())
+    bias = 0.08 * 1.0 * (1.0 - math.exp(-60.0 / CG_SHIFT_TAU_S))
+    assert ap._cg_shift_bias == pytest.approx(bias, abs=1e-12)
+    assert ap._twin_thr_limit is None
+    fdm = _RecordingFdm()
+    _apply_twin_commands(fdm, ap, {"fcs/elevator-cmd-norm": 0.25})
+    assert fdm.props["fcs/elevator-cmd-norm"] == pytest.approx(0.25 + bias, abs=1e-12)
+    # Negatif komutta da aynı bias eklenir; diğer kanallar etkilenmez.
+    low = _RecordingFdm()
+    _apply_twin_commands(
+        low, ap, {"fcs/elevator-cmd-norm": -0.25, "fcs/aileron-cmd-norm": 0.25}
+    )
+    assert low.props["fcs/elevator-cmd-norm"] == pytest.approx(-0.25 + bias, abs=1e-12)
+    assert low.props["fcs/aileron-cmd-norm"] == pytest.approx(0.25)
+    # Üst kırpım: 0.99 + bias > 1 → 1.0.
+    high = _RecordingFdm()
+    _apply_twin_commands(high, ap, {"fcs/elevator-cmd-norm": 0.99})
+    assert high.props["fcs/elevator-cmd-norm"] == pytest.approx(1.0)
+    # Arıza etkin değilken (failure_t ileride) bias yoktur; değer birebir korunur.
+    early = _BaselineAutopilot(0.0, failure)
+    early.step(60.0, _step_state(failure_t=100.0), _RecordingFdm())
+    assert early._cg_shift_bias == 0.0
+    early_fdm = _RecordingFdm()
+    _apply_twin_commands(early_fdm, early, {"fcs/elevator-cmd-norm": 0.25})
+    assert early_fdm.props["fcs/elevator-cmd-norm"] == 0.25
+
+
+def test_twin_overlay_noop_without_active_failure() -> None:
+    """Arıza yokken/diğer arızalarda ``_apply_twin_commands`` değerleri birebir değiştirmez."""
+    ap = _baseline()
+    ap.step(60.0, _step_state(), _RecordingFdm())
+    assert ap._twin_thr_limit is None and ap._cg_shift_bias == 0.0
+    fdm = _RecordingFdm()
+    _apply_twin_commands(fdm, ap, _six_commands())
+    assert fdm.props == _six_commands()
+    # flap_gear / sensor_noise da gaz tavanı veya elevator bias'ı kurmaz.
+    for ftype in ("flap_gear", "sensor_noise"):
+        other = _BaselineAutopilot(0.0, {"type": ftype, "severity": 1.0})
+        other.step(60.0, _step_state(), _RecordingFdm())
+        assert other._twin_thr_limit is None and other._cg_shift_bias == 0.0
+        other_fdm = _RecordingFdm()
+        _apply_twin_commands(other_fdm, other, _six_commands())
+        assert other_fdm.props == _six_commands()
 
 
 # ------------------------------------------------- taban otopilot ev sahipliği

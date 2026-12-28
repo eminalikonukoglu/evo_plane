@@ -48,7 +48,20 @@ from airframe.limit_box import DEFAULT_LIMIT_BOX
 from airframe.mass_budget import estimate_mass_budget
 from airframe.screening import screen_definition
 
-pytestmark = pytest.mark.sim
+#: AeroSandbox kurulu değilse (``[dev]`` ortamı) koleksiyon kırılmaz; testler
+#: ``skipif`` ile atlanır. Kuruluyken tüm testler aynı koşar (``airframe``
+#: modülleri asb'yi tembel import eder).
+try:
+    import aerosandbox as _aerosandbox
+except ImportError:  # pragma: no cover - aerosandbox kurulu değil
+    _aerosandbox = None  # type: ignore[assignment]
+
+pytestmark = [
+    pytest.mark.sim,
+    pytest.mark.skipif(
+        _aerosandbox is None, reason="aerosandbox kurulu değil: pip install '.[sim]'"
+    ),
+]
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[1]
 SCHEMA_PATH: Path = REPO_ROOT / "contracts" / "schemas" / "aircraft_def.schema.json"

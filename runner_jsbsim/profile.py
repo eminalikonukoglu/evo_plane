@@ -74,8 +74,9 @@ DEFAULT_PROFILE_COUNTS: tuple[int, ...] = (10, 30)
 #: Varsayılan havuz ölçekleri: küçük (eğri noktaları) + büyük (ölçek tutarlılığı).
 
 DEFAULT_PROFILE_WORKERS: tuple[int, ...] = (1, 3, 5, 10)
-#: Varsayılan işçi merdiveni; 10, ``plan_batches``'in 5 dilim kapaklarını
-#: ölçmek için bilerek dahildir (plan.md §2 karar 24: 5 süreç).
+#: Varsayılan işçi merdiveni; 10, varsayılan 5 işçinin (plan.md §2 karar 24:
+#: 5 süreç) üzerindeki ölçeği de görmek için dahildir — ``Tier1Runner.run``
+#: bölmeyi ``plan_batches(..., workers=self.workers)`` ile yapar.
 
 DEFAULT_PROFILE_SEED: int = 42
 #: Deterministik senaryo tohumu; aynı seed → aynı havuz → aynı sonuç dağılımı.
@@ -110,18 +111,31 @@ SKIP_OVERRUN: str = "butce_asimi"
 #: Koşum sırasında bütçe toleransı aşılıp dinamik olarak düşen kombinasyon.
 
 
-def _task_count(count: int, batch_size: int = DEFAULT_BATCH_SIZE) -> int:
+def _task_count(
+    count: int, batch_size: int = DEFAULT_BATCH_SIZE, workers: int = DEFAULT_WORKERS
+) -> int:
     """``Tier1Runner.run``'un açacağı görev (porsiyon) sayısını hesaplar.
 
-    Koşumcu ile BİREBİR aritmetik: ``plan_batches`` havuzu
-    ``DEFAULT_WORKERS`` dilime böler (plan.md §2 karar 24), her dilim
-    ``batch_size`` porsiyonlara ayrılır. Havuz işlemcisi
-    ``min(workers, görev_sayısı)`` olduğundan bu sayı paralelleşmenin
-    yapısal tavanını belirler. 0 senaryo → 0 görev.
+    Koşumcu ile BİREBİR aritmetik: ``plan_batches(scenarios, workers=workers)``
+    havuzu ``workers`` işçiye dengeli dilimler (``size = max(1, ceil(count /
+    workers))``), her dilim ``chunked(..., batch_size)`` ile porsiyonlara
+    ayrılır. ``Tier1Runner.run`` ``workers=self.workers`` geçirdiğinden görev
+    sayısı da ``workers``'a bağlıdır; ``workers`` verilmezse eski davranış
+    korunur (``DEFAULT_WORKERS`` = 5 dilim; plan.md §2 karar 24). Havuz
+    işlemcisi ``min(workers, görev_sayısı)`` olduğundan bu sayı
+    paralelleşmenin yapısal tavanını belirler. 0 senaryo → 0 görev.
+
+    Raises:
+        ValueError: ``workers`` ya da ``batch_size`` en az 1 tam sayı değilse
+            (``plan_batches``/``chunked`` ile aynı doğrulama).
     """
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError(f"workers en az 1 tam sayı olmalı: {workers!r}")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size en az 1 tam sayı olmalı: {batch_size!r}")
     if count <= 0:
         return 0
-    slice_size = -(-count // DEFAULT_WORKERS)  # plan_batches ile aynı bölüm
+    slice_size = max(1, -(-count // workers))  # plan_batches ile aynı bölüm
     full, remainder = divmod(count, slice_size)
     tasks = full * -(-slice_size // batch_size)
     if remainder:
@@ -133,11 +147,13 @@ def _effective_workers(count: int, workers: int, batch_size: int = DEFAULT_BATCH
     """Kombinasyonun gerçek paralellik derecesini döndürür.
 
     ``Tier1Runner.run``: tek işçi veya tek görev → sıralı koşum (1); aksi
-    hâlde havuz ``min(workers, görev_sayısı)`` süreçle açılır. Küçük
-    havuzlarda işçi sayısı görev sayısını aşarsa fazlası boşta kalır —
-    ölçekleme eğrisinin düzleşme sebebi budur.
+    hâlde havuz ``min(workers, görev_sayısı)`` süreçle açılır. Görev sayısı
+    ``_task_count(count, batch_size, workers)`` ile hesaplanır (``workers``
+    dilim bölmesine girer). Küçük havuzlarda işçi sayısı görev sayısını
+    aşarsa (ör. ``count < workers``) fazlası boşta kalır — ölçekleme
+    eğrisinin düzleşme sebebi budur.
     """
-    tasks = _task_count(count, batch_size)
+    tasks = _task_count(count, batch_size, workers)
     if workers <= 1 or tasks <= 1:
         return 1
     return min(workers, tasks)
@@ -150,9 +166,11 @@ def _projected_wall_s(
 
     Sürekli bölme işçi tanelenmesini gizler: ``ceil(görev/işçi)`` kadar
     görev en yüklü işçiye düşer; projeksiyon en yüklü işçinin süresidir.
-    Paralel satırlara havuz kurulum tepesi (``POOL_OVERHEAD_S``) eklenir.
+    Görev sayısı ``_task_count(count, batch_size, workers)`` ile
+    ``Tier1Runner.run`` bölmesiyle aynıdır. Paralel satırlara havuz kurulum
+    tepesi (``POOL_OVERHEAD_S``) eklenir.
     """
-    tasks = _task_count(count, batch_size)
+    tasks = _task_count(count, batch_size, workers)
     if tasks <= 0:
         return 0.0
     effective = _effective_workers(count, workers, batch_size)
@@ -412,11 +430,12 @@ def extrapolate(
     Koşulan satırlardan işçi kademesi başına en iyi uçuş/sn alınır;
     her kademe için ``scenarios_per_gen`` senaryonun saat cinsinden süresi,
     kademeler arası iyileşme yüzdeleri (ör. 3→5, 5→10 işçi) ve Amdahl
-    tarzı doygunluk gözlemi üretilir. Küçük havuzda ``plan_batches``'in 5
-    dilim yapısı işçi kapaklar; 1M ölçeğinde görev sayısı (~1954) kapak
-    açar — bu yüzden kapaklı kademeler için DOĞRUSAL ÜST SINIR da
-    raporlanır (ölçülmüş değerin yanında; uydurma ölçüm yerine açık
-    varsayım).
+    tarzı doygunluk gözlemi üretilir. Küçük havuzda görev sayısı
+    ``plan_batches(count, workers)`` dilimleri × ``chunked(..., batch_size)``
+    porsiyonlarıyla sınırlıdır ve işçi sayısını kapaklayabilir; 1M ölçeğinde
+    görev sayısı ~250000'e çıkar — bu yüzden kapaklı kademeler için DOĞRUSAL
+    ÜST SINIR da raporlanır (ölçülmüş değerin yanında; uydurma ölçüm yerine
+    açık varsayım).
 
     Args:
         results: ``run_scaling_profile`` satırları (``count``, ``workers``,
@@ -515,18 +534,20 @@ def extrapolate(
     )
     if tasks_at_scale > capped_here:
         saturation_note = (
-            f"ölçülen havuzlarda görev sayısı en fazla {capped_here} (küçük havuz); "
+            f"ölçülen havuzlarda etkin işçi en fazla {capped_here} (küçük havuz: görev sayısı = "
+            f"plan_batches(count, workers) dilimleri × chunked(porsiyon)); "
             f"{scenarios_per_gen:,} senaryo ölçeğinde {tasks_at_scale} görev üretilir ve "
             f"{capped_here}'ten büyük işçi sayıları yapısal olarak devreye girer. Ölçülen "
-            "doygunluk küçük-havuz dilim yapısından (plan_batches, "
-            f"{DEFAULT_WORKERS} dilim) kaynaklanır; kapaklı kademelerde doğrusal üst sınır "
-            "raporlanır ama bellek bant genişliği doymadan garanti edilmez."
+            "doygunluk küçük-havuz görev/dilim yapısından (plan_batches, varsayılan "
+            f"{DEFAULT_WORKERS} dilim; porsiyon {DEFAULT_BATCH_SIZE}) kaynaklanır; kapaklı "
+            "kademelerde doğrusal üst sınır raporlanır ama bellek bant genişliği doymadan "
+            "garanti edilmez."
         )
     else:
         saturation_note = (
             f"{scenarios_per_gen:,} senaryo ölçeğinde bile görev sayısı ({tasks_at_scale}) "
-            f"ölçülen işçi kapak ({capped_here}) altında; doygunluk yapısal dilim "
-            "kapakından kaynaklanır."
+            f"ölçülen işçi kapak ({capped_here}) altında; doygunluk yapısal görev sayısı "
+            "sınırından kaynaklanır."
         )
     linear_upper: list[dict[str, Any]] = []
     for entry in by_workers:

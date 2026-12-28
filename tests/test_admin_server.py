@@ -1007,6 +1007,7 @@ def test_evaluation_infra_failures_and_weighted(admin: dict[str, Any]) -> None:
             sid = job["scenario_id"]
             ftype = job["scenario"]["failure"]["type"]
             p = probs[sid]
+            is_infra = False
             if ftype == "none":
                 summary = {
                     "scenario_id": sid, "tier": 1, "outcome": "full_success",
@@ -1026,6 +1027,7 @@ def test_evaluation_infra_failures_and_weighted(admin: dict[str, Any]) -> None:
                     infra_failure=True, run_dir=str(admin["runs"] / safe_name(bid)),
                 )
                 infra_id = job["id"]
+                is_infra = True
             else:
                 summary = {
                     "scenario_id": sid, "tier": 1, "outcome": "failure",
@@ -1035,6 +1037,9 @@ def test_evaluation_infra_failures_and_weighted(admin: dict[str, Any]) -> None:
                     job["id"], lease_token=job["lease_token"], summary=summary,
                     run_dir=str(admin["runs"] / safe_name(bid)),
                 )
+            # W12.6: infra_failure satırları değerlendirme paydasına/weighted'a girmez.
+            if is_infra:
+                continue
             if summary["outcome"] == "full_success":
                 expected_full += p
             if summary["max_g"] is not None:
@@ -1043,26 +1048,35 @@ def test_evaluation_infra_failures_and_weighted(admin: dict[str, Any]) -> None:
     assert infra_id is not None
     status, ev, _, _ = _req(base, "GET", f"/api/batches/{bid}/evaluation")
     assert status == 200
-    assert ev["evaluated"] == 4 and ev["counts"]["done"] == 4
+    # W12.6: infra_failure satırı done sayılır (counts.done=4) ama evaluated/outcomes
+    # ve weighted paydasına girmez (evaluated=3; failure 2→1).
+    assert ev["evaluated"] == 3 and ev["counts"]["done"] == 4
     assert ev["infra_failures"] == 1
     infra_rows = [r for r in ev["rows"] if r["infra_failure"]]
     assert len(infra_rows) == 1 and infra_rows[0]["id"] == infra_id
     assert infra_rows[0]["failure_reasons"] == []
     assert infra_rows[0]["max_g"] == pytest.approx(0.0)
     assert all(r["infra_failure"] is False for r in ev["rows"] if r["id"] != infra_id)
-    assert ev["outcomes"] == {"full_success": 2, "partial_success": 0, "failure": 2}
+    assert ev["outcomes"] == {"full_success": 2, "partial_success": 0, "failure": 1}
     w = ev["weighted"]
     assert set(w) == {
         "evaluated", "probability_mass", "full_success_rate", "partial_success_rate",
         "failure_rate", "avg_max_g", "unweighted_full_success_rate",
     }
-    assert w["evaluated"] == 4
-    assert w["probability_mass"] == pytest.approx(sum(probs.values()))
+    assert w["evaluated"] == 3
+    assert w["probability_mass"] == pytest.approx(0.5375)  # 0.575 - infra 0.0375
+    assert w["probability_mass"] == pytest.approx(sum(probs.values()) - 0.0375)
+    assert expected_full == pytest.approx(0.50)
+    assert expected_g_num == pytest.approx(1.2625)
+    assert expected_g_den == pytest.approx(0.5375)
     assert w["full_success_rate"] == pytest.approx(expected_full / w["probability_mass"])
+    assert w["full_success_rate"] == pytest.approx(0.50 / 0.5375)
     assert w["failure_rate"] == pytest.approx(1.0 - w["full_success_rate"])
+    assert w["failure_rate"] == pytest.approx(0.0375 / 0.5375)
     assert w["partial_success_rate"] == pytest.approx(0.0)
     assert w["avg_max_g"] == pytest.approx(expected_g_num / expected_g_den)
-    assert w["unweighted_full_success_rate"] == pytest.approx(0.5)
+    assert w["avg_max_g"] == pytest.approx(1.2625 / 0.5375)
+    assert w["unweighted_full_success_rate"] == pytest.approx(2.0 / 3.0)
 
 
 def test_breakdown_endpoint(admin: dict[str, Any]) -> None:

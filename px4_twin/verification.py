@@ -16,13 +16,16 @@ sapmasını nil'ler; N enine-iz PD (``cross_m`` beslemeli) L1-benzeri kapama
 kanıtı; O yedek-hat (girdi yokken bilinçli sınır) dokümantasyonu; P bozuk
 ``cross_m`` sessiz düşüşü; Q yerde merkez-hat (``steer_kcross``).
 
-Koşum: ``python -m px4_twin.verification`` (repo kökünden; yalnız stdlib).
+Koşum: ``python -m px4_twin.verification`` (repo kökünden; çekirdek yalnız
+stdlib; Gen-0 sözleşme tanımı ``runner_jsbsim.flight.DEFAULT_AUTOPILOT_DEF``
+tek kaynağından tembel okunur, jsbsim yüklenmez).
 
 Sahiplik: A5 (plan.md §14.2) — yazma hakkı yalnızca ``px4_twin/``.
 """
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Callable
 
@@ -56,21 +59,16 @@ def _base_state(**overrides: float) -> dict[str, float]:
 
 
 def _default_def() -> dict:
-    """A4'ün donmuş Gen-0 tanımının birebir kopyasını döndürür (sözleşme kanıtı)."""
-    return {
-        "name": "gen0-baseline",
-        "generation": 0,
-        "family": "px4_param",
-        "source": "twin",
-        "gains": {
-            "fw_throttle_kp": 0.4,
-            "steer_kp": 0.2,
-            "speedbrake_kp": 0.1,
-        },
-        "structure": {
-            "blocks": ["position_ctrl", "attitude_ctrl", "rate_ctrl", "mixer"],
-        },
-    }
+    """Gen-0 tanımını tek kaynaktan döndürür (sözleşme kanıtı).
+
+    Tek kaynak ``runner_jsbsim/flight.py`` içindeki ``DEFAULT_AUTOPILOT_DEF``
+    (kazançlar orada ``px4_twin.controller.DEFAULT_GAINS``'in tamamından gelir).
+    Tembel import: ``px4_twin.verification`` importu jsbsim'e dokunmaz; derin
+    kopya döndürülür ki çağıran tek kaynağı değiştiremesin.
+    """
+    from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF  # tembel: jsbsim yüklemez
+
+    return copy.deepcopy(DEFAULT_AUTOPILOT_DEF)
 
 
 def _full_vocabulary_def() -> dict:

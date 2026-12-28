@@ -16,6 +16,11 @@ artifacts/*
 evolution_snapshots/*
 !evolution_snapshots/.gitkeep
 
+# Geçici çalışma dizinleri — repoda tutulmaz
+scratch/
+.scratch/
+tmp/
+
 # Ortam / IDE
 .env
 .idea/

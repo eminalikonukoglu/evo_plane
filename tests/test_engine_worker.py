@@ -1197,6 +1197,11 @@ def test_persistent_pool_timeout_drops_chunk_summaries() -> None:
             assert summary["failure_reasons"] == []
             assert summary["max_g"] == 0.0
             assert summary["tier"] == "tier1"
+            # W12.6: düşürülen dilimler açık infra bayrağı + kısa hata metni taşır.
+            assert summary["infra_failure"] is True
+            assert summary["infra_error"] == (
+                "TimeoutError: dilim 0.5 sn içinde tamamlanmadı"
+            )
     # close() havuz zaten kapatıldığı için anında ve idempotent döner.
     runner.close()
     assert fake_pool.terminated == 1 and fake_pool.joined == 1 and fake_pool.closed == 0
@@ -1237,6 +1242,14 @@ def test_persistent_pool_entry_exception_drops_chunk_summaries() -> None:
         if sid in dropped:
             assert summary["outcome"] == "failure" and summary["failure_reasons"] == []
             assert summary["max_g"] == 0.0
+            # W12.6: düşürülen dilimler açık infra bayrağı + istisna türüyle hata metni taşır.
+            assert summary["infra_failure"] is True
+            expected_error = (
+                "RuntimeError: havuz görevi çöktü"
+                if sid in {"s00", "s01"}
+                else "RuntimeError: zehir senaryo havuzda patladı"
+            )
+            assert summary["infra_error"] == expected_error
         else:
             assert summary["outcome"] == "full_success" and summary["max_g"] == 2.5
     assert len(fake_pool.calls) == 5
@@ -1306,6 +1319,25 @@ def test_persistent_runner_defaults_and_lazy_import() -> None:
         timeout=60, check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_profile_task_count_effective_workers_and_projection_use_workers() -> None:
+    """W12.6 profil aritmetiği: görev sayısı/etkin işçi/duvar projeksiyonu ``workers`` bölmesini kullanır."""
+    from runner_jsbsim import profile as profile_mod
+
+    # 250 senaryo, porsiyon 4: 12 işçi → 11×21 + 19 dilim → 11×6 + 5 = 71 görev;
+    # 10 işçi → 10×25 dilim → 10×7 = 70 görev; 10 senaryo / 10 işçi → 10×1 = 10 görev.
+    assert profile_mod._task_count(250, workers=12) == 71
+    assert profile_mod._task_count(250, workers=10) == 70
+    assert profile_mod._task_count(10, workers=10) == 10
+    assert profile_mod._task_count(0, workers=10) == 0
+    assert profile_mod._effective_workers(10, 10) == 10
+    # 10 görev / 10 etkin işçi = 1 görev/işçi × 10 sn + POOL_OVERHEAD_S (3 sn) = 13 sn.
+    assert profile_mod._projected_wall_s(10, 10, 10.0) == pytest.approx(13.0)
+    # Varsayılan workers (DEFAULT_WORKERS=5) ile eski davranış korunur.
+    assert profile_mod._task_count(250) == 65
+    with pytest.raises(ValueError, match="workers"):
+        profile_mod._task_count(10, workers=0)
 
 
 def test_default_batch_size_keeps_confirm_pool_chunks_within_watchdog(

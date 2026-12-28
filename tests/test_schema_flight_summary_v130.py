@@ -110,6 +110,84 @@ def test_version_is_1_4_0_and_versions_json_updated(validator: Draft202012Valida
     assert versions["flight_summary"] == {"current": "1.4.0", "min_accepted": "1.0.0"}
 
 
+def test_fuel_route_kg_v140_schema_shape_and_nullable(
+    validator: Draft202012Validator,
+) -> None:
+    """1.4.0 ``fuel_route_kg``: opsiyonel, nullable, negatif olamaz, açıklamalı."""
+    schema = _load_json(SCHEMA_PATH)
+    assert schema.get("x-version") == "1.4.0"
+    assert "fuel_route_kg" not in schema["required"]
+    props = schema["properties"]
+    assert "fuel_route_kg" in props
+    spec = props["fuel_route_kg"]
+    assert spec["type"] == ["number", "null"]
+    assert spec["minimum"] == 0
+    assert "maximum" not in spec
+    assert isinstance(spec.get("description"), str) and spec["description"]
+    # null kabul; alan hiç yokken (eski özetler) de geçerli.
+    assert not _errors(validator, _summary_with(fuel_route_kg=None))
+    assert not _errors(validator, _base_summary())
+
+
+@pytest.mark.parametrize("value", [0.0, 0.001, 270.5, 1000.25])
+def test_fuel_route_kg_v140_valid_values(
+    validator: Draft202012Validator, value: float
+) -> None:
+    summary = _summary_with(fuel_route_kg=value)
+    assert not _errors(validator, summary), f"fuel_route_kg={value!r} reddedildi"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        -0.001,
+        -1.0,
+        -270.0,
+        "270.5",
+        "0",
+        True,
+        False,
+        [],
+        {"kg": 1.0},
+    ],
+)
+def test_fuel_route_kg_v140_invalid_values_rejected(
+    validator: Draft202012Validator, bad: Any
+) -> None:
+    summary = _summary_with(fuel_route_kg=bad)
+    assert _errors(validator, summary), f"fuel_route_kg={bad!r} reddedilmeliydi"
+
+
+def test_fuel_route_kg_v140_summarize_valid_and_nan_rejected(
+    validator: Draft202012Validator,
+) -> None:
+    """``summarize`` çıktısı 1.4.0 şemasına uyar; NaN/Inf/negatif açık ValueError."""
+    scenario = {"scenario_id": "m44-000000"}
+    summary = summarize(
+        scenario,
+        "full_success",
+        2.2,
+        fuel_used_kg=1100.0,
+        distance_nm=400.0,
+        fuel_route_kg=270.5,
+    )
+    assert summary["fuel_route_kg"] == pytest.approx(270.5)
+    assert summary["fuel_per_nm_kg"] == pytest.approx(2.75)
+    assert not _errors(validator, summary), _errors(validator, summary)[:2]
+
+    minimal = summarize(scenario, "full_success", 1.9)
+    assert "fuel_route_kg" in minimal and minimal["fuel_route_kg"] is None
+    assert not _errors(validator, minimal), _errors(validator, minimal)[:2]
+    assert not _errors(validator, _dropped_summary(scenario))
+
+    # NaN/Inf JSON şemasının "number" türünden geçebilir; summarize açıkça reddeder.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="fuel_route_kg"):
+            summarize(scenario, "full_success", 1.9, fuel_route_kg=bad)
+    with pytest.raises(ValueError, match="fuel_route_kg"):
+        summarize(scenario, "full_success", 1.9, fuel_route_kg=-0.1)
+
+
 def test_new_fields_schema_shape_and_required_unchanged() -> None:
     schema = _load_json(SCHEMA_PATH)
     assert set(schema["required"]) == {"scenario_id", "tier", "outcome", "max_g"}

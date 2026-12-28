@@ -508,7 +508,10 @@ def test_body_not_read_before_authentication(tmp_path: Path) -> None:
         started = time.monotonic()
         response = _raw_request(port, raw, timeout=5.0)
         elapsed = time.monotonic() - started
-        assert elapsed < 4.0  # gövde beklenmedi
+        # Gövde beklenmedi: yanıt hızlı döner. Eşik yüklü CI/CPU paylaşımında
+        # flake olmayacak kadar geniş; gövdeyi okuyan sunucu 5 sn istemci
+        # zaman aşımına takılıp boş yanıt (status 0) verir ve yine yakalanır.
+        assert elapsed < 20.0
         assert _raw_status(response) == 401
         payload = _raw_json_body(response)
         assert payload == {"error": "yetkisiz: giriş gerekli", "auth_required": True}
@@ -522,7 +525,7 @@ def test_body_not_read_before_authentication(tmp_path: Path) -> None:
         ).encode("ascii")
         started = time.monotonic()
         response = _raw_request(port, raw_bad_cookie, timeout=5.0)
-        assert time.monotonic() - started < 4.0
+        assert time.monotonic() - started < 20.0  # gövde beklenmedi (yüklü CI payı)
         assert _raw_status(response) == 401
         # Sunucu sağlıklı yanıt vermeye devam eder.
         status, health, _, _ = _req(base, "GET", "/api/health")

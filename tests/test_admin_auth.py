@@ -532,6 +532,7 @@ def test_login_logout_cookie_me_and_audit(panel: dict[str, Any]) -> None:
     status, data, _, _ = _req(base, "POST", "/api/login", raw_body=b"{bozuk")
     assert status == 400 and "geçersiz JSON" in data["error"]
 
+    login_started = time.time()
     status, login, headers = _login(base, "operator1", "operator-parola")
     assert status == 200 and login == {"ok": True, "username": "operator1", "role": "operator"}
     set_cookie = headers["set-cookie"]
@@ -541,10 +542,14 @@ def test_login_logout_cookie_me_and_audit(panel: dict[str, Any]) -> None:
     cookie = _cookie_pair(set_cookie)
 
     status, me, _, _ = _req(base, "GET", "/api/me", cookie=cookie)
+    login_finished = time.time()
     assert status == 200
     expires_at = me.pop("expires_at")
     assert isinstance(expires_at, float)
-    assert abs(expires_at - (time.time() + 7200.0)) < 120.0
+    # exp = oturum imzalanma anı + 7200 sn; imzalama bu iki duvar saati arasında
+    # olduğundan gerçek saate/sunucu gecikmesine bağlı ±120 sn toleransı yerine
+    # dar ve deterministik aralık kullanılır (küçük saat oynamalarına 1 sn pay).
+    assert login_started + 7200.0 - 1.0 <= expires_at <= login_finished + 7200.0 + 1.0
     assert me == {
         "auth_mode": "users",
         "username": "operator1",
@@ -579,16 +584,19 @@ def test_admin_me_and_secure_cookie_when_ssl_enabled(panel: dict[str, Any]) -> N
     """admin /api/me tüm yetkiler; ssl_enabled iken giriş ve çıkış çerezleri ``Secure``."""
     panel["app"].ssl_enabled = True
     base = panel["base"]
+    login_started = time.time()
     status, login, headers = _login(base, "yonetici", "admin-parola")
     assert status == 200 and login["role"] == "admin"
     set_cookie = headers["set-cookie"]
     assert "; Secure" in set_cookie and "Max-Age=7200" in set_cookie
     cookie = _cookie_pair(set_cookie)
     status, me, _, _ = _req(base, "GET", "/api/me", cookie=cookie)
+    login_finished = time.time()
     assert status == 200
     expires_at = me.pop("expires_at")
     assert isinstance(expires_at, float)
-    assert abs(expires_at - (time.time() + 7200.0)) < 120.0
+    # exp, login_started ile login_finished arasındaki imzalama anı + 7200 sn'dir.
+    assert login_started + 7200.0 - 1.0 <= expires_at <= login_finished + 7200.0 + 1.0
     assert me == {
         "auth_mode": "users",
         "username": "yonetici",

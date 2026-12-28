@@ -3,6 +3,9 @@
 Panelin değerlendirme sekmesi için ağırlıklı metrikler, boyut/kova kırılımı ve
 iki parti değerlendirmesinin karşılaştırması. Yalnız standart kütüphane
 kullanılır; G/Ç yapılmaz, girdiler değiştirilmez ve NaN/Inf üretilmez.
+Değerlendirme sayaç/oranları, ``max_g`` ve ağırlıklı toplamlar
+``infra_failure`` satırlarını dışarıda bırakır (``engine.store`` SQL
+agregatları ve ``metrics.evaluate`` ile aynı payda).
 """
 
 from __future__ import annotations
@@ -57,14 +60,25 @@ def _as_probability(value: Any) -> float:
     return number
 
 
+def _is_infra_failure(item: dict[str, Any]) -> bool:
+    """Satır/özet ``infra_failure`` bayrağı (SQL ``COALESCE(infra_failure,0)=0`` dışı)."""
+    return bool(item.get("infra_failure"))
+
+
 def weighted_metrics(
     summaries: list[dict[str, Any]], probabilities: dict[str, float]
 ) -> dict[str, Any]:
     """Uçuş özetlerini senaryo olasılıklarıyla ağırlıklandırır.
 
+    ``infra_failure`` doğru olan özetler değerlendirmeye alınmaz: ``evaluated``,
+    ``probability_mass``, outcome oranları, ``avg_max_g`` ve ağırlıksız tam
+    başarı oranı yalnız geçerli özetlerden hesaplanır (``engine.store`` SQL
+    agregatları ve ``done_summaries`` ile aynı payda; altyapı hatası uçuş
+    sonucu sayılmaz).
+
     Args:
         summaries: ``flight_summary`` sözlükleri (``scenario_id``, ``outcome``,
-            ``max_g``).
+            ``max_g``; ``infra_failure: True`` taşıyanlar dışarıda kalır).
         probabilities: ``scenario_id → olasılık`` haritası (eksik/negatif → 0).
 
     Returns:
@@ -73,7 +87,7 @@ def weighted_metrics(
         ağırlıksız ``unweighted_full_success_rate``. Olasılık kütlesi 0 ise
         ağırlıklı alanlar ``None`` olur.
     """
-    evaluated = len(summaries)
+    evaluated = 0
     counts = {"full_success": 0, "partial_success": 0, "failure": 0}
     weighted = {"full_success": 0.0, "partial_success": 0.0, "failure": 0.0}
     mass = 0.0
@@ -83,6 +97,9 @@ def weighted_metrics(
     for summary in summaries:
         if not isinstance(summary, dict):
             continue
+        if _is_infra_failure(summary):
+            continue
+        evaluated += 1
         sid = str(summary.get("scenario_id"))
         p = _as_probability(prob_map.get(sid, 0.0))
         outcome = summary.get("outcome")
@@ -200,8 +217,18 @@ def _row_probability(row: dict[str, Any], probabilities: dict[str, float] | None
 def _bucket_payload(
     key: str, rows: list[dict[str, Any]], probabilities: dict[str, float] | None
 ) -> dict[str, Any]:
-    """Bir kovanın sayaç, oran, max G ve ağırlıklı özetini hesaplar."""
-    done = [row for row in rows if row.get("status") == "done"]
+    """Bir kovanın sayaç, oran, max G ve ağırlıklı özetini hesaplar.
+
+    ``n`` ve ``probability_sum`` kovadaki tüm satırları kapsar; ``evaluated``,
+    outcome sayaçları, ``avg_max_g`` ve ``weighted_full_success_rate`` yalnız
+    ``status='done'`` ve ``infra_failure`` olmayan satırlardan hesaplanır
+    (``engine.store.breakdown_aggregates`` ile aynı semantik).
+    """
+    done = [
+        row
+        for row in rows
+        if row.get("status") == "done" and not _is_infra_failure(row)
+    ]
     evaluated = len(done)
     full = sum(1 for row in done if row.get("outcome") == "full_success")
     partial = sum(1 for row in done if row.get("outcome") == "partial_success")
@@ -253,6 +280,12 @@ def breakdown(
     Returns:
         Her boyut için ``{"dimension", "label", "buckets"}``; boş kovalar
         listelenmez, hiç satır yoksa her boyut boş ``buckets`` ile döner.
+        Kova başına ``n`` ve ``probability_sum`` tüm satırları kapsar;
+        ``evaluated``, outcome sayaçları, ``avg_max_g`` ve
+        ``weighted_full_success_rate`` yalnız ``status='done'`` ve
+        ``infra_failure`` olmayan satırlardan hesaplanır
+        (``engine.store.breakdown_aggregates`` ve ``metrics.evaluate`` ile aynı
+        payda; ``infra_failure=1`` uçuş sonucu sayılmaz).
     """
     mtow = _as_number(mtow_kg)
     if mtow is None:

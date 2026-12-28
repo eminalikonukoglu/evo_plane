@@ -729,6 +729,11 @@ def test_load_champion_errors(tmp_path: Path) -> None:
     _write_run_root(old_score, champion=_champion_defs("x"), score_version="w10-v1")
     with pytest.raises(wa.AcceptanceError, match="score_version"):
         wa.load_champion(old_score)
+    # W12.6: eski W12 skor sürümü (w12-v1) de reddedilir; beklenen güncel sürüm w12-v2.
+    old_w12_score = tmp_path / "old_w12_score"
+    _write_run_root(old_w12_score, champion=_champion_defs("x"), score_version="w12-v1")
+    with pytest.raises(wa.AcceptanceError, match="score_version"):
+        wa.load_champion(old_w12_score)
     no_champ = tmp_path / "no_champ"
     _write_run_root(no_champ, champion=None)
     with pytest.raises(wa.AcceptanceError, match="şampiyon tanımları okunamadı") as exc:
@@ -745,6 +750,33 @@ def test_load_champion_errors(tmp_path: Path) -> None:
     with pytest.raises(wa.AcceptanceError, match="okunamadı") as exc2:
         wa.load_champion(corrupt)
     assert "w12_report.json" in str(exc2.value)
+
+
+def test_performance_uses_route_fuel_instead_of_raw_kg_per_nm() -> None:
+    """Performans hesabı ``row_fuel_per_nm`` kullanır: ``fuel_route_kg/80`` ham kg/nm'ye üstündür."""
+    # Ham medyanlar: taban 3.20, şampiyon 3.30 (ham ile performans BAŞARISIZ olurdu).
+    # Sabit rota (fuel_route_kg, 80 nm): taban 240→3.00, şampiyon 216→2.70 (−%10).
+    base = _rows(fuel=3.20)
+    champ = _rows(fuel=3.30)
+    for row in base:
+        row["fuel_route_kg"] = 240.0
+    for row in champ:
+        row["fuel_route_kg"] = 216.0
+    result = wa.evaluate_acceptance(base, champ)
+    perf = result["criteria"]["performance"]
+    assert perf["ok"] is True
+    assert perf["fuel_ok"] is True and perf["ci_ok"] is True
+    assert perf["fuel_rel_delta"] == pytest.approx(-0.10, abs=1e-9)
+    assert perf["fuel_ci95"][1] < 0.0
+    assert perf["fuel_candidate_mean_kg_per_nm"] == pytest.approx(2.70)
+    assert perf["fuel_incumbent_mean_kg_per_nm"] == pytest.approx(3.00)
+    assert perf["n_fuel_pairs"] == 100
+    # Kabul özeti medyanları da rota yakıtından gelir (ham 3.20/3.30 değil).
+    assert result["configs"]["baseline"]["fuel_per_nm_kg_median"] == pytest.approx(3.00)
+    assert result["configs"]["champion"]["fuel_per_nm_kg_median"] == pytest.approx(2.70)
+    # Belge amaçlı: ham değerlerle rel. fark pozitif (+%3.125) olurdu.
+    raw_rel = (3.30 - 3.20) / 3.20
+    assert raw_rel > 0.0 and perf["fuel_rel_delta"] < 0.0
 
 
 # ------------------------------------------------------------------ CLI

@@ -51,7 +51,11 @@ saniyede +1 etkin öncelik kazanır. ``aging_s <= 0`` eski davranışa döner
 
 W6.3 değerlendirme agregasyonu (SQL tarafı; tüm satırlar belleğe yüklenmez):
 ``evaluation_aggregates``, ``breakdown_aggregates``, ``done_summaries``,
-``scenario_map``, ``failure_reason_counts``.
+``scenario_map``, ``failure_reason_counts``. Değerlendirme sayaç/oranları,
+``max_g`` dağılımı, ağırlıklı toplamlar ve ``done_summaries`` yalnız
+``status='done' AND COALESCE(infra_failure,0)=0`` işleri kapsar
+(``infra_failure=1`` uçuş sonucu sayılmaz; ``metrics.engine.evaluate`` ile
+aynı payda); ``infra_failures`` sayacı ve ``counts.done`` tüm done işlerdir.
 """
 
 from __future__ import annotations
@@ -190,28 +194,36 @@ _EVAL_BUCKET_SQL: dict[str, tuple[str, tuple[str, ...]]] = {
     "failure_onset_phase": (_EVAL_ONSET_PHASE_EXPR, ()),
 }
 #: ``breakdown_aggregates`` kova toplam sorgusu (``{expr}`` kova ifadesidir).
+#: ``n`` ve ``probability_sum`` kovadaki tüm işler; değerlendirme sayaçları,
+#: ``max_g`` ve ağırlıklı toplamlar ``status='done' AND COALESCE(infra_failure,0)=0``
+#: işler üzerindendir (``metrics.evaluate`` paydası: infra_failure uçuş sonucu sayılmaz).
 _EVAL_BUCKET_AGG_SQL: str = (
     "SELECT bucket, COUNT(*) AS n, "
-    "SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS evaluated, "
-    "SUM(CASE WHEN status = 'done' AND outcome = 'full_success' THEN 1 ELSE 0 END) "
-    "AS full_success, "
-    "SUM(CASE WHEN status = 'done' AND outcome = 'partial_success' THEN 1 ELSE 0 END) "
-    "AS partial_success, "
-    "SUM(CASE WHEN status = 'done' AND outcome = 'failure' THEN 1 ELSE 0 END) AS failure, "
-    "COALESCE(SUM(CASE WHEN status = 'done' AND max_g IS NOT NULL THEN max_g ELSE 0.0 END), "
-    "0.0) AS max_g_sum, "
-    "SUM(CASE WHEN status = 'done' AND max_g IS NOT NULL THEN 1 ELSE 0 END) AS max_g_count, "
+    "SUM(CASE WHEN status = 'done' AND COALESCE(infra_failure, 0) = 0 "
+    "THEN 1 ELSE 0 END) AS evaluated, "
+    "SUM(CASE WHEN status = 'done' AND COALESCE(infra_failure, 0) = 0 "
+    "AND outcome = 'full_success' THEN 1 ELSE 0 END) AS full_success, "
+    "SUM(CASE WHEN status = 'done' AND COALESCE(infra_failure, 0) = 0 "
+    "AND outcome = 'partial_success' THEN 1 ELSE 0 END) AS partial_success, "
+    "SUM(CASE WHEN status = 'done' AND COALESCE(infra_failure, 0) = 0 "
+    "AND outcome = 'failure' THEN 1 ELSE 0 END) AS failure, "
+    "COALESCE(SUM(CASE WHEN status = 'done' AND COALESCE(infra_failure, 0) = 0 "
+    "AND max_g IS NOT NULL THEN max_g ELSE 0.0 END), 0.0) AS max_g_sum, "
+    "SUM(CASE WHEN status = 'done' AND COALESCE(infra_failure, 0) = 0 "
+    "AND max_g IS NOT NULL THEN 1 ELSE 0 END) AS max_g_count, "
     "COALESCE(SUM(CASE WHEN probability IS NOT NULL THEN probability ELSE 0.0 END), 0.0) "
     "AS probability_sum, "
-    "COALESCE(SUM(CASE WHEN status = 'done' AND probability IS NOT NULL "
-    "THEN probability ELSE 0.0 END), 0.0) AS weighted_done_mass, "
-    "COALESCE(SUM(CASE WHEN status = 'done' AND probability IS NOT NULL "
-    "AND outcome = 'full_success' THEN probability ELSE 0.0 END), 0.0) AS weighted_success "
-    "FROM (SELECT {expr} AS bucket, status, outcome, max_g, probability FROM jobs "
-    "WHERE batch_id = :batch_id AND json_valid(scenario_json)) AS bucket_rows "
+    "COALESCE(SUM(CASE WHEN status = 'done' AND COALESCE(infra_failure, 0) = 0 "
+    "AND probability IS NOT NULL THEN probability ELSE 0.0 END), 0.0) AS weighted_done_mass, "
+    "COALESCE(SUM(CASE WHEN status = 'done' AND COALESCE(infra_failure, 0) = 0 "
+    "AND probability IS NOT NULL AND outcome = 'full_success' THEN probability ELSE 0.0 END), "
+    "0.0) AS weighted_success "
+    "FROM (SELECT {expr} AS bucket, status, outcome, max_g, probability, infra_failure "
+    "FROM jobs WHERE batch_id = :batch_id AND json_valid(scenario_json)) AS bucket_rows "
     "WHERE bucket IS NOT NULL GROUP BY bucket"
 )
-#: ``evaluation_aggregates`` ağırlıklı toplamlar (status='done' AND probability IS NOT NULL).
+#: ``evaluation_aggregates`` ağırlıklı toplamlar (status='done' AND
+#: COALESCE(infra_failure,0)=0 AND probability IS NOT NULL; infra_failure hariç).
 _EVAL_WEIGHTED_SQL: str = (
     "SELECT "
     "COALESCE(SUM(CASE WHEN outcome = 'full_success' THEN probability ELSE 0.0 END), 0.0) "
@@ -224,7 +236,8 @@ _EVAL_WEIGHTED_SQL: str = (
     "AS max_g_sum, "
     "COALESCE(SUM(CASE WHEN max_g IS NOT NULL THEN probability ELSE 0.0 END), 0.0) "
     "AS max_g_mass "
-    "FROM jobs WHERE batch_id = ? AND status = 'done' AND probability IS NOT NULL"
+    "FROM jobs WHERE batch_id = ? AND status = 'done' AND COALESCE(infra_failure, 0) = 0 "
+    "AND probability IS NOT NULL"
 )
 #: ``failure_reason_counts`` satır başına sebep sıra çarpanı (``id * N + key``).
 _FAILURE_REASON_FIRST_SEEN_SCALE: int = 1_000_000
@@ -1758,14 +1771,16 @@ class QueueStore:
         return {"summaries": summaries, "scenarios": scenarios, "counts": counts}
 
     def done_summaries(self, batch_id: str) -> list[dict[str, Any]]:
-        """Partinin ``done`` işlerinin çözülmüş özetleri (``id ASC``; ``metrics.evaluate`` girdisi).
+        """Partinin geçerli ``done`` işlerinin çözülmüş özetleri (``id ASC``; ``metrics.evaluate`` girdisi).
 
-        Yalnız ``status='done' AND summary_json IS NOT NULL`` satırlar okunur;
-        çözülemeyen/JSON nesnesi olmayan özetler atlanır.
+        Yalnız ``status='done' AND COALESCE(infra_failure,0)=0 AND summary_json
+        IS NOT NULL`` satırlar okunur (``infra_failure=1`` işler uçuş sonucu
+        sayılmaz; ``metrics.evaluate`` ile aynı payda); çözülemeyen/JSON nesnesi
+        olmayan özetler atlanır.
         """
         rows = self._conn.execute(
             "SELECT summary_json FROM jobs WHERE batch_id = ? AND status = 'done' "
-            "AND summary_json IS NOT NULL ORDER BY id ASC",
+            "AND COALESCE(infra_failure, 0) = 0 AND summary_json IS NOT NULL ORDER BY id ASC",
             (batch_id,),
         ).fetchall()
         summaries: list[dict[str, Any]] = []
@@ -1808,18 +1823,27 @@ class QueueStore:
             "probability_mass_done", "probability_mass_all",
             "weighted": {"success","partial","failure","max_g_sum","max_g_mass"}}``.
 
-            * ``outcomes`` yalnız ``status='done'`` işlerden sayılır.
-            * ``crash``: ``status='done' AND outcome='failure'`` ve
-              ``failure_reasons_json`` dizisinde ``"crash"`` geçen işler.
-            * ``tailstrikes``: ``status='done'`` ve
-              ``json_extract(summary_json, '$.tailstrike') = 1`` (JSON ``true``).
-            * ``max_g``: ``status='done' AND max_g IS NOT NULL`` kümesi;
-              ``p99`` tavan indekslidir (``metrics.engine._percentile`` kuralı:
+            * ``outcomes`` yalnız ``status='done' AND COALESCE(infra_failure,0)=0``
+              işlerden sayılır (``infra_failure=1`` uçuş sonucu sayılmaz;
+              ``metrics.evaluate`` ile aynı payda).
+            * ``infra_failures``: ``status='done' AND infra_failure=1`` sayısı;
+              ``done`` ise tüm ``done`` işlerdir (infra dâhil; ``counts.done``).
+            * ``crash``: ``status='done' AND COALESCE(infra_failure,0)=0 AND
+              outcome='failure'`` ve ``failure_reasons_json`` dizisinde
+              ``"crash"`` geçen işler.
+            * ``tailstrikes``: ``status='done' AND COALESCE(infra_failure,0)=0``
+              ve ``json_extract(summary_json, '$.tailstrike') = 1`` (JSON ``true``).
+            * ``max_g``: ``status='done' AND COALESCE(infra_failure,0)=0 AND
+              max_g IS NOT NULL`` kümesi; ``p99`` tavan indekslidir
+              (``metrics.engine._percentile`` kuralı:
               ``min(ceil(0.99 * (n - 1)), n - 1)``).
-            * ``weighted``: ``status='done' AND probability IS NOT NULL``
-              satırlarda outcome bazlı ``SUM(probability)``; ``max_g_sum`` =
-              ``SUM(probability * max_g)``, ``max_g_mass`` = ``SUM(probability)``
-              (``max_g IS NOT NULL`` şartıyla).
+            * ``weighted``: ``status='done' AND COALESCE(infra_failure,0)=0 AND
+              probability IS NOT NULL`` satırlarda outcome bazlı
+              ``SUM(probability)``; ``max_g_sum`` = ``SUM(probability * max_g)``,
+              ``max_g_mass`` = ``SUM(probability)`` (``max_g IS NOT NULL`` şartıyla).
+            * ``probability_mass_done``: ``status='done' AND
+              COALESCE(infra_failure,0)=0 AND probability IS NOT NULL`` toplamı;
+              ``probability_mass_all`` tüm işlerin toplamıdır.
         """
         exists = self._conn.execute(
             "SELECT 1 FROM batches WHERE batch_id = ?", (batch_id,)
@@ -1838,7 +1862,7 @@ class QueueStore:
         outcomes = {outcome: 0 for outcome in JOB_OUTCOMES}
         for row in self._conn.execute(
             "SELECT outcome, COUNT(*) AS n FROM jobs WHERE batch_id = ? AND status = 'done' "
-            "GROUP BY outcome",
+            "AND COALESCE(infra_failure, 0) = 0 GROUP BY outcome",
             (batch_id,),
         ):
             outcome = str(row["outcome"])
@@ -1854,6 +1878,7 @@ class QueueStore:
         crash = int(
             self._conn.execute(
                 "SELECT COUNT(*) AS n FROM jobs WHERE batch_id = ? AND status = 'done' "
+                "AND COALESCE(infra_failure, 0) = 0 "
                 "AND outcome = 'failure' AND failure_reasons_json IS NOT NULL "
                 "AND (CASE WHEN json_valid(failure_reasons_json) "
                 "AND json_type(failure_reasons_json) = 'array' "
@@ -1865,6 +1890,7 @@ class QueueStore:
         tailstrikes = int(
             self._conn.execute(
                 "SELECT COUNT(*) AS n FROM jobs WHERE batch_id = ? AND status = 'done' "
+                "AND COALESCE(infra_failure, 0) = 0 "
                 "AND summary_json IS NOT NULL AND (CASE WHEN json_valid(summary_json) "
                 "THEN json_extract(summary_json, '$.tailstrike') END) = 1",
                 (batch_id,),
@@ -1872,7 +1898,8 @@ class QueueStore:
         )
         g_row = self._conn.execute(
             "SELECT COUNT(*) AS n, MIN(max_g) AS lo, MAX(max_g) AS hi, AVG(max_g) AS avg_g "
-            "FROM jobs WHERE batch_id = ? AND status = 'done' AND max_g IS NOT NULL",
+            "FROM jobs WHERE batch_id = ? AND status = 'done' AND COALESCE(infra_failure, 0) = 0 "
+            "AND max_g IS NOT NULL",
             (batch_id,),
         ).fetchone()
         g_count = int(g_row["n"])
@@ -1881,6 +1908,7 @@ class QueueStore:
             index = min(math.ceil(_EVAL_P99 * (g_count - 1)), g_count - 1)
             p99_row = self._conn.execute(
                 "SELECT max_g FROM jobs WHERE batch_id = ? AND status = 'done' "
+                "AND COALESCE(infra_failure, 0) = 0 "
                 "AND max_g IS NOT NULL ORDER BY max_g LIMIT 1 OFFSET ?",
                 (batch_id, index),
             ).fetchone()
@@ -1895,8 +1923,8 @@ class QueueStore:
             max_g = None
         mass_row = self._conn.execute(
             "SELECT "
-            "COALESCE(SUM(CASE WHEN status = 'done' AND probability IS NOT NULL "
-            "THEN probability ELSE 0.0 END), 0.0) AS done_mass, "
+            "COALESCE(SUM(CASE WHEN status = 'done' AND COALESCE(infra_failure, 0) = 0 "
+            "AND probability IS NOT NULL THEN probability ELSE 0.0 END), 0.0) AS done_mass, "
             "COALESCE(SUM(CASE WHEN probability IS NOT NULL THEN probability ELSE 0.0 END), 0.0) "
             "AS all_mass FROM jobs WHERE batch_id = ?",
             (batch_id,),
@@ -1934,8 +1962,10 @@ class QueueStore:
         weighted_done_mass, weighted_success``.
 
         Sayısal olmayan/NULL hız, yön, kütle değerleri ve boş/NULL arıza türü
-        ya da fazı o boyutta kovaya yazılmaz. ``n`` kovadaki tüm işler,
-        ``evaluated`` ve outcome sayaçları ``status='done'`` işler üzerindendir;
+        ya da fazı o boyutta kovaya yazılmaz. ``n`` kovadaki tüm işlerdir;
+        ``evaluated``, outcome sayaçları, ``max_g`` ve ağırlıklı toplamlar
+        ``status='done' AND COALESCE(infra_failure,0)=0`` işler üzerindendir
+        (``metrics.evaluate`` paydası; ``infra_failure=1`` uçuş sonucu sayılmaz).
         ``probability_sum`` kovadaki tüm işlerde ``probability IS NOT NULL``
         toplamıdır (yoksa 0.0).
         """

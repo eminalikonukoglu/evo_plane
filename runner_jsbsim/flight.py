@@ -47,7 +47,13 @@ Kontrol zinciri (kanal haritası A5/``F16_CHANNEL_MAP``):
     ``KeyError``, sonlu olmayan değer ``ValueError``); boş/None dönüşte o
     adım taban otopilotla geçer (hibrit). Stub/hesap-hatası durumunda ikiz
     kalıcı kilide alınır (``twin_stub`` / ``twin_fault``) ve kalan uçuş
-    taban otopilotla sürer.
+    taban otopilotla sürer. W12.6 arıza katmanı: ikiz komutları taban
+    otopilotun arızalı komutlarını ezmesin diye ``_apply_twin_commands``
+    yazımdan önce ``_twin_failure_overlay`` uygular — tek motorlu
+    ``engine`` arızasında gaz komutu kalan itki tavanı ``thr_limit =
+    THR_MIL × decay`` ile kısılır, ``cg_shift`` arızasında elevator
+    komutuna taban yoldaki bias terimi eklenir (komut kaynağından bağımsız
+    son FDM komutu); arıza yokken/etkin değilken sonuçlar bayt-eşittir.
 * Komut yazımı yalnızca sürülebilir kanallara (``fcs/*-cmd-norm``, 6 kanal)
   açıktır; TEF/LEF/Hook/Canopy gibi ``drivable=False`` kanallara
   dokunulmaz. İniş takımı ``gear/gear-cmd-norm`` ve fren ``fcs/brake-cmd``
@@ -1235,6 +1241,7 @@ _CHANNEL_BOUNDS: dict[str, tuple[float, float]] = {
     if channel.drivable
 }
 _THROTTLE_CHANNEL: str = "fcs/throttle-cmd-norm"
+_ELEVATOR_CHANNEL: str = "fcs/elevator-cmd-norm"
 
 
 class _StateReader:
@@ -1435,6 +1442,16 @@ def _apply_twin_commands(
     çalıştırma, iniş takımı ve fren gibi ikiz kapsamı dışı ev sahipliği
     işleri taban otopilotun ``step``'inde kalır (önce yazılır, ikiz bunların
     ÜZERİNE yazar).
+
+    W12.6 arıza katmanı: ikiz komutları taban otopilotun yazdığı arızalı
+    komutları ezdiği için, ``ap.step``'in bu adım için hesapladığı arıza
+    etkileri yazımdan hemen önce ``ap._twin_failure_overlay`` ile ikiz
+    komutuna uygulanır — ``engine`` arızasında (tek motor) gaz komutu kalan
+    itki tavanı ``thr_limit = THR_MIL × decay`` ile kısılır, ``cg_shift``
+    arızasında elevator komutuna taban yoldaki bias terimi eklenir. Arıza
+    yokken/etkin değilken overlay değeri birebir değiştirmez; çok motorlu
+    gaz komutu zaten ``_write`` fan-out'unda arızalı motorlar için decay
+    ile ölçeklendiğinden overlay'e girmez.
     """
     if fdm is not ap._fdm_ref:
         ap._bind_fdm(fdm)
@@ -1462,13 +1479,13 @@ def _apply_twin_commands(
                 # ortak yolundadır (W12 D1) — hızlı yol bunu atlamaz.
                 ap._write(fdm, channel, value_f)
                 continue
-            node.set_double_value(value_f)
+            node.set_double_value(ap._twin_failure_overlay(channel, value_f))
         return
     for channel, value in cmds.items():
         value_f = float(value)
         if not math.isfinite(value_f):
             raise ValueError(f"ikiz komutu sonlu değil: {channel!r} → {value!r}")
-        ap._write(fdm, channel, value_f)
+        ap._write(fdm, channel, ap._twin_failure_overlay(channel, value_f))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1747,6 +1764,17 @@ class _BaselineAutopilot:
         #: otopilot mil güç + sınırlı burun yukarı ile tırmanışı sürer.
         self.thr_cap = THR_MIL
         #: En son hesaplanan gaz kapasitesi (go-around itki şartı için).
+        self._twin_thr_limit: float | None = None
+        #: W12.6 ``engine`` arızası (tek motor) etkinken ikiz gaz komutuna
+        #: uygulanan kalan itki tavanı (``THR_MIL × decay`` — taban otopilotun
+        #: kullandığı ``thr_limit`` ile aynı büyüklük); None = tavan yok
+        #: (arıza etkin değil ya da çok motorlu: orada arızalı motor(lar)ın
+        #: gazı ``_write`` fan-out'unda ``_engine_fail_decay`` ile ölçeklenir).
+        self._cg_shift_bias: float = 0.0
+        #: W12.6 bu adımda ``cg_shift`` arızasının elevator komutuna eklediği
+        #: bias (0.0 = etkin değil; işaretli, ``0.08 × severity × rampa``).
+        #: Taban yolda ``e_cmd``'e eklenir; ikiz modunda ``_apply_twin_commands``
+        #: son FDM elevator komutuna ``_twin_failure_overlay`` ile ekler.
         self._gear_ramp_t0: float | None = None
         #: ``flap_gear`` gecikmeli uzama rampasının başlangıç sim-süresi.
         self._gear_frozen_cmd: float | None = None
@@ -1914,6 +1942,35 @@ class _BaselineAutopilot:
         else:
             fdm.set_property_value(channel, clamped)
 
+    def _twin_failure_overlay(self, channel: str, value: float) -> float:
+        """İkiz komutuna yazımdan önce bu adımın arıza katmanını uygular (W12.6).
+
+        İkiz modunda ikiz komutları taban otopilotun yazdıklarını ezdiğinden
+        (CHANGELOG W12.5 "Known issues": motor arızası ve CG kayması uçuşa
+        işlenmiyordu), ``step``'in bu adım için hesapladığı etkiler son FDM
+        komutuna burada yeniden bindirilir:
+
+        * ``engine`` (tek motor): gaz kanalı kalan itki tavanı
+          ``thr_limit = THR_MIL × decay`` ile kısılır — taban otopilotun
+          faz 0/2/go-around'da kullandığı tavanın aynısı; arıza
+          ``failure_phase`` başlangıcından itibaren etkilidir. (Taban
+          yoldaki clamp'siz fazlar donmuş legacy davranıştır, değiştirilmez.)
+        * ``cg_shift``: elevator kanalına taban yoldaki bias terimi
+          ``0.08 × severity × (1 − exp(−max(0, t − failure_t) / CG_SHIFT_TAU_S))``
+          eklenir (işaret dâhil) ve sonuç [-1, 1] bandına kırpılır.
+
+        Diğer kanallar ve arızalar (``flap_gear``, ``sensor_noise``, ``none``)
+        ile çok motorlu gaz (fan-out decay'i ``_write``'tadır) dokunulmadan
+        döner: arıza yokken/etkin değilken ``value`` birebir aynıdır.
+        """
+        if channel == _THROTTLE_CHANNEL and self._twin_thr_limit is not None:
+            if value > self._twin_thr_limit:
+                return self._twin_thr_limit
+            return value
+        if channel == _ELEVATOR_CHANNEL and self._cg_shift_bias != 0.0:
+            return _clamp(value + self._cg_shift_bias, -1.0, 1.0)
+        return value
+
     def _filt(self, key: str, value: float, tau: float, dt: float) -> float:
         """Komutu 1. derece alçak geçirenden geçirir (tau saniye, dt adım süresi)."""
         prev = self.last_cmds.get(key, value)
@@ -1991,6 +2048,12 @@ class _BaselineAutopilot:
         thr_cap = THR_MIL
         thr_limit = THR_MIL
         self._engine_fail_decay = 1.0
+        self._twin_thr_limit = None
+        #: W12.6 ikiz gaz tavanı her adım sıfırdan kurulur; yalnız tek
+        #: motorlu ``engine`` arızası etkinken dolar (aşağıda).
+        self._cg_shift_bias = 0.0
+        #: W12.6 cg_shift bias'ı her adım sıfırdan kurulur; arıza etkin ve
+        #: faz >= failure_phase iken aşağıda hesaplanır.
         if ftype == "engine" and phase >= int(s.get("failure_phase", 99)):
             # Spool-down: ani %0 kesme DEĞİL — F100 sınıfı turbofan rotor
             # ataleti nedeniyle itki, arıza anından itibaren ~3-6 sn içinde
@@ -2006,6 +2069,10 @@ class _BaselineAutopilot:
                 # otopilot komutu thr_cap ile kısılır, gaz tek motora gider).
                 thr_cap = THR_MIL * decay
                 thr_limit = thr_cap
+                # W12.6: ikiz modunda da aynı kalan itki tavanı geçerli —
+                # _apply_twin_commands son FDM gaz komutunu bununla kısar
+                # (aksi hâlde ikiz gazı arızalı taban komutunu ezer).
+                self._twin_thr_limit = thr_limit
             else:
                 # Çok motorlu: varsayılan tek motor kaybı (engine[0]; ``all``
                 # kapsamında tümü). Sağlam motorlar komut edilen gazda kalır;
@@ -2329,9 +2396,14 @@ class _BaselineAutopilot:
             # Ani sıçrama değil: kütle/yük kayması üstel rampayla yayılır
             # (darbeler arası sıralı kaymanın KABA modeli; büyüklüğün tamamı
             # senaryodan gelir — 0.08 × severity).
-            e_cmd += 0.08 * sev * (
+            _cg_bias = 0.08 * sev * (
                 1.0 - math.exp(-max(0.0, t - ft) / CG_SHIFT_TAU_S)
             )
+            e_cmd += _cg_bias
+            # W12.6: aynı terim (işaret dâhil) ikiz modunda son FDM elevator
+            # komutuna _twin_failure_overlay ile eklenir — ikiz elevator
+            # komutu taban e_cmd'ini ezse bile CG kayması uçuşa işlenir.
+            self._cg_shift_bias = _cg_bias
 
         if on_ground:  # yuvarlanmada burun tekeri yön tutuşu (her fazda)
             steer = _clamp(3.2 * psi_err - 1.0 * r - 0.020 * s["cross"], -0.7, 0.7)
@@ -3333,7 +3405,13 @@ def run_flight(
       (ya da ``scope: "all"``) alanıyla seçilir; alan şema sözleşmesinde
       henüz yoktur, ``flight.py`` yalnız ``failure.get`` ile okur (A5 şema
       notu: ``failure`` nesline opsiyonel ``engine_scope`` enum
-      ``["single", "all"]``, varsayılan ``"single"``).
+      ``["single", "all"]``, varsayılan ``"single"``). **İkiz modu (W12.6):**
+      tek motorlu uçakta ikiz gaz komutu da kalan itki tavanı
+      ``thr_limit = THR_MIL × decay`` ile kısılır (``_twin_failure_overlay``;
+      flare'deki taban gaz devri dâhil) — arıza ``failure_phase``
+      başlangıcından itibaren etkilidir ve ikiz komutu tarafından
+      maskelenmez. Çok motorluda arızalı motor(lar)ın gazı ikiz komutunda da
+      ``_write`` fan-out'unda ``_engine_fail_decay`` ile ölçeklenir.
     * ``flap_gear``: mekanik süreç — severity ≥ 0.5'te kol arıza anındaki
       konumda DONAR (takım yukarıda kalır), 0.3-0.5 bandında takım uzaması
       2-4 sn rampaya yayar, ≤ 0.3'te normal. Flap (TEF) f16 modelinde
@@ -3341,6 +3419,11 @@ def run_flight(
       planlanır) — kilitlenme mekanik kol (gear-cmd) üzerinden modellenir.
     * ``cg_shift``: ani sıçrama değil ``CG_SHIFT_TAU_S`` zaman sabitli
       üstel rampa; büyüklüğün tamamı senaryodan gelir (0.08 × severity).
+      **İkiz modu (W12.6):** taban yoldaki elevator bias terimi
+      ``0.08 × severity × (1 − exp(−(t − failure_t)/CG_SHIFT_TAU_S))``
+      (işaret dâhil) son FDM elevator komutuna eklenir — ikiz elevator
+      komutu da (``flare_authority="twin"`` dâhil) bu terimi taşır; taban
+      flare servosu devraldığında terim zaten filtrelenmiş komutun içindedir.
     * ``sensor_noise``: gürültü büyüklüğü ``severity`` ile ölçeklenir
       (kanal tablosu ``_read_state``'te); konum gerçeği temiz kalır.
 
@@ -3384,7 +3467,15 @@ def run_flight(
       penceresinde taban servo devri YAPILMAZ: ikizin ``_flare_law`` elevator
       komutu + ikiz gaz yasası FCS'e gider (doygunluk muhasebesi de ikiz
       komutlarını ölçer; A2 sentezi üretir). Bayrak yoksa/başka değerse
-      yukarıdaki taban servo fallback'i bayt-eşit korunur.
+      yukarıdaki taban servo fallback'i bayt-eşit korunur. **W12.6 arıza
+      katmanı:** ikiz komutları yazılmadan önce ``_twin_failure_overlay``
+      uygulanır (tek motorlu ``engine`` gaz tavanı, ``cg_shift`` elevator
+      bias'ı); flare yetki devri yazımları arıza etkisini korur (taban
+      flare elevator'ı bias'ı zaten içerir, taban flare gazı tavanla
+      kısılır) ve ``control_saturation_frac`` FDM'e fiilen yazılan değeri
+      ölçer. ``use_twin_commands=False`` (fallback) ve arızasız uçuşlar
+      bayt-eşittir; go-around penceresinde ikiz komutları tüketilmez ve
+      taban otopilotun arıza uygulanmış komutları geçerlidir.
 
     W12 D2 özet alanları (``result``; ``runner.summarize`` ile özete taşınır):
     ``fuel_used_kg`` (başlangıç−bitiş yakıt, kg), ``distance_nm`` (görev yer
@@ -3809,8 +3900,17 @@ def run_flight(
                     # kanal ve süruptör ikizde kalır (sapma koruması
                     # kesilmez); go-around penceresinde her iki devir de
                     # devre dışıdır (yukarıdaki koşul) ve flare kapısı
-                    # GA'da açılmaz.
-                    ap._write(fdm, "fcs/throttle-cmd-norm", ap.flare_thr_cmd)
+                    # GA'da açılmaz. W12.6: `engine` arızası etkinken bu
+                    # taban gaz devri de kalan itki tavanına (thr_limit)
+                    # tabidir — ikiz modda motor arızası flare'de maskelenmez
+                    # (fallback yolunda overlay yoktur, legacy bayt-eşit).
+                    ap._write(
+                        fdm,
+                        "fcs/throttle-cmd-norm",
+                        ap._twin_failure_overlay(
+                            "fcs/throttle-cmd-norm", ap.flare_thr_cmd
+                        ),
+                    )
 
             # W12 D2 ``control_saturation_frac``: bu kontrol adımında FDM'e
             # fiilen yazılan dört ana kanaldan (elevator/aileron/rudder/gaz)
@@ -3827,13 +3927,20 @@ def run_flight(
                 a_eff = float(twin_cmds.get("fcs/aileron-cmd-norm", 0.0))
                 r_eff = float(twin_cmds.get("fcs/rudder-cmd-norm", 0.0))
                 t_eff = float(twin_cmds.get("fcs/throttle-cmd-norm", 0.0))
+                # W12.6: FDM'e fiilen yazılan değer arıza katmanından geçer
+                # (engine gaz tavanı / cg_shift elevator bias'ı); arıza
+                # etkin değilken overlay aynı float'ı döndürür.
+                e_eff = ap._twin_failure_overlay("fcs/elevator-cmd-norm", e_eff)
+                t_eff = ap._twin_failure_overlay("fcs/throttle-cmd-norm", t_eff)
                 # W12 D2: flare_authority="twin" iken taban servo yazımı
                 # yoktur → etkin komutlar ikiz komutlarıdır (doygunluk ikizi
                 # ölçer); bayrak yoksa taban servo değerleri ezer.
                 if not flare_twin and ap.flare_servo_cmd is not None:
                     e_eff = ap.flare_servo_cmd
                 if not flare_twin and ap.flare_thr_cmd is not None:
-                    t_eff = ap.flare_thr_cmd
+                    t_eff = ap._twin_failure_overlay(
+                        "fcs/throttle-cmd-norm", ap.flare_thr_cmd
+                    )
             else:
                 last_cmds = ap.last_cmds
                 e_eff = last_cmds.get("e", 0.0)

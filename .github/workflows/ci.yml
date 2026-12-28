@@ -21,7 +21,9 @@ jobs:
   test:
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Tam paket `pytest -q` ölçümü ~31,5 dk (2134 test; W12.5 sonrası 2152) —
+    # 15 dk timeout'a takılıyordu; 60 dk yeterli marj bırakır.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -33,6 +35,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: pyproject.toml
+      # JS sözdizimi kontrolü (tests/test_admin_ui_assets.py `node --check`)
+      # node bulunamazsa sessizce skip oluyordu; Node 20 ile her zaman koşar.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - name: Paket ve dev araçlarının kurulumu
         run: pip install -e ".[dev]"
       - name: Lint (ruff)
@@ -75,3 +82,12 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           python scripts/baseline_gate.py --mode gate --seeds 44,145 --count 20 --min-full 38 --workers 4 --json artifacts/w12_gate1/gate_release.json
+      # Kapı JSON'ları job bitince kaybolmasın: PR'da gate_pr.json, diğer
+      # olaylarda gate_release.json; kapı kırmızı olsa da (if: always()) yüklenir.
+      - name: Kapı JSON'larını artefakt olarak yükle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: w12-gate1-json-${{ github.event_name }}-${{ github.run_attempt }}
+          path: artifacts/w12_gate1/gate_*.json
+          if-no-files-found: warn

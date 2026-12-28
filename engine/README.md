@@ -195,7 +195,9 @@ yazılır. `run_worker` çıkışında (try/finally) runner'ın `close` metodu v
   dönmeyen senaryolar da aynı şekilde kapatılır; sonuçlar `scenario_id` ile
   eşlenip giriş sırasıyla döner. `entry`/`batch_size`/`timeout_s` verilmezse
   `runner_jsbsim.runner` içinden tembel çözülür (`worker_entry`,
-  `DEFAULT_BATCH_SIZE=512`, `DEFAULT_TIMEOUT_S=120.0`).
+  `DEFAULT_BATCH_SIZE=4`, `DEFAULT_TIMEOUT_S=120.0`). Porsiyon başına 4 senaryo
+  (W12.4; önce 512 idi ve 21 senaryoluk dilim tek görevde 120 sn watchdog'a
+  takılıyordu; `DEFAULT_BATCH_SIZE` `runner_jsbsim/runner.py`'deki tek kaynaktan gelir).
 - **Kooperatif iptal:** `request_cancel` bekleyen işi hemen `canceled` yapar;
   çalışan işe `cancel_requested=1` koyar (`"cancel_requested"` döner). İşçi
   runner öncesi ve sonrası bu işareti kontrol eder, işi `cancel_running` ile

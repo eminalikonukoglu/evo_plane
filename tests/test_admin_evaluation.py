@@ -209,6 +209,46 @@ def test_weighted_metrics_non_numeric_max_g_excluded() -> None:
     _assert_all_finite(zero_weight)
 
 
+def test_weighted_metrics_excludes_infra_failure_summaries() -> None:
+    """W12.6: ``infra_failure: True`` özetler evaluated/kütle/oran/max_g dışında kalır."""
+    summaries = [
+        _summary("s1", "full_success", 2.0),
+        _summary("s2", "full_success", 4.0),
+        _summary("s3", "partial_success", 3.0),
+        _summary("s4", "failure", 6.0),
+        {**_summary("s6", "failure", 0.0), "infra_failure": True},
+    ]
+    probabilities = {"s1": 0.1, "s2": 0.3, "s3": 0.2, "s4": 0.4, "s6": 0.5}
+    result = weighted_metrics(summaries, probabilities)
+    assert set(result) == _WEIGHTED_KEYS
+    assert result["evaluated"] == 4
+    assert result["probability_mass"] == pytest.approx(1.0)  # s6'nın 0.5'i sayılmaz
+    assert result["full_success_rate"] == pytest.approx(0.4)
+    assert result["partial_success_rate"] == pytest.approx(0.2)
+    assert result["failure_rate"] == pytest.approx(0.4)
+    assert result["avg_max_g"] == pytest.approx(0.2 + 1.2 + 0.6 + 2.4)
+    assert result["unweighted_full_success_rate"] == pytest.approx(0.5)
+    _assert_all_finite(result)
+    # Bayrağı taşımayan eski failure özeti (max_g 0.0) eskisi gibi sayılır.
+    legacy = weighted_metrics(
+        [_summary("a", "full_success", 2.0), _summary("f", "failure", 0.0)],
+        {"a": 0.5, "f": 0.5},
+    )
+    assert legacy["evaluated"] == 2 and legacy["failure_rate"] == pytest.approx(0.5)
+    # Yalnız infra satırları varsa değerlendirme boştur (oranlar None, NaN yok).
+    only_infra = weighted_metrics(
+        [{**_summary("x", "failure", 0.0), "infra_failure": True}], {"x": 0.5}
+    )
+    assert only_infra["evaluated"] == 0
+    assert only_infra["probability_mass"] == pytest.approx(0.0)
+    assert only_infra["full_success_rate"] is None
+    assert only_infra["partial_success_rate"] is None
+    assert only_infra["failure_rate"] is None
+    assert only_infra["avg_max_g"] is None
+    assert only_infra["unweighted_full_success_rate"] is None
+    _assert_all_finite(only_infra)
+
+
 # ------------------------------------------------------------------ breakdown
 
 
@@ -351,6 +391,50 @@ def test_breakdown_pending_rows_counted_but_not_evaluated() -> None:
     # Ağırlıklı tam başarı yalnız done işler üzerinden: 0.25 / (0.25 + 0.5 + 0.25).
     assert bucket["weighted_full_success_rate"] == pytest.approx(0.25)
     _assert_all_finite(dims)
+
+
+def test_breakdown_excludes_infra_failure_from_evaluated_but_keeps_n_probability() -> None:
+    """W12.6: infra satırı n/probability_sum'da kalır; evaluated/outcome/max_g/weighted dışıdır."""
+    rows = [
+        _row("r1", status="done", outcome="full_success", max_g=2.0, probability=0.25),
+        _row("r2", status="done", outcome="failure", max_g=6.0, probability=0.50),
+        {
+            **_row("r3", status="done", outcome="failure", max_g=0.0, probability=0.15),
+            "infra_failure": True,
+        },
+        _row("r4", status="pending", outcome=None, max_g=None, probability=0.10),
+    ]
+    dims = breakdown(rows)
+    bucket = _bucket(dims, "wind_speed_kt", "10–20")
+    assert bucket is not None
+    assert set(bucket) == {
+        "key", "n", "evaluated", "full_success", "partial_success", "failure",
+        "full_success_rate", "avg_max_g", "probability_sum", "weighted_full_success_rate",
+    }
+    assert bucket["n"] == 4  # infra + pending dâhil tüm satırlar
+    assert bucket["evaluated"] == 2  # r1, r2
+    assert bucket["full_success"] == 1
+    assert bucket["partial_success"] == 0
+    assert bucket["failure"] == 1
+    assert bucket["full_success_rate"] == pytest.approx(0.5)
+    assert bucket["avg_max_g"] == pytest.approx(4.0)  # (2.0 + 6.0) / 2; r3'ün 0.0'ı dışarıda
+    assert bucket["probability_sum"] == pytest.approx(1.0)  # 0.25 + 0.50 + 0.15 + 0.10
+    # Ağırlıklı tam başarı yalnız done ve infra olmayan satırlar: 0.25 / (0.25 + 0.50).
+    assert bucket["weighted_full_success_rate"] == pytest.approx(1.0 / 3.0)
+    _assert_all_finite(dims)
+    # Yalnız infra satırı içeren kova: evaluated 0, oranlar/avg None, n ve probability_sum dolu.
+    only_infra = breakdown([
+        {
+            **_row("x", status="done", outcome="failure", max_g=0.0, probability=0.4),
+            "infra_failure": True,
+        }
+    ])
+    infra_bucket = only_infra[0]["buckets"][0]
+    assert infra_bucket["n"] == 1 and infra_bucket["evaluated"] == 0
+    assert infra_bucket["full_success_rate"] is None and infra_bucket["avg_max_g"] is None
+    assert infra_bucket["weighted_full_success_rate"] is None
+    assert infra_bucket["probability_sum"] == pytest.approx(0.4)
+    _assert_all_finite(only_infra)
 
 
 def test_breakdown_empty_evaluated_and_zero_probability_buckets() -> None:
