@@ -145,7 +145,7 @@ import os
 import random
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
 from typing import Any, Self
 
 from px4_twin.controller import (
@@ -898,6 +898,11 @@ def _flight_class_counts(flights: Mapping[str, Mapping[str, Any]]) -> dict[str, 
 # --------------------------------------------------------------------------- uçuş koşucusu
 
 
+#: Ayar uçuşu bekleme sınırı (sn): aşılırsa havuz yenilenir ve uçuş bir kez
+#: daha denenir; tek takılan uçuş bütün koşuyu dondurmaz.
+FLIGHT_TIMEOUT_S: float = 180.0
+
+
 class _FlightRunner:
     """Tam görev uçuşlarını seri ya da kalıcı ``ProcessPoolExecutor`` ile koşar.
 
@@ -915,6 +920,8 @@ class _FlightRunner:
         self.flight_fn = flight_fn
         self.workers = 1 if flight_fn is not None else max(1, int(workers))
         self._executor: ProcessPoolExecutor | None = None
+        #: Tamamlanamayan ya da yeniden denenen uçuş sayısı (sonuç önbelleğe girmez).
+        self.infra_events = 0
 
     def __enter__(self) -> Self:
         if self.workers > 1 and self.flight_fn is None:
@@ -929,16 +936,59 @@ class _FlightRunner:
             self._executor.shutdown(wait=True)
             self._executor = None
 
+    def _restart_executor(self) -> None:
+        """Takılı/ölü işçileri kapatıp taze havuz açar."""
+        executor = self._executor
+        if executor is not None:
+            for process in list((getattr(executor, "_processes", None) or {}).values()):
+                process.terminate()
+            executor.shutdown(wait=False, cancel_futures=True)
+        self._executor = ProcessPoolExecutor(max_workers=self.workers)
+
+    def _run_parallel(
+        self, cases: Sequence[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        """Paralel koşum; takılan uçuş ya da ölen işçi bir kez yeniden denenir."""
+        results: dict[int, dict[str, Any]] = {}
+        errors: dict[int, BaseException] = {}
+        for _attempt in range(2):
+            pending = [index for index in range(len(cases)) if index not in results]
+            if not pending:
+                break
+            assert self._executor is not None
+            futures: dict[int, Any] = {}
+            broken = False
+            try:
+                for index in pending:
+                    futures[index] = self._executor.submit(_flight_task, *cases[index])
+            except BrokenExecutor as exc:
+                broken = True
+                errors.update(dict.fromkeys(pending, exc))
+            deadline = time.monotonic() + FLIGHT_TIMEOUT_S * math.ceil(
+                len(pending) / self.workers
+            )
+            for index, future in futures.items():
+                try:
+                    results[index] = future.result(
+                        timeout=max(0.0, deadline - time.monotonic())
+                    )
+                except (TimeoutError, BrokenExecutor) as exc:
+                    broken = True
+                    errors[index] = exc
+            if broken:
+                self.infra_events += len(pending) - sum(i in results for i in pending)
+                self._restart_executor()
+        return [
+            results[index] if index in results else _infra_failure_summary(errors[index])
+            for index in range(len(cases))
+        ]
+
     def run(self, cases: Sequence[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]) -> list[dict[str, Any]]:
         """``(senaryo, autopilot_def, aircraft_def)`` üçlülerini koşar; sıra korunur."""
         if not cases:
             return []
         if self._executor is not None:
-            futures = [
-                self._executor.submit(_flight_task, scenario, autopilot_def, aircraft_def)
-                for scenario, autopilot_def, aircraft_def in cases
-            ]
-            return [future.result() for future in futures]
+            return self._run_parallel(cases)
         results: list[dict[str, Any]] = []
         for scenario, autopilot_def, aircraft_def in cases:
             if self.flight_fn is not None:
@@ -2923,5 +2973,7 @@ def synthesize_autopilot(
                 reasons.append(_margin_failure_text(stage2_margins, "LQR"))
             if not any("Marj" in text or "Aşama 2" in text for text in reasons):
                 reasons.append("Marj şartı geçmedi ya da doğrusal model çözülemedi")
+        if runner.infra_events:
+            result["infra_events"] = int(runner.infra_events)
         result["elapsed_s"] = round(time.perf_counter() - started, 3)
         return result

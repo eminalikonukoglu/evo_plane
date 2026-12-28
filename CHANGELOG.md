@@ -2,6 +2,32 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [Unreleased] — W12.5 (2026-12-28, sabit rota yakıtı ve koşu sağlamlığı)
+
+### Changed
+- **Yakıt ölçütü sabit rotaya bağlandı (`score_version` `w12-v1` → `w12-v2`):** görev saatle bittiği
+  için verimli gövde daha uzağa süzülüyor, ham kg/nm kazancı olduğundan büyük gösteriyordu. Yeni
+  `fuel_route_kg` alanı (flight_summary 1.4.0), temas noktası 80 nm'de olsaydı yanacak yakıttır;
+  mesafe farkı uçağın son 60 sn'lik seyir tüketimiyle kapatılır. Uçuş davranışı değişmedi. Doğrulama
+  (7 senaryo): seyir 20 sn kısaltılınca ham kg/nm %1, `fuel_route_kg` ≤ %0,1 değişti; iki gövde aynı
+  mesafeye uçurulunca fark −%2,9, yeni ölçüt −%3,0, eski ölçüt −%4,1. Eski `w12-v1` koşuları
+  `--resume` ile sürdürülemez.
+- **Onay havuzunda kopya senaryo yok:** aynı uçuşu veren kayıtların (ör. rüzgârsızken farklı rüzgâr
+  yönü) yerine aynı tohumdan yeni Monte Carlo senaryosu konur.
+
+### Added
+- `orchestrator/run_guard.py`: klasör kilidi (ikinci koşu reddedilir), durum yazılamazsa açık hatayla
+  durma, otopilot ayarı önbelleği (`artifacts/synth_cache`; `W12_SYNTH_CACHE_DIR=off` kapatır; kod
+  değişince geçersizdir).
+- Takılan uçuş ya da ölen işçi: uçuş taze havuzda bir kez yeniden denenir (`Tier1Runner`, ön eleme,
+  otopilot ayarı). Otopilot ayarına uçuş zaman sınırı eklendi (180 sn).
+- `OPENBLAS_NUM_THREADS=1` varsayılanı ve boş belleğe göre varsayılan işçi sayısı.
+
+### Known issues
+- **Motor arızası ve CG kayması uçuşa işlenmiyor:** ikiz otopilot modunda ikizin komutları, arızanın
+  uygulandığı taban komutlarını eziyor; bu senaryolar arızasız uçuşla birebir aynı. Düzeltilmedi
+  (güvenlik kapısının anlamını değiştirir).
+
 ## [Unreleased] — W12.4 (2026-12-26, confirm havuzu chunk watchdog düzeltmesi; D4 yeniden koşusu)
 
 ### Fixed

@@ -22,7 +22,13 @@ Alt modüller:
 
 from __future__ import annotations
 
+import os
 from importlib.metadata import PackageNotFoundError, version
+
+# Her uçuş işçisi ayrı süreçtir; matematik kütüphanesinin çekirdek başına
+# bellek ayırması işçi başına ~770 MB boşa tutuyordu. numpy yüklenmeden önce
+# ayarlanır, işçiler ortamdan devralır. Elle verilen değer korunur.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.gen0 import Gen0Plan, build_plan, to_json, validate_plan

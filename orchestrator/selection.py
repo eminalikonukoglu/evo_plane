@@ -24,7 +24,7 @@ yoktu. Bu modül zincire şampiyon (champion) kuralını ekler:
 
 W12 D2 A4 ekleri (``orchestrator.selection_w12``; W10 fonksiyonları/imzaları
 DEĞİŞMEDEN yanında durur, bu modülden yeniden dışa açılır): ``SCORE_VERSION =
-"w12-v1"`` güvenlik kapısı (``evaluate_safety``: ``crash_artisi``,
+"w12-v2"`` güvenlik kapısı (``evaluate_safety``: ``crash_artisi``,
 ``hard_landing_artisi``, ``inis_g_ihlali``, ``temas_hizi_hatasi``,
 ``hiz_takibi_yetersiz``), Pareto sıralaması (``pareto_rank`` /
 ``pareto_dominates``), ortak tamamlanan çiftlerde yakıt seti

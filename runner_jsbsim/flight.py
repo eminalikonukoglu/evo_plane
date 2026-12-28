@@ -112,7 +112,7 @@ from px4_twin.channel_map import F16_CHANNEL_MAP, FcsRole, validate_mapping
 from px4_twin.controller import DEFAULT_GAINS, PX4Twin
 from runner_jsbsim._lazy import require_jsbsim
 from runner_jsbsim.turbulence import turbulence_from_scenario
-from scenarios.mission import FULL_MISSION, mission_total_s
+from scenarios.mission import FULL_MISSION, MISSION_ROUTE_NM, mission_total_s
 
 __all__ = [
     "DEFAULT_AUTOPILOT_DEF",
@@ -241,6 +241,9 @@ METERS_PER_NM: float = 1852.0
 #: W12 D2 ``distance_nm`` birimi (deniz mili = 1852 m).
 
 LANDING_GRACE_S: float = 60.0
+#: Sabit rota yakıtı: seyrin sonundaki bu pencerede (sn) ölçülen kg/nm, rota
+#: farkını seyir mesafesine çevirir (alçalmayı erken başlatmanın eşdeğeri).
+CRUISE_TAIL_S: float = 60.0
 #: İniş ek süresi (sn): görev sim süresi (MISSION_END_S = 760 sn) dolduğunda
 #: uçak hâlâ son fazda (INIS), iniş penceresinde ve alçalmaktaysa temasına en
 #: fazla bu kadar ek süre tanınır. W9 kök nedeni 30 sn'ydi (stok f16 760 sn'lik
@@ -3520,6 +3523,12 @@ def run_flight(
     prev_dn = 0.0
     prev_de = 0.0
     landing_dist_m = 0.0
+    cruise_tail_start: tuple[float, float] | None = None
+    cruise_kg_per_nm: float | None = None
+    cruise_tail_from_s = max(
+        plan.phase_start[3] - CRUISE_TAIL_S,
+        0.5 * (plan.phase_start[2] + plan.phase_start[3]),
+    )
     #: W12 D2 ``landing_distance_m``: temas anından (``t > td_t``) pencere
     #: sonuna (durmaya/rollout sonuna) kadar kat edilen yatay yer mesafesi (m).
     spd_sq_sum = 0.0
@@ -3648,6 +3657,13 @@ def run_flight(
                         m["phase_idx"], last_s, m, alt_targets=plan.alt_targets
                     )
                 )
+                if m["phase_idx"] == 2 and cruise_tail_start is not None:
+                    tail_nm = (dist_m - cruise_tail_start[0]) / METERS_PER_NM
+                    tail_lbs = cruise_tail_start[1] - float(
+                        fdm.get_property_value("inertia/weight-lbs")
+                    )
+                    if tail_nm > 0.0 and tail_lbs >= 0.0:
+                        cruise_kg_per_nm = tail_lbs * 0.45359237 / tail_nm
                 m["phase_times"][m["phase_idx"]] = t - m["t_phase_start"]
                 m["t_phase_start"] = t
                 m["phase_idx"] += 1
@@ -3658,6 +3674,15 @@ def run_flight(
                 and m["phase_idx"] >= failure_phase
             ):
                 failure_t = t  # arıza saati kaydedildi (tek sefer)
+            if (
+                m["phase_idx"] == 2
+                and cruise_tail_start is None
+                and t >= cruise_tail_from_s
+            ):
+                cruise_tail_start = (
+                    dist_m,
+                    float(fdm.get_property_value("inertia/weight-lbs")),
+                )
             s["phase"] = float(m["phase_idx"])
             s["failure_phase"] = float(failure_phase)
             s["failure_t"] = float(failure_t) if failure_t is not None else 1e9
@@ -4107,6 +4132,16 @@ def run_flight(
     fuel_used_kg = max(0.0, fuel_start_lbs - fuel_end_exact_lbs) * 0.45359237
     distance_nm = dist_m / METERS_PER_NM
     fuel_per_nm_kg = fuel_used_kg / distance_nm if distance_nm > 0.0 else None
+    #: Sabit rota yakıtı: temas noktası ``MISSION_ROUTE_NM``'de olsaydı yanacak
+    #: yakıt. Fark uçağın kendi seyir tüketimiyle kapatılır; daha uzağa süzülen
+    #: gövde seyri o kadar kısaltır. Temas ya da seyir ölçümü yoksa ``None``.
+    fuel_route_kg = (
+        fuel_used_kg
+        + cruise_kg_per_nm
+        * (MISSION_ROUTE_NM - (dist_m - landing_dist_m) / METERS_PER_NM)
+        if m["touched"] and cruise_kg_per_nm is not None
+        else None
+    )
     result: dict[str, Any] = {
         "outcome": outcome,
         "reasons": reasons,
@@ -4120,6 +4155,9 @@ def run_flight(
         "distance_nm": round(distance_nm, 4),
         "fuel_per_nm_kg": (
             round(fuel_per_nm_kg, 5) if fuel_per_nm_kg is not None else None
+        ),
+        "fuel_route_kg": (
+            round(fuel_route_kg, 3) if fuel_route_kg is not None else None
         ),
         "td_speed_error_kt": (
             round(m["td_vc_kt"] - TD_TARGET_SPEED_KT, 2) if m["touched"] else None

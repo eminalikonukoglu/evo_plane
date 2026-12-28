@@ -168,7 +168,7 @@ def test_version_is_1_2_0(validator: Draft202012Validator) -> None:
     bkz. ``tests/test_schema_flight_summary_v130.py``.
     """
     schema_version: object = validator.schema.get("x-version")
-    assert schema_version == "1.3.0", f"beklenen x-version 1.3.0, bulunan: {schema_version}"
+    assert schema_version == "1.4.0", f"beklenen x-version 1.4.0, bulunan: {schema_version}"
 
 
 # ---------------------------------------------------------------------------

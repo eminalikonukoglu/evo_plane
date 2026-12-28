@@ -73,7 +73,7 @@ def test_schema_version_1_2_0_and_versions_json(schema: dict[str, Any]) -> None:
     assert set(structure.get("required", [])) == {"blocks"}
     # Diğer sözleşmelerin sürümleri bu değişiklikten etkilenmez.
     assert versions["aircraft_def"]["current"] == "1.2.0"
-    assert versions["flight_summary"]["current"] == "1.3.0"
+    assert versions["flight_summary"]["current"] == "1.4.0"
     assert versions["scenario"]["current"] == "1.3.0"
 
 

@@ -34,8 +34,8 @@ tamamı hızlıdır) sınananlar:
   ``W12_SYNTH_WORKERS`` ≤ 8),
 * CLI (``--strategy`` varsayılanı w12; legacy yönlendirmesi; w12 dry-run; açık
   hatalar; ``status --root`` w12 özeti; ``--resume`` eksik state → çıkış 2),
-* sürüm engeli (w12 report/state/events → ``w12-v1``; legacy rapor → ``w10-v1``;
-  ``ensure_compatible_score_version("w10-v1", "w12-v1")`` → ``ValueError``).
+* sürüm engeli (w12 report/state/events → ``w12-v2``; legacy rapor → ``w10-v1``;
+  ``ensure_compatible_score_version("w10-v1", "w12-v2")`` → ``ValueError``).
 """
 
 from __future__ import annotations
@@ -581,7 +581,7 @@ def test_two_generation_flow_report_state_events(tmp_path: Path) -> None:
         tmp_path / "flow", n_generations=2, count=20, base_seed=43, max_minutes=0.0,
         mode="good", workers=2,
     )
-    assert report["strategy"] == "w12" and report["score_version"] == "w12-v1"
+    assert report["strategy"] == "w12" and report["score_version"] == "w12-v2"
     assert report["schema"] == "w12_report/1"
     assert report["n_planned"] == 2 and report["completed"] == 2 and report["failed"] == 0
     assert report["next_generation"] == 2 and report["resumed"] is False
@@ -627,7 +627,7 @@ def test_two_generation_flow_report_state_events(tmp_path: Path) -> None:
     assert champion["confirm"]["baseline"] == "fair_incumbent_same_autopilot"
     assert champion["confirm"]["pools"][0]["baseline"] == "fair_incumbent"
     assert report["champion"]["promotion_history"]
-    assert report["champion"]["promotion_history"][0]["score_version"] == "w12-v1"
+    assert report["champion"]["promotion_history"][0]["score_version"] == "w12-v2"
     assert report["champion"]["promotion_history"][0]["decision"] == "promoted"
     assert report["champion"]["promotion_history"][0]["baseline"] == "fair_incumbent_same_autopilot"
     assert [h["event"] for h in report["champion_history"]] == ["initial", "promoted", "held"]
@@ -637,7 +637,7 @@ def test_two_generation_flow_report_state_events(tmp_path: Path) -> None:
     # Her nesil kaydı.
     for generation, record in enumerate(report["generations"]):
         assert record["generation"] == generation and record["status"] == "ok"
-        assert record["score_version"] == "w12-v1" and record["strategy"] == "w12"
+        assert record["score_version"] == "w12-v2" and record["strategy"] == "w12"
         assert record["eval_seed"] == 1500 + generation
         assert record["timings"]["prescreen_s"] >= 0.0
         assert record["timings"]["fair_incumbent_s"] >= 0.0
@@ -804,7 +804,7 @@ def test_two_generation_flow_report_state_events(tmp_path: Path) -> None:
         assert record["cma_after"]["generation"] == generation + 1
         assert len(record["cma_after"]["mean"]) == 10
         assert record["cma_after"]["update"] is not None
-        assert record["score_version"] == "w12-v1" and record["strategy"] == "w12"
+        assert record["score_version"] == "w12-v2" and record["strategy"] == "w12"
         # Bütçe: taban 100, adil taban 80 (4×20), atıf 20 (1×20), ön eleme n_ok×12;
         # onay gen0'da 250→promoted (500), gen1'de 250→500→held (1000).
     gen0, gen1 = report["generations"]
@@ -856,7 +856,7 @@ def test_two_generation_flow_report_state_events(tmp_path: Path) -> None:
     assert events_path.name == "w12_events.jsonl"
     state = _read_json(state_path)
     on_disk = _read_json(report_path)
-    assert on_disk["score_version"] == "w12-v1" and on_disk["strategy"] == "w12"
+    assert on_disk["score_version"] == "w12-v2" and on_disk["strategy"] == "w12"
     for key in (
         "schema", "schema_version", "strategy", "score_version", "params", "next_generation",
         "cma", "archive", "champion", "champion_history", "generations", "errors",
@@ -865,7 +865,7 @@ def test_two_generation_flow_report_state_events(tmp_path: Path) -> None:
     ):
         assert key in state, key
     assert state["schema"] == "w12_state/1" and state["schema_version"] == 1
-    assert state["strategy"] == "w12" and state["score_version"] == "w12-v1"
+    assert state["strategy"] == "w12" and state["score_version"] == "w12-v2"
     assert state["next_generation"] == 2 and state["params"]["n_generations"] == 2
     assert state["params"]["layout"] == "conventional"
     assert state["cma"]["generation"] == 2 and len(state["cma"]["mean"]) == 10
@@ -890,7 +890,7 @@ def test_two_generation_flow_report_state_events(tmp_path: Path) -> None:
     assert names.index("gen_started") < names.index("gen_completed")
     assert names.index("candidates_synthesized") < names.index("candidates_prescreened")
     assert names.index("candidates_prescreened") < names.index("finalists_flown")
-    assert all(event.get("score_version") == "w12-v1" and event.get("strategy") == "w12" for event in events)
+    assert all(event.get("score_version") == "w12-v2" and event.get("strategy") == "w12" for event in events)
     assert events[-1]["event"] == "stopped"
     for generation, gen_record in enumerate((gen0, gen1)):
         event = next(
@@ -1102,7 +1102,7 @@ def test_prescreen_fn_call_contract_and_event(tmp_path: Path) -> None:
     assert event["flights"] == "168" and event["full"] == "168" and event["budget"] == "168"
     assert event["prescreen_seed"] == "1800"
     assert float(event["wall_s"]) >= 0.0
-    assert event["score_version"] == "w12-v1" and event["strategy"] == "w12"
+    assert event["score_version"] == "w12-v2" and event["strategy"] == "w12"
     gen_started = next(e for e in events if e["event"] == "gen_started")
     assert gen_started["eval_seed"] == "1500" and gen_started["prescreen_seed"] == "1800"
     names = [e["event"] for e in events]
@@ -2016,7 +2016,7 @@ def test_confirmation_ladder_250_to_500_seeds_budget_and_archive(tmp_path: Path)
     done = [event for event in events if event["event"] == "confirm_done"]
     assert [event["stage"] for event in done] == ["confirm250", "confirm500"]
     assert [event["decision"] for event in done] == ["need_more", "promoted"]
-    assert all(event["score_version"] == "w12-v1" for event in events)
+    assert all(event["score_version"] == "w12-v2" for event in events)
 
 
 def test_promotion_meta_helper_and_evaluate_promotion_call_contract(
@@ -2027,13 +2027,13 @@ def test_promotion_meta_helper_and_evaluate_promotion_call_contract(
     Meta ``{empty_kg, score_version}``; ``n_flights``/``max_pairs`` kwarg'ı yok.
     """
     assert w12_loop._promotion_meta(BASE_DEF) == {
-        "score_version": "w12-v1",
+        "score_version": "w12-v2",
         "empty_kg": 6400.0,
     }
     no_mass = copy.deepcopy(BASE_DEF)
     no_mass.pop("mass")
-    assert w12_loop._promotion_meta(no_mass) == {"score_version": "w12-v1"}
-    assert w12_loop._promotion_meta({}) == {"score_version": "w12-v1"}
+    assert w12_loop._promotion_meta(no_mass) == {"score_version": "w12-v2"}
+    assert w12_loop._promotion_meta({}) == {"score_version": "w12-v2"}
 
     captured: list[dict[str, Any]] = []
     real = w12_loop.evaluate_promotion
@@ -2064,7 +2064,7 @@ def test_promotion_meta_helper_and_evaluate_promotion_call_contract(
         assert call["n"] == call["n_inc"]
         for side in ("candidate_meta", "incumbent_meta"):
             meta = kwargs[side]
-            assert meta["score_version"] == "w12-v1"
+            assert meta["score_version"] == "w12-v2"
             assert isinstance(meta["empty_kg"], float) and meta["empty_kg"] > 0.0
     # İlk 8 çağrı finalist çiftleri: aynı aday satırları iki kez — önce adil taban
     # (fair_incumbent satırları), sonra gerçek şampiyon satırları (nesil başına aynı nesne).
@@ -2079,7 +2079,7 @@ def test_promotion_meta_helper_and_evaluate_promotion_call_contract(
     assert len({captured[k]["inc_id"] for k in range(1, 8, 2)}) == 1
     confirmation = report["generations"][0]["confirmation"]
     assert [pool["result"]["n_pairs"] for pool in confirmation["pools"]] == [250, 500]
-    assert [pool["result"]["score_version"] for pool in confirmation["pools"]] == ["w12-v1", "w12-v1"]
+    assert [pool["result"]["score_version"] for pool in confirmation["pools"]] == ["w12-v2", "w12-v2"]
 
 
 def test_confirmation_direct_promoted_at_250(tmp_path: Path) -> None:
@@ -2740,7 +2740,7 @@ def test_resolve_workers_and_synth_workers(tmp_path: Path, monkeypatch: pytest.M
 def _fake_w12_report(root: Path, **overrides: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "strategy": "w12",
-        "score_version": "w12-v1",
+        "score_version": "w12-v2",
         "schema": "w12_report/1",
         "params": {"n_generations": 1, "count": 4, "base_seed": 43},
         "n_planned": 1,
@@ -2790,7 +2790,7 @@ def test_cli_w12_dry_run_and_rejections(
     out = capsys.readouterr().out
     assert code == cli.EXIT_OK == 0
     assert "W12 evrim koşum planı" in out
-    assert "Strateji         : w12 (score_version=w12-v1)" in out
+    assert "Strateji         : w12 (score_version=w12-v2)" in out
     assert "Nesil sayısı     : 2" in out
     # D3.1 dry-run metinleri: adil taban + tohum ofseti + güncel bütçe/seçim satırları.
     assert (
@@ -2840,7 +2840,7 @@ def test_cli_w12_dry_run_and_rejections(
         "+ onay 0/500/1000"
     ) in out
     assert (
-        "Seçim kuralı     : w12-v1 — güvenlik kapısı (crash/hard_landing sayı tabanlı "
+        "Seçim kuralı     : w12-v2 — güvenlik kapısı (crash/hard_landing sayı tabanlı "
         "tolerans: izin=max(1, %1·n)/G≤3.0/temas≤15kt/hız takibi) → yakıt GA'sı "
         "(250 çift, belirsizse 500) → terfi"
     ) in out
@@ -2985,7 +2985,7 @@ def test_cli_w12_runs_fake_loop_and_legacy_routes_to_multigen(
     assert Path(kwargs["out_root"]) == root_w12
     assert "yok sayıldı" in captured.err  # --no-early-stop stderr notu
     assert "W12 evrim koşumu tamamlandı" in captured.out
-    assert "Strateji         : w12 (score_version=w12-v1)" in captured.out
+    assert "Strateji         : w12 (score_version=w12-v2)" in captured.out
     assert "Plan / sonuç     : 1 nesil → 1 tamam, 0 hata" in captured.out
     assert "gen_000: held" in captured.out
     assert "Güvenlik geçen   : %50.0 (1/2)" in captured.out
@@ -3029,7 +3029,7 @@ def test_cli_w12_resume_missing_state_and_status_summary(
         "schema": "w12_state/1",
         "schema_version": 1,
         "strategy": "w12",
-        "score_version": "w12-v1",
+        "score_version": "w12-v2",
         "params": {"n_generations": 2, "count": 20, "base_seed": 43},
         "next_generation": 1,
         "champion": {
@@ -3050,7 +3050,7 @@ def test_cli_w12_resume_missing_state_and_status_summary(
     out_status = capsys.readouterr().out
     assert code_status == cli.EXIT_OK == 0
     assert "W12 evrim durumu" in out_status and "w12_state.json" in out_status
-    assert "Strateji          : w12 (score_version=w12-v1)" in out_status
+    assert "Strateji          : w12 (score_version=w12-v2)" in out_status
     assert "Tamamlanan/planlanan: 1 / 2" in out_status
     assert "Şampiyon          : gen_000/g000-c07 (empty_kg=6450.50" in out_status
     assert "Son nesil kararları: gen_000=promoted/full 0.95" in out_status
@@ -3064,7 +3064,7 @@ def test_cli_w12_resume_missing_state_and_status_summary(
     code_status2 = cli.main(["status", "--root", str(root)])
     out_status2 = capsys.readouterr().out
     assert code_status2 == cli.EXIT_OK
-    assert "Strateji          : w12 (score_version=w12-v1)" in out_status2
+    assert "Strateji          : w12 (score_version=w12-v2)" in out_status2
     assert "Tamamlanan/planlanan: 1 / 1" in out_status2
     assert "W12 durumu        : devam ediyor / kesintiye uğramış (--resume)" in out_status2
     # Yalnız rapor dosyası olan kök: satır rapor yolunu gösterir.
@@ -3089,8 +3089,8 @@ def test_score_version_gate_and_legacy_report_strategy_version(
     from orchestrator import multigen, run0
 
     with pytest.raises(ValueError, match="uyumsuz"):
-        w12_sel.ensure_compatible_score_version("w10-v1", "w12-v1")
-    w12_sel.ensure_compatible_score_version({"score_version": "w12-v1"}, {"score_version": "w12-v1"})
+        w12_sel.ensure_compatible_score_version("w10-v1", "w12-v2")
+    w12_sel.ensure_compatible_score_version({"score_version": "w12-v2"}, {"score_version": "w12-v2"})
     w12_sel.ensure_compatible_score_version("w10-v1", "w10-v1")
 
     # Legacy (W10) sürücü: stub koşumla rapor strategy="legacy" + score_version="w10-v1" taşır.
@@ -3151,7 +3151,7 @@ def test_score_version_gate_and_legacy_report_strategy_version(
     assert on_disk["strategy"] == "legacy" and on_disk["score_version"] == "w10-v1"
     # Eski/yeni skor aynı raporda karşılaştırılamaz.
     with pytest.raises(ValueError, match="uyumsuz"):
-        w12_sel.ensure_compatible_score_version(on_disk, {"score_version": "w12-v1"})
+        w12_sel.ensure_compatible_score_version(on_disk, {"score_version": "w12-v2"})
     with pytest.raises(ValueError):
         multigen.run_generations(n_generations=1, count=2, out_root=tmp_path / "bad", workers=0)
 

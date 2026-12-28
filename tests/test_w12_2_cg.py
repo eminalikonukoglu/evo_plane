@@ -200,7 +200,7 @@ def test_mission_scenarios_unique_including_cg_and_core_duplicates() -> None:
         core.pop("scenario_id", None)
         groups.setdefault(json.dumps(core, sort_keys=True), []).append(item)
     dup_groups = [group for group in groups.values() if len(group) > 1]
-    assert len(dup_groups) == 12
+    assert len(dup_groups) == 10  # W12.5: rüzgârsız kopyalar ayıklandı (eski 12)
     assert all(len({round(float(r["cg_offset_m"]), 9) for r in group}) > 1 for group in dup_groups)
     pair = next(
         group

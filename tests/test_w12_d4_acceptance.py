@@ -136,7 +136,7 @@ def test_gate4_passes_full_scenario() -> None:
     result = wa.evaluate_acceptance(base, champ, af, sec)
     assert set(result.keys()) == TOP_KEYS
     assert result["schema"] == "w12_acceptance/1"
-    assert result["score_version"] == "w12-v1"
+    assert result["score_version"] == "w12-v2"
     assert result["seed"] == 9000
     assert result["count"] == 100
     assert isinstance(result["generated_at"], str) and result["generated_at"]
@@ -655,7 +655,7 @@ def _write_run_root(
     champion: dict[str, Any] | None,
     params: dict[str, Any] | None = None,
     strategy: str | None = "w12",
-    score_version: str | None = "w12-v1",
+    score_version: str | None = "w12-v2",
     file_name: str = "w12_report.json",
 ) -> Path:
     root.mkdir(parents=True, exist_ok=True)
@@ -696,7 +696,7 @@ def test_load_champion_report_priority_and_state_fallback(tmp_path: Path) -> Non
     assert loaded["empty_kg"] == 6200.0
     assert loaded["params"]["cruise_speedup"] == 2.0
     assert loaded["strategy"] == "w12"
-    assert loaded["score_version"] == "w12-v1"
+    assert loaded["score_version"] == "w12-v2"
 
     state_root = tmp_path / "state_root"
     _write_run_root(
@@ -943,7 +943,7 @@ def test_cli_main_fake_run_fn_passing_gate4(
     assert json_path.is_file()
     payload = json.loads(json_path.read_text(encoding="utf-8"))
     assert payload["schema"] == "w12_acceptance/1"
-    assert payload["score_version"] == "w12-v1"
+    assert payload["score_version"] == "w12-v2"
     assert payload["seed"] == 9000
     assert payload["count"] == 100
     assert payload["workers"] == 3

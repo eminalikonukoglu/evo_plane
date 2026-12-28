@@ -18,11 +18,14 @@ Kod sahipliği: A4 (``orchestrator/*``). Yalnız standart kütüphane kullanır.
 
 from __future__ import annotations
 
+import ctypes
 import os
 
 __all__ = [
     "EVO_WORKERS_ENV",
     "WORKER_MARGIN",
+    "WORKER_MEMORY_MB",
+    "available_memory_mb",
     "resolve_workers",
 ]
 
@@ -31,6 +34,9 @@ EVO_WORKERS_ENV: str = "EVO_WORKERS"
 
 WORKER_MARGIN: int = 4
 #: Varsayılan işçi sayısı: ``max(1, cpu_count − WORKER_MARGIN)``.
+
+WORKER_MEMORY_MB: float = 150.0
+#: Boş bellekten işçi başına ayrılan pay (ölçülen kullanım ~45 MB + pay).
 
 
 def _env_workers() -> int | None:
@@ -50,6 +56,39 @@ def _env_workers() -> int | None:
     return value
 
 
+def available_memory_mb() -> float | None:
+    """Boş fiziksel bellek (MB); okunamıyorsa ``None``."""
+    try:
+        if os.name == "nt":
+
+            class _Status(ctypes.Structure):
+                _fields_ = [
+                    ("length", ctypes.c_ulong),
+                    ("load", ctypes.c_ulong),
+                    *(
+                        (name, ctypes.c_ulonglong)
+                        for name in (
+                            "total_phys",
+                            "avail_phys",
+                            "total_page",
+                            "avail_page",
+                            "total_virtual",
+                            "avail_virtual",
+                            "avail_extended",
+                        )
+                    ),
+                ]
+
+            status = _Status()
+            status.length = ctypes.sizeof(_Status)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+            return min(status.avail_phys, status.avail_page) / 1048576.0
+        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1048576.0
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def resolve_workers(workers: int | None = None) -> int:
     """Etkin işçi (süreç) sayısını çözer.
 
@@ -57,7 +96,7 @@ def resolve_workers(workers: int | None = None) -> int:
       döndürülür (pozitif tamsayı değilse ``ValueError``).
     * Aksi halde ``EVO_WORKERS`` ortam değişkeni pozitif tamsayıysa o döner.
     * Değilse ``max(1, os.cpu_count() − WORKER_MARGIN)`` döner (CPU sayısı
-      bilinmiyorsa 1).
+      bilinmiyorsa 1); boş bellek azsa ``WORKER_MEMORY_MB`` payına göre düşer.
 
     Args:
         workers: Açık işçi sayısı ya da ``None`` (ortam / CPU kuralı).
@@ -76,4 +115,8 @@ def resolve_workers(workers: int | None = None) -> int:
     if env_value is not None:
         return env_value
     cpu = os.cpu_count() or 1
-    return max(1, int(cpu) - WORKER_MARGIN)
+    count = max(1, int(cpu) - WORKER_MARGIN)
+    available_mb = available_memory_mb()
+    if available_mb is not None:
+        count = min(count, max(1, int(available_mb // WORKER_MEMORY_MB)))
+    return count

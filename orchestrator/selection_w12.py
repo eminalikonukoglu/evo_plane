@@ -1,4 +1,4 @@
-"""W12 D2 A4 — Evrim ve seçim kuralı (``w12-v1``): güvenlik kapısı + Pareto + 250/500 onay.
+"""W12 D2 A4 — Evrim ve seçim kuralı (``w12-v2``): güvenlik kapısı + Pareto + 250/500 onay.
 
 Plan: ``docs/w12_duzeltme_plani_5_ajan.md`` §5 D2 A4 maddeleri + KAPI 2 "Seçim"
 satırı; kararlar §9 (performans hedefi **mil başına yakıt**, kapı eşikleri sabit).
@@ -11,7 +11,7 @@ yeniden dışa açar; yeni kural sentetik verilerle geliştirilir, D3'te gerçek
 
 Sürüm
 -----
-``SCORE_VERSION = "w12-v1"`` (W10 skorunun etiketi ``LEGACY_SCORE_VERSION =
+``SCORE_VERSION = "w12-v2"`` (W10 skorunun etiketi ``LEGACY_SCORE_VERSION =
 "w10-v1"``). ``evaluate_promotion`` dönüşü ``score_version`` alanını taşır.
 ``score_version_of`` / ``ensure_compatible_score_version`` eski (W10) ve yeni
 (W12) skorların aynı rapor/karşılaştırmada karışmasını engeller;
@@ -187,6 +187,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from metrics.strategy import MAX_G_LIMIT
+from scenarios.mission import MISSION_ROUTE_NM
 
 __all__ = [
     "CONFIRM_PAIRS",
@@ -222,12 +223,13 @@ __all__ = [
     "evaluate_safety",
     "pareto_dominates",
     "pareto_rank",
+    "row_fuel_per_nm",
     "score_version_of",
 ]
 
 # --------------------------------------------------------------- sürüm / karar
 
-SCORE_VERSION: str = "w12-v1"
+SCORE_VERSION: str = "w12-v2"
 #: W12 seçim kuralının skor/karar sürümü; rapor ve karar çıktıları bu etiketi taşır.
 
 LEGACY_SCORE_VERSION: str = "w10-v1"
@@ -393,7 +395,7 @@ def score_version_of(payload: Any) -> str:
 def ensure_compatible_score_version(left: Any, right: Any) -> None:
     """İki skor/rapor yükünün ``score_version`` etiketi aynı değilse ``ValueError``.
 
-    Eski (W10, ``w10-v1``) ve yeni (W12, ``w12-v1``) skorların aynı raporda /
+    Eski (W10, ``w10-v1``) ve yeni (W12, ``w12-v2``) skorların aynı raporda /
     karşılaştırmada karışmasını engeller (plan §5 D3 A5 maddesi). Etiketler
     ``score_version_of`` ile çözülür (alanı olmayan yük → ``w10-v1``).
     """
@@ -813,6 +815,18 @@ def _row_fuel_per_nm(row: Mapping[str, Any]) -> float | None:
     return None
 
 
+def _row_route_fuel_per_nm(row: Mapping[str, Any]) -> float | None:
+    """Sabit rotadaki yakıt (``fuel_route_kg``), rota mili başına; yoksa ``None``."""
+    route = _nonneg(row.get("fuel_route_kg"))
+    return None if route is None else route / MISSION_ROUTE_NM
+
+
+def row_fuel_per_nm(row: Mapping[str, Any]) -> float | None:
+    """Rapor yakıtı (kg/nm): sabit rota değeri, yoksa eski ham mil başına yakıt."""
+    route = _row_route_fuel_per_nm(row)
+    return _row_fuel_per_nm(row) if route is None else route
+
+
 def _fuel_pairs_from_matched(
     matched: Sequence[tuple[str, Mapping[str, Any], Mapping[str, Any]]],
 ) -> dict[str, Any]:
@@ -835,8 +849,14 @@ def _fuel_pairs_from_matched(
             n_excluded_outcome += 1
             continue
         n_both_full += 1
-        cand_fuel = _row_fuel_per_nm(cand_row)
-        inc_fuel = _row_fuel_per_nm(inc_row)
+        cand_fuel = _row_route_fuel_per_nm(cand_row)
+        inc_fuel = _row_route_fuel_per_nm(inc_row)
+        # Sabit rota değeri yalnız iki tarafta da varsa kullanılır; karışık
+        # çift ham mil başına yakıta düşer (iki ayrı ölçüt kıyaslanmaz).
+        fixed_route = cand_fuel is not None and inc_fuel is not None
+        if not fixed_route:
+            cand_fuel = _row_fuel_per_nm(cand_row)
+            inc_fuel = _row_fuel_per_nm(inc_row)
         if cand_fuel is None or inc_fuel is None:
             n_excluded_missing += 1
             continue
@@ -845,7 +865,10 @@ def _fuel_pairs_from_matched(
         distance_rel_diff: float | None = None
         if cand_dist is not None and inc_dist is not None:
             distance_rel_diff = (cand_dist - inc_dist) / inc_dist
-            if abs(distance_rel_diff) > MAX_DISTANCE_REL_DIFF + 1e-12:
+            if (
+                not fixed_route
+                and abs(distance_rel_diff) > MAX_DISTANCE_REL_DIFF + 1e-12
+            ):
                 n_excluded_distance += 1
                 continue
         delta = cand_fuel - inc_fuel
@@ -861,6 +884,7 @@ def _fuel_pairs_from_matched(
                 "candidate_distance_nm": cand_dist,
                 "incumbent_distance_nm": inc_dist,
                 "distance_rel_diff": distance_rel_diff,
+                "fixed_route": fixed_route,
             }
         )
     return {
@@ -1424,7 +1448,7 @@ def evaluate_promotion(
         yakıt; yakıt çifti yoksa None), ``fuel_ci95`` ([lo, hi] ya da None),
         ``fuel_rel_delta`` (``fuel_delta / ortalama şampiyon fuel_per_nm``),
         ``n_pairs``, ``n_candidate_only``, ``n_incumbent_only``, ``pareto``,
-        ``safety``, ``score_version`` (``"w12-v1"``), ``reasons`` (Türkçe
+        ``safety``, ``score_version`` (``"w12-v2"``), ``reasons`` (Türkçe
         gerekçe satırları) ve ek rapor alanları (``n_fuel_pairs``,
         ``n_fuel_excluded_*``, ``fuel_candidate_mean_kg_per_nm``,
         ``fuel_incumbent_mean_kg_per_nm``, ``outcome_stats``, ``sample_ok``,

@@ -1,4 +1,4 @@
-"""W12 D2 A4 — seçim kuralı (``orchestrator/selection_w12.py``, ``w12-v1``).
+"""W12 D2 A4 — seçim kuralı (``orchestrator/selection_w12.py``, ``w12-v2``).
 
 Sentetik verilerle (gerçek uçuş yok; deterministik stdlib ``random`` havuz
 üreteci A4 doğrulama betiğinden uyarlanmıştır) KAPI 2 "Seçim" satırı:
@@ -307,7 +307,7 @@ def _uniform_rows(
 
 
 def test_constants_and_thresholds() -> None:
-    assert SCORE_VERSION == "w12-v1"
+    assert SCORE_VERSION == "w12-v2"
     assert w12.LEGACY_SCORE_VERSION == "w10-v1"
     assert CONFIRM_PAIRS == 250 and ESCALATE_PAIRS == 500
     assert w12.MAX_LANDING_G == 3.0
@@ -342,37 +342,37 @@ def test_constants_and_thresholds() -> None:
 
 
 def test_score_version_helpers_and_meta_mismatch() -> None:
-    assert score_version_of({"score_version": "w12-v1"}) == "w12-v1"
+    assert score_version_of({"score_version": "w12-v2"}) == "w12-v2"
     assert score_version_of("legacy-x") == "legacy-x"
     assert score_version_of({}) == "w10-v1"
     assert score_version_of({"score_version": "  "}) == "w10-v1"
     assert score_version_of({"score_version": 3}) == "w10-v1"
     assert score_version_of(None) == "w10-v1"
     assert score_version_of([]) == "w10-v1"
-    ensure_compatible_score_version({"score_version": "w12-v1"}, {"score_version": "w12-v1"})
+    ensure_compatible_score_version({"score_version": "w12-v2"}, {"score_version": "w12-v2"})
     ensure_compatible_score_version({}, {"success_rate": 1.0})  # ikisi de legacy
     with pytest.raises(ValueError, match="uyumsuz"):
-        ensure_compatible_score_version({"score_version": "w12-v1"}, {"score_version": "w10-v1"})
+        ensure_compatible_score_version({"score_version": "w12-v2"}, {"score_version": "w10-v1"})
     with pytest.raises(ValueError, match="uyumsuz"):
-        ensure_compatible_score_version("w12-v1", {})
+        ensure_compatible_score_version("w12-v2", {})
 
     cand, inc = make_pool(7001, 5, fuel_gain=0.05, noise_cv=0.08)
     result = evaluate(cand, inc)
-    assert result["score_version"] == "w12-v1"
-    assert score_version_of(result) == "w12-v1"
+    assert result["score_version"] == "w12-v2"
+    assert score_version_of(result) == "w12-v2"
     with pytest.raises(ValueError, match="uyumsuz"):
         evaluate_promotion(
             cand, inc,
-            candidate_meta={"empty_kg": 6400.0, "score_version": "w12-v1"},
+            candidate_meta={"empty_kg": 6400.0, "score_version": "w12-v2"},
             incumbent_meta={"empty_kg": 6400.0, "score_version": "w10-v1"},
         )
     # Aynı sürüm etiketleriyle çağrı geçerli.
     same = evaluate_promotion(
         cand, inc,
-        candidate_meta={"empty_kg": 6400.0, "score_version": "w12-v1"},
-        incumbent_meta={"empty_kg": 6400.0, "score_version": "w12-v1"},
+        candidate_meta={"empty_kg": 6400.0, "score_version": "w12-v2"},
+        incumbent_meta={"empty_kg": 6400.0, "score_version": "w12-v2"},
     )
-    assert same["score_version"] == "w12-v1"
+    assert same["score_version"] == "w12-v2"
 
 
 def test_selection_reexports_w12_and_keeps_w10_api() -> None:

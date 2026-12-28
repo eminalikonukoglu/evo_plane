@@ -764,6 +764,27 @@ def _scenario_mass_bounds_kg(empty_kg: float = SCENARIO_EMPTY_KG) -> tuple[float
     return min_kg, max_kg
 
 
+#: Sabit rota uzunluğu (nm): ``fuel_route_kg`` bütün uçakları bu mesafeye indirger.
+#: Görev saatle bittiği için ham mesafe gövdeye göre değişir (~80 nm).
+MISSION_ROUTE_NM: float = 80.0
+
+
+def _effective_scenario_key(record: dict[str, Any]) -> tuple[Any, ...]:
+    """Uçuşu gerçekten değiştiren alanlar (rüzgâr 0 iken yön, arızasızken faz etkisizdir)."""
+    wind, failure = record["wind"], record["failure"]
+    calm = float(wind["speed_kt"]) == 0.0
+    healthy = failure["type"] == "none"
+    return (
+        float(wind["speed_kt"]),
+        0.0 if calm else float(wind["direction_deg"]),
+        float(record["mass_kg"]),
+        float(record["cg_offset_m"]),
+        failure["type"],
+        None if healthy else failure["onset_phase"],
+        None if healthy else float(failure["severity"]),
+    )
+
+
 def gen_mission_scenarios(
     count: int,
     seed: int = 42,
@@ -819,6 +840,11 @@ def gen_mission_scenarios(
         return []
     generator = ScenarioGenerator(seed=seed)
     pool = generator.build_pool(count, small_ok=True)
+    #: Kopya kayıtların yerine geçecek ek Monte Carlo çekilişleri: havuzun kendi
+    #: MC zincirinin devamı (ilk ``n_mc`` çekiliş havuzdakiyle aynıdır, atlanır).
+    n_mc = sum(1 for item in pool if item.seed == seed + 1)
+    spares = iter(generator.build_monte_carlo(n_mc + count)[n_mc:])
+    seen: set[tuple[Any, ...]] = set()
     # Şema v1.1.0: evrilmiş profil verildiyse phases, o profilin gerçek
     # detayıyla yazılır (varsayımda Scenario.to_dict kanonik detayı yazar).
     # Şablon kayıt başına izole kopyalanır (paylaşılan nesne mutasyonu yok).
@@ -836,9 +862,9 @@ def gen_mission_scenarios(
     #: Rüzgâr/arıza dağılımı ve seed eşlemesi değişmez; yalnız kütle değerleri
     #: (ve türetilmiş payload marjı) değişir.
     scenarios: list[dict[str, Any]] = []
-    for index, item in enumerate(pool):
+
+    def _clamped_record(item: Any) -> dict[str, Any]:
         record = item.to_dict()
-        record["scenario_id"] = f"m{seed}-{index:06d}"
         raw_mass = float(record["mass_kg"])
         if raw_mass < mass_min_kg:
             record["mass_kg"] = mass_min_kg
@@ -853,6 +879,18 @@ def gen_mission_scenarios(
             }
         else:
             record.pop("payload", None)
+        return record
+
+    for index, item in enumerate(pool):
+        record = _clamped_record(item)
+        if _effective_scenario_key(record) in seen:
+            for spare in spares:
+                replacement = _clamped_record(spare)
+                if _effective_scenario_key(replacement) not in seen:
+                    record = replacement
+                    break
+        seen.add(_effective_scenario_key(record))
+        record["scenario_id"] = f"m{seed}-{index:06d}"
         if phases_detail is not None:
             record["phases"] = [dict(phase) for phase in phases_detail]
         scenarios.append(inject_phase("full_mission", record))

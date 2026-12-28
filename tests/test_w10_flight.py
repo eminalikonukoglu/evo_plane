@@ -292,7 +292,8 @@ def test_tier1_runner_pool_failure_marks_infra_failure(
     assert [s["scenario_id"] for s in summaries] == [f"p{i}" for i in range(6)]
     assert all(s["outcome"] == "failure" and s["infra_failure"] is True for s in summaries)
     assert all(s["failure_reasons"] == [] and s["max_g"] == 0.0 for s in summaries)
-    assert pool.terminated == 1 and pool.joined == 1
+    # W12.5: ilk tur + tek tek yeniden deneme turu; iki havuz da kapatılır.
+    assert pool.terminated == 2 and pool.joined == 2
 
 
 # ------------------------------------------------------- 3) profil bağlama (plan)

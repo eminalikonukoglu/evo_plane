@@ -1,4 +1,4 @@
-"""W12 D3 A4 — Yeni nesil evrim döngüsü (CMA-ES + sentez + W12 seçimi; ``w12-v1``).
+"""W12 D3 A4 — Yeni nesil evrim döngüsü (CMA-ES + sentez + W12 seçimi; ``w12-v2``).
 
 Plan: ``docs/w12_duzeltme_plani_5_ajan.md`` §5 D3 A4 maddeleri 1–6 + KAPI 3 +
 §9 kararlar. Eski ``orchestrator.multigen.run_generations`` (W10 skoru, sabit
@@ -220,9 +220,9 @@ Determinizm, durum ve resume
   süreç havuzu sırası sonucu etkilemez (sonuçlar aday sırasıyla toplanır).
   İki taze koşu aynı raporu verir — **süre alanları (``*_s``) ve ``resumed``
   bayrağı hariç**.
-* ``<root>/w12_state.json`` (atomik: ``chain_state.atomic_write_json``; her nesil
+* ``<root>/w12_state.json`` (atomik: ``run_guard.write_json_or_raise``; her nesil
   sonunda + hata sonrası): ``schema="w12_state/1"``, ``strategy="w12"``,
-  ``score_version="w12-v1"``, ``params`` (n_generations, count, base_seed,
+  ``score_version="w12-v2"``, ``params`` (n_generations, count, base_seed,
   max_minutes, layout, cruise_speedup), ``next_generation``, ``cma`` (mean,
   sigma, C, pc, ps, generation), ``archive``, ``champion``, ``champion_history``,
   ``generations``, ``errors``, ``flights_total``, ``flight_budget`` (+ kırılım),
@@ -252,7 +252,9 @@ modülleri yalnız import edilir, değiştirilmez.
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -265,7 +267,7 @@ from typing import Any
 
 import numpy as np
 
-from orchestrator.chain_state import atomic_write_json
+from orchestrator.run_guard import SynthesisCache, run_lock, write_json_or_raise
 from orchestrator.selection import (
     DECISION_HELD,
     DECISION_NEED_MORE,
@@ -275,6 +277,7 @@ from orchestrator.selection import (
     evaluate_safety,
     second_highest,
 )
+from orchestrator.selection_w12 import row_fuel_per_nm as _row_fuel_per_nm
 from orchestrator.state import append_event
 from orchestrator.w12_cma import CMA_DIM, CMA_SIGMA0, W12CmaEs
 from orchestrator.workers import resolve_workers
@@ -826,18 +829,6 @@ def _promotion_meta(aircraft_def: Mapping[str, Any]) -> dict[str, Any]:
     return meta
 
 
-def _row_fuel_per_nm(row: Mapping[str, Any]) -> float | None:
-    """Satırın ``fuel_per_nm_kg`` değeri; yoksa ``fuel_used_kg / distance_nm``."""
-    direct = _nonneg(row.get("fuel_per_nm_kg"))
-    if direct is not None:
-        return direct
-    fuel = _nonneg(row.get("fuel_used_kg"))
-    distance = _finite(row.get("distance_nm"))
-    if fuel is not None and distance is not None and distance > 0.0:
-        return fuel / distance
-    return None
-
-
 def _read_flight_rows(run_dir: str | Path) -> list[dict[str, Any]]:
     """Koşum dizinindeki ``flight_summaries.json`` satırlarını okur (yoksa boş)."""
     path = Path(run_dir) / "flight_summaries.json"
@@ -1228,11 +1219,17 @@ def _raw_synthesis(
         else:
             from px4_twin import synthesis as synthesis_module
 
-            result = synthesis_module.synthesize_autopilot(
-                copy.deepcopy(dict(aircraft_def)),
-                copy.deepcopy(dict(base_autopilot)),
-                seed=int(seed),
-            )
+            cache = SynthesisCache()
+            cache_path = cache.path_for(aircraft_def, base_autopilot, seed)
+            result = cache.load(cache_path)
+            if result is None:
+                result = synthesis_module.synthesize_autopilot(
+                    copy.deepcopy(dict(aircraft_def)),
+                    copy.deepcopy(dict(base_autopilot)),
+                    seed=int(seed),
+                )
+                if isinstance(result, dict):
+                    cache.store(cache_path, result)
     except Exception as exc:  # noqa: BLE001 — sentez hatası adayı eler, döngü sürer
         return {
             "ok": False,
@@ -1553,23 +1550,33 @@ def _prescreen_candidates(
     else:
         import multiprocessing
 
-        pool = multiprocessing.Pool(processes=worker_count)
-        try:
-            asyncs = [pool.apply_async(_prescreen_worker, (task,)) for task in tasks]
-            for task, async_result in zip(tasks, asyncs, strict=True):
-                candidate_id = str(task[0])
-                scenario_id = str(task[1].get("scenario_id"))
-                try:
-                    _cid, _sid, row, _error = async_result.get(
-                        timeout=PRESCREEN_TASK_TIMEOUT_S
-                    )
-                except Exception:  # noqa: BLE001 — düşen görev satır üretmez
-                    row = None
-                if isinstance(row, dict):
-                    collected[(candidate_id, scenario_id)] = row
-        finally:
-            pool.terminate()
-            pool.join()
+        # Satır üretmeyen görev (zaman aşımı, ölen işçi) taze havuzda bir kez
+        # daha koşulur: geçici yük bir adayın ön eleme puanını düşürmesin.
+        remaining = tasks
+        for _attempt in range(2):
+            pool = multiprocessing.Pool(processes=min(worker_count, len(remaining)))
+            missing: list[tuple[Any, ...]] = []
+            try:
+                asyncs = [
+                    pool.apply_async(_prescreen_worker, (task,)) for task in remaining
+                ]
+                for task, async_result in zip(remaining, asyncs, strict=True):
+                    try:
+                        _cid, _sid, row, _error = async_result.get(
+                            timeout=PRESCREEN_TASK_TIMEOUT_S
+                        )
+                    except Exception:  # noqa: BLE001 — düşen görev yeniden denenir
+                        row = None
+                    if isinstance(row, dict):
+                        collected[(str(task[0]), str(task[1].get("scenario_id")))] = row
+                    else:
+                        missing.append(task)
+            finally:
+                pool.terminate()
+                pool.join()
+            remaining = missing
+            if not remaining:
+                break
     for config in configs:
         candidate_id = str(config["candidate_id"])
         result[candidate_id] = [
@@ -2283,12 +2290,12 @@ class _W12Loop:
 
     def _save_state(self) -> None:
         """Durumu atomik yazar (``w12_state.json``)."""
-        atomic_write_json(self.state_path, self._build_state())
+        write_json_or_raise(self.state_path, self._build_state())
 
     def _write_report(self) -> dict[str, Any]:
         """Raporu kurar, atomik yazar ve döndürür."""
         report = self._build_report()
-        atomic_write_json(self.report_path, report)
+        write_json_or_raise(self.report_path, report)
         return report
 
     def _save_all(self) -> None:
@@ -3766,7 +3773,7 @@ class _W12Loop:
         if self.already_finished:
             # Terminal durumdaki state: yeni iş yok; rapor yeniden yazılır.
             report = self._build_report()
-            atomic_write_json(self.report_path, report)
+            write_json_or_raise(self.report_path, report)
             return report
 
         stopped = ""
@@ -3980,6 +3987,19 @@ def _best_finalist(
     return min(flown, key=key)  # type: ignore[return-value]
 
 
+def _single_run_per_root(func: Callable[..., dict]) -> Callable[..., dict]:
+    """Koşuyu (durum okuma dâhil) ``out_root`` klasör kilidi altında yürütür."""
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        out_root = inspect.signature(func).bind(*args, **kwargs).arguments.get("out_root")
+        with run_lock(Path.cwd() if out_root is None else Path(out_root)):
+            return func(*args, **kwargs)
+
+    return wrapper
+
+
+@_single_run_per_root
 def run_w12_generations(
     n_generations: int = DEFAULT_N_GENERATIONS,
     count: int = DEFAULT_COUNT,
@@ -3998,7 +4018,7 @@ def run_w12_generations(
     run_fn: Callable[..., dict] | None = None,
     prescreen_fn: Callable[..., dict[str, list[dict[str, Any]]]] | None = None,
 ) -> dict[str, Any]:
-    """W12 evrim döngüsünü yürütür ve KAPI 3 raporunu döndürür (``w12-v1``).
+    """W12 evrim döngüsünü yürütür ve KAPI 3 raporunu döndürür (``w12-v2``).
 
     Args:
         n_generations: Nesil sayısı (1 …
@@ -4049,7 +4069,7 @@ def run_w12_generations(
 
     Returns:
         Rapor sözlüğü (``w12_report.json`` ile aynı): ``strategy="w12"``,
-        ``score_version="w12-v1"``, ``completed``, ``errors``,
+        ``score_version="w12-v2"``, ``completed``, ``errors``,
         ``safety_pass_rate``, ``distinct_airframes_flown``, ``flights_total``,
         ``flight_budget``, ``elapsed_s``, ``stopped_reason``, ``champion``,
         ``generations``, ``niches``, ... .

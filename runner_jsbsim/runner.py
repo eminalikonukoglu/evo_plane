@@ -204,6 +204,7 @@ def summarize(
     alt_track_rms_ft: float | None = None,
     control_saturation_frac: float = 0.0,
     landing_distance_m: float | None = None,
+    fuel_route_kg: float | None = None,
 ) -> dict[str, Any]:
     """Bir senaryonun ``flight_summary`` kaydını üretir (A4 → A7 sözleşmesi).
 
@@ -290,6 +291,7 @@ def summarize(
         ("alt_track_rms_ft", alt_track_rms_ft, True),
         ("control_saturation_frac", control_saturation_frac, False),
         ("landing_distance_m", landing_distance_m, True),
+        ("fuel_route_kg", fuel_route_kg, True),
     ):
         if value is None:
             if not allow_none:
@@ -305,6 +307,7 @@ def summarize(
             "speed_track_rms_kt",
             "alt_track_rms_ft",
             "landing_distance_m",
+            "fuel_route_kg",
         ) and float(value) < 0.0:
             raise ValueError(f"{label} negatif olamaz: {value!r}")
         if label == "fuel_per_nm_kg" and float(value) < 0.0:
@@ -355,6 +358,9 @@ def summarize(
         "fuel_used_kg": _rounded(safe_fuel, 3),
         "distance_nm": _rounded(safe_distance, 4),
         "fuel_per_nm_kg": _rounded(fuel_per_nm_kg, 5),
+        "fuel_route_kg": _rounded(
+            None if fuel_route_kg is None else float(fuel_route_kg), 3
+        ),
         "td_speed_error_kt": _rounded(td_speed_error_kt, 2),
         "speed_track_rms_kt": _rounded(
             None if speed_track_rms_kt is None else float(speed_track_rms_kt), 3
@@ -425,8 +431,9 @@ class Tier1Runner:
         2. Her işçi kendi dilimini ``chunked(dilim, self.batch_size)`` ile
            porsiyonlar; her porsiyon ayrı bir havuz görevi olur.
         3. Watchdog/timeout: her görev ``apply_async`` ardından
-           ``result.get(timeout=self.timeout_s)`` ile beklenir; süresi aşan
-           porsiyon düşürülür ve uçuş kayıtları ``failure`` olarak
+           ``result.get(timeout=self.timeout_s)`` ile beklenir; bitmeyen
+           porsiyon taze havuzda tek tek yeniden denenir, yine bitmeyen
+           uçuş düşürülür ve uçuş kayıtları ``failure`` olarak
            kapatılır — gece koşusu asla kilitlenmez (plan.md §2 karar 25).
         4. Sonuç eşleme: dönen kayıtlar ``scenario_id`` anahtarıyla havuzla
            eşlenir ve havuz sırasına göre döndürülür; özeti olmayan senaryo
@@ -478,6 +485,15 @@ class Tier1Runner:
             for chunk in chunked(batch, self.batch_size)
         ]
         summaries: dict[str, dict[str, Any]] = {}
+        worker_args = (
+            aircraft_xml_path,
+            autopilot_def,
+            telemetry_dir,
+            use_twin_commands,
+            cruise_speedup,
+            cancel_dir,
+            aircraft_def,
+        )
         if self.workers == 1 or len(tasks) <= 1:
             # Tek işçi: süreç dotma maliyeti gereksiz; sıralı koşum.
             for _, chunk in tasks:
@@ -493,47 +509,57 @@ class Tier1Runner:
                 ):
                     summaries[summary["scenario_id"]] = summary
         else:
-            pool = multiprocessing.Pool(processes=min(self.workers, len(tasks)))
-            try:
-                asyncs = [
-                    (
-                        chunk,
-                        pool.apply_async(
-                            worker_entry,
-                            (
-                                chunk,
-                                aircraft_xml_path,
-                                autopilot_def,
-                                telemetry_dir,
-                                use_twin_commands,
-                                cruise_speedup,
-                                cancel_dir,
-                                aircraft_def,
-                            ),
-                        ),
-                    )
-                    for _, chunk in tasks
-                ]
-                for chunk, async_result in asyncs:
-                    try:
-                        for summary in async_result.get(timeout=self.timeout_s):
-                            summaries[summary["scenario_id"]] = summary
-                    except multiprocessing.TimeoutError:
-                        for scenario in chunk:  # watchdog: porsiyonu düşür
-                            summaries[scenario["scenario_id"]] = _dropped_summary(
-                                scenario
-                            )
-                    except Exception:  # noqa: BLE001 — porsiyon hatası izole edilir
-                        for scenario in chunk:  # gece koşusu kilitlenmez (karar 25)
-                            summaries[scenario["scenario_id"]] = _dropped_summary(
-                                scenario
-                            )
-            finally:
-                pool.terminate()
-                pool.join()
+            # İlk turda bitmeyen porsiyon (zaman aşımı, ölen işçi, porsiyon
+            # hatası) ikinci turda taze havuzda tek tek uçurulur; yalnız yine
+            # bitmeyen uçuş düşer. Bilgisayar yükü yüzünden sonuç kaybolmaz.
+            chunks = [chunk for _, chunk in tasks]
+            unfinished = self._run_chunks(chunks, summaries, worker_args)
+            if unfinished:
+                singles = [[scenario] for chunk in unfinished for scenario in chunk]
+                for chunk in self._run_chunks(singles, summaries, worker_args):
+                    for scenario in chunk:
+                        summaries[scenario["scenario_id"]] = _dropped_summary(
+                            scenario, error="uçuş iki denemede de tamamlanmadı"
+                        )
         return [
             summaries[s["scenario_id"]] for s in scenarios if s["scenario_id"] in summaries
         ]
+
+    def _run_chunks(
+        self,
+        chunks: Sequence[list[dict[str, Any]]],
+        summaries: dict[str, dict[str, Any]],
+        worker_args: tuple[Any, ...],
+    ) -> list[list[dict[str, Any]]]:
+        """Porsiyonları tek havuzda koşar; bitmeyenleri döndürür.
+
+        Bütün işçiler takılırsa (``workers`` kadar zaman aşımı) kalanlar
+        beklenmeden bitmemiş sayılır: koşu kilitlenmez.
+        """
+        processes = min(self.workers, len(chunks))
+        pool = multiprocessing.Pool(processes=processes)
+        unfinished: list[list[dict[str, Any]]] = []
+        timeouts = 0
+        try:
+            asyncs = [
+                (chunk, pool.apply_async(worker_entry, (chunk, *worker_args)))
+                for chunk in chunks
+            ]
+            for chunk, async_result in asyncs:
+                try:
+                    if timeouts >= processes and not async_result.ready():
+                        raise multiprocessing.TimeoutError
+                    for summary in async_result.get(timeout=self.timeout_s):
+                        summaries[summary["scenario_id"]] = summary
+                except multiprocessing.TimeoutError:
+                    timeouts += 1
+                    unfinished.append(chunk)
+                except Exception:  # noqa: BLE001 — porsiyon hatası izole edilir
+                    unfinished.append(chunk)
+        finally:
+            pool.terminate()
+            pool.join()
+        return unfinished
 
 
 def _dropped_summary(
@@ -661,6 +687,7 @@ def worker_entry(
                     alt_track_rms_ft=metrics.get("alt_track_rms_ft"),
                     control_saturation_frac=metrics.get("control_saturation_frac", 0.0),
                     landing_distance_m=metrics.get("landing_distance_m"),
+                    fuel_route_kg=metrics.get("fuel_route_kg"),
                 )
                 break
             except Exception as exc:  # noqa: BLE001 — senaryo bazlı izolasyon

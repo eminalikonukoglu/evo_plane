@@ -186,15 +186,10 @@ def _row_outcome(row: Mapping[str, Any]) -> str:
 
 
 def _row_fuel_per_nm(row: Mapping[str, Any]) -> float | None:
-    """Satırın mil başına yakıtı (kg/nm): ``fuel_per_nm_kg`` yoksa türetir."""
-    direct = _nonneg(row.get("fuel_per_nm_kg"))
-    if direct is not None:
-        return direct
-    fuel = _nonneg(row.get("fuel_used_kg"))
-    distance = _finite(row.get("distance_nm"))
-    if fuel is not None and distance is not None and distance > 0.0:
-        return fuel / distance
-    return None
+    """Satırın rapor yakıtı (kg/nm; sabit rota değeri önceliklidir)."""
+    from orchestrator.selection_w12 import row_fuel_per_nm
+
+    return row_fuel_per_nm(row)
 
 
 def _second_highest(values: Sequence[float]) -> float | None:
@@ -217,7 +212,7 @@ def _selection_api() -> tuple[Any, Any, str]:
 
 
 def _score_version() -> str:
-    """Beklenen skor sürümü (``w12-v1``)."""
+    """Beklenen skor sürümü (``w12-v2``)."""
     return _selection_api()[2]
 
 
@@ -353,7 +348,7 @@ def evaluate_acceptance(
 
     Returns:
         Sözlük: ``schema`` (``"w12_acceptance/1"``), ``score_version``
-        (``"w12-v1"``), ``seed``, ``count``, ``configs`` (``baseline``,
+        (``"w12-v2"``), ``seed``, ``count``, ``configs`` (``baseline``,
         ``champion``; verilmişse ``champion_airframe_only``,
         ``second_champion`` — her biri :func:`summarize_config` sözlüğü),
         ``criteria`` (``safety``, ``performance``, ``codesign``,
@@ -710,7 +705,7 @@ def load_champion(run_root: str | Path) -> dict[str, Any]:
     """w12 koşu kökünden şampiyon tanımlarını okur (``w12_report.json`` öncelikli).
 
     ``w12_report.json`` yoksa ``w12_state.json`` okunur. ``strategy`` var ve
-    ``"w12"`` değilse ya da ``score_version`` var ve ``w12-v1`` değilse
+    ``"w12"`` değilse ya da ``score_version`` var ve ``w12-v2`` değilse
     :class:`AcceptanceError`. Şampiyonun ``aircraft_def`` + ``autopilot_def``
     tanımları yoksa/bozuksa :class:`AcceptanceError`.
 

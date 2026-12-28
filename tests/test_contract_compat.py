@@ -433,9 +433,9 @@ def test_scenario_v130_is_additive_and_optional() -> None:
 def test_flight_summary_v130_is_additive_and_optional() -> None:
     """flight_summary 1.3.0 (W12 D2) additive: 8 yeni alan opsiyonel/nullable."""
     versions: dict[str, dict[str, str]] = _load_json(VERSIONS_PATH)
-    assert versions["flight_summary"] == {"current": "1.3.0", "min_accepted": "1.0.0"}
+    assert versions["flight_summary"] == {"current": "1.4.0", "min_accepted": "1.0.0"}
     schema: dict[str, Any] = _load_json(_schema_path("flight_summary"))
-    assert schema.get("x-version") == "1.3.0"
+    assert schema.get("x-version") == "1.4.0"
     root = _node_at(schema, "")
     assert root is not None
     assert set(root.get("required", [])) == FROZEN_REQUIRED_V100["flight_summary"][""]
@@ -448,6 +448,7 @@ def test_flight_summary_v130_is_additive_and_optional() -> None:
         "alt_track_rms_ft",
         "control_saturation_frac",
         "landing_distance_m",
+        "fuel_route_kg",
     )
     for field in new_fields:
         assert field in root["properties"], f"flight_summary.{field} şemada yok"

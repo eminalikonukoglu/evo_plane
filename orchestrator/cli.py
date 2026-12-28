@@ -53,7 +53,7 @@ W12 D3: ``run-gens --strategy {w12, legacy}`` (varsayılan **w12**). ``w12``
 yeni evrim döngüsünü (``orchestrator.w12_loop.run_w12_generations``: CMA-ES +
 arşiv/çeşitlilik adayları → ``propose_airframe`` → ekran → taban gövde için
 nesil başına tek ``synthesize_autopilot`` (adaylar aynı AP'yi paylaşır) → 4 finalist
-→ 20 senaryo → w12-v1 güvenlik kapısı + 250/500 onay havuzu)
+→ 20 senaryo → w12-v2 güvenlik kapısı + 250/500 onay havuzu)
 çağırır; ``--dry-run`` W12 planını basar. ``legacy`` eski W10
 ``orchestrator.multigen.run_generations`` yolunu birebir çağırır (rapor
 ``strategy="legacy"``, ``score_version="w10-v1"``). Her iki stratejide
@@ -320,7 +320,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="w12",
         help=(
             "Evrim stratejisi: 'w12' (varsayılan; W12 D3: CMA-ES + otopilot sentezi + "
-            "w12-v1 seçim kuralı, 250/500 onay havuzu) ya da 'legacy' (eski W10 "
+            "w12-v2 seçim kuralı, 250/500 onay havuzu) ya da 'legacy' (eski W10 "
             "run_generations yolu: sabit aksiyon tablosu + w10-v1 skoru)."
         ),
     )
@@ -1080,7 +1080,7 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
             for gen in range(min(n, 6))
         )
         print("W12 evrim koşum planı (koşmaz, dosya yazmaz, olay kaydetmez)")
-        print("Strateji         : w12 (score_version=w12-v1)")
+        print("Strateji         : w12 (score_version=w12-v2)")
         print(f"Nesil sayısı     : {n}")
         print(
             f"Nesil başına uçuş: {count} senaryo/config × 5 config (4 finalist + şampiyon)"
@@ -1161,7 +1161,7 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
             "<root>/w12_report.json; olaylar <root>/w12_events.jsonl"
         )
         print(
-            "Seçim kuralı     : w12-v1 — güvenlik kapısı (crash/hard_landing sayı "
+            "Seçim kuralı     : w12-v2 — güvenlik kapısı (crash/hard_landing sayı "
             "tabanlı tolerans: izin=max(1, %1·n)/G≤3.0/temas≤15kt/hız takibi) → "
             "yakıt GA'sı (250 çift, belirsizse 500) → terfi"
         )
@@ -1196,7 +1196,7 @@ def _run_gens_w12_command(args: argparse.Namespace) -> int:
     reason = str(report.get("stopped_reason", ""))
     champion = report.get("champion") if isinstance(report.get("champion"), dict) else None
     safety_rate = report.get("safety_pass_rate")
-    print("W12 evrim koşumu tamamlandı (CMA-ES + taban-gövde otopilot sentezi + w12-v1 seçim)")
+    print("W12 evrim koşumu tamamlandı (CMA-ES + taban-gövde otopilot sentezi + w12-v2 seçim)")
     print(
         f"Strateji         : {report.get('strategy', 'w12')} "
         f"(score_version={report.get('score_version', '-')})"

@@ -103,11 +103,11 @@ FULL_V130: dict[str, Any] = {
 }
 
 
-def test_version_is_1_3_0_and_versions_json_updated(validator: Draft202012Validator) -> None:
-    """Şema x-version 1.3.0; versions.json current 1.3.0, min_accepted 1.0.0."""
-    assert validator.schema.get("x-version") == "1.3.0"
+def test_version_is_1_4_0_and_versions_json_updated(validator: Draft202012Validator) -> None:
+    """Şema x-version 1.4.0; versions.json current 1.4.0, min_accepted 1.0.0."""
+    assert validator.schema.get("x-version") == "1.4.0"
     versions = _load_json(VERSIONS_PATH)
-    assert versions["flight_summary"] == {"current": "1.3.0", "min_accepted": "1.0.0"}
+    assert versions["flight_summary"] == {"current": "1.4.0", "min_accepted": "1.0.0"}
 
 
 def test_new_fields_schema_shape_and_required_unchanged() -> None:
