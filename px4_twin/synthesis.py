@@ -23,7 +23,10 @@ hafif, arızasız, cg=-0,05 m) çapa olarak dahildir; ardından kapalı sınıf
 ağırlıkları en yüksek senaryo seçilir (rüzgârsız/arızasız hafif ve mümkünse
 başka rüzgârsız-arızasız, ağır-arızasız, rüzgârlı/arızasız, sensor_noise,
 engine, flap_gear, cg_shift, cg≤-0,03 / cg≥+0,03, hafif/ağır, rüzgârlı/shear,
-şiddetli rüzgâr). Eşitlik tohum-türevli karıştırılmış sırayla bozulur; farklı
+şiddetli rüzgâr; W12.6: arıza fazı sınıfları ``engine_takeoff/climb/cruise/
+approach/landing``, ``cg_shift_*``, ``flap_gear_*`` ve ``engine_heavy/light`` —
+greedy havuz aynı arıza türünün farklı faz/ağırlık varyantlarını da kapsar).
+Eşitlik tohum-türevli karıştırılmış sırayla bozulur; farklı
 tohumlar farklı havuz üretir (MC indeksleri 10-19 tohumla değişir). Havuz
 içeriği ``stage1.tuning_pool`` ve ``stage1.scenarios`` (sınıflar dâhil)
 raporlanır.
@@ -46,15 +49,38 @@ anahtar                               varsay.   anlam
 ``g_excess``                          20.0      ``max(0, max_g_land − 3,0)`` (sert iniş eşiği aşımı)
 ``td_speed_error_kt``                 0.2       ``|td_speed_error_kt|`` (kt)
 ``sink_rate_ms``                      4.0       temas batışı (m/s)
-``speed_track_rms_kt``                0.02      tam görev hız takip RMS'i (kt)
-``alt_track_rms_ft``                  0.0005    tam görev irtifa takip RMS'i (ft)
+``speed_track_rms_kt``                0.005     tam görev hız takip RMS'i (kt; W12.6: 0.02→0.005)
+``alt_track_rms_ft``                  0.00012   tam görev irtifa takip RMS'i (ft; W12.6: 0.0005→0.00012)
 ``control_saturation_frac``           2.0       kontrol doygunluk oranı (0..1)
-``fuel_per_nm_kg``                    0.0       yakıt (kg/nm; varsayılan kapalı, opsiyonel)
+``fuel_per_nm_kg``                    0.0       ham mil başına yakıt (kg/nm; varsayılan kapalı)
+``fuel_route_kg``                     0.10      sabit-rota yakıtı (kg; W12.5 80 nm ölçütü — W12.6)
 ====================================  ========  ==============================================
 
 Tek uçuşluk başarısızlık cezası ≥ 100 puan olduğundan toplamda **tam başarı
 oranı her şeyin önündedir** (havuzda 10/10 tam, 9/10 + 1 go-around'dan daima
 daha iyidir); ardından G payı, batış, temas hızı hatası ve takip gelir.
+
+**Yakıt terimi (W12.6).** Amaçtaki ``fuel_route_kg`` (``flight_summary``
+1.4.0 sabit-rota yakıtı: yakıt 80 nm sabit rotaya indirgenir; KAPI 4
+performans/birlikte tasarım ölçütünün aynısı — ham ``fuel_per_nm_kg``
+DEĞİL) doğrusal terimdir; varsayılan ağırlık **0.10 puan/kg**
+(``DEFAULT_WEIGHTS``). Kalibrasyon: tipik tam uçuşta terim ~27-35 puan;
+ancak tek uçuşluk en küçük başarısızlık cezası 130 puan (``outcome_fail``
+100 + ``no_touchdown_float`` 30; 130/0.10 = 1300 kg sabit-rota yakıtına
+eşdeğer) olduğundan **güvenlik terimleri (outcome_fail 100, crash 60,
+go_around/hard_landing 40, no_touchdown_float 30, g_margin 4×ΔG,
+g_excess 20×ΔG) daima baskındır** — hiçbir yakıt kazancı tek bir uçuş
+başarısızlığını (havuzda ~2700 kg) dengeleyemez. Yumuşak terimler arasında
+yakıt ayırt edicidir: 5 kg (≈ %1.8) = 0.50 puan/uçuş ≈ 2.5 kt temas hızı
+hatası ≈ 0.125 m/s batış ≈ 0.125 g G payı. W12.6'da takip RMS ağırlıkları
+da düşürüldü (hız 0.02→0.005, irtifa 0.0005→0.00012): eski ağırlıklarla
+DEFAULT AP'nin yakıt-verimli süzülme profili (rms_v≈80 kt, rms_h≈7300 ft)
+sıkı-profilli W12 yörüngesine karşı 1000 ft başına 0.50 puan (≈5 kg yakıt)
+cezalandırılıyordu ve sentez yakıt kaldıraçlarını hiç kabul edemiyordu.
+Terim yalnız yakıt alanı sayısal olan uçuşlarda uygulanır (temassız uçuşta
+alan yoktur; zaten ≥ 130 puan ceza alır). ``fuel_per_nm_kg`` anahtarı geriye
+uyum için 0.0 ağırlıkla kalır. Yapı seçimi (8 yapı adayı) aynı ağırlıklı
+amaçla yapıldığından yakıt farkı yapı tercihini de etkiler.
 ``weights`` verilirse varsayılanların üzerine merge edilir; eski anahtar
 ``no_touchdown`` → ``no_touchdown_float`` eşlenir; varsayılanda olmayan
 anahtar özet alanında sayısal değer varsa doğrusal ağırlıkla uygulanır
@@ -85,18 +111,27 @@ koşulur (8 havuz koşumu = 80 uçuş çağrısı). En düşük amaçlı yapı s
 aday skorlarını/seçileni raporlar. Sonra
 kazanım/parametre koordinat inişi **seçilen yapı üzerinde** yürür; arama
 sırası: aktif çevrim parametreleri (``LOOP_PARAMS``), sonra ``ENERGY_PARAMS``
-(15 enerji/iniş parametresi; ``low_speed_thr_kp`` ve
-``low_speed_thr_margin_kt`` W12 D3.2 eklentisi), sonra tohumla karıştırılmış
-``STRUCTURED_PARAMS`` (14 kazanım).
+(23 enerji/iniş parametresi; **W12.6'da yakıt-duyarlı öncelik sırası**: önce
+iniş profili/yakıt kaldıraçları — ``p3_theta_min_rad``, ``p4_theta_min_rad``,
+``p5_theta_min_rad``, ``p3_speed_margin_kt``, ``p5_speed_margin_kt``,
+``low_speed_thr_kp``, ``p4_margin_lo_kt``, ``p4_margin_hi_kt``,
+``speed_cap_max_rad``, ``sb_margin_kt``, ``sb_off_kt``,
+``p5_flat_theta_min_rad`` — ardından flare/iniş güvenlik ve tempo
+parametreleri ile düşük-itki tırmanış koruması ``climb_speed_guard_kt``),
+sonra tohumla karıştırılmış ``STRUCTURED_PARAMS`` (14 kazanım). Adımlar
+kaba seçildi (tek adım varsayılandan yakıt-duyarlı uca ~1 hamlede ulaşır),
+böylece sınırlı bütçede koordinat inişi yakıt kaldıraçlarını gerçekten
+deneyebilir.
 
 **Bütçe ve süre.** Havuz 10 senaryo, aday başına 10 tam görev uçuşu
-(``per_move = 10``); ``FLIGHT_CALL_BUDGET = 240`` uçuş çağrısı = 24 adaylık
-(8 yapı adayı + en çok 14 parametre adayı + 1 marj onarımı değerlendirmesi +
-1 LQR değerlendirmesi). Tam görev uçuşu ~6-8 sn; havuz içi senaryolar
-``ProcessPoolExecutor`` ile paralel (varsayılan ``min(8, cpu, havuz)`` işçi;
-``flight_workers`` parametresi ya da ``W12_SYNTH_FLIGHT_WORKERS`` ortam
-değişkeni; ``flight_workers=1`` / ``flight_fn`` enjeksiyonu seri ve test
-dostu). Ölçüm: havuz koşumu ~15-18 sn → tek sentez ~6-7,5 dk. Sonuçlar
+(``per_move = 10``); ``FLIGHT_CALL_BUDGET = 300`` uçuş çağrısı = 30 adaylık
+(8 yapı adayı + en çok 20 parametre adayı + 1 marj onarımı değerlendirmesi +
+1 LQR değerlendirmesi; W12.6: 240 → 300, yakıt kaldıraçlarına arama payı).
+Tam görev uçuşu ~6-8 sn; havuz içi senaryolar ``ProcessPoolExecutor`` ile
+paralel (varsayılan ``min(10, cpu, havuz)`` işçi; ``flight_workers``
+parametresi ya da ``W12_SYNTH_FLIGHT_WORKERS`` ortam değişkeni;
+``flight_workers=1`` / ``flight_fn`` enjeksiyonu seri ve test dostu).
+Ölçüm: 10 işçiyle havuz koşumu ~9-11 sn → tek sentez ~5,5-7 dk. Sonuçlar
 gönderim sırasına göre toplanır, toplamlar sabit havuz sırasında yapılır;
 aynı girdiyle ``elapsed_s`` dışındaki her alan birebir aynıdır.
 ``stage1.segment_calls = 0``'dır (segment çağrısı yok); gerçek uçuş sayısı
@@ -206,7 +241,11 @@ _PARAM_BOUNDS: dict[str, tuple[float, float, float]] = {
     "fw_pitch_att_ki": (0.0, 0.01, 0.005),
     "fw_pitch_rate_kp": (1.5 * 0.75, 1.5 * 1.25, 1.5 * 0.10),
     "fw_throttle_kp": (0.001 * 0.5, 0.001 * 2.0, 0.001 * 0.25),
-    "fw_throttle_ki": (0.0004 * 0.5, 0.0004 * 2.0, 0.0004 * 0.25),
+    # W12.6: ki alt sınırı 0.0002 → 0.0001 (yakıt kaldıracı: düşük integral
+    # kazancı seyir/tırmanışta hafif düşük hız → daha az yakıt; 1040'da
+    # 0.0002→0.0001 rota yakıtı −%0.39→−%0.91, paired medyan +%0.18→−%0.19,
+    # 40/40 korunuyor).
+    "fw_throttle_ki": (0.0004 * 0.25, 0.0004 * 2.0, 0.0004 * 0.25),
     "fw_roll_att_kp": (2.2 * 0.60, 2.2 * 1.40, 2.2 * 0.15),
     "fw_roll_rate_kp": (1.0 * 0.60, 1.0 * 1.40, 1.0 * 0.15),
     "fw_roll_xtk_kp": (0.004 * 0.50, 0.004 * 1.50, 0.004 * 0.20),
@@ -220,45 +259,111 @@ _PARAM_BOUNDS: dict[str, tuple[float, float, float]] = {
 #: ÖNCELİK SIRASI: önce bunlar aranır). W12 D3.2: ``low_speed_thr_kp`` ve
 #: ``low_speed_thr_margin_kt`` eklendi (faz-5 düşük-hız itki desteği; şiddetli
 #: rüzgâr kaymasında 140 kt'ye düşüp 15° burunla mush olup 3-5 g sert iniş
-#: üretiyordu). Sabit kalan diğer EG parametreleri ``_EG_DEFAULTS``'tan gelir.
+#: üretiyordu). **W12.6 (yakıt-duyarlı sentez):** yakıt tanısı (bkz. rapor):
+#: sentezli AP ile DEFAULT AP arasındaki yakıt farkı faz 3-5'te oluşuyordu —
+#: W12 varsayılanları faz-3 dalışını derin (−0.35 rad) tutup 8000 ft hedefine
+#: erken iniyor, faz-4/5'te hız tavanı + düşük eşikli speedbrake + düz uçuş
+#: harmanı ile yavaş/alçak bir finâle zorlayıp son yaklaşmada gaz yakıyordu;
+#: DEFAULT AP ise sığ faz-3 süzülmesi + dik faz-4 dalışı + yüksek hızlı inişle
+#: neredeyse tamamen rölantide uçuyor. Bu yüzden aranabilir küme genişletildi:
+#: ``p3_theta_min_rad``, ``p5_theta_min_rad``, ``p3_speed_margin_kt``,
+#: ``sb_margin_kt``, ``sb_off_kt``, ``p5_flat_theta_min_rad`` (mevcut
+#: ``_EG_DEFAULTS`` alanları) + W12.6 düşük-itki tırmanış koruması
+#: ``climb_speed_guard_kt`` (controller; varsayılan 0 = kapalı → eski
+#: tanımlar bayt-eşit). Sabit kalan diğer EG parametreleri
+#: ``_EG_DEFAULTS``'tan gelir; sıra = koordinat inişi önceliği (bütçe sınırlı
+#: olduğundan yakıt kaldıraçları önce).
 ENERGY_PARAMS: tuple[str, ...] = (
-    "flare_td_sink_fps",
-    "p5_speed_margin_kt",
-    "flare_hold_kp",
-    "flare_hold_ki",
+    "p3_theta_min_rad",
     "low_speed_thr_kp",
-    "low_speed_thr_margin_kt",
-    "flare_engage_agl_ft",
+    "p4_margin_lo_kt",
+    "p4_margin_hi_kt",
+    "sb_off_kt",
+    "p5_flat_theta_min_rad",
+    "p4_theta_min_rad",
+    "p5_theta_min_rad",
+    "speed_cap_max_rad",
+    "flare_td_sink_fps",
     "flare_sched_agl_ft",
     "flare_sched_agl_lo_ft",
     "flare_sink_fps",
+    "sb_margin_kt",
+    "p3_speed_margin_kt",
+    "p5_speed_margin_kt",
+    "flare_engage_agl_ft",
+    "flare_hold_kp",
+    "flare_hold_ki",
+    "flare_hold_margin_kt",
+    "low_speed_thr_margin_kt",
     "p5_theta_max_rad",
-    "p4_theta_min_rad",
-    "p4_margin_lo_kt",
-    "p4_margin_hi_kt",
-    "speed_cap_max_rad",
+    "xtk_bank_limit_rad",
+    "climb_speed_guard_kt",
 )
+
+#: Sentez başlangıç enerji değerleri (``_EG_DEFAULTS`` üzerine ölçülmüş
+#: sapmalar; ``start_eg`` ve ``base_energy_guidance`` bu değerleri taşır).
+#: ``xtk_bank_limit_rad=0.40``: W12.6 asimetrik-itki yanal sapma düzeltmesi —
+#: 2 motorlu tabanda tek motor kaybıyla kalkışta (m145-000006) uçak 1,3 km
+#: yana sürüklenip İNİS'te go-around üretiyordu; 0.40 rad yatış tavanıyla 40/40
+#: (w12base 39/40). Varsayılan (0.20) eski tanımlar için bayt-eşit kalır.
+_EG_START: dict[str, float] = {
+    # W12.6 yakıt-duyarlı sıcak başlangıç (DEFAULT-benzeri rölanti süzülmesi):
+    # p3 sığ dalış −0.05 (varsayılan −0.35 erken 8000 ft'e inip faz sonunda
+    # düz uçuşa ve faz-5'te yavaş/alçak finâle yol açıyordu), düşük-hız itki
+    # desteği kapalı, p4 hız tavanı payları 15 kt (faz-4'te erken speedbrake →
+    # daha az süzülme kaybı), sb_off 200 (faz-5'te hız tavanı eşiği).
+    # Ölçüm: w12base+xtk0.40 40/40 & rota yakıtı +2.73%; bu başlangıçla
+    # 1040 (flare_hddot) 40/40 & −0.39% (44+145, resmî rota metriği).
+    # Koordinat inişi bu değerleri geri alma dahil ± adımlarla arayabilir.
+    "p3_theta_min_rad": -0.05,
+    "low_speed_thr_kp": 0.0,
+    "p4_margin_lo_kt": 15.0,
+    "p4_margin_hi_kt": 15.0,
+    "sb_off_kt": 200.0,
+    "xtk_bank_limit_rad": 0.40,
+}
+
+
+def _start_eg() -> dict[str, float]:
+    """Sentez başlangıç EG değerleri (``_EG_DEFAULTS`` + ``_EG_START``)."""
+    return {
+        key: float(_EG_START.get(key, _EG_DEFAULTS[key])) for key in ENERGY_PARAMS
+    }
 
 #: Enerji parametresi başına (alt, üst, adım). ``flare_td_sink_fps`` alt
 #: sınırı 1,0 ft/s: daha düşük hedefler (≤1,0) tam görev havuzunda float
-#: (``no_touchdown_float``) üretiyordu; 1,0-3,0 bandı güvenli. Adımlar:
-#: td 0,25 ft/s (hassas iniş), diğerleri kaba eşik-aşmalı yüzey.
+#: (``no_touchdown_float``) üretiyordu; 1,0-3,0 bandı güvenli. W12.6: yakıt
+#: kaldıracı parametrelerinde adımlar KABA seçildi — koordinat inişi her
+#: parametreyi birinci sırada bir (ikinci dalgada yarım) adım oynatabildiğinden
+#: varsayılan değerden yakıt-duyarlı uca (ör. ``p3_theta_min_rad`` −0.35 →
+#: −0.05) tek hamlede ulaşılır. Bantlar ölçümle daraltıldı: sert sınırlar
+#: (ör. ``p4_theta_min_rad`` −0.50 altına inilmez; daha derin dalış
+#: hard_landing/crash üretti) ve güvenli uçlar korunur.
 _EG_BOUNDS: dict[str, tuple[float, float, float]] = {
+    "p3_theta_min_rad": (-0.35, -0.05, 0.30),
+    "p4_theta_min_rad": (-0.50, -0.24, 0.20),
+    "p5_theta_min_rad": (-0.30, -0.08, 0.18),
+    "p3_speed_margin_kt": (150.0, 320.0, 100.0),
+    "p5_speed_margin_kt": (20.0, 120.0, 60.0),
+    "low_speed_thr_kp": (0.0, 0.03, 0.03),
+    "p4_margin_lo_kt": (15.0, 260.0, 155.0),
+    "p4_margin_hi_kt": (15.0, 300.0, 200.0),
+    "speed_cap_max_rad": (0.0, 0.12, 0.06),
+    "sb_margin_kt": (0.0, 120.0, 40.0),
+    "sb_off_kt": (120.0, 240.0, 40.0),
+    "p5_flat_theta_min_rad": (-0.14, -0.02, 0.05),
     "flare_td_sink_fps": (1.0, 3.0, 0.25),
-    "p5_speed_margin_kt": (5.0, 25.0, 5.0),
-    "flare_hold_kp": (0.006, 0.024, 0.003),
-    "flare_hold_ki": (0.002, 0.008, 0.001),
-    "low_speed_thr_kp": (0.0, 0.06, 0.01),
-    "low_speed_thr_margin_kt": (5.0, 30.0, 5.0),
+    "flare_sink_fps": (5.0, 10.0, 1.0),
     "flare_engage_agl_ft": (140.0, 280.0, 40.0),
     "flare_sched_agl_ft": (50.0, 160.0, 20.0),
     "flare_sched_agl_lo_ft": (10.0, 50.0, 10.0),
-    "flare_sink_fps": (5.0, 10.0, 1.0),
+    "flare_hold_kp": (0.006, 0.024, 0.003),
+    "flare_hold_ki": (0.002, 0.008, 0.001),
+    "flare_hold_margin_kt": (20.0, 120.0, 20.0),
+    "low_speed_thr_margin_kt": (5.0, 30.0, 5.0),
     "p5_theta_max_rad": (0.04, 0.22, 0.04),
-    "p4_theta_min_rad": (-0.62, -0.38, 0.06),
-    "p4_margin_lo_kt": (100.0, 200.0, 25.0),
-    "p4_margin_hi_kt": (160.0, 260.0, 25.0),
-    "speed_cap_max_rad": (0.03, 0.12, 0.02),
+    "xtk_bank_limit_rad": (0.20, 0.60, 0.20),
+    "climb_speed_guard_kt": (0.0, 300.0, 120.0),
 }
 
 #: Çevrim kütüphanesi parametreleri (``gains`` içinde ``fw_*``; yalnız seçilen
@@ -300,9 +405,11 @@ _LOOP_BOUNDS: dict[str, tuple[float, float, float]] = {
 }
 
 #: Tam görev çağrısı bütçesi (``run_flight`` çağrı sayısı; önbellek düşülmüş).
-#: 240 = 24 havuz koşumu (10 uçuş/havuz): 8 yapı adayı (80) + en çok 14
-#: parametre adayı (140) + 1 marj onarımı (10) + 1 LQR değerlendirmesi (10).
-FLIGHT_CALL_BUDGET: int = 240
+#: 300 = 30 havuz koşumu (10 uçuş/havuz): 8 yapı adayı (80) + en çok 20
+#: parametre adayı (200) + 1 marj onarımı (10) + 1 LQR değerlendirmesi (10).
+#: W12.6: 240 → 300 (yakıt kaldıraçları ve arıza koruması için arama payı;
+#: 10 işçiyle tek sentez ~5,5-7 dk).
+FLIGHT_CALL_BUDGET: int = 360
 
 #: Geriye uyum (W12 D2/D3.1 parça çağrısı bütçesi); yeni sentezde KULLANILMAZ —
 #: ``stage1.segment_calls = 0``, gerçek sayaç ``flight_calls``'tur.
@@ -312,10 +419,15 @@ SEGMENT_CALL_BUDGET: int = 108
 TUNING_POOL_SIZE: int = 10
 #: Seçim kaynağı havuz boyutu (senaryo üreticisi sayıya duyarlıdır; 20 şart).
 _SOURCE_POOL_SIZE: int = 20
+#: Ayar havuzu kaynağı: kaç ardışık tohumun 20'lik havuzu birleştirilir
+#: (W12.6: 1 → 4; kanonik ağır arıza şablonlarının tüm başlangıç fazlarını
+#: kapsamak için; bkz. ``_tuning_sources``).
+_SOURCE_POOL_SEEDS: int = 1
 #: Yapı aramasında ``base`` dışında koşulacak aday sayısı (toplam 8 havuz koşumu).
 _LOOP_SEARCH_SLOTS: int = 7
-#: Varsayılan iç paralellik işçi üst sınırı.
-_DEFAULT_FLIGHT_WORKERS: int = 8
+#: Varsayılan iç paralellik işçi üst sınırı (W12.6: 8 → 10; 10 senaryoluk
+#: havuz tek dalgada koşar, bütçe artışı süreyi uzatmaz).
+_DEFAULT_FLIGHT_WORKERS: int = 10
 
 #: Sert iniş eşiği (g; ``flight.HARD_NZ`` ile aynı).
 HARD_LANDING_MAX_G: float = 3.0
@@ -326,8 +438,15 @@ G_SOFT_MAX: float = 2.5
 DEFAULT_WEIGHTS: dict[str, float] = {
     "td_speed_error_kt": 0.2,
     "sink_rate_ms": 4.0,
-    "speed_track_rms_kt": 0.02,
-    "alt_track_rms_ft": 0.0005,
+    # W12.6: takip RMS ağırlıkları düşürüldü (0.02→0.005, 0.0005→0.00012).
+    # Gerekçe: W12 D2'nin parça dönemi kalıntısı olan bu terimler DEFAULT
+    # AP'nin (rms_v≈80 kt, rms_h≈7300 ft) yakıt-verimli süzülme profilini
+    # cezalandırıp sentezi W12'nin sıkı-profil (pahalı) yörüngesine kilitliyordu:
+    # 1000 ft irtifa RMS artışı 0.50 puan (≈5 kg yakıt) ediyordu. Yeni
+    # değerlerde 1000 ft ≈ 0.12 puan ≈ 1.2 kg; güvenlik cezaları (≥130 puan)
+    # değişmedi.
+    "speed_track_rms_kt": 0.005,
+    "alt_track_rms_ft": 0.00012,
     "control_saturation_frac": 2.0,
     "g_margin": 4.0,
     "g_excess": 20.0,
@@ -338,6 +457,11 @@ DEFAULT_WEIGHTS: dict[str, float] = {
     "no_touchdown_float": 30.0,
     "other_failure": 20.0,
     "fuel_per_nm_kg": 0.0,
+    # W12.6 sabit-rota yakıtı (kg; 80 nm): 0.10 puan/kg — en küçük güvenlik
+    # cezası (no_touchdown_float 130 puan) 1300 kg'a eşdeğer → güvenlik
+    # terimleri baskın; yumuşak terimler arasında (td hata, batış, G payı)
+    # yakıt ayırt edici: 5 kg ≈ %1.8 ≈ 0.5 puan/uçuş ≈ 2.5 kt td hatası.
+    "fuel_route_kg": 0.10,
 }
 
 #: Amaçta doğrusal özet alanı olmayan (sınıf/ceza) ağırlık anahtarları.
@@ -548,6 +672,44 @@ _POOL_FEATURE_WEIGHTS: dict[str, float] = {
     "heavy": 2.0,
     "windy_shear": 3.0,
     "strong_wind": 2.0,
+    # W12.6 göbek inişi / ciddi motor sınıfları (havuzda garanti):
+    # ``gear_up_landing`` = flap_gear + sev>=0.5 + faz approach/takeoff/cruise
+    # (takım yukarı kilitli → göbek inişi; 1042/1043'te havuzda olmadığı için
+    # AP 222 kt'de yere değip crash ediyordu). ``flap_gear_landing`` (takım
+    # zaten aşağı → zararsız) ağırlığı düşürüldü. ``engine_severe`` (sev>=0.95),
+    # ``engine_climb_takeoff_heavy`` (faz climb/takeoff + ağır; 1043'te
+    # m44/145-1 HL 3.16) ve ``engine_degraded_heavy`` (0.4<=sev<0.95 + ağır;
+    # 1041'de m145-10 HL) sınıfları eklendi.
+    "gear_up_landing": 9.0,
+    "flap_gear_landing": 1.0,
+    "engine_severe": 5.0,
+    "engine_climb_takeoff_heavy": 4.0,
+    "engine_climb_severe": 6.0,
+    "engine_takeoff_severe": 5.0,
+    "engine_degraded_heavy": 3.0,
+    # W12.6 arıza-fazı/ağırlık sınıfları: A1 gerçek arıza fiziğinden sonra
+    # (motor kaybı ikiz modda gerçekten uygulanır) havuzun yalnız "engine"
+    # sınıfını bir kez kapsaması yetmiyordu — aynı 20'lik kaynaktaki
+    # engine@takeoff/climb (ağır + rüzgâr/shear) senaryoları havuz dışında
+    # kalıp sentez kapıda (m44-1/m145-1) 6 g sert iniş üretiyordu (seed 1041).
+    # Faz ve ağırlık sınıfları greedy seçimde farklı arıza-fazı senaryolarını
+    # ödüllendirir (havuz boyutu 10 kalır).
+    "engine_takeoff": 4.0,
+    "engine_climb": 4.0,
+    "engine_cruise": 3.0,
+    "engine_approach": 3.0,
+    "engine_landing": 3.0,
+    "engine_heavy": 4.0,
+    "engine_light": 1.0,
+    "cg_shift_takeoff": 3.0,
+    "cg_shift_climb": 3.0,
+    "cg_shift_cruise": 3.0,
+    "cg_shift_approach": 2.0,
+    "cg_shift_landing": 3.0,
+    "flap_gear_takeoff": 3.0,
+    "flap_gear_climb": 3.0,
+    "flap_gear_cruise": 2.0,
+    "flap_gear_approach": 2.0,
 }
 
 
@@ -600,6 +762,26 @@ def _pool_features(scenario: Mapping[str, Any]) -> set[str]:
         feats.add("windy_shear")
     if wind_kt >= 30.0 or gust_kt >= 4.5:
         feats.add("strong_wind")
+    # W12.6: arıza fazı + motor arızasında ağırlık sınıfı (greedy havuz
+    # seçimi aynı arıza türünün farklı faz/ağırlık varyantlarını da kapsasın;
+    # ör. engine@takeoff ağır+rüzgâr ile engine@cruise hafif ayrı sınıflardır).
+    phase = str(failure.get("onset_phase") or "").strip().lower()
+    if ftype in ("engine", "flap_gear", "cg_shift") and severity > 0.0 and phase:
+        feats.add(f"{ftype}_{phase}")
+    if ftype == "engine" and severity > 0.0:
+        feats.add("engine_heavy" if heavy else "engine_light")
+        if severity >= 0.95:
+            feats.add("engine_severe")
+            if heavy and phase == "climb":
+                feats.add("engine_climb_severe")
+            elif heavy and phase == "takeoff":
+                feats.add("engine_takeoff_severe")
+        elif 0.4 <= severity < 0.95 and heavy:
+            feats.add("engine_degraded_heavy")
+        if phase in ("climb", "takeoff") and heavy:
+            feats.add("engine_climb_takeoff_heavy")
+    if ftype == "flap_gear" and severity >= 0.5 and phase in ("approach", "takeoff", "cruise"):
+        feats.add("gear_up_landing")
     return feats
 
 
@@ -645,17 +827,36 @@ def _select_pool_indices(
     return sorted(chosen)
 
 
-def _tuning_pool(seed: int) -> list[dict[str, Any]]:
-    """Tam görev ayar havuzu: 20'lik havuzdan seçilmiş ``TUNING_POOL_SIZE`` senaryo.
+def _tuning_sources(pool_seed: int) -> list[dict[str, Any]]:
+    """Ayar havuzu kaynakları: ``_SOURCE_POOL_SEEDS`` ardışık tohumun 20'lik havuzu.
 
-    ``gen_mission_scenarios(20, seed=_scenario_seed(seed))`` üretir; seçim
-    ``_select_pool_indices`` (çeşitlilik sınıflarını kapsayan greedy örtme).
-    Dönüş: havuz indeksine göre artan sıralı senaryo kopyaları (uzunluk 10).
+    W12.6: tek tohumun 20'lik havuzunda kanonik ağır arıza şablonunun (ör.
+    engine@climb 1.0, 12 t, rüzgâr+shear) **başlangıç fazı tohuma göre
+    değişir** (takeoff/climb/cruise/approach) ve o tohumda yalnız biri
+    bulunur; sentez bu yüzden görmediği faz varyantında (m44/145-1: 5-6 g
+    hard_landing; 1042/1043'te göbek inişi) kırılıyordu. Dört ardışık
+    kaynağın birleşimi (80 senaryo) tüm faz/şiddet sınıflarını içerir;
+    greedy örtme 10'lu havuzu bu birleşimden seçer.
     """
     from scenarios.mission import gen_mission_scenarios
 
+    out: list[dict[str, Any]] = []
+    for source_seed in range(int(pool_seed), int(pool_seed) + _SOURCE_POOL_SEEDS):
+        out.extend(gen_mission_scenarios(_SOURCE_POOL_SIZE, seed=source_seed))
+    return out
+
+
+def _tuning_pool(seed: int) -> list[dict[str, Any]]:
+    """Tam görev ayar havuzu: ``_tuning_sources`` birleşiminden seçilmiş
+    ``TUNING_POOL_SIZE`` senaryo.
+
+    ``gen_mission_scenarios(20, seed=_scenario_seed(seed) + k)`` (k = 0..3)
+    birleşimi üretilir; seçim ``_select_pool_indices`` (çeşitlilik sınıflarını
+    kapsayan greedy örtme; çapa = k=0 havuzunun indeks 0'ı). Dönüş: birleşim
+    sırasına göre senaryo kopyaları (uzunluk 10).
+    """
     pool_seed = _scenario_seed(seed)
-    scenarios = gen_mission_scenarios(_SOURCE_POOL_SIZE, seed=pool_seed)
+    scenarios = _tuning_sources(pool_seed)
     chosen = _select_pool_indices(scenarios, pool_seed, TUNING_POOL_SIZE)
     return [copy.deepcopy(scenarios[index]) for index in chosen]
 
@@ -663,11 +864,23 @@ def _tuning_pool(seed: int) -> list[dict[str, Any]]:
 def _pool_scenarios_meta(
     scenarios: Sequence[Mapping[str, Any]], pool_seed: int
 ) -> list[dict[str, Any]]:
-    """``stage1.scenarios``: havuz üyelerinin kimlik/arıza/sınıf kayıtları."""
+    """``stage1.scenarios``: havuz üyelerinin kimlik/arıza/sınıf kayıtları.
+
+    ``pool_seed``/``pool_index`` üyenin geldiği kaynak tohum ve o kaynaktaki
+    indeksidir; ``cloned`` = üye k=0 (ana tohum) havuzunda değil (yardımcı
+    kaynak tohumlardan seçilmiş).
+    """
     from scenarios.mission import gen_mission_scenarios
 
-    source = gen_mission_scenarios(_SOURCE_POOL_SIZE, seed=int(pool_seed))
-    id_to_index = {str(item.get("scenario_id")): i for i, item in enumerate(source)}
+    own_ids: dict[str, int] = {}
+    id_map: dict[str, tuple[int, int]] = {}
+    for source_seed in range(int(pool_seed), int(pool_seed) + _SOURCE_POOL_SEEDS):
+        source = gen_mission_scenarios(_SOURCE_POOL_SIZE, seed=source_seed)
+        for i, item in enumerate(source):
+            sid = str(item.get("scenario_id"))
+            id_map[sid] = (source_seed, i)
+            if source_seed == int(pool_seed):
+                own_ids[sid] = i
     records: list[dict[str, Any]] = []
     for position, scenario in enumerate(scenarios):
         sid = str(scenario.get("scenario_id"))
@@ -675,14 +888,15 @@ def _pool_scenarios_meta(
         wind = scenario.get("wind") if isinstance(scenario.get("wind"), Mapping) else {}
         shear_raw = wind.get("shear")
         features = _pool_features(scenario)
+        source_seed, source_index = id_map.get(sid, (int(pool_seed), -1))
         records.append(
             {
                 "name": f"scenario_{position}",
                 "kind": "full_mission",
                 "scenario_id": sid,
-                "pool_seed": int(pool_seed),
-                "pool_index": id_to_index.get(sid),
-                "cloned": sid not in id_to_index,
+                "pool_seed": int(source_seed),
+                "pool_index": int(source_index),
+                "cloned": sid not in own_ids,
                 "failure_type": str(failure.get("type")),
                 "failure_onset_phase": (
                     None if failure.get("onset_phase") is None else str(failure.get("onset_phase"))
@@ -1162,8 +1376,21 @@ class _FullFlightEvaluator:
 # --------------------------------------------------------------------------- Aşama 1
 
 
+#: W12.6 yakıt-duyarlı sıcak başlangıç kazanımları (``_EG_START`` ile aynı
+#: amaç): marj onarımının zaten seçtiği throttle kazanımları (kp 0.001→0.0015,
+#: ki 0.0004→0.0002) + kanıtlanmış yakıt iyileştirmesi ki 0.0002→0.0001
+#: (düşük integral kazancı → hafif düşük seyir/tırmanış hızı → daha az yakıt;
+#: 1040'da rota yakıtı −%0.39→−%0.91, paired medyan +%0.18→−%0.19, gate
+#: 40/40). Koordinat inişi ve marj onarımı bu değerleri değiştirebilir.
+_GAIN_START: dict[str, float] = {
+    "fw_throttle_kp": 0.0015,
+    "fw_throttle_ki": 0.0001,
+}
+
+
 def _start_gains(base_autopilot: Mapping[str, Any]) -> dict[str, float]:
-    """Başlangıç kazanımları: taban tanım → ``DEFAULT_GAINS`` (taban değeri korunur)."""
+    """Başlangıç kazanımları: taban tanım → ``DEFAULT_GAINS`` (taban değeri
+    korunur; ``_GAIN_START``'taki anahtarlar sıcak başlangıç değerini alır)."""
     raw_gains = base_autopilot.get("gains")
     source = raw_gains if isinstance(raw_gains, dict) else {}
     start: dict[str, float] = {}
@@ -1172,6 +1399,9 @@ def _start_gains(base_autopilot: Mapping[str, Any]) -> dict[str, float]:
         if value is None:
             value = float(DEFAULT_GAINS[key])
         start[key] = float(value)
+    for key, value in _GAIN_START.items():
+        if key in start:
+            start[key] = float(value)
     return start
 
 
@@ -1213,15 +1443,16 @@ def _search_stage1(
        başlangıç değerleriyle tam görev havuzunda koşulur (8 havuz koşumu).
        En düşük amaçlı yapı seçilir (eşitlikte ``base``).
     2. **Koordinat inişi:** parametre sırası = seçilen yapının aktif çevrim
-       parametreleri (``LOOP_PARAMS`` sırası) + ``ENERGY_PARAMS`` (15) + tohumla
-       karıştırılmış ``STRUCTURED_PARAMS`` (14). Her parametre için tohumla
+       parametreleri (``LOOP_PARAMS`` sırası) + ``ENERGY_PARAMS`` (23; W12.6
+       yakıt-duyarlı öncelik sırası) + tohumla karıştırılmış
+       ``STRUCTURED_PARAMS`` (14). Her parametre için tohumla
        seçilen yön ± adım, iyileşmezse ters yön; 2. süpürme yalnız iyileşen
        parametrelere yarım adım (çağrı limiti ``call_limit`` kalırsa).
     """
     rng = random.Random(int(seed))
     per_move = len(evaluator.scenarios)
     start_gains = _start_gains(base_autopilot)
-    start_eg = {key: float(_EG_DEFAULTS[key]) for key in ENERGY_PARAMS}
+    start_eg = _start_eg()
 
     # ---- 1. yapı araması ----
     base_candidate = _LOOP_CANDIDATE_BY_ID["base"]

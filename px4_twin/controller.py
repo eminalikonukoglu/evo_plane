@@ -582,6 +582,10 @@ _EG_DEFAULTS: dict[str, float] = {
     "gear_guard_agl_ft": 400.0,    # gear-up faz-5 batış koruması üst AGL (ft)
     "gear_guard_sink_fps": 12.0,   # gear-up faz-5 batış eşiği (ft/s)
     "gear_guard_kp": 0.02,         # rad per (ft/s) aşım — gear-up batış koruması
+    "climb_speed_guard_kt": 0.0,   # W12.6: faz-1 düşük-itki tırmanış koruması eşiği (kt; 0 = kapalı)
+    "climb_speed_guard_theta_max_rad": 0.05,  # W12.6: koruma devrede pitch üst sınırı (rad)
+    "ground_rudder_kt": 0.0,       # W12.6: yerde bu hızın (kt) üstünde aerodinamik rudder (0 = kapalı)
+    "xtk_bank_limit_rad": 0.20,    # W12.6: enine-iz düzeltme yatış tavanı (rad; 0.20 = eski _XTK_BANK_LIMIT)
 }
 #: Faz → (pitch alt, pitch üst) kırpım anahtarları (W12 enerji modu).
 _EG_PHASE_CLAMP_KEYS: dict[int, tuple[str, str]] = {
@@ -1743,6 +1747,21 @@ class PX4Twin:
                     1.0,
                 )
                 theta_sp = takeoff_sp + frac * (theta_sp - takeoff_sp)
+        if (
+            self._eg is not None
+            and phase == 1
+            and not on_ground
+            and self._eg["climb_speed_guard_kt"] > 0.0
+            and vc < self._eg["climb_speed_guard_kt"] * KT2FPS
+        ):
+            # W12.6 düşük-itki tırmanış koruması (opt-in; ``climb_speed_guard_kt``
+            # = 0 → eski davranış bayt-eşit). Motor arızası/derate ile itki
+            # sınırlıyken (ör. tek motor %38 kalıntı, 12 t) tırmanış yasasının
+            # 0,26 rad burun-yukarısı hızı 94 kt'ye düşürüp mush/çarpma
+            # üretiyordu (m145-000010). Hız eşiğin altına inince pitch üst
+            # sınırı ``climb_speed_guard_theta_max_rad`` (varsayılan 0.05;
+            # faz-2 mush korumasıyla aynı) olur; burun indirilerek hız korunur.
+            theta_sp = min(theta_sp, self._eg["climb_speed_guard_theta_max_rad"])
         if phase == 2 and vc < 240.0 * KT2FPS:  # mush koruması
             theta_sp = min(theta_sp, 0.05)
         if phase >= 4 and vc < 160.0 * KT2FPS:  # stall dalış koruması
@@ -1835,6 +1854,17 @@ class PX4Twin:
         head_p = self._gain("fw_roll_head_kp") * psi_err
         ki_head = self._gain("fw_roll_head_ki")
         head_i_prev = self._integrals.get("head_bank", 0.0)
+        # W12.6 enine-iz yatış tavanı (opsiyonel EG parametresi; varsayılan
+        # 0.20 = eski sabit → tanımsız/eski tanımlar bayt-eşit). Motor kaybı
+        # gibi büyük asimetrik itki sapmalarında (m145-000006: kalkışta 47°
+        # yana dönme, seyirde 12 km yanal sapma) 0.20 rad yatış 450 kt'de
+        # ~27 km dönüş yarıçapı demekti; tavan yükseltilince uçak İNİS'ten çok
+        # önce merkez hattına dönebilir. Küçük cross'larda (|<50 m|) xtk zaten
+        # doygun değildir → normal uçuşta etkisizdir.
+        xtk_limit = _XTK_BANK_LIMIT
+        if self._eg is not None:
+            xtk_limit = max(_XTK_BANK_LIMIT, float(self._eg["xtk_bank_limit_rad"]))
+        bank_cap = max(_BANK_LIMIT, xtk_limit)
         xtk = 0.0
         if cross_m is not None:
             # Enine-iz döngüsü devrede: rota integrali DONAR (kapalı-crab
@@ -1854,7 +1884,7 @@ class PX4Twin:
                 xtk_lp,
                 dt_f,
                 _XTK_INTEGRAL_LIMIT,
-                freeze=abs(xtk_unclamped) >= _XTK_BANK_LIMIT,
+                freeze=abs(xtk_unclamped) >= xtk_limit,
             )
             xtk = saturation(
                 -(
@@ -1862,8 +1892,8 @@ class PX4Twin:
                     + self._gain("fw_roll_xtk_kd") * cross_rate
                     + ki_xtk * xtk_i
                 ),
-                -_XTK_BANK_LIMIT,
-                _XTK_BANK_LIMIT,
+                -xtk_limit,
+                xtk_limit,
             )
             head_freeze = True
         else:
@@ -1877,9 +1907,7 @@ class PX4Twin:
             _HEAD_INTEGRAL_LIMIT,
             freeze=head_freeze,
         )
-        return saturation(
-            head_p + xtk + ki_head * head_i, -_BANK_LIMIT, _BANK_LIMIT
-        )
+        return saturation(head_p + xtk + ki_head * head_i, -bank_cap, bank_cap)
 
     @staticmethod
     def _read_gear_up(state: dict) -> bool:
@@ -2918,7 +2946,19 @@ class PX4Twin:
             # W12 enerji modu: hız tavanına bağlı speedbrake (faz 3-5, alt
             # eşik altında kapalı); blok yoksa yukarıdaki eski hedef bayt-eşit.
             sb_target = self._speedbrake_target_w12(phase, agl, vc, on_ground)
-        rudder = 0.0 if on_ground else rudder_air
+        # W12.6 yerde aerodinamik rudder (opt-in; ``ground_rudder_kt`` = 0 →
+        # eski davranış bayt-eşit: yerde rudder tam 0). Tek motor kaybıyla
+        # kalkışta (m145-000006, %50 itki asimetrisi) burun tekeri tek başına
+        # yönü tutamıyordu: uçak 20 s'de 47° yana dönüp 2,3 km sapıyor, İNİS'te
+        # ``|cross| > GA_DEVIATION_M`` → go-around oluyordu. Eşik üstünde hava
+        # rudderi (r_sp = fw_yaw_head_kp·psi_err) yerde de devrede kalır.
+        ground_rudder = (
+            self._eg is not None
+            and on_ground
+            and self._eg["ground_rudder_kt"] > 0.0
+            and vc >= self._eg["ground_rudder_kt"] * KT2FPS
+        )
+        rudder = rudder_air if (not on_ground or ground_rudder) else 0.0
         steer_out = steer if on_ground else 0.0
 
         targets: dict[str, float] = {
