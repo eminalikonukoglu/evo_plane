@@ -212,6 +212,11 @@ kapatıldı (README hariç — sürüm kapanışı).
 
 ## 6. W12.6 doğrulama koşuları — KAPI 3 KALDI; D4 / KAPI 4 başlatılmadı
 
+> **W12.7 notu (2026-12-29):** Bu bölümdeki w126 KAPI 3 sonucu (güvenlik 1/20 = %5, KALDI)
+> W12.7 düzeltmeleriyle aşıldı: aynı tohum ve aynı eşiklerle `artifacts\w12_gate3_seed47_w127`
+> **GEÇTİ: 13/20 = %65**; D4 `artifacts\w12_gate4_w127_s43` / `..._s44` koşuyor, 9002 beklemede.
+> Güncel durum: [`docs/w12_7_duzeltme_raporu.md`](w12_7_duzeltme_raporu.md).
+
 **Durum (2026-12-28):** A1–A7 tamamlandı (A2 finali `85b66aa`, tam paket `fef5619`). Doğrulama
 koşuları yapıldı: KAPI 1 tazelemesi DEFAULT AP ile **35/40 (KALDI)**, KAPI 2 satırları geçti,
 **KAPI 3 seed 47 (w12-v2) güvenlik satırında KALDI: güvenlik geçen finalist 1/20 = %5,0 < %50**.
@@ -278,6 +283,10 @@ kabul aracı w12-v1 köklerini reddeder (CLI çıkış 2).
 | KAPI 3 (seed 47, w12-v2) | 5/5 nesil, 0 hata, 2328 uçuş, 21 gövde; **güvenlik 1/20 = %5** | **KALDI** |
 | KAPI 4 güvenlik / performans / birlikte tasarım / tekrarlanabilirlik | **başlatılmadı** (KAPI 3 KALDI) | — |
 | KAPI 4 kapısı | **başlatılmadı — yeniden koşulmadı** | — |
+
+**W12.7 (2026-12-29):** w126 sonucu W12.7 düzeltmeleriyle aşıldı — KAPI 3 seed 47 w127
+`artifacts\w12_gate3_seed47_w127` **GEÇTİ: 13/20 = %65**; D4 `artifacts\w12_gate4_w127_s43` /
+`..._s44` koşuyor; 9002 beklemede. Ayrıntı: [`docs/w12_7_duzeltme_raporu.md`](w12_7_duzeltme_raporu.md).
 
 ## 7. Dürüst notlar / riskler
 

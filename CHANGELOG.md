@@ -2,7 +2,85 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [Unreleased] — W12.7 (2026-12-29, KAPI 3 güvenlik onarımı; KAPI 3 seed 47 GEÇTİ: 13/20 = %65; D4/9002 beklemede)
+
+> **Durum / kapsam:** KAPI 3 seed 47 (w12-v2) `artifacts\w12_gate3_seed47_w127\w12_report.json`
+> — **GEÇTİ: güvenlik 13/20 = %65 ≥ %50** (önceki w126 1/20 = %5 KALDI; aynı tohum, aynı
+> eşikler). D4 1. evrim `artifacts\w12_gate4_w127_s43` ve 2. evrim `artifacts\w12_gate4_w127_s44`
+> **şu an koşuyor** (20 nesil × 20'lik havuz, seed 43/44, `--workers 12`; 29 Aralık ~17:37'de
+> temiz köklerle yeniden başlatıldı); son denetim **9002** (üçüncü kez; 9000/9001 geçersiz)
+> henüz yapılmadı — **KAPI 4 beklemede (yer tutucu)**. Eşikler değiştirilmedi; sürüm 0.20.0,
+> README iddia düzeltmeleri ve `main` birleştirmesi yok. Ayrıntı:
+> `docs/w12_7_duzeltme_raporu.md`.
+
+### Fixed
+- **A3 — codesign Opti drifti ve kamber (`airframe/codesign.py`):** `camber` artık Opti değişkeni
+  değil (hedef (gen) değerinde sabit; `_OPT_SHAPE_VARS` 7, `_FD_ABS` kamber yok); güven bölgesi
+  yarıya indirildi — `_TRUST_REL` b/S ±%1 (`wingspan_m`: 0.01, `wing_area_m2`: 0.01), `_TRUST_ABS`
+  taper 0.015, `tip_twist_deg` 0.25, `sweep_deg` 0.5, `tail_volume_ratio` 0.025, `cg_fraction`
+  0.005, `thickness` 0.0025. Gerekçe: doğrusal yakıt vekili her değişkeni güven bölgesi sınırına
+  itiyordu; hiç mutasyon yokken (`genes=taban`) bile P0 gövdesi 17/20 güvensizdi (`camber +0,005`
+  tek başına tabanı bozuyordu). Yeni kodla P0 **20/20 güvenli**, yakıt 3,8813 kg/nm (−%0,66 vs
+  taban 3,9071). Geriye dönük: w126 20 finalisti yeni codesign gövdeleriyle **1/20 → 6/20 (%30)**.
+- **A2 — göbek inişi (gear-up) flare'ı ve ağır/tek motorlu inişler (`px4_twin/controller.py`,
+  `px4_twin/synthesis.py`):** iki opt-in EG anahtarı (varsayılan 0 = eski davranış bayt-eşit):
+  `gear_up_flare_td_sink_fps`, `flare_thr_sink_kp`; `_EG_DEFAULTS` 41 → **43**. Göbek inişi
+  flare yasası: latch anında theta_s trim referansı dondurma (`_flare_theta_ff`), hedef temas
+  batışı `gear_up_flare_td_sink_fps`, hold-off kapalı, flare gaz desteği
+  `flare_thr_sink_kp · max(0, err − 0,5)` yalnız AGL ≤ `flare_sched_agl_ft`, gear flare'da
+  speedbrake = 1.0. Sentez: `_EG_START["p3_theta_min_rad"]` −0,05 → **−0,20**;
+  `_EG_FIXED_START = {"gear_up_flare_td_sink_fps": 1.5, "flare_thr_sink_kp": 0.075}` (başlangıç EG
+  26 anahtar); `_ROBUST_LOOP_ID = "rate_pi+flare_hddot"`; `_PARAM_SEARCH_ENABLED = False`
+  (koordinat inişi + LQR seçimi kapalı; yapı araması `[base, rate_pi+flare_hddot]`, 20 çağrı +
+  stage2 10 LQR çağrısı `selected=False`); sentez ~66 s/tohum.
+
+### Changed
+- **KAPI 2 / 5 tohum (2×76000 taban, gerçek arızalar, w12-v2, 44+145):** 5 tohum (1040–1044)
+  **40/40 × 5** (önceki W12.6: 40/39/39/40/40); resmî rota yakıtı DEFAULT'a göre **−%0,7191 × 5**
+  (DEFAULT 35/40, 3,71809 kg/nm, |td| 53,63 kt, G p90 3,070; AP'ler |td| 9,34 kt, G iniş p90
+  2,367). w126 finalist 20 gövde: eski codesign gövdeleri **13/20**, yeni codesign gövdeleri
+  **10/20** güvenli. `px4_twin.verification` 29/29 PASS; `ruff check px4_twin` temiz.
+- **A4 — test pinleri (`6bf2694`):** `_EG_DEFAULTS` 43, `energy_guidance` 44 anahtar, `_EG_START`
+  p3 −0,20, `stage1` davranış pinleri (`loop_search.candidates=[base, rate_pi+flare_hddot]`,
+  `accepted_moves=[]`, `flight_calls=20` + stage2 10 LQR `selected=False`), codesign trust/kamber
+  sim regresyonu (`test_sim_w127_design_deltas_exclude_camber_and_fit_trust_region`); **tam paket
+  2183 passed (801,89 s)**; `ruff check .` temiz.
+
+### Added
+- `docs/w12_7_duzeltme_raporu.md` (kök neden, A3/A2/A4 değişiklikleri, w126→w127 KAPI 3 ve 5
+  tohum KAPI 2 tabloları, dürüst riskler, D4/9002 yer tutucu); W12.6 raporu/CHANGELOG'una W12.7
+  kapsam notu, `docs/w12_d4_raporu.md` §7'ye W12.7 durumu, `airframe/README.md` `codesign.py`
+  satırı, `docs/w12_d2_raporu.md` başlığına W12.7 notu. **Kök `README.md` değiştirilmedi.**
+
+### Verification (W12.7)
+- **KAPI 3 (seed 47, w12-v2, `artifacts\w12_gate3_seed47_w127\w12_report.json`):** `completed=5`,
+  `failed=0`, `errors=[]`, `flights_total=4256` (`base 500, fair_incumbent 400, attribution 100,
+  prescreen 756, confirm 2500`), `distinct_airframes_flown=21`, **`safety_pass_rate=0.65`
+  (13/20 ≥ %50)**, `elapsed_s=3129.85`, `stopped_reason="completed"`; terfi: gen 1 `g001-c01`,
+  gen 2 `g002-c04` → şampiyon **`g002-c04`** (`empty_kg=6253,64`, fp `66ee016eb045…`,
+  `autopilot_method="structured"`); gen 0 `g000-c04` held (promising), gen 3 `g003-c10` held
+  (promising), gen 4 held (promising yok); nesil süreleri 495,1 / 523,7 / 566,2 / 1072,5 /
+  471,9 s. (w126 aynı tohum: 5/5 nesil, 0 hata, 2328 uçuş, 21 gövde, güvenlik 1/20 = %5 → KALDI;
+  aynı eşikler.)
+- **Tam paket (A4):** **2183 passed in 801,89 s**; `ruff check .` temiz; `px4_twin.verification`
+  29/29 PASS; 5 tohum sentez + kapı + yakıt doğrulaması (~66 s/tohum).
+
+### D4 / KAPI 4 (W12.7 — 9002) — yer tutucu
+- **D4 1. evrim:** `artifacts\w12_gate4_w127_s43` (`--n 20 --count 20 --seed 43 --max-minutes 0
+  --workers 12`) — **şu an koşuyor**.
+- **D4 2. evrim:** `artifacts\w12_gate4_w127_s44` (aynı komut `--seed 44`) — **şu an koşuyor**.
+- **Son denetim (taze tohum 9002 — üçüncü kez; 9000/9001 geçersiz):**
+  `scripts\w12_acceptance.py --run-root artifacts\w12_gate4_w127_s43 --second-run-root
+  artifacts\w12_gate4_w127_s44 --seed 9002 --count 100 --workers 24 --json
+  artifacts\w12_gate4_w127_s43\w12_acceptance.json` — **henüz yapılmadı; BEKLENİYOR**. Sonuç
+  gelince KAPI 4 tablosu ve "son denetim üçüncü kez koşuldu" notu eklenecek; eşikler aynen
+  korunacak.
+
 ## [Unreleased] — W12.6 (2026-12-28, gerçek arıza fiziği + iki motorlu taban + yakıt-duyarlı sentez + kritik altyapı düzeltmeleri)
+
+> **W12.7 kapsam notu:** Bu bölümdeki KAPI 3 seed 47 (w126) "KALDI — güvenlik 1/20 = %5,0" kaydı
+> tarihseldir; W12.7 düzeltmeleriyle aynı tohum ve aynı eşiklerle `artifacts\w12_gate3_seed47_w127`
+> koşusu **GEÇTİ: 13/20 = %65** (bkz. W12.7 bölümü ve `docs/w12_7_duzeltme_raporu.md`).
 
 > **Durum / kapsam:** **W12.6 doğrulama koşuları: KAPI 3 seed 47 KALDI (güvenlik 1/20 = %5,0 <
 > %50), KAPI 1 tazelemesi DEFAULT AP ile 35/40 (KALDI) → D4/9002 başlatılmadı; KAPI 4 yeniden

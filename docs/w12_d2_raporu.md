@@ -2,6 +2,8 @@
 
 > **W12.6 notu:** Bu rapor 1×129000 tek motorlu taban, arıza maskeli twin mod ve w12-v1/v2 öncesi dönem koşullarıyla üretilmiştir; güncel taban 2×76000, arızalar twin'de gerçek; sonuçlar tarihseldir.
 
+> **W12.7 notu:** `airframe/codesign.py` güven bölgesi yarıya indi (b/S ±%1; sivrilme ±0,015, burulma ±0,25°, süpürme ±0,5°, kuyruk ±0,025, CG ±0,005, kalınlık ±0,0025) ve `camber` Opti değişkeni değil (hedef değerinde sabit); aşağıdaki W12 D2 değerleri tarihseldir (bkz. `docs/w12_7_duzeltme_raporu.md`).
+
 Tarih: 2026-12-23 · Dal: `w12-onarim` · Taban: `6ec2fba` (D1 kapandı) + D2 çalışma ağacı
 Plan: [w12_duzeltme_plani_5_ajan.md](w12_duzeltme_plani_5_ajan.md) §3–§5 D2 + **KAPI 2** + §8–§9
 Önceki rapor: [w12_d1_raporu.md](w12_d1_raporu.md)
