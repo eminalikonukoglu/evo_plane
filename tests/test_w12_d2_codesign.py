@@ -431,3 +431,53 @@ def test_sim_aircraft_definition_input_s9_growth_and_mass_budget(
         assert new_def["planform"]["stations"][0]["chord_m"] != pytest.approx(
             base_calls["plane"]["planform"]["stations"][0]["chord_m"]
         )
+
+
+# ------------------------------------------------------------------ W12.7 güven bölgesi / kamber sabit
+
+
+#: W12.7 Opti güven bölgesi üst sınırları (camber artık değişken değil).
+_TRUST_REL_W127: dict[str, float] = {"wingspan_m": 0.01, "wing_area_m2": 0.01}
+_TRUST_ABS_W127: dict[str, float] = {
+    "taper": 0.015,
+    "tip_twist_deg": 0.25,
+    "sweep_deg": 0.5,
+    "tail_volume_ratio": 0.025,
+    "cg_fraction": 0.005,
+    "thickness": 0.0025,
+}
+_OPT_DELTA_KEYS_W127 = {
+    "wingspan_m", "wing_area_m2", "taper", "tip_twist_deg", "sweep_deg",
+    "tail_volume_ratio", "thickness", "cg_fraction",
+}
+
+
+@pytest.mark.sim
+def test_sim_w127_design_deltas_exclude_camber_and_fit_trust_region(
+    base_calls: dict[str, Any],
+) -> None:
+    """W12.7: camber Opti değişkeni değil; kalan deltalar yarıya inen güven bölgesinde."""
+    pytest.importorskip("aerosandbox")
+    plane = base_calls["plane"]
+    # Taban genleri (cg_fraction dâhil) hedef olarak verilir → cg Opti değişkeni olur.
+    base_genes = {
+        key: float(entry["base"])
+        for key, entry in base_calls["first"]["constraints"]["step_limit"]["value"].items()
+    }
+    assert set(base_genes) == set(GENE_KEYS)
+    result = propose_airframe(copy.deepcopy(plane), genes=base_genes, max_step=0.10)
+    assert result["ok"] is True
+    opti = result["opti"]
+    assert opti["solver"] == "aerosandbox.Opti/ipopt"
+    assert opti["solved"] is True and opti["used"] is True
+    # 7 şekil değişkeni + cg_fraction + 4 trim değişkeni = 12 (camber yok).
+    assert opti["variables"] == 12
+    deltas = opti["design_deltas"]
+    assert "camber" not in deltas
+    assert set(deltas) == _OPT_DELTA_KEYS_W127
+    for key, limit in _TRUST_REL_W127.items():
+        assert abs(float(deltas[key])) <= limit + 1e-6, (key, deltas[key])
+    for key, limit in _TRUST_ABS_W127.items():
+        assert abs(float(deltas[key])) <= limit + 1e-6, (key, deltas[key])
+    assert result["aircraft_def"] is not None
+    assert json.dumps(result, allow_nan=False)

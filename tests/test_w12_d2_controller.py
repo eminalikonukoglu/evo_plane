@@ -213,7 +213,10 @@ def test_parse_energy_guidance_defaults_and_invalid_fields_ignored() -> None:
     # W12.2: düşük-hız itki desteği (low_speed_thr_kp, low_speed_thr_margin_kt)
     # eklendi → 35 → 37 anahtar. W12.6: tırmanış hız koruması, yerde rudder ve
     # enine-iz yatış tavanı (opt-in; varsayılanlar eski davranışı korur) → 41.
-    assert len(_EG_DEFAULTS) == 41
+    # W12.7: göbek inişi flare'ı + flare gaz desteği (opt-in 0 = kapalı) → 43.
+    assert len(_EG_DEFAULTS) == 43
+    assert _EG_DEFAULTS["gear_up_flare_td_sink_fps"] == pytest.approx(0.0)
+    assert _EG_DEFAULTS["flare_thr_sink_kp"] == pytest.approx(0.0)
     assert _EG_DEFAULTS["p5_speed_margin_kt"] == pytest.approx(20.0)
     assert _EG_DEFAULTS["flare_sink_fps"] == pytest.approx(7.0)
     assert _EG_DEFAULTS["flare_td_sink_fps"] == pytest.approx(2.0)
