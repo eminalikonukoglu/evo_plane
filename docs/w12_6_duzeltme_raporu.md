@@ -214,7 +214,8 @@ kapatıldı (README hariç — sürüm kapanışı).
 
 > **W12.7 notu (2026-12-29):** Bu bölümdeki w126 KAPI 3 sonucu (güvenlik 1/20 = %5, KALDI)
 > W12.7 düzeltmeleriyle aşıldı: aynı tohum ve aynı eşiklerle `artifacts\w12_gate3_seed47_w127`
-> **GEÇTİ: 13/20 = %65**; D4 `artifacts\w12_gate4_w127_s43` / `..._s44` koşuyor, 9002 beklemede.
+> **GEÇTİ: 13/20 = %65**; D4 `artifacts\w12_gate4_w127_s43` / `..._s44` tamamlandı; son denetim 9002
+> (üçüncü kez) **KAPI 4 KALDI** (`gate4_passed=false`).
 > Güncel durum: [`docs/w12_7_duzeltme_raporu.md`](w12_7_duzeltme_raporu.md).
 
 **Durum (2026-12-28):** A1–A7 tamamlandı (A2 finali `85b66aa`, tam paket `fef5619`). Doğrulama
@@ -286,7 +287,8 @@ kabul aracı w12-v1 köklerini reddeder (CLI çıkış 2).
 
 **W12.7 (2026-12-29):** w126 sonucu W12.7 düzeltmeleriyle aşıldı — KAPI 3 seed 47 w127
 `artifacts\w12_gate3_seed47_w127` **GEÇTİ: 13/20 = %65**; D4 `artifacts\w12_gate4_w127_s43` /
-`..._s44` koşuyor; 9002 beklemede. Ayrıntı: [`docs/w12_7_duzeltme_raporu.md`](w12_7_duzeltme_raporu.md).
+`..._s44` tamamlandı; son denetim 9002 (üçüncü kez) **KAPI 4 KALDI** (`gate4_passed=false`).
+Ayrıntı: [`docs/w12_7_duzeltme_raporu.md`](w12_7_duzeltme_raporu.md) §6.
 
 ## 7. Dürüst notlar / riskler
 

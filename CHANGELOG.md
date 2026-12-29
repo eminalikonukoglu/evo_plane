@@ -2,15 +2,18 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
-## [Unreleased] — W12.7 (2026-12-29, KAPI 3 güvenlik onarımı; KAPI 3 seed 47 GEÇTİ: 13/20 = %65; D4/9002 beklemede)
+## [Unreleased] — W12.7 (2026-12-29, KAPI 3 güvenlik onarımı; KAPI 3 seed 47 GEÇTİ: 13/20 = %65; KAPI 4 KALDI — son denetim 9002, üçüncü kez; sürüm yok)
 
 > **Durum / kapsam:** KAPI 3 seed 47 (w12-v2) `artifacts\w12_gate3_seed47_w127\w12_report.json`
 > — **GEÇTİ: güvenlik 13/20 = %65 ≥ %50** (önceki w126 1/20 = %5 KALDI; aynı tohum, aynı
 > eşikler). D4 1. evrim `artifacts\w12_gate4_w127_s43` ve 2. evrim `artifacts\w12_gate4_w127_s44`
-> **şu an koşuyor** (20 nesil × 20'lik havuz, seed 43/44, `--workers 12`; 29 Aralık ~17:37'de
-> temiz köklerle yeniden başlatıldı); son denetim **9002** (üçüncü kez; 9000/9001 geçersiz)
-> henüz yapılmadı — **KAPI 4 beklemede (yer tutucu)**. Eşikler değiştirilmedi; sürüm 0.20.0,
-> README iddia düzeltmeleri ve `main` birleştirmesi yok. Ayrıntı:
+> **tamamlandı** (20/20 nesil, 0 hata; 8720 ve 12 728 uçuş; güvenlik %92,5 / %80,0; 81 gövde;
+> şampiyonlar `g001-c01` ve `g013-c08`); **son denetim 9002 (üçüncü kez; 9000/9001 geçersiz)
+> koşuldu: KAPI 4 KALDI — `gate4_passed=false`** (`artifacts\w12_gate4_w127_s43\w12_acceptance.json`):
+> güvenlik vetosu `inis_g_ihlali` (p90 3,044 G > 3,0) + performans `fuel_rel_delta=-0.0131`
+> (gereken ≤ −0,05); birlikte tasarım ve tekrarlanabilirlik GEÇTİ. Eşikler değiştirilmedi;
+> **sürüm 0.20.0 yok**, README iddia düzeltmeleri ve `main` birleştirmesi yok; 9002 havuzu
+> yeniden kullanılmaz (yeni koşu ancak yeni bir plan kararıyla). Ayrıntı:
 > `docs/w12_7_duzeltme_raporu.md`.
 
 ### Fixed
@@ -48,7 +51,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
 
 ### Added
 - `docs/w12_7_duzeltme_raporu.md` (kök neden, A3/A2/A4 değişiklikleri, w126→w127 KAPI 3 ve 5
-  tohum KAPI 2 tabloları, dürüst riskler, D4/9002 yer tutucu); W12.6 raporu/CHANGELOG'una W12.7
+  tohum KAPI 2 tabloları, dürüst riskler, D4/9002 nihai sonucu); W12.6 raporu/CHANGELOG'una W12.7
   kapsam notu, `docs/w12_d4_raporu.md` §7'ye W12.7 durumu, `airframe/README.md` `codesign.py`
   satırı, `docs/w12_d2_raporu.md` başlığına W12.7 notu. **Kök `README.md` değiştirilmedi.**
 
@@ -65,16 +68,52 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer]
 - **Tam paket (A4):** **2183 passed in 801,89 s**; `ruff check .` temiz; `px4_twin.verification`
   29/29 PASS; 5 tohum sentez + kapı + yakıt doğrulaması (~66 s/tohum).
 
-### D4 / KAPI 4 (W12.7 — 9002) — yer tutucu
-- **D4 1. evrim:** `artifacts\w12_gate4_w127_s43` (`--n 20 --count 20 --seed 43 --max-minutes 0
-  --workers 12`) — **şu an koşuyor**.
-- **D4 2. evrim:** `artifacts\w12_gate4_w127_s44` (aynı komut `--seed 44`) — **şu an koşuyor**.
-- **Son denetim (taze tohum 9002 — üçüncü kez; 9000/9001 geçersiz):**
-  `scripts\w12_acceptance.py --run-root artifacts\w12_gate4_w127_s43 --second-run-root
-  artifacts\w12_gate4_w127_s44 --seed 9002 --count 100 --workers 24 --json
-  artifacts\w12_gate4_w127_s43\w12_acceptance.json` — **henüz yapılmadı; BEKLENİYOR**. Sonuç
-  gelince KAPI 4 tablosu ve "son denetim üçüncü kez koşuldu" notu eklenecek; eşikler aynen
-  korunacak.
+### D4 / KAPI 4 (W12.7 — 9002) — KALDI (`gate4_passed=false`)
+
+- **D4 1. evrim (`artifacts\w12_gate4_w127_s43\w12_report.json`):** 20/20 nesil, `errors=[]`,
+  **8720/8720 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 3720, onay 1000`), güvenlik
+  **74/80 = %92,5**, 81 gövde, 12 960,57 s. Şampiyon **`g001-c01`** (gen 1; empty 6230,83 kg;
+  fp `714898b2ee14…`); tek terfi gen 1 (confirm seed 5015, `fuel_rel_delta=-0.00917`,
+  CI [−0.04424, −0.02826], n=250); gen 18 `g018-c09` promising → held.
+- **D4 2. evrim (`artifacts\w12_gate4_w127_s44\w12_report.json`):** 20/20 nesil, `errors=[]`,
+  **12 728/12 728 uçuş** (`base 2000, fair 1600, atıf 400, ön eleme 3228, onay 5500`), güvenlik
+  **64/80 = %80,0**, 81 gövde, 16 014,87 s. Şampiyon **`g013-c08`** (gen 13; empty 6349,19 kg;
+  fp `a45960301d0d…`); terfiler gen 9 `g009-c00` (confirm 5137, −%0,973) ve gen 13 `g013-c08`
+  (confirm 5197, −%2,197).
+- **Son denetim 9002 — üçüncü kez koşuldu (9000, 9001, 9002):**
+  `artifacts\w12_gate4_w127_s43\w12_acceptance.json` (`schema="w12_acceptance/1"`, seed 9002,
+  count 100, workers 24, `score_version="w12-v2"`, `generated_at=2026-12-29T19:09:21+00:00`,
+  `out_root="artifacts\w12_gate4_w127_s43\acceptance"`): **`gate4_passed=false` — KAPI 4
+  KALDI.** 9000 (2026-12-25) hatalı/terfisiz D4, 9001 (2026-12-28) w12-v1 + A1 öncesi + tek motor
+  içindi; ikisi de geçersizdir, 9002 taze tohumdur.
+- **`failures` (aynen iki satır):**
+  - `güvenlik: şampiyon tabana karşı veto aldı: inis_g_ihlali`
+  - `performans: mil başına yakıt düşüşü yetersiz: fuel_rel_delta=-0.0131 (gereken ≤ -0.05; en az %5 düşük)`
+
+  | Config (100 uçuş) | full | partial | failure | full_rate | Kaza | HL | G p90 | \|td\| med. kt | Yakıt med. kg/nm |
+  |---|---|---|---|---|---|---|---|---|---|
+  | baseline (2×76000 taban + DEFAULT AP) | 87 | 10 | 3 | 0.87 | 0 | 3 | 3.3317 | 55.695 | 3.8755 |
+  | champion (`g001-c01`) | 98 | 0 | 2 | 0.98 | 0 | 2 | 3.044 | 8.93 | 3.8279 |
+  | champion_airframe_only | 87 | 11 | 2 | 0.87 | 0 | 2 | 3.0777 | 58.12 | 3.8636 |
+  | second_champion (`g013-c08`) | 100 | 0 | 0 | 1.00 | 0 | 0 | 2.5786 | 11.69 | 3.7579 |
+
+- **Kriterler:** **Güvenlik KALDI** — `full_rate_ok=true` (98/100 = 0.98 ≥ 0.97; baseline
+  87/100 = 0.87; infra 0) ama
+  `evaluate_safety(champion, baseline)` veto `inis_g_ihlali`: aday p90 **3.044 G > 3.0** mutlak
+  eşik (incumbent p90 3.3317, `relative_above=false`); diğer kontroller ok (kaza 0 vs 0, HL 2 vs 3
+  delta −1, temas hızı 8.93 vs 55.695 kt, temas 100/100 vs 90/100). **Performans KALDI** —
+  `fuel_rel_delta=-0.01314` (gereken ≤ −0.05; −%1,31 vs −%5), `fuel_ci95=[-0.05688, -0.04373]`
+  (`ci_ok=true`), `fuel_delta_kg_per_nm=-0.05027`, `n_pairs=100`, `n_fuel_pairs=85`, medyan
+  **3.8279 vs 3.8755 kg/nm**, `decision="held"` (güvenlik vetosu). **Birlikte tasarım GEÇTİ** —
+  şampiyon vs `champion_airframe_only`: medyan 3.82791 vs 3.86361
+  (`fuel_rel_delta_vs_airframe_only=-0.005258`, CI [−0.02256, −0.01735]), full_rate 0.98 vs 0.87,
+  kaza 0=0, HL 2=2 → `ok=true`. **Tekrarlanabilirlik GEÇTİ** — `g013-c08` vs baseline:
+  `fuel_rel_delta=-0.03604`, CI [−0.14222, −0.13364] < 0, `fuel_delta_kg_per_nm=-0.13791`,
+  medyan 3.7579 vs 3.8755, full_rate 1.00 (100/100), `safety_ok=true` (vetoes []), `ok=true`,
+  `decision="need_more"` (n=100<250). **KAPI 4 kapısı: KALDI (`gate4_passed=false`).**
+- **Plan kuralı:** "Şart tutmazsa rapor bunu açıkça yazar, eşik sonradan gevşetilmez" → eşikler
+  değiştirilmedi; **sürüm 0.20.0 yok, `main` birleştirmesi yok, kök README iddia düzeltmeleri
+  yok**; 9002 havuzu yeniden kullanılmaz (yeni koşu ancak yeni bir plan kararıyla).
 
 ## [Unreleased] — W12.6 (2026-12-28, gerçek arıza fiziği + iki motorlu taban + yakıt-duyarlı sentez + kritik altyapı düzeltmeleri)
 
