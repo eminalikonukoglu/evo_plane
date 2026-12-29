@@ -82,21 +82,27 @@ korunarak) büyür (S9).
    ``_build_geometry`` / ``_deflected_run`` / ``_lifting_line_stall``
    yeniden kullanılır).
 2. Hedef etrafında **tasarım duyarlılıkları** gerçek AeroBuildup koşumlarıyla
-   sonlu farklarla ölçülür (8 şekil değişkeni: açıklık, alan, sivrilme, uç
-   burulma, süpürme, kuyruk hacmi, kamber, kalınlık; her biri iki noktada
-   vektörel α probu + LiftingLine; kütle/CG duyarlılıkları
-   ``estimate_mass_budget``'tan).
+   sonlu farklarla ölçülür (7 şekil değişkeni: açıklık, alan, sivrilme, uç
+   burulma, süpürme, kuyruk hacmi, kalınlık; her biri iki noktada vektörel α
+   probu + LiftingLine; kütle/CG duyarlılıkları ``estimate_mass_budget``'tan).
+   Kamber Opti değişkeni DEĞİLDİR; hedef (gen) değerinde sabit kalır (W12.7:
+   doğrusal yakıt vekili kamberi ±0,005 güven bölgesi sınırına itiyordu;
+   A1 dürüst arıza fiziğiyle taban gövdede bile +0,00125 kamber engine/flap
+   arıza inişlerini bozuyordu — P0 17/20 → 20/20).
 3. ``asb.Opti`` (IPOPT) yerel NLP'si çözülür: değişkenler tasarım deltaları
-   (açıklık b, alan S, sivrilme, burulma, süpürme, kuyruk hacmi, CG, kamber,
-   kalınlık) + iki noktanın trim değişkenleri (α_c, δe_c, α_a, δe_a); amaç
+   (açıklık b, alan S, sivrilme, burulma, süpürme, kuyruk hacmi, kalınlık,
+   CG) + iki noktanın trim değişkenleri (α_c, δe_c, α_a, δe_a); amaç
    seyir ``fuel_per_nm`` (AeroBuildup probundan kalibre edilmiş CD(CL) polari
    + kütle bütçesi duyarlılığı ile); kısıtlar: iki noktada ``CL``/``Cm``
    eşitlikleri, statik marj [0,02, 0,40], kanat yüklemesi [80, 650] kg/m²,
    kök eğilme momenti, yaklaşma hızı, değişken sınırları. Çözüm **güven
-   bölgesi** içindedir: b/S ±%2, sivrilme ±0,03, burulma ±0,5°, süpürme ±1°,
-   kuyruk hacmi ±0,05, CG ±0,01, kamber/kalınlık ±0,005 (gen kimliğini korur;
-   D3'te 16 CMA-ES adayı aynı optimuma çökmesin diye — ``genes`` adayın
-   bölgesini seçer, Opti trim'i ve yerel ince ayarı çözer). Opti iç kısıt
+   bölgesi** içindedir: b/S ±%1, sivrilme ±0,015, burulma ±0,25°, süpürme
+   ±0,5°, kuyruk hacmi ±0,025, CG ±0,005, kalınlık ±0,0025 (W12.7: eski
+   ±%2/±0,03/±0,5°/±1°/±0,05/±0,01/±0,005 değerleri doğrusal vekilde her
+   değişkeni sınıra itiyordu — hedef tabanla aynıyken bile 9 koordineli delta
+   üretip P0 gövdesini 17/20'ye düşürüyordu; gen kimliğini korur, D3'te 16
+   CMA-ES adayı aynı optimuma çökmesin diye ``genes`` adayın bölgesini seçer,
+   Opti trim'i ve yerel ince ayarı çözer). Opti iç kısıt
    payları yerel model hatasına karşıdır: statik marj bandı ±0,005 daraltılır
    ([0,025, 0,395]), kanat yüklemesi / eğilme / yaklaşma hızı %0,5 payla
    sınırlanır; nihai tanım yine tam bantla ([0,02, 0,40] vb.) denetlenir.
@@ -365,22 +371,25 @@ _STEP_ABS_AT_0P10: dict[str, float] = {
 _STEP_SWEEP_DEG_AT_MAXSTEP: float = 45.0  # ±45°·max_step (0,10'da ±4,5°)
 
 #: Opti tasarım değişkenleri (sıra sabit) ve güven bölgesi yarıçapları.
+#: W12.7: kamber Opti değişkeni değil (hedef değerinde sabit); güven bölgesi
+#: eski yarıçapının yarısı — doğrusal yakıt vekili her değişkeni sınıra
+#: ittiğinden Opti adayı hedef (gen) noktasından gereksiz uzaklaşıyordu.
 _OPT_SHAPE_VARS: tuple[str, ...] = (
     "wingspan_m", "wing_area_m2", "taper", "tip_twist_deg", "sweep_deg",
-    "tail_volume_ratio", "camber", "thickness",
+    "tail_volume_ratio", "thickness",
 )
 _OPT_VARS: tuple[str, ...] = (*_OPT_SHAPE_VARS, "cg_fraction")
-_TRUST_REL: dict[str, float] = {"wingspan_m": 0.02, "wing_area_m2": 0.02}
+_TRUST_REL: dict[str, float] = {"wingspan_m": 0.01, "wing_area_m2": 0.01}
 _TRUST_ABS: dict[str, float] = {
-    "taper": 0.03, "tip_twist_deg": 0.5, "sweep_deg": 1.0, "tail_volume_ratio": 0.05,
-    "cg_fraction": 0.01, "camber": 0.005, "thickness": 0.005,
+    "taper": 0.015, "tip_twist_deg": 0.25, "sweep_deg": 0.5, "tail_volume_ratio": 0.025,
+    "cg_fraction": 0.005, "thickness": 0.0025,
 }
 
 #: Sonlu fark duyarlılık adımları (gerçek AeroBuildup koşumları).
 _FD_REL: dict[str, float] = {"wingspan_m": 0.01, "wing_area_m2": 0.01}
 _FD_ABS: dict[str, float] = {
     "taper": 0.02, "tip_twist_deg": 0.5, "sweep_deg": 1.0, "tail_volume_ratio": 0.02,
-    "camber": 0.004, "thickness": 0.004,
+    "thickness": 0.004,
 }
 #: Vektörel α probu (derece): CL/Cm doğrusal, CD(CL) ikinci derece fit.
 _PROBE_ALPHAS_DEG: tuple[float, float, float] = (-2.0, 2.0, 6.0)

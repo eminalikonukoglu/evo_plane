@@ -307,15 +307,18 @@ ENERGY_PARAMS: tuple[str, ...] = (
 #: yana sürüklenip İNİS'te go-around üretiyordu; 0.40 rad yatış tavanıyla 40/40
 #: (w12base 39/40). Varsayılan (0.20) eski tanımlar için bayt-eşit kalır.
 _EG_START: dict[str, float] = {
-    # W12.6 yakıt-duyarlı sıcak başlangıç (DEFAULT-benzeri rölanti süzülmesi):
-    # p3 sığ dalış −0.05 (varsayılan −0.35 erken 8000 ft'e inip faz sonunda
-    # düz uçuşa ve faz-5'te yavaş/alçak finâle yol açıyordu), düşük-hız itki
-    # desteği kapalı, p4 hız tavanı payları 15 kt (faz-4'te erken speedbrake →
-    # daha az süzülme kaybı), sb_off 200 (faz-5'te hız tavanı eşiği).
-    # Ölçüm: w12base+xtk0.40 40/40 & rota yakıtı +2.73%; bu başlangıçla
-    # 1040 (flare_hddot) 40/40 & −0.39% (44+145, resmî rota metriği).
-    # Koordinat inişi bu değerleri geri alma dahil ± adımlarla arayabilir.
-    "p3_theta_min_rad": -0.05,
+    # W12.7 gövde-aile dayanıklılığı (W12.6 yakıt-duyarlı başlangıç üzerine):
+    # p3 dalış tabanı −0.05 (W12.6) → −0.20. W12.6'nın sığ dalışı yüksek
+    # kaldırmalı/düşük sürüklemeli aday gövdelerde faz-5'e çok yüksekte girip
+    # geç/hızlı finâle yol açıyordu; DEFAULT −0.35 ise eski w126 finalist
+    # gövdelerinde sert iniş üretiyordu. −0.20 orta noktası iki gövde setinde
+    # de hedefi karşılar: w126 finalistleri (eski codesign) 13/20 güvenli,
+    # güncel codesign gövdeleri 10/20 güvenli; taban gövdede 44+145 kapısı
+    # 40/40 ve resmî rota yakıtı −%0.72 (DEFAULT'a göre; −0.05: −%0.59 ama
+    # yeni gövdede 6/20; −0.35: −%0.60 ama eski gövdede 6/20). Düşük-hız itki
+    # desteği kapalı, p4 hız tavanı payları 15 kt, sb_off 200. Koordinat
+    # inişi kapalıdır (bkz. ``_PARAM_SEARCH_ENABLED``).
+    "p3_theta_min_rad": -0.20,
     "low_speed_thr_kp": 0.0,
     "p4_margin_lo_kt": 15.0,
     "p4_margin_hi_kt": 15.0,
@@ -324,11 +327,34 @@ _EG_START: dict[str, float] = {
 }
 
 
+#: W12.7 gövde-aile dayanıklılığı için sabit (aranmayan) EG başlangıçları:
+#: ``gear_up_flare_td_sink_fps=1.5`` — flap_gear arızasında takım yukarı
+#: kilitliyken (göbek inişi) W12 flare PI'si trim referansı üzerine binerek
+#: süzülür ve 1,5 ft/s (~0,46 m/s) temas batışıyla iner (kapalıyken aday
+#: gövdelerde 2-5 m/s temas / float); ``flare_thr_sink_kp=0.075`` — flare
+#: alt bölgesinde (AGL ≤ ``flare_sched_agl_ft``) batış hedefi aşımına gaz
+#: desteği (gaz/(ft/s), 0.5 ft/s ölü bant). Ağır (12000 kg) ve tek motorlu
+#: inişlerde hız düşüp F16 FBW alfa sınırlayıcısı flare yetkisini kısarken
+#: itki açığı kapatır; taban gövdede kapı/geçit sonuçları korunur.
+_EG_FIXED_START: dict[str, float] = {
+    "gear_up_flare_td_sink_fps": 1.5,
+    "flare_thr_sink_kp": 0.075,
+}
+
+
 def _start_eg() -> dict[str, float]:
-    """Sentez başlangıç EG değerleri (``_EG_DEFAULTS`` + ``_EG_START``)."""
-    return {
+    """Sentez başlangıç EG değerleri (``_EG_DEFAULTS`` + ``_EG_START``).
+
+    W12.7: ``_EG_FIXED_START`` anahtarları (ENERGY_PARAMS dışı, sabit) da
+    eklenir; ``best_eg`` bu değerleri taşır ve AP tanımının
+    ``energy_guidance`` bloğuna yazılır.
+    """
+    eg = {
         key: float(_EG_START.get(key, _EG_DEFAULTS[key])) for key in ENERGY_PARAMS
     }
+    for key, value in _EG_FIXED_START.items():
+        eg[key] = float(value)
+    return eg
 
 #: Enerji parametresi başına (alt, üst, adım). ``flare_td_sink_fps`` alt
 #: sınırı 1,0 ft/s: daha düşük hedefler (≤1,0) tam görev havuzunda float
@@ -1430,37 +1456,60 @@ def _better(candidate: float, incumbent: float) -> bool:
     return candidate < incumbent - 1e-9
 
 
+#: W12.7 gövde-aile dayanıklılığı: sabit çevrim yapısı (``rate_pi +
+#: flare_hddot``). Başlangıç değerleriyle 44+145 kapısı 40/40 ve resmî rota
+#: yakıtı DEFAULT'a göre −%0.59; w126 finalist setinde (20 gövde) 13/20 güvenli
+#: (diğer 7 yapının aynı başlangıçla kapısı 38-40/40, yakıtı −%0.14…−%0.77,
+#: finalist güvenliği 9-12/20). Yapı araması yalnız karşılaştırma tabanı
+#: (``base``) + bu yapıyı koşar ve bu yapıyı seçer.
+_ROBUST_LOOP_ID: str = "rate_pi+flare_hddot"
+#: W12.7: taban gövdeye özel koordinat inişi KAPALI. Kabul edilen hamleler
+#: (p3_theta_min −0.35, p4_margin_lo 170, flare_td_sink 1.75, flare_sched_agl
+#: 70-110, fw_flare_hddot_kp 0.0006/0.0018, sink_guard ...) taban gövde ayar
+#: havuzunda amacı düşürse de aday gövde ailesinde iniş güvenliğini bozuyordu:
+#: w126 finalist 20 gövde — sabit başlangıç 13/20, hamleli sentez 7/20 (kapı
+#: 40/40 kalırken). Aynı sebeple yapı araması da dayanıklı yapıyla sınırlıdır.
+_PARAM_SEARCH_ENABLED: bool = False
+
+
 def _search_stage1(
     evaluator: _FullFlightEvaluator,
     base_autopilot: Mapping[str, Any],
     seed: int,
     call_limit: int,
 ) -> dict[str, Any]:
-    """Yapı araması + seçilen yapı üzerinde deterministik koordinat inişi.
+    """Yapı seçimi + (kapalıysa atlanan) deterministik koordinat inişi.
 
-    1. **Yapı araması:** ``base`` + ``random.Random(seed·7919+17)`` ile
-       karıştırılmış alternatif adaylardan ilk ``_LOOP_SEARCH_SLOTS`` tanesi
-       başlangıç değerleriyle tam görev havuzunda koşulur (8 havuz koşumu).
-       En düşük amaçlı yapı seçilir (eşitlikte ``base``).
-    2. **Koordinat inişi:** parametre sırası = seçilen yapının aktif çevrim
-       parametreleri (``LOOP_PARAMS`` sırası) + ``ENERGY_PARAMS`` (23; W12.6
-       yakıt-duyarlı öncelik sırası) + tohumla karıştırılmış
-       ``STRUCTURED_PARAMS`` (14). Her parametre için tohumla
-       seçilen yön ± adım, iyileşmezse ters yön; 2. süpürme yalnız iyileşen
-       parametrelere yarım adım (çağrı limiti ``call_limit`` kalırsa).
+    1. **Yapı seçimi:** W12.7'de aday listesi ``base`` (karşılaştırma tabanı)
+       + dayanıklı yapı ``_ROBUST_LOOP_ID`` ile sınırlıdır ve dayanıklı yapı
+       seçilir (``_PARAM_SEARCH_ENABLED=False`` iken); klasik modda ``base``
+       + tohumla karıştırılmış ilk ``_LOOP_SEARCH_SLOTS`` alternatif koşulur,
+       en düşük amaçlısı seçilir (eşitlikte ``base``).
+    2. **Koordinat inişi:** ``_PARAM_SEARCH_ENABLED`` açıkken parametre sırası
+       = seçilen yapının aktif çevrim parametreleri (``LOOP_PARAMS`` sırası) +
+       ``ENERGY_PARAMS`` (W12.6 yakıt-duyarlı öncelik sırası) + tohumla
+       karıştırılmış ``STRUCTURED_PARAMS`` (14). W12.7'de kapalıdır: seçilen
+       otopilot başlangıç değerlerini (``_start_gains`` + ``_start_eg``) ve
+       seçilen yapının varsayılan çevrim kazanımlarını taşır
+       (``accepted_moves=[]``, ``improved=[]``).
     """
     rng = random.Random(int(seed))
     per_move = len(evaluator.scenarios)
     start_gains = _start_gains(base_autopilot)
     start_eg = _start_eg()
 
-    # ---- 1. yapı araması ----
+    # ---- 1. yapı seçimi ----
     base_candidate = _LOOP_CANDIDATE_BY_ID["base"]
     alternatives = [
         item for item in _LOOP_CANDIDATE_POOL if item["id"] != "base"
     ]
     random.Random(int(seed) * 7919 + 17).shuffle(alternatives)
-    structure_candidates = [base_candidate] + alternatives[:_LOOP_SEARCH_SLOTS]
+    robust_candidate = _LOOP_CANDIDATE_BY_ID.get(_ROBUST_LOOP_ID)
+    if robust_candidate is not None:
+        structure_candidates = [base_candidate, robust_candidate]
+    else:
+        structure_candidates = [base_candidate] + alternatives[:_LOOP_SEARCH_SLOTS]
+    picked: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, float]]] = {}
     loop_records: list[dict[str, Any]] = []
     selected_candidate: dict[str, Any] | None = None
     selected_eval: dict[str, Any] | None = None
@@ -1496,10 +1545,15 @@ def _search_stage1(
         )
         if candidate["id"] == "base":
             base_result_eval = result
+        picked[str(candidate["id"])] = (candidate, result, loop_gains)
         if selected_eval is None or _better(result["objective"], selected_eval["objective"]):
             selected_candidate = candidate
             selected_eval = result
             selected_loop_gains = loop_gains
+    if _ROBUST_LOOP_ID in picked:
+        # W12.7: dayanıklı yapı koşulduysa amaç karşılaştırmasına bakılmadan
+        # seçilir (gerekçe: _ROBUST_LOOP_ID yorumu).
+        selected_candidate, selected_eval, selected_loop_gains = picked[_ROBUST_LOOP_ID]
     if selected_candidate is None or selected_eval is None:
         raise _FlightsUnavailable("yapı araması hiç koşulamadı (uçuş çağrısı yok)")
     base_record = loop_records[0] if loop_records else {}
@@ -1567,13 +1621,13 @@ def _search_stage1(
         return False
 
     for kind, key in order:
-        if evaluator.calls + per_move > call_limit:
+        if not _PARAM_SEARCH_ENABLED or evaluator.calls + per_move > call_limit:
             break
         if try_move(kind, key, 1.0) and key not in improved:
             improved.append(key)
     second_wave = [(kind, key) for kind, key in order if key in improved]
     for kind, key in second_wave:
-        if evaluator.calls + per_move > call_limit:
+        if not _PARAM_SEARCH_ENABLED or evaluator.calls + per_move > call_limit:
             break
         try_move(kind, key, 0.5)
 
@@ -2958,7 +3012,10 @@ def synthesize_autopilot(
                 if can_evaluate_repair:
                     trial_eval = evaluator.evaluate(
                         {**repaired_gains, **stage1_loop_gains},
-                        stage1_raw["active_energy_guidance"],
+                        {
+                            **stage1_raw["active_energy_guidance"],
+                            **_EG_FIXED_START,
+                        },
                         loop_structure=stage1_structure,
                     )
                     stage1_gains = repaired_gains
@@ -3134,7 +3191,9 @@ def synthesize_autopilot(
                     stage2_record["full_successes"] = int(lqr_eval["full_successes"])
                     stage2_record["class_counts"] = dict(lqr_eval["class_counts"])
                     result["objective"]["stage2"] = lqr_objective
-                    if _better(lqr_objective, float(stage1_raw["objective"])):
+                    if _PARAM_SEARCH_ENABLED and _better(
+                        lqr_objective, float(stage1_raw["objective"])
+                    ):
                         result["method"] = "lqr"
                         result["autopilot_def"] = lqr_def
                         result["objective"]["selected"] = float(lqr_objective)
@@ -3146,15 +3205,22 @@ def synthesize_autopilot(
                         result["autopilot_def"] = stage1_def
                         result["objective"]["selected"] = float(stage1_raw["objective"])
                         stage2_record["selected"] = False
-                        stage2_record["reason"] = (
-                            f"LQR aynı havuzda Aşama 1'i geçemedi "
-                            f"(LQR {lqr_objective:.4f} ≥ Aşama 1 {stage1_raw['objective']:.4f})"
-                        )
-                        reasons.append(
-                            "LQR aynı havuzda Aşama 1'i geçemedi "
-                            f"(LQR {lqr_objective:.4f} ≥ Aşama 1 {stage1_raw['objective']:.4f}); "
-                            "Aşama 1 (yapısal ayar) seçildi"
-                        )
+                        if _PARAM_SEARCH_ENABLED:
+                            stage2_record["reason"] = (
+                                f"LQR aynı havuzda Aşama 1'i geçemedi "
+                                f"(LQR {lqr_objective:.4f} ≥ Aşama 1 {stage1_raw['objective']:.4f})"
+                            )
+                        else:
+                            # W12.7: dayanıklı başlangıç dondurulmuş — LQR
+                            # tasarımı değerlendirilir ama seçilmez (LQR
+                            # gövdeye özel kazanç çizelgesi aday gövde
+                            # ailesinde kapıyı bozuyordu: seed 1041, 36/40).
+                            stage2_record["reason"] = (
+                                "W12.7 parametre araması kapalı: LQR değerlendirildi, "
+                                f"seçilmedi (LQR {lqr_objective:.4f}, "
+                                f"Aşama 1 {stage1_raw['objective']:.4f})"
+                            )
+                        reasons.append(f"{stage2_record['reason']}; Aşama 1 (yapısal ayar) seçildi")
                 except Exception as exc:  # noqa: BLE001
                     reasons.append(
                         f"Aşama 2 LQR uçuş değerlendirmesi hata verdi: {type(exc).__name__}: {exc}"

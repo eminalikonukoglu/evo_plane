@@ -586,6 +586,8 @@ _EG_DEFAULTS: dict[str, float] = {
     "climb_speed_guard_theta_max_rad": 0.05,  # W12.6: koruma devrede pitch üst sınırı (rad)
     "ground_rudder_kt": 0.0,       # W12.6: yerde bu hızın (kt) üstünde aerodinamik rudder (0 = kapalı)
     "xtk_bank_limit_rad": 0.20,    # W12.6: enine-iz düzeltme yatış tavanı (rad; 0.20 = eski _XTK_BANK_LIMIT)
+    "gear_up_flare_td_sink_fps": 0.0,  # W12.7: göbek inişinde flare (ft/s; 0 = kapalı/eski davranış)
+    "flare_thr_sink_kp": 0.0,      # W12.7: flare'da batış fazlasına gaz desteği (gaz/(ft/s); 0 = kapalı)
 }
 #: Faz → (pitch alt, pitch üst) kırpım anahtarları (W12 enerji modu).
 _EG_PHASE_CLAMP_KEYS: dict[int, tuple[str, str]] = {
@@ -944,8 +946,18 @@ class PX4Twin:
     _flare_latched: bool = field(default=False, init=False, repr=False, compare=False)
     _flare_used: bool = field(default=False, init=False, repr=False, compare=False)
     _flare_int: float = field(default=0.0, init=False, repr=False, compare=False)
+    _flare_theta_ff: float = field(default=0.0, init=False, repr=False, compare=False)
+    _flare_err_pos: float = field(default=0.0, init=False, repr=False, compare=False)
+    _gear_flare_on: bool = field(default=False, init=False, repr=False, compare=False)
+    #: W12.7: flare PI batış hatası pozitif kısmı (ft/s) — gaz desteği için.
+    #: ``_gear_flare_on``: göbek inişi flare'ı bu adımda etkin (hız freni
+    #: açık kalır — CLsb kaldırma desteği kesilince göbek uçağı son anda
+    #: düşüp sert iniş üretiyordu).
     #: Ikiz flare kapısı latch'i, tek-atımlık yumuşak yol bayrağı ve
     #: batış hatası integrali (taban otopilot flare_on/_flare_used/flare_int).
+    #: ``_flare_theta_ff`` W12.7 göbek inişi flare'ında latch anındaki trim
+    #: pitch referansıdır (göbek konfigürasyonunda trim açısı normal inişten
+    #: çok daha negatif; PI çıkışı bunun üzerine binmek zorundadır).
 
     def __post_init__(self) -> None:
         """Şemanın temel kısıtlarını doğrular ve koşum durumunu sıfırlar.
@@ -1183,6 +1195,9 @@ class PX4Twin:
         self._flare_latched = False
         self._flare_used = False
         self._flare_int = 0.0
+        self._flare_theta_ff = 0.0
+        self._flare_err_pos = 0.0
+        self._gear_flare_on = False
 
     def set_targets(
         self,
@@ -2355,6 +2370,8 @@ class PX4Twin:
             self._flare_latched = False
             self._flare_used = False
             self._flare_int = 0.0
+            self._flare_err_pos = 0.0
+            self._gear_flare_on = False
             self._filters.pop("flare_hdot_prev", None)
             self._filters.pop("flare_hddot", None)
             return False, 0.0
@@ -2371,8 +2388,27 @@ class PX4Twin:
             else self._gain("fw_flare_pitch_engage_agl_ft")
         )
         sink_ms = max(0.0, -hdot) * _FPS2MS
-        gate_open = agl < engage_ft and not gear_up
+        # W12.7 göbek inişi (takım yukarı kilitli, ``flap_gear``) flare'ı:
+        # ``gear_up_flare_td_sink_fps`` > 0 ise W12 flare PI'si gear-up
+        # inişinde de devrededir ve temas batış hedefi bu değerdir (0 =
+        # eski davranış bayt-eşit: flare kapısı gear_up'ta kapalı, pitch
+        # yasası + gear-guard kullanılır — aday gövde ailesinde bu dal yer
+        # etkisinde 1,5-2 fps ile süzülüp 820 s'de temas etmiyor ya da son
+        # anda 5 m/s ile düşüyordu: m1520-000002/000007).
+        gear_flare_td = 0.0
+        if self._eg is not None:
+            gear_flare_td = float(self._eg["gear_up_flare_td_sink_fps"])
+        gear_flare = bool(gear_up and gear_flare_td > 0.0)
+        gate_open = agl < engage_ft and (not gear_up or gear_flare)
         if gate_open and (sink_ms > _FLARE_REARM_SINK_MS or not self._flare_used):
+            if not self._flare_latched:
+                # W12.7 göbek inişi flare'ı: latch anındaki pitch trim
+                # referansını (önceki theta_s) dondur — göbek uçuşunda trim
+                # açısı çok negatif olduğundan PI çıkışı sıfır tabanlı
+                # bırakılırsa ilk anda burun fırlar (süzülme/balloon).
+                self._flare_theta_ff = (
+                    self._theta_slew if self._theta_slew is not None else 0.0
+                )
             self._flare_latched = True
         if self._eg is not None:
             # W12 enerji modu: yapışkan latch — pencere üstüne hafif balloon
@@ -2385,10 +2421,13 @@ class PX4Twin:
             # bayrağı TUTULUR (yeniden silahlanma dik batış şartına döner).
             self._flare_latched = False
             self._flare_int = 0.0
+            self._flare_err_pos = 0.0
+            self._gear_flare_on = False
             self._filters.pop("flare_hdot_prev", None)
             self._filters.pop("flare_hddot", None)
             return False, 0.0
         self._flare_used = True
+        self._gear_flare_on = bool(gear_flare)
         sink_fps = max(0.0, -hdot_filt)
         sink_target = self._gain("fw_flare_pitch_sink_fps")
         hold_active = False
@@ -2401,7 +2440,7 @@ class PX4Twin:
             # sınırı ≤ 3 g). Üst == alt == 0 ise zamanlama kapalıdır: sabit
             # ``flare_sink_fps`` (eski davranış).
             sink_target = eg["flare_sink_fps"]
-            td_sink = eg["flare_td_sink_fps"]
+            td_sink = gear_flare_td if gear_flare else eg["flare_td_sink_fps"]
             sched_hi = eg["flare_sched_agl_ft"]
             sched_lo = eg["flare_sched_agl_lo_ft"]
             if sched_hi > sched_lo:
@@ -2412,7 +2451,7 @@ class PX4Twin:
                 frac = 1.0 if agl >= sched_hi else 0.0
             sink_target = td_sink + frac * (sink_target - td_sink)
             hold_agl = eg["flare_hold_agl_ft"]
-            if vc > 0.0 and (hold_agl <= 0.0 or agl <= hold_agl):
+            if vc > 0.0 and not gear_flare and (hold_agl <= 0.0 or agl <= hold_agl):
                 # Hold-off: hızı temas hedefi + payın üstündeyken batışı ~0 tut.
                 td_target_kt = self._approach_target_kt(5)
                 if vc / KT2FPS > td_target_kt + eg["flare_hold_margin_kt"]:
@@ -2451,6 +2490,15 @@ class PX4Twin:
                     "fw_flare_hddot_kp", float(_LOOP_PARAM_DEFAULTS["fw_flare_hddot_kp"])
                 ) * hddot_lpf
             err = saturation(sink_fps - sink_target, -12.0, 12.0)
+            # W12.7 gaz desteği yalnız batış planının alt bölgesinde (AGL ≤
+            # flare_sched_agl_ft) birikir; üst bölgede hedef doğal yaklaşma
+            # batışı (flare_sink_fps) olduğundan destek gereksiz ve ölü bant
+            # çevresinde gaz titremesi/balloon üretirdi.
+            sched_gate = eg["flare_sched_agl_ft"]
+            if sched_gate > 0.0 and agl <= sched_gate:
+                self._flare_err_pos = max(0.0, err)
+            else:
+                self._flare_err_pos = 0.0
             integral = self._flare_int
             candidate = eg["flare_hold_kp"] * err + integral + hddot_term
             if not (
@@ -2464,6 +2512,10 @@ class PX4Twin:
             theta = saturation(
                 eg["flare_hold_kp"] * err + integral + hddot_term, theta_min, theta_max
             )
+            if gear_flare:
+                # W12.7: göbek inişi flare'ı trim referansı üzerine biner
+                # (normal inişte gear_flare False → ifade bayt-eşit).
+                theta = theta + self._flare_theta_ff
             return True, theta
         if prop < theta_max:
             err = saturation(
@@ -2930,6 +2982,17 @@ class PX4Twin:
                     _THR_MIL,
                     throttle + self._eg["low_speed_thr_kp"] * deficit_kt,
                 )
+            if self._flare_latched and self._eg["flare_thr_sink_kp"] > 0.0:
+                # W12.7: flare'da batış hedefin üzerindeyken gaz desteği —
+                # ağır/tek-motorlu gövdelerde hız düşüp alfa sınırlayıcısı
+                # flare yetkisini kısarken itki enerji açığını kapatır
+                # (açıkken 0.5 ft/s ölü bant; 0 = kapalı → eski davranış).
+                excess_fps = max(0.0, self._flare_err_pos - 0.5)
+                if excess_fps > 0.0:
+                    throttle = min(
+                        _THR_MIL,
+                        throttle + self._eg["flare_thr_sink_kp"] * excess_fps,
+                    )
 
         # Speedbrake kıskacı gaz PI'ıyla AYNI yaklaşma hızı hedefini izler
         # (W9-B4): faz 4-5'te kazancın kıskanmış/tabanlı durağan hedefi
@@ -2946,6 +3009,10 @@ class PX4Twin:
             # W12 enerji modu: hız tavanına bağlı speedbrake (faz 3-5, alt
             # eşik altında kapalı); blok yoksa yukarıdaki eski hedef bayt-eşit.
             sb_target = self._speedbrake_target_w12(phase, agl, vc, on_ground)
+            if self._gear_flare_on:
+                # W12.7: göbek inişi flare'ında hız freni açık kalır — CLsb
+                # kaldırma desteği kesilirse (hız < eşik) uçak son anda düşer.
+                sb_target = 1.0
         # W12.6 yerde aerodinamik rudder (opt-in; ``ground_rudder_kt`` = 0 →
         # eski davranış bayt-eşit: yerde rudder tam 0). Tek motor kaybıyla
         # kalkışta (m145-000006, %50 itki asimetrisi) burun tekeri tek başına
