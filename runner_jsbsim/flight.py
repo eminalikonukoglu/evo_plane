@@ -2063,7 +2063,9 @@ class _BaselineAutopilot:
         if fdm is not self._fdm_ref:
             self._bind_fdm(fdm)
         table = self._write_nodes
-        on_ground = agl < 5.6 and t > 1.0
+        # W12.10: kalkışta tekerlek teması da yer sayılır (eşik gövdeye bağlıydı).
+        rolling = phase <= 1 and s.get("wow", 0.0) >= TD_WOW_THRESHOLD
+        on_ground = (agl < 5.6 or rolling) and t > 1.0
         td_time = s.get("td_time", -1.0)
         # s["td_time"] MUTLAK temas zamanidir (run_flight m["td_t"] = t atar;
         # temas oncesi -1.0). Gecikme karsilastirmalari GECEN sure ile yapilmali:
@@ -3902,6 +3904,9 @@ def run_flight(
                                 "phase": s["phase"],
                                 "cross_m": s["cross"],
                                 "gear_up": s.get("gear_up", 0.0),
+                                "wow": 1.0
+                                if s.get("wow", 0.0) >= TD_WOW_THRESHOLD
+                                else 0.0,
                                 # W12.9: kalan itki kapasitesi düştü (motor
                                 # devir sensörü eşdeğeri; bir adım gecikmeli).
                                 "engine_out": 1.0

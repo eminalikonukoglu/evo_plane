@@ -159,7 +159,7 @@ def _rows(n: int = 20, **changes: Any) -> list[dict[str, Any]]:
 
 
 def _judge(rows: list[dict[str, Any]], base: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    return landing.judge_landing({"a": rows}, {"a": base or _rows()}, 20, 0.05)
+    return landing.judge_landing({"a": rows}, {"a": base or _rows()}, _rows(), 20, 0.05)
 
 
 def test_judge_accepts_cheaper_and_equally_safe() -> None:
@@ -176,7 +176,7 @@ def test_judge_accepts_cheaper_and_equally_safe() -> None:
         ({"max_g_land": 2.4}, "a:inis_g_p90"),
         ({"max_g_land": 2.9}, "a:inis_g_sinira_yakin"),
         ({"td_speed_error_kt": -16.0}, "a:temas_hizi"),
-        ({"speed_track_rms_kt": 82.0}, "a:hiz_takibi"),
+        ({"speed_track_rms_kt": 85.0}, "a:hiz_takibi"),
         ({"fuel_route_kg": 1100.0}, "yakit_artisi"),
         ({"infra_failure": True}, "a:altyapi_hatasi"),
     ],
@@ -184,6 +184,32 @@ def test_judge_accepts_cheaper_and_equally_safe() -> None:
 def test_judge_rejects_unsafe_or_costly(changes: dict[str, Any], reason: str) -> None:
     verdict = _judge(_rows(**changes))
     assert not verdict["ok"] and reason in verdict["reasons"]
+
+
+def test_speed_limit_is_relative_to_starting_aircraft() -> None:
+    """Hız sapması payı (+%6) başlangıç uçağına göredir; pay aşılmışsa artış yasaktır."""
+    cheap = {"fuel_route_kg": 900.0}
+    assert _judge(_rows(speed_track_rms_kt=84.0, **cheap))["ok"]
+    over = _rows(speed_track_rms_kt=88.0)
+    assert _judge(_rows(speed_track_rms_kt=88.0, **cheap), over)["ok"]
+    worse = _judge(_rows(speed_track_rms_kt=88.5, **cheap), over)
+    assert worse["reasons"] == ["a:hiz_takibi"]
+    missing = landing.judge_landing({"a": _rows()}, {"a": _rows()}, [], 20, 0.05)
+    assert "baslangic:eksik_ucus" in missing["reasons"]
+
+
+def test_disabled_climb_law_is_opened_inside_its_band() -> None:
+    """Kapalı (0) tırmanış ayarı mutasyonda bandın içinde açılır, 0 civarında gezmez."""
+    parent = {**_law(), "climb_speed_kt": 0.0, "takeoff_vc_cap_kt": 0.0}
+    opened = 0
+    for seed in range(20):
+        previous = {**parent, "sb_off_kt": parent["sb_off_kt"] - 10.0, "climb_speed_kt": 390.0}
+        for law in landing.propose_landing_laws(parent, previous, random.Random(seed)):
+            for key in ("climb_speed_kt", "takeoff_vc_cap_kt"):
+                low, high, _ = landing.LANDING_BOUNDS[key]
+                assert law[key] == 0.0 or low <= law[key] <= high
+                opened += law[key] != 0.0
+    assert opened > 0
 
 
 def test_judge_rejects_new_failure_and_missing_flight() -> None:
@@ -217,13 +243,15 @@ def test_law_accepted_only_when_unseen_scenarios_agree(verify_gain: float, accep
     """Seçimde iyi görünen ayar, görülmemiş senaryolarda da iyiyse kabul edilir."""
     parent, sizes = _law(), []
     result = landing.evolve_landing_law(
-        parent, None, [("taban", {}, DEFAULT_AUTOPILOT_DEF)],
+        parent, None, [("a", {}, DEFAULT_AUTOPILOT_DEF), ("b", {}, DEFAULT_AUTOPILOT_DEF)],
+        ({}, DEFAULT_AUTOPILOT_DEF),
         seed=1, select_seed=2200, verify_seed=3200, fly=_fake_fly(1.0, verify_gain, sizes),
     )
     assert result["selected"] == "aday0" and result["accepted"] is accepted
     assert (result["law"] != parent) is accepted
     assert sizes == [sum(landing.SELECT_SCENARIOS), sum(landing.VERIFY_SCENARIOS)]
-    assert result["flights"] == result["budget"] == 9 * 12 + 2 * 40
+    # Seçim: (12 aday + mevcut + başlangıç) × 12, ilk gövde; doğrulama: (2 × 2 + 1) × 40.
+    assert result["flights"] == result["budget"] == 14 * 12 + 5 * 40
     assert result["infra_reasons"] == []
 
 
@@ -253,8 +281,8 @@ def test_loop_carries_law_to_candidates_state_and_resume(
     assert champion["promoted"] is True
     assert landing.landing_law_of(champion["autopilot_def"]) == state["landing_law"]
     breakdown = report["flight_budget_breakdown"]
-    # Nesil 0 yalnız taban, nesil 1 taban + terfi eden şampiyon gövdesi.
-    assert breakdown["landing"] == (9 * 12 + 2 * 40) * (1 + 2)
+    # Doğrulama nesil 0'da taban gövdede, nesil 1'de şampiyon + arşiv gövdesinde.
+    assert breakdown["landing"] == (14 * 12 + 3 * 40) + (14 * 12 + 5 * 40)
     assert report["flight_budget"] == sum(breakdown.values())
     # Kesilip sürdürülen koşu aynı yasaya ulaşır.
     run_fake(

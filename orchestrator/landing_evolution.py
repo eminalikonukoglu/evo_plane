@@ -1,17 +1,20 @@
-"""İniş yasası evrimi (W12.9): yaklaşma, palye ve motor arızası palyesi ayarları.
+"""Uçuş yasası evrimi (W12.9; W12.10'da tırmanış): tırmanış, yaklaşma ve palye.
 
-Her nesilde önceki neslin iniş ayarlarından türetilen adaylar iki aşamada
+Her nesilde önceki neslin ayarlarından türetilen adaylar iki aşamada
 gerçek tam görev uçuşuyla sınanır:
 
-1. **Seçim** — ``SELECT_*`` senaryolarında tüm adaylar + mevcut ayar uçar;
-   güvenliği bozmayan en iyi aday seçilir.
+1. **Seçim** — ``SELECT_*`` senaryolarında tüm adaylar + mevcut ayar ilk
+   gövdede uçar; güvenliği bozmayan en iyi aday seçilir.
 2. **Doğrulama** — seçilen aday, seçimde kullanılmayan ``VERIFY_*``
    senaryolarında mevcut ayarla eşli yarışır; yalnız orada da iyiyse kabul
    edilir. Kısa ve küçük havuzda ezberleyen eski parametre aramasının
    (``_PARAM_SEARCH_ENABLED``) hatası böyle önlenir.
 
-Aşamalar en çok iki gövdede uçar (taban + şampiyon), her gövde kendi
-otopilotuyla. Puan = eşli yakıt farkı (%) + ``G_WEIGHT`` × iniş G p90 farkı;
+Doğrulama bütün gövdelerde uçar (şampiyon + arşivin en iyisi; şampiyon yoksa
+taban), her gövde kendi otopilotuyla. W12.9 ayarları taban gövdede de arıyordu:
+40 denemenin 21'i, evrimin terk ettiği bu gövdede temas hızına takıldı.
+Hız sapması sınırı başlangıç uçağına göredir (``SPEED_RMS_HEADROOM``); böylece
+küçük artışlar nesiller boyunca güvenlik sınırına (+%10) birikemez. Puan = eşli yakıt farkı (%) + ``G_WEIGHT`` × iniş G p90 farkı;
 küçük iyi. Tüm rastgelelik tohumdan gelir.
 """
 
@@ -37,6 +40,8 @@ __all__ = [
 #: Aranan ayarlar: (alt, üst, mutasyon adımı). ``eo_*`` yalnız motor arızasında
 #: etkindir. Bantlar 77 ayarlık uçuş duyarlılık taramasından (2 gövde) alındı.
 LANDING_BOUNDS: dict[str, tuple[float, float, float]] = {
+    "climb_speed_kt": (365.0, 480.0, 15.0),
+    "takeoff_vc_cap_kt": (220.0, 340.0, 20.0),
     "p3_speed_margin_kt": (150.0, 320.0, 30.0),
     "p5_speed_margin_kt": (20.0, 120.0, 20.0),
     "sb_off_kt": (120.0, 240.0, 20.0),
@@ -52,7 +57,7 @@ LANDING_BOUNDS: dict[str, tuple[float, float, float]] = {
     "eo_flare_sched_agl_lo_ft": (5.0, 30.0, 4.0),
 }
 
-LANDING_CANDIDATES: int = 8
+LANDING_CANDIDATES: int = 12
 #: Dönüşümlü iki mutasyon: (ayar sayısı, adım çarpanı) — ince ve geniş.
 MUTATIONS: tuple[tuple[int, float], ...] = ((2, 1.0), (4, 1.5))
 #: (motor arızalı, diğer) senaryo sayıları.
@@ -65,7 +70,8 @@ G_SLACK_SELECT: float = 0.15
 G_SLACK_VERIFY: float = 0.05
 G_WARN: float = 2.8
 TD_ERROR_LIMIT_KT: float = 12.0
-SPEED_RMS_TOLERANCE: float = 0.01
+SPEED_RMS_HEADROOM: float = 0.06
+REFERENCE: str = "baslangic"
 MISSING_FLIGHTS: str = "eksik_ucus"
 INFRA_FAILURE: str = "altyapi_hatasi"
 
@@ -104,17 +110,24 @@ def propose_landing_laws(
 ) -> list[dict[str, float]]:
     """Mevcut ayarın mutasyonları; son kabul edilen adımın devamı ilk adaydır."""
 
+    def is_off(key: str, value: float) -> bool:
+        return value == 0.0 and LANDING_BOUNDS[key][0] > 0.0
+
     def clamp(key: str, value: float) -> float:
         low, high, _ = LANDING_BOUNDS[key]
         # Mevcut değer bandın dışındaysa (elle verilmiş) bant onu kapsar.
-        low, high = min(low, parent[key]), max(high, parent[key])
+        # 0 = kapalı bir değer değildir: kapalı ayar bandın içinde açılır.
+        if not is_off(key, parent[key]):
+            low, high = min(low, parent[key]), max(high, parent[key])
         return round(min(high, max(low, value)), 6)
 
     laws: list[dict[str, float]] = []
     if previous is not None and any(previous[k] != parent[k] for k in LANDING_BOUNDS):
         laws.append(
             {
-                key: clamp(key, 2.0 * parent[key] - previous[key])
+                key: parent[key]
+                if is_off(key, parent[key]) or is_off(key, previous[key])
+                else clamp(key, 2.0 * parent[key] - previous[key])
                 for key in LANDING_BOUNDS
             }
         )
@@ -125,7 +138,9 @@ def propose_landing_laws(
         attempts += 1
         law = dict(parent)
         for key in rng.sample(keys, n_keys):
-            law[key] = clamp(key, parent[key] + rng.gauss(0.0, scale) * LANDING_BOUNDS[key][2])
+            low, _, step = LANDING_BOUNDS[key]
+            start = low if is_off(key, parent[key]) else parent[key]
+            law[key] = clamp(key, start + rng.gauss(0.0, scale) * step)
         if law != dict(parent) and law not in laws:
             laws.append(law)
     return laws
@@ -166,19 +181,26 @@ def _count(rows: Sequence[Mapping[str, Any]], reason: str) -> int:
 def judge_landing(
     candidate: Mapping[str, Sequence[Mapping[str, Any]]],
     parent: Mapping[str, Sequence[Mapping[str, Any]]],
+    reference: Sequence[Mapping[str, Any]],
     expected: int,
     g_slack: float,
 ) -> dict[str, Any]:
     """Adayı mevcut ayarla gövde gövde eşli karşılaştırır.
 
     Güvenlik her gövdede ayrı aranır (bir gövdedeki bozulma diğerinin
-    kazancıyla örtülmez); yakıt tüm eşlerden hesaplanır.
+    kazancıyla örtülmez); yakıt tüm eşlerden hesaplanır. ``reference``:
+    başlangıç uçağının aynı senaryolardaki satırları (hız sapması sınırı).
     """
     from .selection_w12 import row_fuel_per_nm
 
     reasons: list[str] = []
     deltas: list[float] = []
     g_changes: list[float] = []
+    reference_rms = _values(reference, "speed_track_rms_kt")
+    if len(reference) != expected:
+        reasons.append(f"{REFERENCE}:{MISSING_FLIGHTS}")
+    elif any(row.get("infra_failure") for row in reference):
+        reasons.append(f"{REFERENCE}:{INFRA_FAILURE}")
     for airframe, base_rows in parent.items():
         base = {str(row["scenario_id"]): row for row in base_rows}
         rows = {str(row["scenario_id"]): row for row in candidate.get(airframe, [])}
@@ -212,10 +234,16 @@ def judge_landing(
         ):
             reasons.append(f"{airframe}:temas_hizi")
         rms = [_values(x, "speed_track_rms_kt") for x in (cand_list, base_list)]
+        # Mevcut ayar payı zaten aşıyorsa (düşük sürtünmeli gövde) artış yasaktır.
         if (
             not rms[0]
             or not rms[1]
-            or statistics.median(rms[0]) > (1.0 + SPEED_RMS_TOLERANCE) * statistics.median(rms[1])
+            or not reference_rms
+            or statistics.median(rms[0])
+            > max(
+                (1.0 + SPEED_RMS_HEADROOM) * statistics.median(reference_rms),
+                statistics.median(rms[1]),
+            )
         ):
             reasons.append(f"{airframe}:hiz_takibi")
         for row, ref in zip(cand_list, base_list, strict=True):
@@ -245,6 +273,7 @@ def evolve_landing_law(
     parent: Mapping[str, float],
     previous: Mapping[str, float] | None,
     airframes: Sequence[tuple[str, Mapping[str, Any], Mapping[str, Any]]],
+    reference: tuple[Mapping[str, Any], Mapping[str, Any]],
     *,
     seed: int,
     select_seed: int,
@@ -256,7 +285,9 @@ def evolve_landing_law(
     Args:
         parent: Mevcut iniş ayarları.
         previous: Bir önceki kabul edilen ayar (yoksa ``None``).
-        airframes: ``(ad, aircraft_def, autopilot_def)`` listesi.
+        airframes: ``(ad, aircraft_def, autopilot_def)`` listesi; seçim ilkinde,
+            doğrulama hepsinde uçar.
+        reference: Başlangıç uçağı ``(aircraft_def, autopilot_def)``.
         seed: Mutasyon tohumu.
         select_seed: Seçim senaryoları tohumu.
         verify_seed: Doğrulama senaryoları tohumu (seçimden ayrık).
@@ -267,8 +298,10 @@ def evolve_landing_law(
     flights = 0
 
     def run(
-        laws: Mapping[str, Mapping[str, float]], scenarios: list[dict[str, Any]]
-    ) -> dict[str, dict[str, Sequence[Mapping[str, Any]]]]:
+        laws: Mapping[str, Mapping[str, float]],
+        frames: Sequence[tuple[str, Mapping[str, Any], Mapping[str, Any]]],
+        scenarios: list[dict[str, Any]],
+    ) -> tuple[dict[str, dict[str, Sequence[Mapping[str, Any]]]], Sequence[Mapping[str, Any]]]:
         nonlocal flights
         configs = [
             {
@@ -277,20 +310,29 @@ def evolve_landing_law(
                 "autopilot_def": apply_landing_law(autopilot_def, law),
             }
             for law_id, law in laws.items()
-            for name, aircraft_def, autopilot_def in airframes
+            for name, aircraft_def, autopilot_def in frames
         ]
+        configs.append(
+            {
+                "candidate_id": REFERENCE,
+                "aircraft_def": reference[0],
+                "autopilot_def": reference[1],
+            }
+        )
         rows = fly(configs, scenarios)
         flights += sum(len(value) for value in rows.values())
         return {
-            law_id: {name: rows.get(f"{law_id}|{name}", []) for name, _, _ in airframes}
+            law_id: {name: rows.get(f"{law_id}|{name}", []) for name, _, _ in frames}
             for law_id in laws
-        }
+        }, rows.get(REFERENCE, [])
 
     select_pool = landing_scenarios(select_seed, SELECT_SCENARIOS)
     laws = {"mevcut": parent, **{f"aday{i}": law for i, law in enumerate(proposals)}}
-    results = run(laws, select_pool)
+    results, start_rows = run(laws, airframes[:1], select_pool)
     select = {
-        law_id: judge_landing(rows, results["mevcut"], len(select_pool), G_SLACK_SELECT)
+        law_id: judge_landing(
+            rows, results["mevcut"], start_rows, len(select_pool), G_SLACK_SELECT
+        )
         for law_id, rows in results.items()
         if law_id != "mevcut"
     }
@@ -299,7 +341,7 @@ def evolve_landing_law(
         for law_id, verdict in select.items()
         if verdict["ok"] and verdict["score"] <= -MIN_GAIN
     ]
-    budget = len(laws) * len(airframes) * len(select_pool)
+    budget = (len(laws) + 1) * len(select_pool)
     outcome: dict[str, Any] = {
         "accepted": False,
         "law": parent,
@@ -311,9 +353,13 @@ def evolve_landing_law(
     if good:
         chosen = min(good)[1]
         verify_pool = landing_scenarios(verify_seed, VERIFY_SCENARIOS)
-        pair = run({"mevcut": parent, chosen: laws[chosen]}, verify_pool)
-        budget += 2 * len(airframes) * len(verify_pool)
-        verdict = judge_landing(pair[chosen], pair["mevcut"], len(verify_pool), G_SLACK_VERIFY)
+        pair, start_rows = run(
+            {"mevcut": parent, chosen: laws[chosen]}, airframes, verify_pool
+        )
+        budget += (2 * len(airframes) + 1) * len(verify_pool)
+        verdict = judge_landing(
+            pair[chosen], pair["mevcut"], start_rows, len(verify_pool), G_SLACK_VERIFY
+        )
         accepted = bool(verdict["ok"] and verdict["score"] <= -MIN_GAIN)
         outcome.update(selected=chosen, verify=verdict, accepted=accepted)
         outcome["changes"] = {

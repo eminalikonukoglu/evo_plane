@@ -326,6 +326,15 @@ _EG_START: dict[str, float] = {
     "p4_margin_hi_kt": 15.0,
     "sb_off_kt": 200.0,
     "xtk_bank_limit_rad": 0.40,
+    # W12.10: alçalma hız tavanı 300 → 350 kt. Düşük sürtünmeli gövde 300 kt'ta
+    # yaklaşmaya 13.300 ft'te girip 26° dalıyor, piste geç ve hızlı varıyordu.
+    # Elenen üç verimli gövde 750/750 (önce 746) ve güvenlik kapısını geçti;
+    # hız sapması ~10 kt azaldı. Tek başına ~%0,9 yakıt harcar; kazancı, açtığı
+    # hız payını kullanan daha hızlı tırmanışla gelir (``_CLIMB_LAW_CANDIDATES``).
+    "p3_speed_margin_kt": 200.0,
+    # W12.10: temas batışı 2,0 → 1,6 ft/s. Motor arızasının palyesi ayrı olduğu
+    # için normal iniş yumuşatılabilir; 1,4'te bir uçuş pistte süzülüp inemedi.
+    "flare_td_sink_fps": 1.6,
 }
 
 
@@ -348,25 +357,17 @@ _EG_FIXED_START: dict[str, float] = {
 }
 
 
-#: W12.8 tırmanış yasası adayları (``takeoff_vc_cap_kt`` KCAS, ``climb_speed_kt``
-#: KTAS). Parametre araması kapalıyken de (``_PARAM_SEARCH_ENABLED=False``) her
-#: sentezde tam görev havuzunda uçurulur; yalnız amacı düşüren aday seçilir.
-#: Neden güvenli: yalnız faz 0-1 gazını etkiler, W12.7'de aday gövde inişini
-#: bozan alçalma/flare parametrelerine dokunmaz. Neden gerekli: eski yasa
-#: kalkışta 40 sn tam askeri güçte kalıp ~580 KCAS'a hızlanıyor, sonra profil
-#: 350 kt'yi KTAS sanıp irtifada yavaş tırmanıyordu (profil alçakta IAS verir).
-#: Profil hızından sapma sınırlıdır: havuz medyanı ``speed_track_rms_kt``, yasa
-#: kapalı uçuşa göre en çok ``_CLIMB_SPEED_RMS_TOLERANCE`` artabilir. Güvenlik
-#: vetosu (``hiz_takibi_yetersiz``) +%10'dur; düşük sürtünmeli gövde bunun
-#: %5-7'sini tek başına harcar, bu yüzden yasaya küçük pay bırakılır.
+#: Tırmanış yasası (``takeoff_vc_cap_kt`` KCAS, ``climb_speed_kt`` KTAS); amacı
+#: düşürüyorsa seçilir. Neden gerekli: eski yasa kalkışta 40 sn tam askeri güçte
+#: kalıp ~580 KCAS'a hızlanıyor, sonra profil 350 kt'yi KTAS sanıp irtifada yavaş
+#: tırmanıyordu (profil alçakta IAS verir).
+#: W12.10: W12.8 dört adayı 10 uçuşluk havuzda hız sapmasına göre eliyordu. O
+#: havuzda ölçüm ±%4-6 oynar, seçim tohuma göre değişir ve ortak otopilotla bütün
+#: koşuya taşınırdı. Şimdi tek değer, 7 evrilmiş gövdede 1.000 uçuşta sınanmış
+#: olanıdır (hızlı alçalmayla birlikte hız sapması +%2-8). Gövdeye uyarlama 40
+#: senaryoda doğrulayan uçuş yasası evriminin, veto 250 uçuşluk onayın işidir.
 CLIMB_PARAMS: tuple[str, ...] = ("takeoff_vc_cap_kt", "climb_speed_kt")
-_CLIMB_SPEED_RMS_TOLERANCE: float = 0.01
-_CLIMB_LAW_CANDIDATES: tuple[tuple[float, float], ...] = (
-    (250.0, 365.0),
-    (250.0, 375.0),
-    (250.0, 385.0),
-    (250.0, 395.0),
-)
+_CLIMB_LAW_CANDIDATES: tuple[tuple[float, float], ...] = ((250.0, 445.0),)
 
 
 def _pool_speed_rms(evaluation: Mapping[str, Any]) -> float | None:
@@ -1682,20 +1683,13 @@ def _search_stage1(
         result = evaluator.evaluate(
             dict(best_gains), {**best_eg, **law}, loop_structure=selected_structure
         )
-        speed_rms = _pool_speed_rms(result)
-        speed_ok = (
-            speed_rms is not None
-            and base_speed_rms is not None
-            and speed_rms <= base_speed_rms * (1.0 + _CLIMB_SPEED_RMS_TOLERANCE)
-        )
-        accepted = speed_ok and _better(result["objective"], best_eval["objective"])
+        accepted = _better(result["objective"], best_eval["objective"])
         climb_records.append(
             {
                 **law,
                 "objective": float(result["objective"]),
                 "full_successes": int(result["full_successes"]),
-                "speed_track_rms_kt": speed_rms,
-                "speed_ok": bool(speed_ok),
+                "speed_track_rms_kt": _pool_speed_rms(result),
                 "accepted": bool(accepted),
             }
         )

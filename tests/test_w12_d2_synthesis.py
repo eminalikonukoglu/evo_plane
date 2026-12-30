@@ -356,6 +356,8 @@ def test_warm_start_eg_and_gain_values() -> None:
         "p4_margin_hi_kt": 15.0,
         "sb_off_kt": 200.0,
         "xtk_bank_limit_rad": 0.4,
+        "p3_speed_margin_kt": 200.0,
+        "flare_td_sink_fps": 1.6,
     }
     assert _EG_FIXED_START == {
         "gear_up_flare_td_sink_fps": 1.5,
@@ -774,20 +776,20 @@ def test_fake_structured_selection_budget_pool_and_no_mutation(fake_sim) -> None
     assert plane == plane_before and base == base_before
 
     # Bütçe (W12.7 tam görev): yapı seçimi 2 aday (base + rate_pi+flare_hddot) × 10
-    # = 20 uçuş çağrısı + W12.8 tırmanış yasası 4 aday × 10 = 40; koordinat inişi
-    # kapalı (accepted_moves=[]); Aşama 2 LQR 10 → toplam 70 ≤ 360 bütçe.
+    # = 20 uçuş çağrısı + W12.8 tırmanış yasası × 10 = 10; koordinat inişi
+    # kapalı (accepted_moves=[]); Aşama 2 LQR 10 → toplam 40 ≤ 360 bütçe.
     s1 = result["stage1"]
     s2 = result["stage2"]
     assert s1["segment_calls"] == 0 and s2["segment_calls"] == 0
-    assert s1["flight_calls"] == 60
+    assert s1["flight_calls"] == 30
     assert s1["flight_call_budget"] == FLIGHT_CALL_BUDGET == 360
     assert s1["flight_workers"] == 1  # flight_fn verilince seri (süreç havuzu yok)
     assert s2["flight_calls"] == 10
-    assert len(fake.flight_calls) == s1["flight_calls"] + s2["flight_calls"] == 70
+    assert len(fake.flight_calls) == s1["flight_calls"] + s2["flight_calls"] == 40
     assert len(fake.flight_calls) <= FLIGHT_CALL_BUDGET
-    assert s1["objective"] == pytest.approx(94.28224, abs=1e-6)
-    assert s1["base_objective"] == pytest.approx(104.26144, abs=1e-6)
-    assert s2["objective"] == pytest.approx(97.13344, abs=1e-6)
+    assert s1["objective"] == pytest.approx(92.00128, abs=1e-6)
+    assert s1["base_objective"] == pytest.approx(101.98048, abs=1e-6)
+    assert s2["objective"] == pytest.approx(94.85248, abs=1e-6)
 
     # Havuz kimlikleri (W12.6): 10 tam görev senaryosu; tohum 1003.
     assert s1["tuning_scenario_seed"] == 1003
@@ -902,7 +904,7 @@ def test_fake_structured_selection_budget_pool_and_no_mutation(fake_sim) -> None
     assert active_eg["p4_margin_hi_kt"] == pytest.approx(15.0)
     assert active_eg["sb_off_kt"] == pytest.approx(200.0)
     assert active_eg["xtk_bank_limit_rad"] == pytest.approx(0.40)
-    assert active_eg["flare_td_sink_fps"] == pytest.approx(2.0)
+    assert active_eg["flare_td_sink_fps"] == pytest.approx(1.6)
     assert active_eg["p5_speed_margin_kt"] == pytest.approx(20.0)
     assert active_eg["low_speed_thr_margin_kt"] == pytest.approx(20.0)
     assert "gear_up_flare_td_sink_fps" not in active_eg
@@ -1005,8 +1007,8 @@ def test_fake_lqr_evaluated_but_not_selected_when_search_disabled(fake_sim) -> N
     assert result["stage2"]["selected"] is False
     assert result["objective"]["selected"] == pytest.approx(result["stage1"]["objective"])
     assert result["objective"]["stage2"] < result["stage1"]["objective"]  # LQR amaçça daha iyi
-    assert result["stage2"]["objective"] == pytest.approx(80.02624, abs=1e-6)
-    assert result["stage1"]["objective"] == pytest.approx(94.28224, abs=1e-6)
+    assert result["stage2"]["objective"] == pytest.approx(77.74528, abs=1e-6)
+    assert result["stage1"]["objective"] == pytest.approx(92.00128, abs=1e-6)
     assert "parametre araması kapalı" in result["stage2"]["reason"]
     assert "LQR değerlendirildi, seçilmedi" in result["stage2"]["reason"]
     assert any("parametre araması kapalı" in text for text in result["reasons"])
@@ -1021,10 +1023,10 @@ def test_fake_lqr_evaluated_but_not_selected_when_search_disabled(fake_sim) -> N
     assert result["stage2"]["segment_calls"] == 0
     assert result["stage2"]["flight_calls"] == 10
     assert result["stage1"]["segment_calls"] == 0
-    assert result["stage1"]["flight_calls"] == 60
+    assert result["stage1"]["flight_calls"] == 30
     assert result["stage1"]["flight_call_budget"] == FLIGHT_CALL_BUDGET == 360
     assert result["stage1"]["accepted_moves"] == [] and result["stage1"]["improved"] == []
-    assert len(fake.flight_calls) == result["stage1"]["flight_calls"] + 10 == 70
+    assert len(fake.flight_calls) == result["stage1"]["flight_calls"] + 10 == 40
     # Seçilen yöntem structured → margins = structured bloğu; LQR marjları ayrı blokta (ok).
     assert result["margins"] == result["stage1_margins"]
     assert result["margins"]["method"] == "structured"
@@ -1130,8 +1132,8 @@ def test_fake_partial_linearize_failure_skips_point(fake_sim) -> None:
     assert all(point["ok"] for point in s2m["points"])
     assert result["stage2"]["points_ok"] == 4 and result["stage2"]["points_total"] == 5
     assert result["stage2"]["flight_calls"] == 10
-    assert result["stage1"]["flight_calls"] == 60
-    assert len(fake.flight_calls) == 70
+    assert result["stage1"]["flight_calls"] == 30
+    assert len(fake.flight_calls) == 40
 
 
 def test_fake_determinism_and_seed_effect(fake_sim) -> None:
@@ -1307,7 +1309,7 @@ def test_real_synthesis_default_aircraft_seed0() -> None:
     s1 = result["stage1"]
     s2 = result["stage2"]
     assert s1["segment_calls"] == 0 and s2["segment_calls"] == 0
-    assert s1["flight_calls"] == 60  # (2 yapı + 4 tırmanış yasası adayı) × 10 senaryo
+    assert s1["flight_calls"] == 30  # (2 yapı + tırmanış yasası) × 10 senaryo
     assert s1["flight_call_budget"] == FLIGHT_CALL_BUDGET == 360
     assert s2["flight_calls"] == 10
     assert s2["selected"] is False
@@ -1360,11 +1362,8 @@ def test_real_synthesis_default_aircraft_seed0() -> None:
     assert len(s1["energy_guidance"]) == 50
     # W12.8: tırmanış yasası gerçek uçuşta seçilir ve tanıma yazılır.
     law = s1["climb_law"]["selected"]
-    assert law == {"takeoff_vc_cap_kt": 250.0, "climb_speed_kt": 385.0}
-    base_rms = s1["climb_law"]["base_speed_track_rms_kt"]
-    for item in s1["climb_law"]["candidates"]:
-        assert item["speed_ok"] == (item["speed_track_rms_kt"] <= 1.01 * base_rms)
-        assert item["speed_ok"] or not item["accepted"]
+    assert law == {"takeoff_vc_cap_kt": 250.0, "climb_speed_kt": 445.0}
+    assert [item["accepted"] for item in s1["climb_law"]["candidates"]] == [True]
     assert {key: out_def["energy_guidance"][key] for key in law} == law
     assert len(s1["base_energy_guidance"]) == 29
     assert out_def["loop_structure"] == s1["loop_structure"]

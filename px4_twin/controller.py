@@ -2625,7 +2625,13 @@ class PX4Twin:
         theta = values["theta"]
         psi = values["psi"]
         phase = min(max(round(values["phase"]), 0), PHASE_COUNT - 1)
-        on_ground = agl < GROUND_AGL_FT and t > 1.0
+        # W12.10: kalkıştan önce tekerlek teması (``state["wow"]``) da yer sayılır.
+        # Sabit AGL eşiği gövdeye bağlıdır: evrilen gövdeler pistte 5.62-5.63
+        # ft'te durup hep "havada" görünüyor, burun tekeri hiç çalışmıyordu.
+        # İnişte kullanılmaz: ilk tekerlek değdiği an palye bırakılıp burun
+        # piste çarpıyordu (m5032-000092, nz > 9).
+        rolling = not self._was_airborne and self._read_flag(state, "wow")
+        on_ground = (agl < GROUND_AGL_FT or rolling) and t > 1.0
         if agl > AIRBORNE_AGL_FT:
             self._was_airborne = True
         self._on_ground_edge(on_ground)

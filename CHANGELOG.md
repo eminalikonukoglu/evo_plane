@@ -2,6 +2,21 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [Unreleased] — W12.10 (2026-12-30, tutumlu tırmanış + hızlı alçalma + yumuşak temas; KAPI 4 W12.9 koduyla KALDI: 3/4 şart; sürüm yok)
+
+Ayrıntı ve ölçümler: `docs/w12_10_duzeltme_raporu.md`. Kapı eşikleri değiştirilmedi.
+
+### Changed
+- **Evrilen otopilotların başlangıcı:** alçalma hız tavanı 300 → 350 kt, tırmanış 250 KCAS / 445 KTAS, temas
+  batışı 2,0 → 1,6 ft/s. İki şampiyonda 500/500 tam başarı; eski otopilota göre yakıt −%0,6 → −%2,1/−%2,3.
+  Varsayılan otopilot (KAPI 4 kıyas tabanı) değişmedi.
+- Sentez tırmanış yasasını 10 uçuşluk havuzda hız sapmasına göre elemez (60 → 30 uçuş).
+- Uçuş yasası evrimi: tırmanış ayarları eklendi, arama şampiyon gövdede, hız sınırı başlangıç uçağına göre.
+
+### Fixed
+- Kalkışta yer algılama tekerlek temasını da kullanır; sabit 5,6 ft eşiği yüzünden evrilen gövdelerin çoğu
+  pistte "havada" sayılıyor, hafif olanların bir kısmı hiç kalkmıyordu.
+
 ## [Unreleased] — W12.9 (2026-12-30, motor geni + iniş evrimi; sürüm yok)
 
 Ayrıntı ve ölçümler: `docs/w12_9_duzeltme_raporu.md`. Kapı eşikleri değiştirilmedi.

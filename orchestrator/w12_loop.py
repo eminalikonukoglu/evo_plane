@@ -3072,7 +3072,7 @@ class _W12Loop:
         base_aircraft: Mapping[str, Any],
         synthesis_result: dict[str, Any],
     ) -> dict[str, Any]:
-        """İniş yasasını bir nesil geliştirir (W12.9; ``landing_evolution`` modülü).
+        """Tırmanış ve iniş yasasını bir nesil geliştirir (W12.9/W12.10; ``landing_evolution``).
 
         Güncel yasa neslin ortak otopilotuna her zaman yazılır. Yeni yasa kabul
         edilirse şampiyonun otopilotuna da yazılır: doğrulama uçuşları şampiyon
@@ -3085,11 +3085,28 @@ class _W12Loop:
         if self.landing_law is None:
             self.landing_law = landing.landing_law_of(shared)
         champion = self.champion
-        airframes = [("taban", base_aircraft, shared)]
-        if champion["fingerprint"] != aircraft_fingerprint(base_aircraft):
-            airframes.append(
+        # Ayarlar uçacak gövdede aranır: şampiyon ve arşivin en iyi başka gövdesi.
+        # Taban gövde yalnız henüz terfi yokken kullanılır.
+        base_fingerprint = aircraft_fingerprint(base_aircraft)
+        evolved = champion["fingerprint"] != base_fingerprint
+        if evolved:
+            airframes = [
                 ("sampiyon", champion["aircraft_def"], champion["autopilot_def"])
+            ]
+            other = next(
+                (
+                    entry
+                    for entry in self.archive
+                    if entry.get("fingerprint")
+                    not in (champion["fingerprint"], base_fingerprint)
+                    and isinstance(entry.get("aircraft_def"), Mapping)
+                ),
+                None,
             )
+            if other is not None:
+                airframes.append(("arsiv", other["aircraft_def"], shared))
+        else:
+            airframes = [("taban", base_aircraft, shared)]
 
         def fly(configs: Any, scenarios: Any) -> dict[str, list[dict[str, Any]]]:
             return _prescreen_candidates(
@@ -3104,6 +3121,7 @@ class _W12Loop:
             self.landing_law,
             self.landing_law_previous,
             airframes,
+            (base_aircraft, _default_autopilot_def()),
             seed=derive_seed(self.base_seed, generation, "landing"),
             select_seed=LANDING_SELECT_SEED_BASE + generation + offset,
             verify_seed=LANDING_VERIFY_SEED_BASE + generation + offset,
@@ -3112,7 +3130,7 @@ class _W12Loop:
         if result["accepted"]:
             self.landing_law_previous = self.landing_law
             self.landing_law = dict(result["law"])
-            if len(airframes) > 1:
+            if evolved:
                 champion["autopilot_def"] = landing.apply_landing_law(
                     champion["autopilot_def"], self.landing_law
                 )
