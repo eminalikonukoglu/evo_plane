@@ -44,6 +44,7 @@ LANDING_BOUNDS: dict[str, tuple[float, float, float]] = {
     "takeoff_vc_cap_kt": (220.0, 340.0, 20.0),
     "p3_speed_margin_kt": (150.0, 320.0, 30.0),
     "p5_speed_margin_kt": (20.0, 120.0, 20.0),
+    "p5_flat_agl_hi_ft": (700.0, 1600.0, 100.0),
     "sb_off_kt": (120.0, 240.0, 20.0),
     "speed_cap_max_rad": (0.0, 0.12, 0.02),
     "p4_theta_min_rad": (-0.50, -0.24, 0.05),
@@ -70,7 +71,9 @@ G_SLACK_SELECT: float = 0.15
 G_SLACK_VERIFY: float = 0.05
 G_WARN: float = 2.8
 TD_ERROR_LIMIT_KT: float = 12.0
-SPEED_RMS_HEADROOM: float = 0.06
+#: W12.11: 0.06 → 0.04. Ayar bütün gövdelerle paylaşılır ve verimli gövde sapmaya
+#: ~%2-3 ekler; pay ayara harcanırsa gövde onayda sınırı (+%10) aşar.
+SPEED_RMS_HEADROOM: float = 0.04
 REFERENCE: str = "baslangic"
 MISSING_FLIGHTS: str = "eksik_ucus"
 INFRA_FAILURE: str = "altyapi_hatasi"

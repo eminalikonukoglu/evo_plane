@@ -187,9 +187,10 @@ def test_judge_rejects_unsafe_or_costly(changes: dict[str, Any], reason: str) ->
 
 
 def test_speed_limit_is_relative_to_starting_aircraft() -> None:
-    """Hız sapması payı (+%6) başlangıç uçağına göredir; pay aşılmışsa artış yasaktır."""
+    """Hız sapması payı (+%4) başlangıç uçağına göredir; pay aşılmışsa artış yasaktır."""
     cheap = {"fuel_route_kg": 900.0}
-    assert _judge(_rows(speed_track_rms_kt=84.0, **cheap))["ok"]
+    assert _judge(_rows(speed_track_rms_kt=83.0, **cheap))["ok"]
+    assert not _judge(_rows(speed_track_rms_kt=84.0, **cheap))["ok"]
     over = _rows(speed_track_rms_kt=88.0)
     assert _judge(_rows(speed_track_rms_kt=88.0, **cheap), over)["ok"]
     worse = _judge(_rows(speed_track_rms_kt=88.5, **cheap), over)

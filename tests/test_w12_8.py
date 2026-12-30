@@ -24,8 +24,8 @@ from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
 def test_default_autopilot_matches_synthesis_start() -> None:
     """Varsayılan otopilot, sentezin başlangıç noktasıyla aynı kalır.
 
-    İki istisna W12.10 alçalma hız tavanı ve temas batışıdır: yakıt maliyetleri
-    kıyas uçağına (KAPI 4 tabanı) eklenmez, yoksa evrimin kazancı olduğundan
+    Üç istisna W12.10 alçalma hız tavanı ile temas batışı ve W12.11 yaklaşma
+    sığlaştırmasıdır: etkileri kıyas uçağına (KAPI 4 tabanı) eklenmez, yoksa evrimin kazancı olduğundan
     büyük görünür.
     """
     parsed = PX4Twin.from_definition(DEFAULT_AUTOPILOT_DEF)._eg
@@ -34,6 +34,8 @@ def test_default_autopilot_matches_synthesis_start() -> None:
     assert parsed.pop("p3_speed_margin_kt") == 150.0
     assert start.pop("flare_td_sink_fps") == 1.6
     assert parsed.pop("flare_td_sink_fps") == 2.0
+    assert start.pop("p5_flat_agl_hi_ft") == 950.0
+    assert parsed.pop("p5_flat_agl_hi_ft") == 1100.0
     assert parsed == start
     assert all(parsed[key] == 0.0 for key in CLIMB_PARAMS)
     robust = _LOOP_CANDIDATE_BY_ID[_ROBUST_LOOP_ID]

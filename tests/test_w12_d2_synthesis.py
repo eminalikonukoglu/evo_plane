@@ -365,12 +365,13 @@ def test_warm_start_eg_and_gain_values() -> None:
         "eo_flare_sink_fps": 8.0,
         "eo_flare_sched_agl_ft": 70.0,
         "eo_flare_sched_agl_lo_ft": 15.0,
+        "p5_flat_agl_hi_ft": 950.0,
     }
     assert _GAIN_START == {"fw_throttle_kp": 0.0015, "fw_throttle_ki": 0.0001}
     start_eg = _start_eg()
-    # W12.7: _start_eg 24 aranabilir + 5 sabit (ENERGY_PARAMS dışı) = 29 anahtar.
+    # W12.7: _start_eg 24 aranabilir + 6 sabit (ENERGY_PARAMS dışı) = 30 anahtar.
     assert len(ENERGY_PARAMS) == 24
-    assert len(start_eg) == 29
+    assert len(start_eg) == 30
     assert set(start_eg) == set(ENERGY_PARAMS) | set(_EG_FIXED_START)
     for key in ENERGY_PARAMS:
         expected = float(_EG_START.get(key, _EG_DEFAULTS[key]))
@@ -910,7 +911,7 @@ def test_fake_structured_selection_budget_pool_and_no_mutation(fake_sim) -> None
     assert "gear_up_flare_td_sink_fps" not in active_eg
     assert "flare_thr_sink_kp" not in active_eg
     base_eg = s1["base_energy_guidance"]
-    assert len(base_eg) == 29  # 24 aranabilir + 5 sabit (W12.9)
+    assert len(base_eg) == 30  # 24 aranabilir + 6 sabit (W12.11)
     assert base_eg["p3_theta_min_rad"] == pytest.approx(-0.20)
     assert base_eg["low_speed_thr_kp"] == pytest.approx(0.0)
     assert base_eg["xtk_bank_limit_rad"] == pytest.approx(0.40)
@@ -1362,10 +1363,10 @@ def test_real_synthesis_default_aircraft_seed0() -> None:
     assert len(s1["energy_guidance"]) == 50
     # W12.8: tırmanış yasası gerçek uçuşta seçilir ve tanıma yazılır.
     law = s1["climb_law"]["selected"]
-    assert law == {"takeoff_vc_cap_kt": 250.0, "climb_speed_kt": 445.0}
+    assert law == {"takeoff_vc_cap_kt": 250.0, "climb_speed_kt": 415.0}
     assert [item["accepted"] for item in s1["climb_law"]["candidates"]] == [True]
     assert {key: out_def["energy_guidance"][key] for key in law} == law
-    assert len(s1["base_energy_guidance"]) == 29
+    assert len(s1["base_energy_guidance"]) == 30
     assert out_def["loop_structure"] == s1["loop_structure"]
     assert _autopilot_schema_errors(out_def) == []
     assert "gain_schedule" not in out_def

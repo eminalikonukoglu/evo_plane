@@ -2,6 +2,18 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [Unreleased] — W12.11 (2026-12-31, hız payı ve son yaklaşma; sürüm yok)
+
+Ayrıntı ve ölçümler: `docs/w12_11_duzeltme_raporu.md`. Kapı eşikleri ve güvenlik kuralları değiştirilmedi.
+
+### Fixed
+- W12.10 kısa denemesinde terfi çıkmadı: 445 kt tırmanış başlangıç gövdesinde hız sapması payının neredeyse
+  tamamını harcıyordu. Tırmanış 415 KTAS; hız sapması ilk nesil gövdelerinde +%10-12 → +%4-5.
+- Son yaklaşma 1100 yerine 950 ft altında sığlaşır.
+
+### Changed
+- Uçuş yasası evrimi: hız payı +%6 → +%4, `p5_flat_agl_hi_ft` aranan ayarlara eklendi (16 ayar).
+
 ## [Unreleased] — W12.10 (2026-12-30, tutumlu tırmanış + hızlı alçalma + yumuşak temas; KAPI 4 W12.9 koduyla KALDI: 3/4 şart; sürüm yok)
 
 Ayrıntı ve ölçümler: `docs/w12_10_duzeltme_raporu.md`. Kapı eşikleri değiştirilmedi.

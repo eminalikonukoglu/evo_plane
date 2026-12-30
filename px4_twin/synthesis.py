@@ -354,6 +354,10 @@ _EG_FIXED_START: dict[str, float] = {
     "eo_flare_sink_fps": 8.0,
     "eo_flare_sched_agl_ft": 70.0,
     "eo_flare_sched_agl_lo_ft": 15.0,
+    # W12.11 son yaklaşma daha geç sığlaşır (1100 → 950 ft). 800 ft'te 600 uçuşta
+    # sert iniş 3 → 1, ama temas hızı hatası 14 kt'a çıkıyordu (sınır 15). 950'de
+    # 4 gövdede 160/160, hata 8-11 kt, yakıt ~%0,1 daha az.
+    "p5_flat_agl_hi_ft": 950.0,
 }
 
 
@@ -366,8 +370,12 @@ _EG_FIXED_START: dict[str, float] = {
 #: koşuya taşınırdı. Şimdi tek değer, 7 evrilmiş gövdede 1.000 uçuşta sınanmış
 #: olanıdır (hızlı alçalmayla birlikte hız sapması +%2-8). Gövdeye uyarlama 40
 #: senaryoda doğrulayan uçuş yasası evriminin, veto 250 uçuşluk onayın işidir.
+#: W12.11: 445 → 415 KTAS. 445 yalnız olgun gövdelerde denenmişti; başlangıç
+#: gövdesinde hız sapması +%9,2 (sınır +%10), ilk nesil adaylarında +%10-12 idi ve
+#: 250/250 uçan iki adayın terfisini engelledi. 415: +%3-6, bedeli ~%0,5 yakıt.
+#: Olgun gövdede payı uçuş yasası evrimi yeniden kullanabilir.
 CLIMB_PARAMS: tuple[str, ...] = ("takeoff_vc_cap_kt", "climb_speed_kt")
-_CLIMB_LAW_CANDIDATES: tuple[tuple[float, float], ...] = ((250.0, 445.0),)
+_CLIMB_LAW_CANDIDATES: tuple[tuple[float, float], ...] = ((250.0, 415.0),)
 
 
 def _pool_speed_rms(evaluation: Mapping[str, Any]) -> float | None:
