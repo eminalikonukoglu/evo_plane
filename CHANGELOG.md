@@ -2,6 +2,21 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [Unreleased] — W12.9 (2026-12-30, motor geni + iniş evrimi; sürüm yok)
+
+Ayrıntı ve ölçümler: `docs/w12_9_duzeltme_raporu.md`. Kapı eşikleri değiştirilmedi.
+
+### Added
+- **Motor itkisi geni** (`engine_thrust_n`, motor başına 45–90 kN): genom 11 boyut; motor kütlesi ve
+  kısmi güç verimi gövde tahminine girer.
+- **Motor arızası palyesi** (`eo_flare_sink_fps`, `eo_flare_sched_agl_ft`, `eo_flare_sched_agl_lo_ft`;
+  0 = kapalı): yalnız `engine_out` bayrağı etkinken. 50 zor arızalı uçuşta 46 → 50 tam başarı.
+- **İniş yasası evrimi** (`orchestrator/landing_evolution.py`): 13 ayar, nesil başına 8 aday,
+  görülmemiş senaryolarda doğrulama.
+
+### Changed
+- W12 durum dosyalarının CMA boyutu değişti; W12.8 ve önceki koşular `--resume` ile sürdürülemez.
+
 ## [Unreleased] — W12.8 (2026-12-30, KAPI 1 onarımı + yakıt; sürüm yok)
 
 Ayrıntı ve ölçümler: `docs/w12_8_duzeltme_raporu.md`. Kapı eşikleri değiştirilmedi.

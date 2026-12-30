@@ -75,6 +75,7 @@ def test_constants_and_gene_keys() -> None:
         "tail_volume_ratio",
         "cg_fraction",
         "control_surface_scale",
+        "engine_thrust_n",
     )
     assert CRUISE_ALT_FT == 22000.0 and CRUISE_SPEED_KT == 450.0
     assert APPROACH_ALT_FT == 1500.0 and APPROACH_SPEED_TARGET_KT == 150.0

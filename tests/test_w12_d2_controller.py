@@ -215,7 +215,7 @@ def test_parse_energy_guidance_defaults_and_invalid_fields_ignored() -> None:
     # enine-iz yatış tavanı (opt-in; varsayılanlar eski davranışı korur) → 41.
     # W12.7: göbek inişi flare'ı + flare gaz desteği (opt-in 0 = kapalı) → 43.
     # W12.8: kalkış/tırmanış hız yasası (climb_*; 0 = kapalı) → 46.
-    assert len(_EG_DEFAULTS) == 46
+    assert len(_EG_DEFAULTS) == 49
     assert _EG_DEFAULTS["gear_up_flare_td_sink_fps"] == pytest.approx(0.0)
     assert _EG_DEFAULTS["flare_thr_sink_kp"] == pytest.approx(0.0)
     assert _EG_DEFAULTS["p5_speed_margin_kt"] == pytest.approx(20.0)

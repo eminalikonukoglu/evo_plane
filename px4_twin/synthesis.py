@@ -341,6 +341,10 @@ _EG_START: dict[str, float] = {
 _EG_FIXED_START: dict[str, float] = {
     "gear_up_flare_td_sink_fps": 1.5,
     "flare_thr_sink_kp": 0.075,
+    # W12.9 motor arızası palyesi (yalnız arızada etkin).
+    "eo_flare_sink_fps": 8.0,
+    "eo_flare_sched_agl_ft": 70.0,
+    "eo_flare_sched_agl_lo_ft": 15.0,
 }
 
 

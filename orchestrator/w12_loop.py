@@ -7,7 +7,7 @@ aksiyon tablosu, ``--strategy legacy``) DEĞİŞMEDEN kalır; bu modül yeni yol
 
 Nesil akışı (her nesil ``g = 0 .. n−1``)
 ---------------------------------------
-1. **16 aday üret** — ``[0, 1]^10`` normalize kutuda 10 gen (A3 ``GENE_KEYS``;
+1. **16 aday üret** — ``[0, 1]^11`` normalize kutuda 11 gen (A3 ``GENE_KEYS``;
    fiziksel kutu ``W12_GENE_BOUNDS``):
    * 8 aday **CMA-ES** örneklemi (``orchestrator.w12_cma.W12CmaEs``; λ=8, μ=4,
      σ0=0.25; başlangıç ortalaması şampiyon tanımının normalize genleri;
@@ -515,6 +515,12 @@ W12_PRESCREEN_SEED_MAX: int = (
 #: Ön eleme tohumu üst sınırı: 1800 + 66 + 42·3 = 1992 (değerlendirme 1500–1776,
 #: sentez 1000–1486 ve onay 5000–5999 ile çakışmaz; hepsi ayrık).
 
+LANDING_SELECT_SEED_BASE: int = 2200
+LANDING_VERIFY_SEED_BASE: int = 3200
+LANDING_SEED_OFFSET_STRIDE: int = 10
+#: İniş yasası evrimi tohumları (W12.9): seçim 2200–2686, doğrulama 3200–3686;
+#: sentez, değerlendirme, ön eleme ve onay bantlarıyla çakışmaz.
+
 # --------------------------------------------------------------- genom kutusu
 
 W12_GENE_KEYS: tuple[str, ...] = (
@@ -528,8 +534,9 @@ W12_GENE_KEYS: tuple[str, ...] = (
     "tail_volume_ratio",
     "cg_fraction",
     "control_surface_scale",
+    "engine_thrust_n",
 )
-#: A3 ``codesign.GENE_KEYS`` ile aynı 10 gen (sıra sabit).
+#: A3 ``codesign.GENE_KEYS`` ile aynı 11 gen (sıra sabit).
 
 W12_GENE_BOUNDS: dict[str, tuple[float, float]] = {
     "wingspan_m": (9.0, 16.0),
@@ -542,6 +549,7 @@ W12_GENE_BOUNDS: dict[str, tuple[float, float]] = {
     "tail_volume_ratio": (0.45, 0.95),
     "cg_fraction": (0.29, 0.37),
     "control_surface_scale": (0.80, 1.30),
+    "engine_thrust_n": (45_000.0, 90_000.0),
 }
 #: Normalize [0, 1] genom kutusunun fiziksel sınırları. Gerekçe: taban tanım
 #: (b 9,96 m · S 27,87 m² · sweep 40° · tv 0,72 · cg 0,31 · cs 1,0) kutunun içinde
@@ -549,7 +557,8 @@ W12_GENE_BOUNDS: dict[str, tuple[float, float]] = {
 #: alt sınırlar konvansiyonel aileyi ve iniş hızı kısıtını korur; sweep 28–44°
 #: (0'a yakın örnekleme yok: 40° taban, düşük süpürme için geniş alt yön);
 #: taper/twist/camber/thickness MorphGenes güvenli bantlarını kapsar; cg
-#: 0,29–0,37 statik marj penceresi; cs 0,80–1,30 kumanda yetkisi bandı.
+#: 0,29–0,37 statik marj penceresi; cs 0,80–1,30 kumanda yetkisi bandı; motor
+#: itkisi 45–90 kN (alt sınır tek motorla kalkış ölçümünden, W12.9).
 #: ``propose_airframe`` ayrıca her geni adım bandına (b/S ±%10) ve kendi sabit
 #: sınırlarına kırpar; kutu yalnız arama uzayını tanımlar.
 
@@ -743,7 +752,7 @@ def synth_seed_for(
 
 
 def encode_genes(genes: Mapping[str, Any]) -> list[float]:
-    """Fiziksel gen sözlüğünü ``[0, 1]^10`` normalize vektöre çevirir (kırpar).
+    """Fiziksel gen sözlüğünü ``[0, 1]^11`` normalize vektöre çevirir (kırpar).
 
     Raises:
         ValueError: Zorunlu gen eksik/sayısal değilse.
@@ -759,7 +768,7 @@ def encode_genes(genes: Mapping[str, Any]) -> list[float]:
 
 
 def decode_x(x: Sequence[float]) -> dict[str, float]:
-    """``[0, 1]^10`` normalize vektörü fiziksel gen hedeflerine çevirir (kırpar)."""
+    """``[0, 1]^11`` normalize vektörü fiziksel gen hedeflerine çevirir (kırpar)."""
     values = list(x)
     if len(values) != len(W12_GENE_KEYS):
         raise ValueError(
@@ -774,7 +783,7 @@ def decode_x(x: Sequence[float]) -> dict[str, float]:
 
 
 def genes_from_definition(aircraft_def: Mapping[str, Any]) -> dict[str, float]:
-    """Bir ``aircraft_def`` sözlüğünden 10 genin fiziksel değerlerini okur.
+    """Bir ``aircraft_def`` sözlüğünden 11 genin fiziksel değerlerini okur.
 
     ``geometry.*`` (b, S, sweep, tv, cg, cs) + ``morph_genes.*`` (taper, twist,
     camber, thickness; yoksa ``MorphGenes`` varsayılanları). Eksik/geçersiz
@@ -794,6 +803,11 @@ def genes_from_definition(aircraft_def: Mapping[str, Any]) -> dict[str, float]:
     balance = (
         aircraft_def.get("mass_balance")
         if isinstance(aircraft_def.get("mass_balance"), Mapping)
+        else {}
+    )
+    engine = (
+        aircraft_def.get("engine")
+        if isinstance(aircraft_def.get("engine"), Mapping)
         else {}
     )
     defaults = W12_DEFAULT_MORPH_GENES
@@ -816,6 +830,7 @@ def genes_from_definition(aircraft_def: Mapping[str, Any]) -> dict[str, float]:
         "tail_volume_ratio": pick(geometry, "tail_volume_ratio", 0.0),
         "cg_fraction": 0.31 if _finite(cg_raw) is None else float(cg_raw),
         "control_surface_scale": pick(geometry, "control_surface_scale", 1.0),
+        "engine_thrust_n": pick(engine, "max_thrust_n", 76_000.0),
     }
 
 
@@ -2065,6 +2080,7 @@ class _W12Loop:
         run_fn: Callable[..., dict] | None,
         prescreen_fn: Callable[..., dict[str, list[dict[str, Any]]]] | None = None,
         guided_pool: int = 0,
+        landing_evolution: bool = False,
         resume: bool,
     ) -> None:
         self.root = Path(root)
@@ -2080,6 +2096,10 @@ class _W12Loop:
         self.synth_workers = int(synth_workers)
         self.cruise_speedup = float(cruise_speedup)
         self.guided_pool = int(guided_pool)
+        self.landing_evolution = bool(landing_evolution)
+        #: W12.9 iniş yasası: evrimin güncel ve bir önceki kabul edilen ayarı.
+        self.landing_law: dict[str, float] | None = None
+        self.landing_law_previous: dict[str, float] | None = None
         self._propose_fn_arg = propose_fn
         self._screen_fn_arg = screen_fn
         self.synthesize_fn = synthesize_fn
@@ -2118,6 +2138,8 @@ class _W12Loop:
             self._load_state()
         else:
             self._init_fresh()
+        if self.landing_evolution:
+            self.budget_breakdown.setdefault("landing", 0)
 
     # -------------------------------------------------------------- kurulum / resume
 
@@ -2131,6 +2153,7 @@ class _W12Loop:
             "layout": str(self.layout),
             "cruise_speedup": float(self.cruise_speedup),
             "guided_pool": int(self.guided_pool),
+            "landing_evolution": bool(self.landing_evolution),
         }
 
     def _init_fresh(self) -> None:
@@ -2243,6 +2266,7 @@ class _W12Loop:
             self.layout = str(params["layout"])
             self.cruise_speedup = float(params.get("cruise_speedup", 1.0))
             self.guided_pool = int(params.get("guided_pool", 0))
+            self.landing_evolution = bool(params.get("landing_evolution", False))
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"w12_state.json params alanları geçersiz: {exc}") from exc
         if self.layout != W12_LAYOUT:
@@ -2321,6 +2345,8 @@ class _W12Loop:
                 "prescreen": int(breakdown.get("prescreen", 0)),
                 "confirm": int(breakdown.get("confirm", 0)),
             }
+            if "landing" in breakdown:
+                self.budget_breakdown["landing"] = int(breakdown["landing"])
         for key in ("seen_aircraft_fps", "distinct_airframes_flown"):
             value = payload.get(key, [])
             if not isinstance(value, list):
@@ -2328,6 +2354,9 @@ class _W12Loop:
             setattr(self, key, [str(item) for item in value])
         self.safety_finalists_total = int(payload.get("safety_finalists_total", 0))
         self.safety_finalists_passed = int(payload.get("safety_finalists_passed", 0))
+        for key in ("landing_law", "landing_law_previous"):
+            law = payload.get(key)
+            setattr(self, key, _json_clone(law) if isinstance(law, dict) else None)
         elapsed = payload.get("elapsed_s", 0.0)
         elapsed_value = _finite(elapsed)
         if elapsed_value is None or elapsed_value < 0.0:
@@ -2428,6 +2457,8 @@ class _W12Loop:
             "distinct_airframes_flown": list(self.distinct_airframes_flown),
             "safety_finalists_total": int(self.safety_finalists_total),
             "safety_finalists_passed": int(self.safety_finalists_passed),
+            "landing_law": _json_clone(self.landing_law),
+            "landing_law_previous": _json_clone(self.landing_law_previous),
             "stopped_reason": str(self.stopped_reason),
             "elapsed_s": float(self._elapsed_now()),
             "niches": {
@@ -3035,6 +3066,89 @@ class _W12Loop:
 
     # -------------------------------------------------------------- nesil akışı
 
+    def _evolve_landing(
+        self,
+        generation: int,
+        base_aircraft: Mapping[str, Any],
+        synthesis_result: dict[str, Any],
+    ) -> dict[str, Any]:
+        """İniş yasasını bir nesil geliştirir (W12.9; ``landing_evolution`` modülü).
+
+        Güncel yasa neslin ortak otopilotuna her zaman yazılır. Yeni yasa kabul
+        edilirse şampiyonun otopilotuna da yazılır: doğrulama uçuşları şampiyon
+        gövdesini kendi otopilotuyla içerir, yani uçacak çift birebir sınanmıştır.
+        Şampiyon hâlâ başlangıç gövdesiyse kendi otopilotuyla uçmadığı için yazılmaz.
+        """
+        from . import landing_evolution as landing
+
+        shared = synthesis_result["autopilot_def"]
+        if self.landing_law is None:
+            self.landing_law = landing.landing_law_of(shared)
+        champion = self.champion
+        airframes = [("taban", base_aircraft, shared)]
+        if champion["fingerprint"] != aircraft_fingerprint(base_aircraft):
+            airframes.append(
+                ("sampiyon", champion["aircraft_def"], champion["autopilot_def"])
+            )
+
+        def fly(configs: Any, scenarios: Any) -> dict[str, list[dict[str, Any]]]:
+            return _prescreen_candidates(
+                configs,
+                scenarios,
+                workers=self.workers,
+                cruise_speedup=self.cruise_speedup,
+            )
+
+        offset = seed_offset_for(self.base_seed) * LANDING_SEED_OFFSET_STRIDE
+        result = landing.evolve_landing_law(
+            self.landing_law,
+            self.landing_law_previous,
+            airframes,
+            seed=derive_seed(self.base_seed, generation, "landing"),
+            select_seed=LANDING_SELECT_SEED_BASE + generation + offset,
+            verify_seed=LANDING_VERIFY_SEED_BASE + generation + offset,
+            fly=fly,
+        )
+        if result["accepted"]:
+            self.landing_law_previous = self.landing_law
+            self.landing_law = dict(result["law"])
+            if len(airframes) > 1:
+                champion["autopilot_def"] = landing.apply_landing_law(
+                    champion["autopilot_def"], self.landing_law
+                )
+        synthesis_result["autopilot_def"] = landing.apply_landing_law(
+            shared, self.landing_law
+        )
+        self.flights_total += int(result["flights"])
+        self.flight_budget += int(result["budget"])
+        self.budget_breakdown["landing"] += int(result["budget"])
+        if result["infra_reasons"]:
+            self.errors.append(
+                {
+                    "generation": int(generation),
+                    "stage": "landing",
+                    "config": "landing_law",
+                    "error": "; ".join(result["infra_reasons"]),
+                }
+            )
+        verify = result["verify"] or {}
+        self._emit(
+            "landing_law_evolved",
+            {
+                "generation": f"{generation:03d}",
+                "accepted": str(result["accepted"]),
+                "selected": str(result["selected"] or "-"),
+                "airframes": str(len(airframes)),
+                "flights": str(result["flights"]),
+                "fuel_pct": f"{verify['fuel_pct']:.3f}" if "fuel_pct" in verify else "-",
+                "g_p90_change": (
+                    f"{verify['g_p90_change']:.3f}" if "g_p90_change" in verify else "-"
+                ),
+                "reasons": ",".join(verify.get("reasons") or []) or "-",
+            },
+        )
+        return result
+
     def _run_generation(self, generation: int) -> dict[str, Any]:
         """Tek nesli yürütür ve rapor kaydını döndürür (durumu günceller)."""
         gen_t0 = time.perf_counter()
@@ -3324,6 +3438,12 @@ class _W12Loop:
                 synthesize_fn=self.synthesize_fn,
             )
         timings["synth_s"] = time.perf_counter() - t_phase
+        landing_record: dict[str, Any] | None = None
+        if self.landing_evolution and synthesis_result and synthesis_result.get("ok"):
+            t_phase = time.perf_counter()
+            landing_record = self._evolve_landing(generation, base_aircraft, synthesis_result)
+            timings["landing_s"] = time.perf_counter() - t_phase
+            champ_auto = self.champion["autopilot_def"]
         synth_ok = 0
         synth_failed = 0
         shared_synthesis: dict[str, Any] | None = None
@@ -3600,6 +3720,7 @@ class _W12Loop:
                 "prescreen": prescreen_record,
                 "autopilot_source": "base_airframe",
                 "synthesis": synthesis_summary,
+            "landing": landing_record,
                 "finalist_ids": [],
                 "promising": [],
                 "selected_candidate_id": None,
@@ -4031,6 +4152,7 @@ class _W12Loop:
             "prescreen": prescreen_record,
             "autopilot_source": "base_airframe",
             "synthesis": synthesis_summary,
+            "landing": landing_record,
             "finalist_ids": [item["candidate_id"] for item in finalist_cands],
             "promising": [item["candidate_id"] for item in promising],
             "selected_candidate_id": (
@@ -4332,6 +4454,7 @@ def run_w12_generations(
     run_fn: Callable[..., dict] | None = None,
     prescreen_fn: Callable[..., dict[str, list[dict[str, Any]]]] | None = None,
     guided_pool: int | None = None,
+    landing_evolution: bool | None = None,
 ) -> dict[str, Any]:
     """W12 evrim döngüsünü yürütür ve KAPI 3 raporunu döndürür (``w12-v2``).
 
@@ -4382,6 +4505,8 @@ def run_w12_generations(
             ``_prescreen_candidates`` (``worker_entry`` ile tam görev slim
             uçuşları; işçi sayısı = ``workers``).
 
+        landing_evolution: İniş yasası evrimi (W12.9). Verilmezse yalnız gerçek
+            sentez ve gerçek uçuşla açıktır (enjekte edilmiş işlevlerde kapalı).
         guided_pool: AeroSandbox yönlendirmesinin öneri havuzu (W12.8; 0 kapalı).
             ``None`` → ``GUIDED_POOL``; ``propose_fn`` enjekte edilmişse 0.
             ``resume``'da state'teki değer geçerlidir.
@@ -4456,6 +4581,8 @@ def run_w12_generations(
             f"w12 stratejisinde yalnız {W12_LAYOUT!r} aile (layout) desteklenir; "
             f"gelen: {layout!r} (diğer aileler D3 kapsamı dışı)"
         )
+    if landing_evolution is None:
+        landing_evolution = synthesize_fn is None and run_fn is None and prescreen_fn is None
     if guided_pool is None:
         guided_pool = GUIDED_POOL if propose_fn is None else 0
     if isinstance(guided_pool, bool) or not isinstance(guided_pool, int) or guided_pool < 0:
@@ -4478,6 +4605,7 @@ def run_w12_generations(
         run_fn=run_fn,
         prescreen_fn=prescreen_fn,
         guided_pool=guided_pool,
+        landing_evolution=landing_evolution,
         resume=False,
     )
     loop._save_state()

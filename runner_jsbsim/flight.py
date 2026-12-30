@@ -654,6 +654,10 @@ DEFAULT_AUTOPILOT_DEF: dict[str, Any] = {
         "xtk_bank_limit_rad": 0.40,
         "gear_up_flare_td_sink_fps": 1.5,
         "flare_thr_sink_kp": 0.075,
+        # W12.9 motor arızası palyesi (yalnız arızada etkin).
+        "eo_flare_sink_fps": 8.0,
+        "eo_flare_sched_agl_ft": 70.0,
+        "eo_flare_sched_agl_lo_ft": 15.0,
     },
     "loop_structure": {
         "pitch_vertical": "direct",
@@ -1437,6 +1441,11 @@ def _wrap_pi(a: float) -> float:
     while a < -math.pi:
         a += 2.0 * math.pi
     return a
+
+
+#: Kalan toplam itki kapasitesi bu oranın altındaysa ikize ``engine_out`` = 1
+#: verilir (W12.9 motor arızası palyesi).
+ENGINE_OUT_CAPACITY: float = 0.95
 
 
 def _twin_state(t: float, s: dict[str, float]) -> dict[str, float]:
@@ -3893,6 +3902,11 @@ def run_flight(
                                 "phase": s["phase"],
                                 "cross_m": s["cross"],
                                 "gear_up": s.get("gear_up", 0.0),
+                                # W12.9: kalan itki kapasitesi düştü (motor
+                                # devir sensörü eşdeğeri; bir adım gecikmeli).
+                                "engine_out": 1.0
+                                if ap.thr_cap < ENGINE_OUT_CAPACITY * THR_MIL
+                                else 0.0,
                             },
                             dt_eff,
                         )

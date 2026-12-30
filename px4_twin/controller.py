@@ -588,6 +588,11 @@ _EG_DEFAULTS: dict[str, float] = {
     "xtk_bank_limit_rad": 0.20,    # W12.6: enine-iz düzeltme yatış tavanı (rad; 0.20 = eski _XTK_BANK_LIMIT)
     "gear_up_flare_td_sink_fps": 0.0,  # W12.7: göbek inişinde flare (ft/s; 0 = kapalı/eski davranış)
     "flare_thr_sink_kp": 0.0,      # W12.7: flare'da batış fazlasına gaz desteği (gaz/(ft/s); 0 = kapalı)
+    # W12.9 motor arızası palyesi: ``state["engine_out"]`` etkinken batış
+    # profilinin yerine geçer (``eo_flare_sink_fps`` 0 = kapalı/eski davranış).
+    "eo_flare_sink_fps": 0.0,
+    "eo_flare_sched_agl_ft": 70.0,
+    "eo_flare_sched_agl_lo_ft": 15.0,
     "takeoff_vc_cap_kt": 0.0,      # W12.8: faz-0 havada hız tavanı (KCAS; 0 = kapalı/eski davranış)
     "takeoff_vc_cap_band_kt": 40.0,  # W12.8: tavan üstünde gazın tamdan sıfıra indiği bant (kt)
     "climb_speed_kt": 0.0,         # W12.8: faz-1 hız hedefi (KTAS; 0 = görev profili hedefi)
@@ -952,6 +957,7 @@ class PX4Twin:
     _flare_theta_ff: float = field(default=0.0, init=False, repr=False, compare=False)
     _flare_err_pos: float = field(default=0.0, init=False, repr=False, compare=False)
     _gear_flare_on: bool = field(default=False, init=False, repr=False, compare=False)
+    _engine_out: bool = field(default=False, init=False, repr=False, compare=False)
     #: W12.7: flare PI batış hatası pozitif kısmı (ft/s) — gaz desteği için.
     #: ``_gear_flare_on``: göbek inişi flare'ı bu adımda etkin (hız freni
     #: açık kalır — CLsb kaldırma desteği kesilince göbek uçağı son anda
@@ -1200,6 +1206,7 @@ class PX4Twin:
         self._flare_int = 0.0
         self._flare_theta_ff = 0.0
         self._flare_err_pos = 0.0
+        self._engine_out = False
         self._gear_flare_on = False
 
     def set_targets(
@@ -1936,7 +1943,12 @@ class PX4Twin:
         inişi); anahtar yoksa/bozuksa sessizce ``False`` döner (``cross_m``
         ile aynı opsiyonel-alan disiplini: asla yükseltmez).
         """
-        raw = state.get("gear_up")
+        return PX4Twin._read_flag(state, "gear_up")
+
+    @staticmethod
+    def _read_flag(state: dict, key: str) -> bool:
+        """İsteğe bağlı 0/1 durum bayrağını savunmacı okur (yok/bozuk → ``False``)."""
+        raw = state.get(key)
         if isinstance(raw, bool):
             return raw
         if isinstance(raw, (int, float)):
@@ -2446,6 +2458,12 @@ class PX4Twin:
             td_sink = gear_flare_td if gear_flare else eg["flare_td_sink_fps"]
             sched_hi = eg["flare_sched_agl_ft"]
             sched_lo = eg["flare_sched_agl_lo_ft"]
+            if self._engine_out and not gear_flare and eg["eo_flare_sink_fps"] > 0.0:
+                # W12.9: tek motorla uzun palye hızı eritip son saniyelerde
+                # batışı büyütüyordu; daha geç başlayan kısa palye uçulur.
+                sink_target = eg["eo_flare_sink_fps"]
+                sched_hi = eg["eo_flare_sched_agl_ft"]
+                sched_lo = eg["eo_flare_sched_agl_lo_ft"]
             if sched_hi > sched_lo:
                 frac = saturation((agl - sched_lo) / (sched_hi - sched_lo), 0.0, 1.0)
             elif sched_hi == 0.0 and sched_lo == 0.0:
@@ -2497,7 +2515,7 @@ class PX4Twin:
             # flare_sched_agl_ft) birikir; üst bölgede hedef doğal yaklaşma
             # batışı (flare_sink_fps) olduğundan destek gereksiz ve ölü bant
             # çevresinde gaz titremesi/balloon üretirdi.
-            sched_gate = eg["flare_sched_agl_ft"]
+            sched_gate = sched_hi
             if sched_gate > 0.0 and agl <= sched_gate:
                 self._flare_err_pos = max(0.0, err)
             else:
@@ -2659,6 +2677,7 @@ class PX4Twin:
         cross_rate = self._cross_rate_update(cross_m, t) if cross_m is not None else 0.0
         psi_err_filt = self._filter("psi_err", psi_err, dt_f, _ERR_FILTER_TAU)
         gear_up = self._read_gear_up(state)
+        self._engine_out = self._read_flag(state, "engine_out")
         theta_sp = self._pitch_setpoint(
             phase, alt, agl, vc, hdot, on_ground, gear_up, dt_f=dt_f
         )

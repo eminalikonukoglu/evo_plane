@@ -129,7 +129,7 @@ sözlük değilse ``TypeError``, ``max_step`` pozitif sonlu sayı değilse
 max_step, |S_new/S_old − 1| ≤ max_step); süpürme ``±45°·max_step`` (±4,5°);
 sivrilme ±0,15; uç burulma ±1,5°; kamber ±0,02; kalınlık ±0,02; kuyruk hacmi
 ±0,10; CG ±0,05; kumanda yüzeyi ölçeği ±0,15 (son yedi değer ``max_step/0,10``
-ile ölçeklenir). Sıra: istek → **adım bandı** → **sabit sınırlar** (geometri
+ile ölçeklenir); motor itkisi göreli ±2·max_step (±%20). Sıra: istek → **adım bandı** → **sabit sınırlar** (geometri
 için ``DEFAULT_LIMIT_BOX``, ``LimitBox.clamp`` ile aynı; morph genleri için
 ``MorphGenes`` sınırları) = kesişim; ikisi de uygulanır. Adım kırpması
 ``constraints["step_limit"]``'ta, kutu kırpması ``box_boundary`` /
@@ -341,6 +341,7 @@ GENE_KEYS: tuple[str, ...] = (
     "tail_volume_ratio",
     "cg_fraction",
     "control_surface_scale",
+    "engine_thrust_n",
 )
 
 #: Limit kutusu alanı olan genler (kutu sınırı uyarısı bunlara bakar).
@@ -357,6 +358,16 @@ _MORPH_BOUNDS: dict[str, tuple[float, float]] = {
     "camber_pos": (0.20, 0.60),
     "thickness": (0.05, 0.20),
 }
+
+#: Motor başına azami itki geni [N] (W12.9). Alt sınır uçuşla ölçüldü: 2 × 42 kN
+#: tek motorla kalkışta 4/4 başarılı, 2 × 35 kN 4/4 kaza → payla 45 kN.
+ENGINE_THRUST_BOUNDS_N: tuple[float, float] = (45_000.0, 90_000.0)
+#: İtki geninin nesil başına göreli adımı (``max_step`` katı; 0,10'da ±%20).
+_ENGINE_STEP_FACTOR: float = 2.0
+#: Kısmi güç verimi: sabit rota yakıtının toplam itkiye göreli duyarlılığı.
+#: Ölçüm (taban gövde, 12 tam görev): 2 × 76/60/50/42 kN → %0/−2,5/−3,9/−4,6.
+ENGINE_PART_LOAD_SLOPE: float = 0.115
+ENGINE_PART_LOAD_REF_N: float = 152_000.0
 
 #: ``max_step=0,10`` için adım sınırı büyüklükleri (``max_step/0,10`` ile ölçeklenir).
 _STEP_ABS_AT_0P10: dict[str, float] = {
@@ -687,7 +698,11 @@ def _eval_two_point(
     etype = str(engine.get("type", "turbofan"))
     sfc_raw = engine.get("sfc_scale")
     sfc_scale = float(sfc_raw) if _is_num(sfc_raw) and float(sfc_raw) > 0.0 else 1.0
-    tsfc = TSFC_KG_PER_NS.get(etype, DEFAULT_TSFC_KG_PER_NS) * sfc_scale
+    tsfc = (
+        TSFC_KG_PER_NS.get(etype, DEFAULT_TSFC_KG_PER_NS)
+        * sfc_scale
+        * _part_load_factor(engine)
+    )
     elev = bundle.control["channels"]["elevator"]
     ail = bundle.control["channels"]["aileron"]
     weights_e = dict(elev["weights"])
@@ -872,6 +887,15 @@ def _eval_two_point(
 # =============================================================================
 
 
+def _part_load_factor(engine: dict[str, Any]) -> float:
+    """Kısmi güç verimi çarpanı: iki motorlu tabanda (152 kN) 1; küçük motor < 1."""
+    thrust = engine.get("max_thrust_n")
+    if engine.get("count") != 2 or not _is_num(thrust):
+        return 1.0
+    ratio = 2.0 * float(thrust) / ENGINE_PART_LOAD_REF_N
+    return 1.0 + ENGINE_PART_LOAD_SLOPE * (ratio - 1.0)
+
+
 def _hard_bounds(box: LimitBox) -> dict[str, tuple[float, float]]:
     """Tüm genler için sabit sınırlar: limit kutusu + MorphGenes sınırları."""
     bounds: dict[str, tuple[float, float]] = {
@@ -879,6 +903,7 @@ def _hard_bounds(box: LimitBox) -> dict[str, tuple[float, float]]:
         for name in box.field_names()
     }
     bounds.update({key: (float(lo), float(hi)) for key, (lo, hi) in _MORPH_BOUNDS.items()})
+    bounds["engine_thrust_n"] = ENGINE_THRUST_BOUNDS_N
     return bounds
 
 
@@ -930,6 +955,7 @@ def _base_values(payload: dict[str, Any]) -> dict[str, float]:
         "tip_twist_deg": float(defaults.tip_twist_deg),
         "cg_fraction": 0.31,
         "control_surface_scale": 1.0,
+        "engine_thrust_n": float(payload["engine"]["max_thrust_n"]),
     }
     cs = geo.get("control_surface_scale")
     if _is_num(cs):
@@ -972,6 +998,9 @@ def _step_band(key: str, base_value: float, max_step: float) -> tuple[float, flo
     """Bir genin girdi değerine göre adım bandı [alt, üst] (docstring)."""
     if key in ("wingspan_m", "wing_area_m2"):
         return base_value * (1.0 - max_step), base_value * (1.0 + max_step)
+    if key == "engine_thrust_n":
+        span = base_value * _ENGINE_STEP_FACTOR * max_step
+        return base_value - span, base_value + span
     if key == "sweep_deg":
         span = _STEP_SWEEP_DEG_AT_MAXSTEP * max_step
         return base_value - span, base_value + span
@@ -1118,6 +1147,7 @@ def _build_candidate(
         cg_override if cg_override is not None else vals["cg_fraction"]
     )
     d["morph_genes"] = {key: float(vals[key]) for key in MORPH_GENE_KEYS}
+    d["engine"]["max_thrust_n"] = float(vals["engine_thrust_n"])
     planform = d.get("planform")
     if isinstance(planform, dict):
         _update_planform_block(planform, vals, float(base_vals["thickness"]))
@@ -1691,6 +1721,7 @@ def _applied_gene_changes(
         "tip_twist_deg": float(mg.get("tip_twist_deg", base_vals["tip_twist_deg"])),
         "camber": float(mg.get("camber", base_vals["camber"])),
         "thickness": float(mg.get("thickness", base_vals["thickness"])),
+        "engine_thrust_n": float(defn.engine.max_thrust_n),
     }
     changes: dict[str, dict[str, float]] = {}
     for key in GENE_KEYS:
@@ -2048,6 +2079,7 @@ def _assemble_result(
         "limit": {
             "max_step": float(max_step),
             "relative": ["wingspan_m", "wing_area_m2"],
+            "engine_thrust_step_factor": _ENGINE_STEP_FACTOR,
             "sweep_deg_at_max_step": _STEP_SWEEP_DEG_AT_MAXSTEP,
             "abs_at_0p10": dict(_STEP_ABS_AT_0P10),
         },

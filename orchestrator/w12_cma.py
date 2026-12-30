@@ -1,6 +1,6 @@
 """W12 D3 A4 — hafif (μ/μ_w, λ)-CMA-ES (numpy; harici paket yok).
 
-W12 evrim döngüsü genom uzayını ([0, 1]^10 normalize kutu) aramak için kullanır:
+W12 evrim döngüsü genom uzayını ([0, 1]^11 normalize kutu) aramak için kullanır:
 λ = 8 örnek/gen, μ = 4 seçkin ebeveyn, standart Hansen güncellemesi (rank-μ +
 rank-one kovaryans, adım-boyu adaptasyonu, evrim yolu). Örnekleme sonrası
 değerler [0, 1] kutusuna kırpılır ve güncelleme kırpılmış (değerlendirilen)
@@ -32,8 +32,8 @@ __all__ = [
     "W12CmaEs",
 ]
 
-CMA_DIM: int = 10
-#: Genom boyutu (A3 ``GENE_KEYS``: 10 gen).
+CMA_DIM: int = 11
+#: Genom boyutu (A3 ``GENE_KEYS``: 11 gen; W12.9 motor itkisi).
 
 CMA_LAMBDA: int = 8
 #: Nesil başına CMA örnek sayısı (16 adayın 8'i).

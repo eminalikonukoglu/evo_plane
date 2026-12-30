@@ -108,7 +108,7 @@ def test_guided_genomes_pick_low_fuel_distinct_and_deterministic() -> None:
     again = w12_loop._guided_genomes(champion, {best_fp}, 11, **kwargs)
     assert first[0][0] not in [x for x, _fuel in again]
     # Tahmin üretilemezse çekirdek adaylarla devam edilir.
-    assert w12_loop._pick_guided([([0.5] * 10, None, None)], set(), 6) == []
+    assert w12_loop._pick_guided([([0.5] * 11, None, None)], set(), 6) == []
 
 
 def test_guided_safety_model_learns_from_prescreen_history() -> None:
@@ -117,12 +117,12 @@ def test_guided_safety_model_learns_from_prescreen_history() -> None:
         {
             "candidates": [
                 {
-                    "x": [0.5, i / 19.0] + [0.5] * 8,
+                    "x": [0.5, i / 19.0] + [0.5] * 9,
                     "prescreen": {"flights": 12, "full_rate": 1.0 if i >= 8 else 0.5},
                 }
                 for i in range(20)
             ]
-            + [{"x": [0.5] * 10, "prescreen": None}]
+            + [{"x": [0.5] * 11, "prescreen": None}]
         }
     ]
     history = w12_loop._prescreen_history(generations)
@@ -130,7 +130,7 @@ def test_guided_safety_model_learns_from_prescreen_history() -> None:
     assert w12_loop._safety_model(history[:15]) is None
     safety = w12_loop._safety_model(history)
     assert safety is not None
-    risky, safe = [0.5, 0.05] + [0.5] * 8, [0.5, 0.95] + [0.5] * 8
+    risky, safe = [0.5, 0.05] + [0.5] * 9, [0.5, 0.95] + [0.5] * 9
     assert safety(risky) < w12_loop.GUIDED_SAFE_RATE <= safety(safe)
     predictions = [(risky, 1.0, "ucuz"), (safe, 2.0, "guvenli")]
     assert w12_loop._pick_guided(predictions, set(), 1) == [(risky, 1.0)]
