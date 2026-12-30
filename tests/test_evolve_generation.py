@@ -263,9 +263,9 @@ def test_evolve_generation_full_turn_numbers_event_and_package(
     ap_def = runner_call["autopilot"]
     assert ap_def["name"] == "gen001-evolved" and ap_def["generation"] == 1
     assert ap_def["gains"]["fw_yaw_rate_kp"] == pytest.approx(0.5 * 1.08)  # w=0.8
-    # W10-CORE: tek kaynak DEFAULT_GAINS (fw_throttle_kp 0.001); eski 0.4 kopyası kalktı.
+    # Evrim tabanı varsayılan otopilottur (W12.8: fw_throttle_kp 0.0015).
     assert ap_def["gains"]["fw_throttle_kp"] == pytest.approx(
-        DEFAULT_GAINS["fw_throttle_kp"] * 1.06
+        DEFAULT_AUTOPILOT_DEF["gains"]["fw_throttle_kp"] * 1.06
     )  # w=0.6
     assert ap_def["structure"]["blocks"][-2:] == [
         "engine_out_recovery_guidance",
@@ -445,11 +445,9 @@ def test_default_autopilot_def_is_the_evolution_base() -> None:
     """Evrim tabanı: DEFAULT_AUTOPILOT_DEF kazançlarından malzeme doğrulanır."""
     assert DEFAULT_GAINS["fw_roll_rate_kp"] == pytest.approx(1.0)
     assert DEFAULT_GAINS["fw_yaw_rate_kp"] == pytest.approx(0.5)
-    # W10-CORE: DEFAULT_AUTOPILOT_DEF["gains"] = dict(DEFAULT_GAINS) — tek Gen-0 tabanı.
-    assert DEFAULT_AUTOPILOT_DEF["gains"]["fw_throttle_kp"] == pytest.approx(
-        DEFAULT_GAINS["fw_throttle_kp"]
-    )
-    assert DEFAULT_AUTOPILOT_DEF["gains"] == DEFAULT_GAINS
+    # W12.8: varsayılan = çekirdek kazanımlar + 4 ayarlı değer.
+    assert set(DEFAULT_GAINS) < set(DEFAULT_AUTOPILOT_DEF["gains"])
+    assert DEFAULT_AUTOPILOT_DEF["gains"]["fw_throttle_kp"] == pytest.approx(0.0015)
 
 
 # ------------------------------------------------- W5: tanım/kazanç birikimi

@@ -588,6 +588,9 @@ _EG_DEFAULTS: dict[str, float] = {
     "xtk_bank_limit_rad": 0.20,    # W12.6: enine-iz düzeltme yatış tavanı (rad; 0.20 = eski _XTK_BANK_LIMIT)
     "gear_up_flare_td_sink_fps": 0.0,  # W12.7: göbek inişinde flare (ft/s; 0 = kapalı/eski davranış)
     "flare_thr_sink_kp": 0.0,      # W12.7: flare'da batış fazlasına gaz desteği (gaz/(ft/s); 0 = kapalı)
+    "takeoff_vc_cap_kt": 0.0,      # W12.8: faz-0 havada hız tavanı (KCAS; 0 = kapalı/eski davranış)
+    "takeoff_vc_cap_band_kt": 40.0,  # W12.8: tavan üstünde gazın tamdan sıfıra indiği bant (kt)
+    "climb_speed_kt": 0.0,         # W12.8: faz-1 hız hedefi (KTAS; 0 = görev profili hedefi)
 }
 #: Faz → (pitch alt, pitch üst) kırpım anahtarları (W12 enerji modu).
 _EG_PHASE_CLAMP_KEYS: dict[int, tuple[str, str]] = {
@@ -2649,6 +2652,9 @@ class PX4Twin:
             speed_target = max(vc_ref, self._approach_speed_floor_kt() * KT2FPS)
         else:
             speed_target = self._phase_spd_kt[phase] * KT2FPS
+            if phase == 1 and self._eg is not None and self._eg["climb_speed_kt"] > 0.0:
+                # W12.8 tırmanış hız hedefi (opt-in; 0 → profil hedefi, bayt-eşit).
+                speed_target = self._eg["climb_speed_kt"] * KT2FPS
         cross_m = self._read_cross_m(state)
         cross_rate = self._cross_rate_update(cross_m, t) if cross_m is not None else 0.0
         psi_err_filt = self._filter("psi_err", psi_err, dt_f, _ERR_FILTER_TAU)
@@ -2993,6 +2999,26 @@ class PX4Twin:
                         _THR_MIL,
                         throttle + self._eg["flare_thr_sink_kp"] * excess_fps,
                     )
+
+        if (
+            self._eg is not None
+            and phase == 0
+            and not on_ground
+            and override_spd is None
+            and self._eg["takeoff_vc_cap_kt"] > 0.0
+        ):
+            # W12.8 kalkış hız tavanı (opt-in; 0 = kapalı → bayt-eşit).
+            # Faz 0 gaz yasası hıza bakmadan 40 sn tam askeri güçte kalıyordu:
+            # iki motorlu taban 2300 ft'te ~580 KCAS'a hızlanıp (tırmanış hedefi
+            # 350 kt) fazla enerjiyi faz 1'de sürüklemeyle yakıyordu. Tavanın
+            # üstünde gaz ``takeoff_vc_cap_band_kt`` bandında sıfıra iner.
+            band_fps = max(1.0, self._eg["takeoff_vc_cap_band_kt"]) * KT2FPS
+            over_fps = vc - self._eg["takeoff_vc_cap_kt"] * KT2FPS
+            if over_fps > 0.0:
+                throttle = min(
+                    throttle,
+                    _THR_MIL * saturation(1.0 - over_fps / band_fps, 0.0, 1.0),
+                )
 
         # Speedbrake kıskacı gaz PI'ıyla AYNI yaklaşma hızı hedefini izler
         # (W9-B4): faz 4-5'te kazancın kıskanmış/tabanlı durağan hedefi

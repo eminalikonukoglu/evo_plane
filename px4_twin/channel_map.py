@@ -338,8 +338,11 @@ _STRUCTURAL_TOKENS: tuple[str, ...] = (
 
 #: Kanala değil ikiz yasasına referans olan kazanç anahtarları (kanal sürücüsü
 #: değildir; ``fw_approach_speed_kt`` yaklaşma-hızı referansıdır, kt) — FAZLA
-#: raporu üretmez (A5 hız yasası, W4-A5).
-_REFERENCE_GAIN_KEYS: frozenset[str] = frozenset({"fw_approach_speed_kt"})
+#: raporu üretmez (A5 hız yasası, W4-A5). ``fw_flare_hddot_kp`` flare yasasının
+#: pitch hedefini sönümler; adı kanal takma adı taşımaz (W12.8).
+_REFERENCE_GAIN_KEYS: frozenset[str] = frozenset(
+    {"fw_approach_speed_kt", "fw_flare_hddot_kp"}
+)
 
 
 def _matches(token: str, channel: FcsChannel) -> bool:

@@ -41,6 +41,7 @@ from runner_jsbsim.flight import (
     LANDING_GRACE_MAX_AGL_FT,
     LANDING_GRACE_ROLLOUT_S,
     LANDING_GRACE_S,
+    LEGACY_AUTOPILOT_DEF,
     MISSION_END_S,
     SPD_TARGETS,
     _BaselineAutopilot,
@@ -727,7 +728,7 @@ def test_real_flight_wow_touchdown_grace_rollout_and_tas_speed_track(
     # LANDING_GRACE_ROLLOUT_S = 5 sn koşu tamamlanır (landing_distance_m > 0, max_g_land).
     hover = run_flight(
         copy.deepcopy(scenarios[15]),
-        copy.deepcopy(dict(DEFAULT_AUTOPILOT_DEF)),
+        copy.deepcopy(dict(LEGACY_AUTOPILOT_DEF)),
         use_twin_commands=True,
         aircraft_def=aircraft_def,
     )
@@ -755,7 +756,7 @@ def test_real_flight_wow_touchdown_grace_rollout_and_tas_speed_track(
     # ile landing_distance_m ~446,97 m, max_g_land 2,1566, td hızı 174,6 kt.
     base = run_flight(
         copy.deepcopy(scenarios[0]),
-        copy.deepcopy(dict(DEFAULT_AUTOPILOT_DEF)),
+        copy.deepcopy(dict(LEGACY_AUTOPILOT_DEF)),
         use_twin_commands=True,
         aircraft_def=aircraft_def,
     )
@@ -915,7 +916,18 @@ def test_goaround_duration_and_g_limited_pullup() -> None:
 
 
 def test_default_autopilot_def_is_derived_from_default_gains() -> None:
-    assert DEFAULT_AUTOPILOT_DEF["gains"] == DEFAULT_GAINS
+    assert LEGACY_AUTOPILOT_DEF["gains"] == DEFAULT_GAINS
+    # W12.8: varsayılan, çekirdek kazanımların üstüne 4 ayarlı değer taşır.
+    assert {
+        key: value
+        for key, value in DEFAULT_AUTOPILOT_DEF["gains"].items()
+        if DEFAULT_GAINS.get(key) != value
+    } == {
+        "fw_throttle_kp": 0.0015,
+        "fw_throttle_ki": 0.0001,
+        "fw_pitch_rate_ki": 0.06,
+        "fw_flare_hddot_kp": 0.0012,
+    }
     core = [key for key in DEFAULT_GAINS if not key.startswith("fw_flare_pitch_")]
     assert len(core) == 25
     assert len(DEFAULT_GAINS) == 29
@@ -923,7 +935,7 @@ def test_default_autopilot_def_is_derived_from_default_gains() -> None:
     assert DEFAULT_GAINS["steer_kp"] == pytest.approx(3.2)
     assert DEFAULT_GAINS["fw_throttle_kp"] == pytest.approx(0.001)
     assert validate_mapping(F16_CHANNEL_MAP, DEFAULT_AUTOPILOT_DEF) == []
-    twin = PX4Twin.from_definition(DEFAULT_AUTOPILOT_DEF)
+    twin = PX4Twin.from_definition(LEGACY_AUTOPILOT_DEF)
     assert all(twin._gain(key) == value for key, value in DEFAULT_GAINS.items())
 
 

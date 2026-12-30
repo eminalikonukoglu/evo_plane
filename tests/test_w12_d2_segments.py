@@ -124,12 +124,12 @@ def _assert_metric_types(result: dict[str, Any], kind: str) -> None:
 def test_sim_four_segments_shape_types_and_determinism() -> None:
     pytest.importorskip("jsbsim")
     from airframe.definition import default_aircraft_definition
-    from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
+    from runner_jsbsim.flight import LEGACY_AUTOPILOT_DEF
     from scenarios.mission import gen_mission_scenarios
 
     scenario = gen_mission_scenarios(1, seed=44)[0]
     aircraft_def = default_aircraft_definition().to_dict()
-    autopilot_def = copy.deepcopy(dict(DEFAULT_AUTOPILOT_DEF))
+    autopilot_def = copy.deepcopy(dict(LEGACY_AUTOPILOT_DEF))
 
     results: dict[str, dict[str, Any]] = {}
     for kind in SEGMENT_KINDS:
@@ -170,13 +170,13 @@ def test_sim_descent_m44_pin_metrics_and_wall() -> None:
     """``descent`` (faz 3→5): m44-000000, taban otopilot → ~180 kt, outcome_ok False."""
     pytest.importorskip("jsbsim")
     from airframe.definition import default_aircraft_definition
-    from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
+    from runner_jsbsim.flight import LEGACY_AUTOPILOT_DEF
     from scenarios.mission import gen_mission_scenarios
 
     scenario = gen_mission_scenarios(1, seed=44)[0]
     assert scenario["scenario_id"] == "m44-000000"
     aircraft_def = default_aircraft_definition().to_dict()
-    autopilot_def = copy.deepcopy(dict(DEFAULT_AUTOPILOT_DEF))
+    autopilot_def = copy.deepcopy(dict(LEGACY_AUTOPILOT_DEF))
 
     result = run_segment("descent", scenario, autopilot_def, aircraft_def)
     _assert_metric_types(result, "descent")

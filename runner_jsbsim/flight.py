@@ -123,6 +123,7 @@ from scenarios.mission import FULL_MISSION, MISSION_ROUTE_NM, mission_total_s
 __all__ = [
     "DEFAULT_AUTOPILOT_DEF",
     "DRIVABLE_FCS_CHANNELS",
+    "LEGACY_AUTOPILOT_DEF",
     "NEW_FAILURE_REASONS",
     "VARIANT_CACHE_ENV",
     "prepare_aircraft_variant",
@@ -605,7 +606,7 @@ _ONSET_PHASE_INDEX: dict[str, int] = {
     "landing": 4,
 }
 
-DEFAULT_AUTOPILOT_DEF: dict[str, Any] = {
+LEGACY_AUTOPILOT_DEF: dict[str, Any] = {
     "name": "gen0-baseline",
     "generation": 0,
     "family": "px4_param",
@@ -625,7 +626,44 @@ DEFAULT_AUTOPILOT_DEF: dict[str, Any] = {
         "blocks": ["position_ctrl", "attitude_ctrl", "rate_ctrl", "mixer"],
     },
 }
-#: Gen-0 varsayılan otopilot tanımı (autopilot_def sözleşmesi v1.0.0).
+#: W12.7'ye kadarki Gen-0 otopilotu (yalnız çekirdek kazanımlar). Kıyas ve eski
+#: davranış pinleri için durur; taban uçakta 100 yeni senaryoda 87/100.
+
+DEFAULT_AUTOPILOT_DEF: dict[str, Any] = {
+    **LEGACY_AUTOPILOT_DEF,
+    # W12.8: varsayılan = W12.7 sentezinin taban gövdedeki sonucu (KAPI 1 40/40,
+    # 100 yeni senaryoda 100/100). Değerler sentez başlangıcıyla aynıdır
+    # (px4_twin.synthesis._GAIN_START / _EG_START / _EG_FIXED_START ve
+    # _ROBUST_LOOP_ID; eşitlik testle korunur). Tırmanış yasası (climb_*)
+    # burada KAPALIDIR: onu her nesilde otopilot sentezi arar.
+    "gains": {
+        **DEFAULT_GAINS,
+        "fw_throttle_kp": 0.0015,
+        "fw_throttle_ki": 0.0001,
+        "fw_pitch_rate_ki": 0.06,
+        "fw_flare_hddot_kp": 0.0012,
+    },
+    "flare_authority": "twin",
+    "energy_guidance": {
+        "mode": "w12",
+        "p3_theta_min_rad": -0.20,
+        "p4_margin_lo_kt": 15.0,
+        "p4_margin_hi_kt": 15.0,
+        "sb_off_kt": 200.0,
+        "low_speed_thr_kp": 0.0,
+        "xtk_bank_limit_rad": 0.40,
+        "gear_up_flare_td_sink_fps": 1.5,
+        "flare_thr_sink_kp": 0.075,
+    },
+    "loop_structure": {
+        "pitch_vertical": "direct",
+        "pitch_rate": "pi",
+        "flare": "sink_pi_hddot",
+        "speed": "pi",
+        "low_alt_guard": False,
+    },
+}
+#: Varsayılan otopilot tanımı (autopilot_def sözleşmesi v1.0.0 + ek bloklar).
 #: ``validate_mapping(F16_CHANNEL_MAP, DEFAULT_AUTOPILOT_DEF)`` boş liste
 #: döndürür: 6 sürülebilir kanalın tümü kapsam içindedir.
 

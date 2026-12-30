@@ -189,14 +189,14 @@ def _strip_timing(result: dict[str, Any]) -> dict[str, Any]:
 def test_sim_approach_legacy_pin_and_turbulence_determinism() -> None:
     pytest.importorskip("jsbsim")
     from airframe.definition import default_aircraft_definition
-    from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
+    from runner_jsbsim.flight import LEGACY_AUTOPILOT_DEF
     from runner_jsbsim.segments import run_segment
     from scenarios.mission import gen_mission_scenarios
 
     scenario = gen_mission_scenarios(1, seed=44)[0]
     assert "turbulence" not in scenario["wind"]
     aircraft_def = default_aircraft_definition().to_dict()
-    autopilot_def = copy.deepcopy(dict(DEFAULT_AUTOPILOT_DEF))
+    autopilot_def = copy.deepcopy(dict(LEGACY_AUTOPILOT_DEF))
 
     legacy = run_segment("approach", scenario, autopilot_def, aircraft_def)
     assert legacy["ok"] is True and legacy["touchdown"] is True

@@ -2,6 +2,26 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [Unreleased] — W12.8 (2026-12-30, KAPI 1 onarımı + yakıt; sürüm yok)
+
+Ayrıntı ve ölçümler: `docs/w12_8_duzeltme_raporu.md`. Kapı eşikleri değiştirilmedi.
+
+### Changed
+- **Varsayılan otopilot** artık W12.7 sentezinin başlangıç noktasıdır (`DEFAULT_AUTOPILOT_DEF`);
+  eski tanım `LEGACY_AUTOPILOT_DEF` adıyla korunur. KAPI 1 tabanı 35/40 → **40/40**. Bu, KAPI 4
+  kıyas tabanını da güçlendirir (yaklaşık %0,7 daha az yakıt).
+- **Finalist seçimi:** güvenlik eşitliğinde önce ön eleme yakıtı, sonra objective ve indeks.
+  Ortak otopilot yüzünden objective bütün adaylarda aynıydı; seçim fiilen indeks sırasıydı.
+
+### Added
+- **Tırmanış yasası** (`takeoff_vc_cap_kt`, `takeoff_vc_cap_band_kt`, `climb_speed_kt`; 0 = kapalı):
+  sentez her gövdede 4 adayı tam görevde uçurur (20 → 60 çağrı). Havuz hız sapması +%1'i aşan aday
+  seçilmez.
+- **AeroSandbox yönlendirmesi:** nesil başına 6 ek aday; ön eleme geçmişinden öğrenilen güvenlik
+  modeli iniş riski yüksek gövdeleri geri plana atar.
+- **Başlangıç uçağı çapası:** terfi eden aday başlangıç uçağına karşı da 250 uçuşta güvenlik
+  vetosu almamalıdır.
+
 ## [Unreleased] — W12.7 (2026-12-29, KAPI 3 güvenlik onarımı; KAPI 3 seed 47 GEÇTİ: 13/20 = %65; KAPI 4 KALDI — son denetim 9002, üçüncü kez; sürüm yok)
 
 > **Durum / kapsam:** KAPI 3 seed 47 (w12-v2) `artifacts\w12_gate3_seed47_w127\w12_report.json`

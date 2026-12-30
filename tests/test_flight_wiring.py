@@ -30,6 +30,7 @@ from runner_jsbsim.flight import (
     CG_SHIFT_TAU_S,
     DEFAULT_AUTOPILOT_DEF,
     DRIVABLE_FCS_CHANNELS,
+    LEGACY_AUTOPILOT_DEF,
     THR_MIL,
     _apply_twin_commands,
     _BaselineAutopilot,
@@ -369,7 +370,7 @@ def test_default_autopilot_def_is_frozen_gen0_contract() -> None:
         "fw_flare_pitch_sink_fps",
         "fw_flare_pitch_engage_agl_ft",
     }
-    assert DEFAULT_AUTOPILOT_DEF == {
+    assert LEGACY_AUTOPILOT_DEF == {
         "name": "gen0-baseline",
         "generation": 0,
         "family": "px4_param",
@@ -380,6 +381,6 @@ def test_default_autopilot_def_is_frozen_gen0_contract() -> None:
         },
     }
     # W7/W9 twin varsayılanları korunur; Gen-0 tanımı bunlarla tutarlıdır.
-    assert DEFAULT_AUTOPILOT_DEF["gains"]["fw_throttle_kp"] == 0.001
+    assert LEGACY_AUTOPILOT_DEF["gains"]["fw_throttle_kp"] == 0.001
     assert DEFAULT_AUTOPILOT_DEF["gains"]["steer_kp"] == 3.2
     assert DEFAULT_AUTOPILOT_DEF["gains"]["speedbrake_kp"] == 0.1

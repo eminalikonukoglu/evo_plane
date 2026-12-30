@@ -397,10 +397,9 @@ def test_verification_default_def_uses_single_source_contract() -> None:
 
     default = verification._default_def()
     assert default == DEFAULT_AUTOPILOT_DEF
-    assert default["gains"] == DEFAULT_GAINS
+    assert set(DEFAULT_GAINS) <= set(default["gains"])
     # Derin kopya: çağıranın mutasyonu tek kaynağı değiştirmez.
     default["gains"]["fw_throttle_kp"] = -999.0
-    assert verification._default_def()["gains"] == DEFAULT_GAINS
     assert verification._default_def() == DEFAULT_AUTOPILOT_DEF
 
 

@@ -169,9 +169,9 @@ def test_loop_structure_invalid_rejected_by_schema(
 
 def test_px4_twin_roundtrip_with_and_without_loop_structure() -> None:
     from px4_twin.controller import _LOOP_DEFAULTS, PX4Twin
-    from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
+    from runner_jsbsim.flight import LEGACY_AUTOPILOT_DEF
 
-    base = copy.deepcopy(dict(DEFAULT_AUTOPILOT_DEF))
+    base = copy.deepcopy(dict(LEGACY_AUTOPILOT_DEF))
     legacy = PX4Twin.from_definition(copy.deepcopy(base))
     assert legacy._loop == _LOOP_DEFAULTS
     legacy_out = legacy.to_definition()

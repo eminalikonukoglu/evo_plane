@@ -41,11 +41,11 @@ from px4_twin.controller import (
     _parse_gain_schedule,
     _parse_loop_structure,
 )
-from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
+from runner_jsbsim.flight import LEGACY_AUTOPILOT_DEF
 
 
 def _base_def(**extra: Any) -> dict[str, Any]:
-    definition = copy.deepcopy(dict(DEFAULT_AUTOPILOT_DEF))
+    definition = copy.deepcopy(dict(LEGACY_AUTOPILOT_DEF))
     definition.update(extra)
     return definition
 
@@ -75,7 +75,7 @@ def _run_steps(twin: PX4Twin, states: list[dict[str, float]], dt: float = 0.01) 
     return out
 
 
-#: W12 D2 öncesi (W11) davranışın referans fixture değerleri: ``DEFAULT_AUTOPILOT_DEF``
+#: W12 D2 öncesi (W11) davranışın referans fixture değerleri: ``LEGACY_AUTOPILOT_DEF``
 #: (yeni alanlar yok) ile sabit durum dizilerinin son adım çıktıları.
 LEGACY_REFERENCE: dict[str, tuple[list[dict[str, float]], dict[str, float]]] = {
     "phase4": (
@@ -214,7 +214,8 @@ def test_parse_energy_guidance_defaults_and_invalid_fields_ignored() -> None:
     # eklendi → 35 → 37 anahtar. W12.6: tırmanış hız koruması, yerde rudder ve
     # enine-iz yatış tavanı (opt-in; varsayılanlar eski davranışı korur) → 41.
     # W12.7: göbek inişi flare'ı + flare gaz desteği (opt-in 0 = kapalı) → 43.
-    assert len(_EG_DEFAULTS) == 43
+    # W12.8: kalkış/tırmanış hız yasası (climb_*; 0 = kapalı) → 46.
+    assert len(_EG_DEFAULTS) == 46
     assert _EG_DEFAULTS["gear_up_flare_td_sink_fps"] == pytest.approx(0.0)
     assert _EG_DEFAULTS["flare_thr_sink_kp"] == pytest.approx(0.0)
     assert _EG_DEFAULTS["p5_speed_margin_kt"] == pytest.approx(20.0)

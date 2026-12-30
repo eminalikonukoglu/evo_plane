@@ -175,15 +175,23 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
 11. **Aile nişleri** — rapor/state ``niches: {"conventional": {champion, archive,
     generations}}``; D3'te yalnız ``layout="conventional"`` kabul edilir (başka
     layout açık ``ValueError``; genişletme noktası hazır).
+12. **AeroSandbox yönlendirmesi (W12.8)** — çekirdek 16 adaya ek olarak şampiyon
+    çevresinde ``guided_pool`` (48) gövde önerilir; önceki nesillerin ön eleme
+    uçuşlarından öğrenilen güvenlik modeli (``_safety_model``) yeterli bulduğu
+    gövdelerden tahmini yakıtı en düşük 6'sı ``source="guided"`` ile eklenir.
+    Tahmin yalnız uçurulacak adayı seçer; karar her zaman JSBSim uçuşudur.
+13. **Başlangıç uçağı çapası (W12.8)** — onayda terfi kararı çıkan aday aynı 250
+    senaryoda başlangıç uçağı + varsayılan otopilota karşı da güvenlik vetosu
+    almamalıdır (``confirmation["anchor"]``); alırsa ``held``.
 
 Uçuş bütçesi (nesil başına; varsayılan ``count=20``)
 -----------------------------------------------------
 ``base`` 5×20 = 100 (şampiyon 20 + 4 finalist 4×20) + **``fair_incumbent``**
 ``n_finalist × count`` = 4×20 = 80 (adil taban: şampiyon gövde + aday AP) +
 ``attribution`` 1×20 = 20 (yalnız ``airframe_only``) + ``prescreen`` ``n_ok × 12``
-(sentez-ok aday sayısı ≤ 16 → ≤ 192; W12.3: 4 → 12 senaryo) + ``confirm``
-0 / 500 / 1000 (250 → 500 çift). Nesil başına en fazla 392 (onaysız), 892
-(250 çift onaylı) ya da 1392 (500 çift onaylı) planlı uçuş; gerçek uçuş =
+(sentez-ok aday sayısı ≤ 22 → ≤ 264; W12.3: 4 → 12 senaryo) + ``confirm``
+0 / 500 / 1000 (250 → 500 çift; terfi kararında + 250 çapa). Nesil başına en
+fazla 464 (onaysız) ya da 1714 (500 çift + çapa) planlı uçuş; gerçek uçuş =
 planlanan. ``flight_budget_breakdown``
 beş kalemi taşır (``base, fair_incumbent, attribution, prescreen, confirm``);
 eski state'lerde eksik alanlar (``prescreen`` / ``fair_incumbent``) 0 okunur.
@@ -223,7 +231,7 @@ Determinizm, durum ve resume
 * ``<root>/w12_state.json`` (atomik: ``run_guard.write_json_or_raise``; her nesil
   sonunda + hata sonrası): ``schema="w12_state/1"``, ``strategy="w12"``,
   ``score_version="w12-v2"``, ``params`` (n_generations, count, base_seed,
-  max_minutes, layout, cruise_speedup), ``next_generation``, ``cma`` (mean,
+  max_minutes, layout, cruise_speedup, guided_pool), ``next_generation``, ``cma`` (mean,
   sigma, C, pc, ps, generation), ``archive``, ``champion``, ``champion_history``,
   ``generations``, ``errors``, ``flights_total``, ``flight_budget`` (+ kırılım),
   ``seen_aircraft_fps``, ``distinct_airframes_flown``, güvenlik sayaçları,
@@ -234,8 +242,8 @@ Determinizm, durum ve resume
   ``flight_budget``, ``elapsed_s``, ``stopped_reason``, ``generations``, ...).
 * ``<root>/w12_events.jsonl``: ``gen_started``, ``candidate_screened``,
   ``candidates_synthesized``, ``candidates_prescreened``, ``finalists_flown``,
-  ``confirm_started``, ``confirm_done``, ``promotion``/``held``,
-  ``gen_completed``, ``stopped`` — her kayıtta ``score_version`` +
+  ``guided_sampled``, ``confirm_started``, ``confirm_done``, ``confirm_anchor``,
+  ``promotion``/``held``, ``gen_completed``, ``stopped`` — her kayıtta ``score_version`` +
   ``strategy="w12"``.
 * ``resume=True``: state yoksa/bozuksa açık hata; state parametreleri çağrı
   argümanlarına üstündür; terminal durumda (``completed`` / ``base_failed``)
@@ -261,7 +269,7 @@ import os
 import random
 import statistics
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -277,6 +285,7 @@ from orchestrator.selection import (
     evaluate_safety,
     second_highest,
 )
+from orchestrator.selection_w12 import MAX_TD_SPEED_ERROR_KT
 from orchestrator.selection_w12 import row_fuel_per_nm as _row_fuel_per_nm
 from orchestrator.state import append_event
 from orchestrator.w12_cma import CMA_DIM, CMA_SIGMA0, W12CmaEs
@@ -298,6 +307,8 @@ __all__ = [
     "ELITE_MUTATION_SIGMA",
     "EVAL_SEED_OFFSET_STRIDE",
     "FINALISTS",
+    "GUIDED_CANDIDATES",
+    "GUIDED_POOL",
     "JITTER_SIGMA",
     "MAX_STEP",
     "PRESCREEN_POOL_SIZE",
@@ -375,6 +386,24 @@ STOP_BASE_FAILED: str = "base_failed"
 # ------------------------------------------------------------ aday akışı sabitleri
 
 CANDIDATES_PER_GENERATION: int = 16
+#: Çekirdek aday sayısı (CMA + arşiv + çeşitlilik); yönlendirilmiş adaylar eklenir.
+GUIDED_CANDIDATES: int = 6
+GUIDED_POOL: int = 48
+GUIDED_SIGMA: float = 0.20
+GUIDED_REFINE_SIGMA: float = 0.08
+GUIDED_MIN_DISTANCE: float = 0.10
+GUIDED_WORKERS_MAX: int = 8
+GUIDED_SAFE_MIN_HISTORY: int = 16
+GUIDED_SAFE_RATE: float = 0.95
+GUIDED_SAFE_RIDGE: float = 0.3
+#: W12.8 AeroSandbox yönlendirmesi: şampiyon çevresinde ``GUIDED_POOL`` gövde
+#: önerilir, tahmini seyir yakıtı en düşük ``GUIDED_CANDIDATES`` aday nesle
+#: katılır. Tahmin yalnız kimin uçurulacağını seçer; terfi kararı JSBSim'indir.
+#: AeroSandbox seyri bilir, inişi bilmez: düşük sürtünmeli küçük kanat pistte
+#: süzülür. Bu yüzden önceki nesillerin ön eleme uçuşlarından doğrusal bir tam
+#: başarı tahmini öğrenilir (``_safety_model``); ``GUIDED_SAFE_RATE`` altı
+#: gövdeler ancak yeterli güvenli aday yoksa seçilir. Geçmiş
+#: ``GUIDED_SAFE_MIN_HISTORY`` adaydan azsa tarama dar tutulur.
 CMA_CANDIDATES: int = 8
 ARCHIVE_CANDIDATES: int = 4
 DIVERSITY_CANDIDATES: int = 4
@@ -390,6 +419,7 @@ MAX_STEP: float = 0.10
 SOURCE_CMA: str = "cma"
 SOURCE_ARCHIVE: str = "archive"
 SOURCE_DIVERSITY: str = "diversity"
+SOURCE_GUIDED: str = "guided"
 
 STAGE_FLOWN: str = "flown"
 STAGE_FLIGHT_ERROR: str = "flight_error"
@@ -1011,6 +1041,146 @@ def _sample_candidate_genomes(
     return specs
 
 
+# ------------------------------------------------------- AeroSandbox yönlendirmesi
+
+
+def _guided_predict(
+    task: tuple[dict[str, Any], list[float]],
+) -> tuple[list[float], float | None, str | None]:
+    """Süreç havuzu işçisi: ``x`` → (x, tahmini seyir yakıtı kg/nm, parmak izi)."""
+    parent_def, x = task
+    from airframe.codesign import propose_airframe
+
+    try:
+        result = propose_airframe(parent_def, genes=decode_x(x), max_step=MAX_STEP)
+    except Exception:  # noqa: BLE001 — çözülemeyen aday elenir
+        return x, None, None
+    aircraft_def = result.get("aircraft_def")
+    if not result.get("ok") or not isinstance(aircraft_def, dict):
+        return x, None, None
+    fuel = _finite((result.get("predicted") or {}).get("fuel_per_nm_kg"))
+    return x, fuel, aircraft_fingerprint(aircraft_def)
+
+
+def _safety_model(
+    history: Sequence[tuple[Sequence[float], float]],
+) -> Callable[[Sequence[float]], float] | None:
+    """Ön eleme geçmişinden ``x`` → tahmini tam başarı oranı (ridge; azsa ``None``)."""
+    if len(history) < GUIDED_SAFE_MIN_HISTORY:
+        return None
+    features = np.asarray([[1.0, *x] for x, _ in history], dtype=float)
+    features[:, 1:] -= 0.5
+    rates = np.asarray([rate for _, rate in history], dtype=float)
+    penalty = GUIDED_SAFE_RIDGE * np.eye(features.shape[1])
+    penalty[0, 0] = 0.0
+    weights = np.linalg.solve(features.T @ features + penalty, features.T @ rates)
+
+    def predict(x: Sequence[float]) -> float:
+        return float(weights[0] + (np.asarray(x, dtype=float) - 0.5) @ weights[1:])
+
+    return predict
+
+
+def _prescreen_history(
+    generations: Iterable[Mapping[str, Any]],
+) -> list[tuple[list[float], float]]:
+    """Kayıtlı nesillerdeki uçmuş adaylar: (``x``, ön eleme tam başarı oranı)."""
+    history: list[tuple[list[float], float]] = []
+    for record in generations:
+        for candidate in record.get("candidates") or []:
+            prescreen = candidate.get("prescreen") or {}
+            if prescreen.get("flights") and candidate.get("x"):
+                history.append(
+                    ([float(v) for v in candidate["x"]], float(prescreen["full_rate"]))
+                )
+    return history
+
+
+def _pick_guided(
+    predictions: Sequence[tuple[list[float], float | None, str | None]],
+    seen: set[str],
+    count: int,
+    safety: Callable[[Sequence[float]], float] | None = None,
+) -> list[tuple[list[float], float]]:
+    """Güvenli görünenlerden tahmini yakıtı en düşük, farklı ve yeni ``count`` genom."""
+
+    def rank(item: tuple[list[float], float | None, str | None]) -> tuple[Any, ...]:
+        rate = GUIDED_SAFE_RATE if safety is None else safety(item[0])
+        if rate >= GUIDED_SAFE_RATE:
+            return (0, item[1], item[0])
+        return (1, -rate, item[0])
+
+    chosen: list[tuple[list[float], float]] = []
+    used = set(seen)
+    usable = [item for item in predictions if item[1] is not None and item[2]]
+    for x, fuel, fingerprint in sorted(usable, key=rank):
+        if fingerprint in used:
+            continue
+        vector = np.asarray(x, dtype=float)
+        if (
+            _min_distance(vector, [np.asarray(other, dtype=float) for other, _ in chosen])
+            < GUIDED_MIN_DISTANCE
+        ):
+            continue
+        used.add(str(fingerprint))
+        chosen.append((list(x), float(fuel)))
+        if len(chosen) >= count:
+            break
+    return chosen
+
+
+def _guided_genomes(
+    champion_def: Mapping[str, Any],
+    seen: set[str],
+    seed: int,
+    *,
+    pool_size: int,
+    workers: int,
+    history: Sequence[tuple[Sequence[float], float]] = (),
+    map_fn: Callable[..., Any] | None = None,
+) -> list[tuple[list[float], float]]:
+    """Şampiyon çevresini AeroSandbox tahminiyle tarar (2 tur; tohumla deterministik).
+
+    Birinci tur ``pool_size``'ın üçte ikisini ``GUIDED_SIGMA`` ile dağıtır,
+    ikinci tur kalanını en iyi 4 tahminin çevresinde ``GUIDED_REFINE_SIGMA`` ile
+    sıkılaştırır. ``history`` (``_prescreen_history``) güvenlik modelini besler;
+    model yoksa birinci tur da ``GUIDED_REFINE_SIGMA`` kullanır. ``map_fn`` verilirse süreç havuzu açılmaz (test).
+    """
+    rng = random.Random(seed)
+    parent = copy.deepcopy(dict(champion_def))
+    center = np.asarray(encode_genes(genes_from_definition(parent)), dtype=float)
+
+    def around(point: np.ndarray, sigma: float) -> list[float]:
+        noise = np.asarray([rng.gauss(0.0, sigma) for _ in range(CMA_DIM)])
+        return [float(value) for value in np.clip(point + noise, 0.0, 1.0)]
+
+    safety = _safety_model(history)
+    first_sigma = GUIDED_REFINE_SIGMA if safety is None else GUIDED_SIGMA
+
+    def scan(mapper: Callable[..., Any]) -> list[tuple[list[float], float]]:
+        first = max(1, (2 * pool_size) // 3)
+        tasks = [(parent, around(center, first_sigma)) for _ in range(first)]
+        predictions = list(mapper(_guided_predict, tasks))
+        best = _pick_guided(predictions, seen, 4, safety)
+        if best:
+            tasks = [
+                (
+                    parent,
+                    around(np.asarray(best[i % len(best)][0]), GUIDED_REFINE_SIGMA),
+                )
+                for i in range(pool_size - first)
+            ]
+            predictions += list(mapper(_guided_predict, tasks))
+        return _pick_guided(predictions, seen, GUIDED_CANDIDATES, safety)
+
+    if map_fn is not None:
+        return scan(map_fn)
+    from concurrent.futures import ProcessPoolExecutor
+
+    with ProcessPoolExecutor(max(1, min(workers, GUIDED_WORKERS_MAX))) as pool:
+        return scan(pool.map)
+
+
 # ------------------------------------------------------- öneri / ekran / sentez
 
 
@@ -1394,7 +1564,9 @@ def _prescreen_record(
     ``touchdown_count`` = temas eden (no-touchdown OLMAYAN) satır sayısı;
     ``touchdown_ratio = touchdown_count / expected_scenarios`` (expected=0 →
     0.0); ``full_rate = full / expected_scenarios`` (boş/eksik satır full
-    sayılmaz, touchdown sayılmaz); ``error`` satır sayısı beklenenden azsa
+    sayılmaz, touchdown sayılmaz); ``fuel_route_kg_mean`` temas eden uçuşların
+    ortalama sabit rota yakıtı ve ``td_speed_error_abs_median_kt`` medyan mutlak
+    temas hızı hatası (W12.8 finalist sırası); ``error`` satır sayısı beklenenden azsa
     ``"eksik_satir: x/y"``. ``infra_failure`` satırlar hiçbir sayaca girmez.
     """
     raw_rows = [row for row in (rows or []) if isinstance(row, Mapping)]
@@ -1406,6 +1578,8 @@ def _prescreen_record(
     goaround_count = 0
     touchdown_count = 0
     present_ids: list[str] = []
+    fuels: list[float] = []
+    td_errors: list[float] = []
     for row in raw_rows:
         scenario_id = row.get("scenario_id")
         if scenario_id is not None and str(scenario_id) not in present_ids:
@@ -1425,6 +1599,12 @@ def _prescreen_record(
             no_touchdown_count += 1
         else:
             touchdown_count += 1
+            fuel = _finite(row.get("fuel_route_kg"))
+            if fuel is not None:
+                fuels.append(fuel)
+            td_error = _finite(row.get("td_speed_error_kt"))
+            if td_error is not None:
+                td_errors.append(abs(td_error))
         if _row_is_goaround(row):
             goaround_count += 1
     flights = len(raw_rows)
@@ -1445,6 +1625,12 @@ def _prescreen_record(
         "goaround_count": int(goaround_count),
         "touchdown_count": int(touchdown_count),
         "touchdown_ratio": float(touchdown_ratio),
+        "fuel_route_kg_mean": (
+            float(sum(fuels) / len(fuels)) if fuels else None
+        ),
+        "td_speed_error_abs_median_kt": (
+            float(np.median(td_errors)) if td_errors else None
+        ),
         "full_rate": float(min(1.0, float(full) / float(expected))),
         "scenario_ids": present_ids,
         "scenarios_expected": int(expected),
@@ -1589,8 +1775,15 @@ def _prescreen_candidates(
 
 def _prescreen_sort_key(
     candidate: Mapping[str, Any],
-) -> tuple[int, int, int, int, int, float, int]:
-    """Finalist sırası (W12.3 iniş uyumlu seçim): iniş kanıtı önce, objective sonra.
+) -> tuple[int, int, int, int, int, int, float, float, int]:
+    """Finalist sırası: güvenlik kanıtı önce, sonra YAKIT (W12.8), sonra objective.
+
+    W12.8: W12.2'den beri bütün adaylar aynı otopilotu paylaştığı için
+    ``objective_selected`` hepsinde aynıydı; güvenlikte eşit adayları fiilen
+    indeks sırası seçiyordu ve yakıt finalist seçimine hiç girmiyordu. Güvenlik
+    alanlarından sonra ``fuel_route_kg_mean`` (aynı 12 senaryo) belirler. Terfi
+    kuralının temas hızı sınırını (``MAX_TD_SPEED_ERROR_KT``) ön elemede aşan
+    aday, sert inişten sonra ve ``full``'dan önce geriye düşer.
 
     Sıra: (1) prescreen'de satırı olanlar önce — satırsız/hatalı aday **en
     sona**; (2) ``crash_count`` artan; (3) ``no_touchdown_count`` artan (temas
@@ -1621,12 +1814,16 @@ def _prescreen_sort_key(
         objective = _finite(synthesis.get("objective_stage1"))
     if objective is None:
         objective = math.inf
+    td_error = _finite(prescreen.get("td_speed_error_abs_median_kt"))
+    fuel = _finite(prescreen.get("fuel_route_kg_mean"))
     return (
         no_rows,
         crash_count,
         no_touchdown_count,
         hard_landing_count,
+        1 if td_error is not None and td_error > MAX_TD_SPEED_ERROR_KT else 0,
         -full,
+        math.inf if fuel is None else float(fuel),
         float(objective),
         int(candidate["index"]),
     )
@@ -1717,9 +1914,11 @@ def _objective_norm_ranks(
     ``objective_stage1``) taşıyan adaylar sıralanır; ``n == 1`` → 0.0; eşitlikte
     aday indeksi sırası. Dönüş: ``({aday_index: obj_norm}, sıralı_objective'ler)``
     (ikinci öğe sentezi başarısız ama objective'i olan adayların konum
-    normalizasyonu için kullanılır).
+    normalizasyonu için kullanılır). W12.8: objective'i eşit adayların sırasını
+    ön eleme yakıtı (``fuel_route_kg_mean``) belirler; ortak otopilotta objective
+    hep eşit olduğundan CMA-ES'e giden sıra eskiden yalnız indeks gürültüsüydü.
     """
-    pairs: list[tuple[float, int]] = []
+    pairs: list[tuple[float, float, int]] = []
     for candidate in candidates:
         synthesis = candidate.get("synthesis")
         if not isinstance(synthesis, Mapping) or not synthesis.get("ok"):
@@ -1729,14 +1928,26 @@ def _objective_norm_ranks(
             objective = _finite(synthesis.get("objective_stage1"))
         if objective is None:
             continue
-        pairs.append((float(objective), int(candidate["index"])))
+        prescreen = candidate.get("prescreen")
+        fuel = (
+            _finite(prescreen.get("fuel_route_kg_mean"))
+            if isinstance(prescreen, Mapping)
+            else None
+        )
+        pairs.append(
+            (
+                float(objective),
+                math.inf if fuel is None else float(fuel),
+                int(candidate["index"]),
+            )
+        )
     pairs.sort()
     count = len(pairs)
     norms = {
         index: (0.0 if count <= 1 else float(rank) / float(count - 1))
-        for rank, (_objective, index) in enumerate(pairs)
+        for rank, (_objective, _fuel, index) in enumerate(pairs)
     }
-    return norms, [objective for objective, _index in pairs]
+    return norms, [objective for objective, _fuel, _index in pairs]
 
 
 def _candidate_fitness(
@@ -1853,6 +2064,7 @@ class _W12Loop:
         synthesize_fn: Callable[..., dict] | None,
         run_fn: Callable[..., dict] | None,
         prescreen_fn: Callable[..., dict[str, list[dict[str, Any]]]] | None = None,
+        guided_pool: int = 0,
         resume: bool,
     ) -> None:
         self.root = Path(root)
@@ -1867,6 +2079,7 @@ class _W12Loop:
         self.workers = int(workers)
         self.synth_workers = int(synth_workers)
         self.cruise_speedup = float(cruise_speedup)
+        self.guided_pool = int(guided_pool)
         self._propose_fn_arg = propose_fn
         self._screen_fn_arg = screen_fn
         self.synthesize_fn = synthesize_fn
@@ -1917,6 +2130,7 @@ class _W12Loop:
             "max_minutes": float(self.max_minutes),
             "layout": str(self.layout),
             "cruise_speedup": float(self.cruise_speedup),
+            "guided_pool": int(self.guided_pool),
         }
 
     def _init_fresh(self) -> None:
@@ -2028,6 +2242,7 @@ class _W12Loop:
             self.max_minutes = float(params["max_minutes"])
             self.layout = str(params["layout"])
             self.cruise_speedup = float(params.get("cruise_speedup", 1.0))
+            self.guided_pool = int(params.get("guided_pool", 0))
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"w12_state.json params alanları geçersiz: {exc}") from exc
         if self.layout != W12_LAYOUT:
@@ -2743,6 +2958,58 @@ class _W12Loop:
         else:
             reason = f"onay havuzu koşulamadı: {pool1.get('error')}"
         promoted = decision_raw == DECISION_PROMOTED
+        anchor: dict[str, Any] | None = None
+        if promoted:
+            # W12.8 çapa: KAPI 4 şampiyonu BAŞLANGIÇ uçağıyla kıyaslar; önceki
+            # şampiyona göre küçük sapmalar nesiller boyunca birikebilir. Aday
+            # aynı 250 senaryoda taban gövde + varsayılan otopilota karşı da
+            # güvenlik vetosu almamalıdır.
+            self.flight_budget += W12_CONFIRM_PAIRS
+            self.budget_breakdown["confirm"] += W12_CONFIRM_PAIRS
+            anchor_run = self._run_config(
+                stage="confirm250_anchor",
+                config_id=f"{candidate_id}-confirm250-anchor",
+                out_root=gen_dir / "confirm" / "r1" / "anchor",
+                generation=generation,
+                seed=int(confirm_seed),
+                count=W12_CONFIRM_PAIRS,
+                scenarios=gen_mission_scenarios(W12_CONFIRM_PAIRS, int(confirm_seed)),
+                aircraft_def=_default_base_aircraft_def(),
+                autopilot_def=_default_autopilot_def(),
+            )
+            if anchor_run["ok"]:
+                flights += len(anchor_run["rows"])
+                self.flights_total += len(anchor_run["rows"])
+                anchor = _summarize_result(
+                    evaluate_promotion(pool1["candidate_rows"], list(anchor_run["rows"]))
+                )
+                promoted = not anchor["veto_reasons"]
+                if not promoted:
+                    reason = "başlangıç uçağına göre güvenlik vetosu → held: " + ", ".join(
+                        anchor["veto_reasons"]
+                    )
+                self._emit(
+                    "confirm_anchor",
+                    {
+                        "generation": f"{generation:03d}",
+                        "candidate_id": candidate_id,
+                        "seed": str(confirm_seed),
+                        "fuel_rel_delta": anchor.get("fuel_rel_delta"),
+                        "n_pairs": anchor.get("n_pairs"),
+                        "veto_reasons": ",".join(anchor["veto_reasons"]) or "-",
+                    },
+                )
+            else:
+                promoted = False
+                reason = f"başlangıç uçağı kıyası koşulamadı: {anchor_run.get('error')}"
+                self.errors.append(
+                    {
+                        "generation": int(generation),
+                        "stage": "confirm_anchor",
+                        "config": candidate_id,
+                        "error": str(anchor_run.get("error")),
+                    }
+                )
         final_decision = DECISION_PROMOTED if promoted else DECISION_HELD
         if not reason:
             if decision_raw == DECISION_NEED_MORE:
@@ -2758,6 +3025,7 @@ class _W12Loop:
             "baseline": "fair_incumbent_same_autopilot",
             "pools": pools,
             "final": final_summary,
+            "anchor": anchor,
             "decision": final_decision,
             "raw_decision": decision_raw,
             "flights": int(flights),
@@ -2817,6 +3085,47 @@ class _W12Loop:
         seen_list = list(self.seen_aircraft_fps)
         seen_set = set(seen_list)
         candidates: list[dict[str, Any]] = []
+        if self.guided_pool > 0:
+            t_phase = time.perf_counter()
+            try:
+                guided = _guided_genomes(
+                    champ_def,
+                    seen_set,
+                    derive_seed(self.base_seed, generation, "guided"),
+                    pool_size=self.guided_pool,
+                    workers=self.workers,
+                    history=_prescreen_history(self.generations),
+                )
+            except Exception as exc:  # noqa: BLE001 — çekirdek 16 adayla sürer, kayda girer
+                guided = []
+                self.errors.append(
+                    {
+                        "generation": int(generation),
+                        "stage": "guided",
+                        "config": "-",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+            for x, fuel in guided:
+                specs.append(
+                    {
+                        "index": len(specs),
+                        "source": SOURCE_GUIDED,
+                        "x": x,
+                        "genes": decode_x(x),
+                        "predicted_fuel_per_nm_kg": fuel,
+                    }
+                )
+            timings["guided_s"] = time.perf_counter() - t_phase
+            self._emit(
+                "guided_sampled",
+                {
+                    "generation": f"{generation:03d}",
+                    "pool": str(self.guided_pool),
+                    "selected": str(len(guided)),
+                    "wall_s": f"{timings['guided_s']:.2f}",
+                },
+            )
 
         for spec in specs:
             index = int(spec["index"])
@@ -2832,6 +3141,7 @@ class _W12Loop:
                 "jitter_applied": False,
                 "parent_fingerprint": spec.get("parent_fingerprint"),
                 "archive_fill": spec.get("archive_fill"),
+                "predicted_fuel_per_nm_kg": spec.get("predicted_fuel_per_nm_kg"),
                 "stage": "",
                 "autopilot_source": None,
                 "is_finalist": False,
@@ -3891,6 +4201,7 @@ def _candidate_record(candidate: Mapping[str, Any]) -> dict[str, Any]:
         "jitter_applied": bool(candidate.get("jitter_applied", False)),
         "fingerprint": candidate.get("fingerprint"),
         "empty_kg": candidate.get("empty_kg"),
+        "predicted_fuel_per_nm_kg": candidate.get("predicted_fuel_per_nm_kg"),
         "propose": candidate.get("propose"),
         "screen": candidate.get("screen"),
         "synthesis": candidate.get("synthesis"),
@@ -3929,6 +4240,7 @@ def _generation_counts(
         "cma": sum(1 for item in candidates if item["source"] == SOURCE_CMA),
         "archive": sum(1 for item in candidates if item["source"] == SOURCE_ARCHIVE),
         "diversity": sum(1 for item in candidates if item["source"] == SOURCE_DIVERSITY),
+        "guided": sum(1 for item in candidates if item["source"] == SOURCE_GUIDED),
         "propose_failed": stage_counts.get(STAGE_PROPOSE_FAILED, 0),
         "duplicate_fingerprint": stage_counts.get(STAGE_DUPLICATE, 0),
         "screen_failed": stage_counts.get(STAGE_SCREEN_FAILED, 0),
@@ -4019,6 +4331,7 @@ def run_w12_generations(
     synthesize_fn: Callable[..., dict] | None = None,
     run_fn: Callable[..., dict] | None = None,
     prescreen_fn: Callable[..., dict[str, list[dict[str, Any]]]] | None = None,
+    guided_pool: int | None = None,
 ) -> dict[str, Any]:
     """W12 evrim döngüsünü yürütür ve KAPI 3 raporunu döndürür (``w12-v2``).
 
@@ -4068,6 +4381,10 @@ def run_w12_generations(
             ``multiprocessing.Pool`` + JSBSim uçuşları açılmaz. Varsayılan
             ``_prescreen_candidates`` (``worker_entry`` ile tam görev slim
             uçuşları; işçi sayısı = ``workers``).
+
+        guided_pool: AeroSandbox yönlendirmesinin öneri havuzu (W12.8; 0 kapalı).
+            ``None`` → ``GUIDED_POOL``; ``propose_fn`` enjekte edilmişse 0.
+            ``resume``'da state'teki değer geçerlidir.
 
     Returns:
         Rapor sözlüğü (``w12_report.json`` ile aynı): ``strategy="w12"``,
@@ -4139,6 +4456,10 @@ def run_w12_generations(
             f"w12 stratejisinde yalnız {W12_LAYOUT!r} aile (layout) desteklenir; "
             f"gelen: {layout!r} (diğer aileler D3 kapsamı dışı)"
         )
+    if guided_pool is None:
+        guided_pool = GUIDED_POOL if propose_fn is None else 0
+    if isinstance(guided_pool, bool) or not isinstance(guided_pool, int) or guided_pool < 0:
+        raise ValueError(f"guided_pool negatif olmayan tamsayı olmalı: {guided_pool!r}")
     workers_value = resolve_workers(workers)
     synth_value = resolve_synth_workers(synth_workers)
     loop = _W12Loop(
@@ -4156,6 +4477,7 @@ def run_w12_generations(
         synthesize_fn=synthesize_fn,
         run_fn=run_fn,
         prescreen_fn=prescreen_fn,
+        guided_pool=guided_pool,
         resume=False,
     )
     loop._save_state()

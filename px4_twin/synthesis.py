@@ -178,6 +178,7 @@ import copy
 import math
 import os
 import random
+import statistics
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
@@ -191,6 +192,7 @@ from px4_twin.controller import (
 )
 
 __all__ = [
+    "CLIMB_PARAMS",
     "DEFAULT_WEIGHTS",
     "ENERGY_PARAMS",
     "FLIGHT_CALL_BUDGET",
@@ -340,6 +342,38 @@ _EG_FIXED_START: dict[str, float] = {
     "gear_up_flare_td_sink_fps": 1.5,
     "flare_thr_sink_kp": 0.075,
 }
+
+
+#: W12.8 tırmanış yasası adayları (``takeoff_vc_cap_kt`` KCAS, ``climb_speed_kt``
+#: KTAS). Parametre araması kapalıyken de (``_PARAM_SEARCH_ENABLED=False``) her
+#: sentezde tam görev havuzunda uçurulur; yalnız amacı düşüren aday seçilir.
+#: Neden güvenli: yalnız faz 0-1 gazını etkiler, W12.7'de aday gövde inişini
+#: bozan alçalma/flare parametrelerine dokunmaz. Neden gerekli: eski yasa
+#: kalkışta 40 sn tam askeri güçte kalıp ~580 KCAS'a hızlanıyor, sonra profil
+#: 350 kt'yi KTAS sanıp irtifada yavaş tırmanıyordu (profil alçakta IAS verir).
+#: Profil hızından sapma sınırlıdır: havuz medyanı ``speed_track_rms_kt``, yasa
+#: kapalı uçuşa göre en çok ``_CLIMB_SPEED_RMS_TOLERANCE`` artabilir. Güvenlik
+#: vetosu (``hiz_takibi_yetersiz``) +%10'dur; düşük sürtünmeli gövde bunun
+#: %5-7'sini tek başına harcar, bu yüzden yasaya küçük pay bırakılır.
+CLIMB_PARAMS: tuple[str, ...] = ("takeoff_vc_cap_kt", "climb_speed_kt")
+_CLIMB_SPEED_RMS_TOLERANCE: float = 0.01
+_CLIMB_LAW_CANDIDATES: tuple[tuple[float, float], ...] = (
+    (250.0, 365.0),
+    (250.0, 375.0),
+    (250.0, 385.0),
+    (250.0, 395.0),
+)
+
+
+def _pool_speed_rms(evaluation: Mapping[str, Any]) -> float | None:
+    """Havuz uçuşlarının medyan ``speed_track_rms_kt`` değeri (yoksa ``None``)."""
+    values = [
+        float(value)
+        for flight in evaluation["flights"].values()
+        if isinstance(value := flight.get("speed_track_rms_kt"), (int, float))
+        and math.isfinite(value)
+    ]
+    return float(statistics.median(values)) if values else None
 
 
 def _start_eg() -> dict[str, float]:
@@ -1631,6 +1665,41 @@ def _search_stage1(
             break
         try_move(kind, key, 0.5)
 
+    # ---- 3. tırmanış yasası (W12.8; seçilen yapı ve parametreler üzerinde) ----
+    climb_law: dict[str, float] = {
+        key: float(_EG_DEFAULTS[key]) for key in CLIMB_PARAMS
+    }
+    climb_records: list[dict[str, Any]] = []
+    base_speed_rms = _pool_speed_rms(best_eval)
+    for values in _CLIMB_LAW_CANDIDATES:
+        if evaluator.calls + per_move > call_limit:
+            break
+        law = dict(zip(CLIMB_PARAMS, values, strict=True))
+        result = evaluator.evaluate(
+            dict(best_gains), {**best_eg, **law}, loop_structure=selected_structure
+        )
+        speed_rms = _pool_speed_rms(result)
+        speed_ok = (
+            speed_rms is not None
+            and base_speed_rms is not None
+            and speed_rms <= base_speed_rms * (1.0 + _CLIMB_SPEED_RMS_TOLERANCE)
+        )
+        accepted = speed_ok and _better(result["objective"], best_eval["objective"])
+        climb_records.append(
+            {
+                **law,
+                "objective": float(result["objective"]),
+                "full_successes": int(result["full_successes"]),
+                "speed_track_rms_kt": speed_rms,
+                "speed_ok": bool(speed_ok),
+                "accepted": bool(accepted),
+            }
+        )
+        if accepted:
+            climb_law = law
+            best_eval = result
+    best_eg = {**best_eg, **climb_law}
+
     full_eg: dict[str, Any] = {"mode": "w12"}
     full_eg.update({key: float(value) for key, value in _EG_DEFAULTS.items()})
     for key in _EG_DEFAULTS:
@@ -1647,6 +1716,11 @@ def _search_stage1(
         "loop_gains": loop_gains_final,
         "energy_guidance": full_eg,
         "active_energy_guidance": {key: float(best_eg[key]) for key in ENERGY_PARAMS},
+        "climb_law": {
+            "selected": dict(climb_law),
+            "base_speed_track_rms_kt": base_speed_rms,
+            "candidates": climb_records,
+        },
         "base_energy_guidance": start_eg,
         "base_gains": {key: float(start_gains[key]) for key in STRUCTURED_PARAMS},
         "base_loop_gains": {
@@ -3015,6 +3089,7 @@ def synthesize_autopilot(
                         {
                             **stage1_raw["active_energy_guidance"],
                             **_EG_FIXED_START,
+                            **stage1_raw["climb_law"]["selected"],
                         },
                         loop_structure=stage1_structure,
                     )
@@ -3085,6 +3160,7 @@ def synthesize_autopilot(
             "energy_guidance": copy.deepcopy(stage1_eg_full),
             "active_energy_guidance": dict(stage1_raw["active_energy_guidance"]),
             "base_energy_guidance": dict(stage1_raw["base_energy_guidance"]),
+            "climb_law": copy.deepcopy(stage1_raw["climb_law"]),
             "loop_structure": copy.deepcopy(stage1_structure),
             "loop_structure_id": str(stage1_raw["loop_structure_id"]),
             "loop_search": copy.deepcopy(stage1_raw["loop_search"]),
