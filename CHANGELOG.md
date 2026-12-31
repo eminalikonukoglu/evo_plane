@@ -2,7 +2,7 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
-## [Unreleased] — W12.11 (2026-12-31, hız payı ve son yaklaşma; sürüm yok)
+## [Unreleased] — W12.11 (2026-12-31, hız payı ve son yaklaşma; KAPI 4 GEÇTİ: 4/4 şart, yakıt −%15,5; sürüm yok)
 
 Ayrıntı ve ölçümler: `docs/w12_11_duzeltme_raporu.md`. Kapı eşikleri ve güvenlik kuralları değiştirilmedi.
 

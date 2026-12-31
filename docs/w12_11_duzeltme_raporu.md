@@ -65,4 +65,36 @@ kullanıcı kararı bekliyor.
 | KAPI 1 taban, sentezlenmiş otopilot | **40/40** (eşik 38) |
 | KAPI 1 süreklilik, simetri, statik itki | 20/20 ve 20/20; %0; 151,98 kN (beklenen 152,00) |
 
-Yeni kod henüz bir evrim koşusunda sınanmadı; sıradaki adım kısa KAPI 3'ün tekrarıdır.
+## 7. Evrim koşuları ve son sınav (2026-12-31, kod `9bbd658`)
+
+| Koşu | Güvenli finalist | Terfi | Uçuş yasası kabulü | Şampiyon yakıtı (onay havuzu, başlangıç uçağına göre) |
+|---|---|---|---|---|
+| KAPI 3, tohum 47, 5 nesil | 20/20 | 3 | 0/5 | −%9,5 |
+| Uzun, tohum 43, 20 nesil | 78/80 | 7 | 2/20 | −%15,9 |
+| Uzun, tohum 44, 20 nesil | 71/80 | 4 (sonuncusu 5. nesilde) | 0/20 | −%15,3 |
+
+Üç koşuda da altyapı hatası 0.
+
+**KAPI 4 GEÇTİ (4/4 şart).** Denetim tohumu 9004, 100 senaryo, bir kez koşuldu:
+
+| Uçak | Tam başarı | Kaza | Sert iniş | En yüksek 2. iniş G (sınır 3,0) | Yakıt (kg/nm medyan) |
+|---|---|---|---|---|---|
+| başlangıç uçağı | 99/100 | 0 | 0 | 2,47 | 3,816 |
+| şampiyon (tohum 43) | 99/100 | 0 | 1 (3,02 G) | **2,96** | 3,268 |
+| şampiyon gövde + eski otopilot | 99/100 | 0 | 1 (3,00 G) | 2,53 | 3,312 |
+| ikinci şampiyon (tohum 44) | 100/100 | 0 | 0 | 2,76 | 3,261 |
+
+- Yakıt −%15,5 (şart −%5); ham uçuşlardan ayrı sayım: aynı rotada −%15,7 (43), −%15,0 (44).
+- Kazancın kaynağı: gövde ve motor −%14,2, otopilot aynı gövdede −%1,7.
+
+Sınırlar:
+- Bu, 9000-9004 tohumlarıyla yapılan beşinci sınavdır; önceki dördü daha eski sürümlerle kaldı. Her sürüm yeni
+  senaryolarla sınandı, aynı sürüm ikinci kez sınanmadı.
+- İniş payı dar: ikinci en yüksek iniş 2,96 G. Birlikte tasarım şartında başarı ve sert iniş sayıları eşit.
+- İki şampiyon da motor itkisi (45 kN) ve kanat alanı (~22 m²) alt sınırına dayandı.
+- Otopilot kazancının çoğu elle ölçülerek seçilen başlangıç ayarlarından gelir; uçuş yasası evriminin kabul ettiği
+  iki yasa yaklaşık −%0,2 ve −%0,1 getirdi.
+- Sonuç yalnız JSBSim benzetimidir.
+
+KAPI 3 koşusunda onayda elenen iki adayın "inemedi" sayılan 9 uçuşu bölüm 5'teki bekleme kuralıyla yeniden
+uçuruldu: 8'i güvenle indi, 1'i sert indi (3,06 G). Kural hâlâ değiştirilmedi.
