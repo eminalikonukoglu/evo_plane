@@ -53,9 +53,9 @@ Kontroller, eşikler ve gerekçeler
    Ret kodları: ``"aero:..."``, ``"trim_converged:false"``, ``"cl_trim:..."``,
    ``"ld_trim:..."``, ``"cl_approach:..."``, ``"delta_e_trim:..."``.
 5. ``stability`` — AeroBuildup türevleri (1/rad):
-   * ``static_margin = (x_np − x_cg)/MAC ∈ [0.02, 0.40]`` (plan §2.5; uçan
-     kanat alt sınırı dahil; 0.02 altı kararsıza yakın, 0.40 üstü aşırı
-     dengeli/kuyruk ağır);
+   * ``static_margin = (x_np − x_cg)/MAC ∈ [0.02, 0.65]`` (plan §2.5; uçan
+     kanat alt sınırı dahil; 0.02 altı kararsıza yakın, 0.65 üstü uçuşta
+     denenmemiş);
    * ``Cma < 0`` (boyuna statik kararlılık işareti);
    * tutarlılık: ``−Cma/CLa`` ile ``static_margin`` arasındaki fark
      ``≤ 0.02`` MAC olmalı ve ``CLa > 0`` (kanat-gövde karışımı çelişkisi).
@@ -231,9 +231,12 @@ MAX_CL_APPROACH: float = 0.95
 TRIM_DEFLECTION_MARGIN: float = 0.85
 
 # --- Kararlılık eşikleri ----------------------------------------------------
-#: Statik marj bandı (plan §2.5; uçan kanat alt sınırı dahil).
+#: Statik marj bandı (plan §2.5; uçan kanat alt sınırı dahil). W12.12: üst sınır
+#: 0,40 → 0,65. AeroSandbox marjı JSBSim'dekinden ~0,45 yüksektir ve 0,40
+#: uçabilen uzun kanatları eliyordu; 0,65 uçuşta denenmiş aralığın sonudur.
+#: Asıl kararlılık eleği ``runner_jsbsim.stability`` ölçümüdür.
 MIN_STATIC_MARGIN: float = 0.02
-MAX_STATIC_MARGIN: float = 0.40
+MAX_STATIC_MARGIN: float = 0.65
 
 #: ``static_margin`` ile ``−Cma/CLa`` arasındaki izin verilen MAC farkı.
 STABILITY_CONSISTENCY_TOL: float = 0.02

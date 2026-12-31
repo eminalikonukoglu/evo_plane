@@ -1065,13 +1065,16 @@ def _guided_predict(
     """Süreç havuzu işçisi: ``x`` → (x, tahmini seyir yakıtı kg/nm, parmak izi)."""
     parent_def, x = task
     from airframe.codesign import propose_airframe
+    from runner_jsbsim.stability import measure_pitch_stability, pitch_stability_reasons
 
     try:
         result = propose_airframe(parent_def, genes=decode_x(x), max_step=MAX_STEP)
-    except Exception:  # noqa: BLE001 — çözülemeyen aday elenir
-        return x, None, None
-    aircraft_def = result.get("aircraft_def")
-    if not result.get("ok") or not isinstance(aircraft_def, dict):
+        aircraft_def = result.get("aircraft_def")
+        if not result.get("ok") or not isinstance(aircraft_def, dict):
+            return x, None, None
+        if pitch_stability_reasons(measure_pitch_stability(aircraft_def)):
+            return x, None, None
+    except Exception:  # noqa: BLE001 — çözülemeyen ya da ölçülemeyen aday elenir
         return x, None, None
     fuel = _finite((result.get("predicted") or {}).get("fuel_per_nm_kg"))
     return x, fuel, aircraft_fingerprint(aircraft_def)
@@ -1225,12 +1228,26 @@ def _resolve_propose_fn(propose_fn: Callable[..., dict] | None) -> Callable[...,
 
 
 def _resolve_screen_fn(screen_fn: Callable[..., dict] | None) -> Callable[..., dict]:
-    """Ekran fonksiyonu: verilmişse o, değilse ``airframe.screening.screen_definition``."""
-    if screen_fn is not None:
-        return screen_fn
-    from airframe.screening import screen_definition
+    """Ekran fonksiyonu: verilmişse o, değilse statik ekran + uçuş modeli kararlılığı."""
+    return screen_fn if screen_fn is not None else _screen_with_flight_stability
 
-    return screen_definition
+
+def _screen_with_flight_stability(aircraft_def: dict[str, Any]) -> dict[str, Any]:
+    """``screen_definition`` ve geçen gövdede JSBSim yunuslama kararlılığı (W12.12)."""
+    from airframe.screening import screen_definition
+    from runner_jsbsim.stability import measure_pitch_stability, pitch_stability_reasons
+
+    result = screen_definition(aircraft_def)
+    if not result.get("ok"):
+        return result
+    measured = measure_pitch_stability(aircraft_def)
+    reasons = pitch_stability_reasons(measured)
+    return {
+        **result,
+        "ok": not reasons,
+        "reasons": [*(result.get("reasons") or []), *reasons],
+        "flight_stability": measured,
+    }
 
 
 def _resolve_run_fn(run_fn: Callable[..., dict] | None) -> Callable[..., dict]:
@@ -1305,6 +1322,7 @@ def _screen_candidate(
         "ok": bool(result.get("ok")),
         "reasons": [str(reason) for reason in (result.get("reasons") or [])][:12],
         "summary": str(result.get("summary", "")),
+        "flight_stability": result.get("flight_stability"),
         "raised": False,
     }
 
@@ -3387,6 +3405,7 @@ class _W12Loop:
                 "ok": screen["ok"],
                 "reasons": screen["reasons"][:6],
                 "summary": screen["summary"],
+                "flight_stability": screen.get("flight_stability"),
             }
             if screen.get("raised"):
                 self.errors.append(
