@@ -86,7 +86,5 @@ def pitch_stability_reasons(measured: Mapping[str, float]) -> list[str]:
     """Ret nedenleri (boşsa gövde uçurulabilir)."""
     if measured["score"] >= MIN_SCORE:
         return []
-    return [
-        f"flight_stability:{measured['score']:.3f}<{MIN_SCORE:.2f} "
-        f"(margin={measured['margin']:+.3f}, pitch_power={measured['pitch_power']:.2f})"
-    ]
+    detail = f"margin={measured['margin']:+.3f}, pitch_power={measured['pitch_power']:.2f}"
+    return [f"flight_stability:{measured['score']:.3f}<{MIN_SCORE:.2f} ({detail})"]

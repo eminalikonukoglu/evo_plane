@@ -436,11 +436,20 @@ def _call_kind(call: dict[str, Any]) -> str:
 # ------------------------------------------------------------------ 1) akış ve sözleşmeler
 
 
+@pytest.fixture(autouse=True)
+def _fixed_candidate_mix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bu dosya döngünün işleyişini sabit bir aday kümesiyle sınar.
+
+    Sahte koşunun kaç adayı elediği aday dağılımına ve gen kutusuna bağlıdır;
+    üretimdeki değerlerin testi ``test_w12_12_coevolution.py`` içindedir.
+    """
+    monkeypatch.setitem(w12_loop.W12_GENE_BOUNDS, "wing_area_m2", (22.0, 36.0))
+    monkeypatch.setattr(w12_loop, "CMA_CANDIDATES", 8)
+    monkeypatch.setattr(w12_loop, "ARCHIVE_CANDIDATES", 4)
+    monkeypatch.setattr(w12_loop, "DIVERSITY_CANDIDATES", 4)
+
+
 def test_constants_seed_bands_and_helpers() -> None:
-    assert w12_loop.CANDIDATES_PER_GENERATION == 16
-    assert w12_loop.CMA_CANDIDATES == 8
-    assert w12_loop.ARCHIVE_CANDIDATES == 4
-    assert w12_loop.DIVERSITY_CANDIDATES == 4
     assert w12_loop.FINALISTS == 4
     assert w12_loop.ARCHIVE_MAX == 24
     assert w12_loop.W12_MAX_GENERATIONS == 67

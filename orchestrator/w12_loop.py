@@ -7,12 +7,12 @@ aksiyon tablosu, ``--strategy legacy``) DEĞİŞMEDEN kalır; bu modül yeni yol
 
 Nesil akışı (her nesil ``g = 0 .. n−1``)
 ---------------------------------------
-1. **16 aday üret** — ``[0, 1]^11`` normalize kutuda 11 gen (A3 ``GENE_KEYS``;
+1. **10 çekirdek aday üret** — ``[0, 1]^11`` normalize kutuda 11 gen (A3 ``GENE_KEYS``;
    fiziksel kutu ``W12_GENE_BOUNDS``):
-   * 8 aday **CMA-ES** örneklemi (``orchestrator.w12_cma.W12CmaEs``; λ=8, μ=4,
+   * 4 aday **CMA-ES** örneklemi (``orchestrator.w12_cma.W12CmaEs``; λ=4, μ=2,
      σ0=0.25; başlangıç ortalaması şampiyon tanımının normalize genleri;
      örnekleme sonrası [0, 1] kırpım),
-   * 4 aday **arşiv/elit** — arşivdeki en iyi adayların genlerine ``ELITE_MUTATION_SIGMA``
+   * 5 aday **arşiv/elit** — arşivdeki en iyi adayların genlerine ``ELITE_MUTATION_SIGMA``
      (0.08) ile tohumlu mutasyon; arşiv boşsa (ör. gen 0) CMA örneklemiyle doldurulur,
    * 4 aday **çeşitlilik** — tohumlu Latin Hypercube (LHS) + mevcut nesil/arşiv
      genlerine en az ``DIVERSITY_MIN_DISTANCE`` (0.75) Öklid mesafesi (en fazla
@@ -175,14 +175,17 @@ Nesil akışı (her nesil ``g = 0 .. n−1``)
 11. **Aile nişleri** — rapor/state ``niches: {"conventional": {champion, archive,
     generations}}``; D3'te yalnız ``layout="conventional"`` kabul edilir (başka
     layout açık ``ValueError``; genişletme noktası hazır).
-12. **AeroSandbox yönlendirmesi (W12.8)** — çekirdek 16 adaya ek olarak şampiyon
+12. **AeroSandbox yönlendirmesi (W12.8)** — çekirdek adaylara ek olarak şampiyon
     çevresinde ``guided_pool`` (48) gövde önerilir; önceki nesillerin ön eleme
     uçuşlarından öğrenilen güvenlik modeli (``_safety_model``) yeterli bulduğu
-    gövdelerden tahmini yakıtı en düşük 6'sı ``source="guided"`` ile eklenir.
+    gövdelerden tahmini yakıtı en düşük 12'si ``source="guided"`` ile eklenir.
     Tahmin yalnız uçurulacak adayı seçer; karar her zaman JSBSim uçuşudur.
 13. **Başlangıç uçağı çapası (W12.8)** — onayda terfi kararı çıkan aday aynı 250
     senaryoda başlangıç uçağı + varsayılan otopilota karşı da güvenlik vetosu
     almamalıdır (``confirmation["anchor"]``); alırsa ``held``.
+14. **Gövdeye özel uçuş yasası (W12.12)** — yakıtı en düşük iki finalist, onaydan
+    önce kendi tırmanış/iniş ayarını arar (``landing_evolution``); ayar görülmemiş
+    100 uçuşta güvenli çıkarsa kabul edilir. Terfi eden, gövde + otopilot çiftidir.
 
 Uçuş bütçesi (nesil başına; varsayılan ``count=20``)
 -----------------------------------------------------
@@ -385,9 +388,7 @@ STOP_BASE_FAILED: str = "base_failed"
 
 # ------------------------------------------------------------ aday akışı sabitleri
 
-CANDIDATES_PER_GENERATION: int = 16
-#: Çekirdek aday sayısı (CMA + arşiv + çeşitlilik); yönlendirilmiş adaylar eklenir.
-GUIDED_CANDIDATES: int = 6
+GUIDED_CANDIDATES: int = 12
 GUIDED_POOL: int = 48
 GUIDED_SIGMA: float = 0.20
 GUIDED_REFINE_SIGMA: float = 0.08
@@ -404,9 +405,13 @@ GUIDED_SAFE_RIDGE: float = 0.3
 #: başarı tahmini öğrenilir (``_safety_model``); ``GUIDED_SAFE_RATE`` altı
 #: gövdeler ancak yeterli güvenli aday yoksa seçilir. Geçmiş
 #: ``GUIDED_SAFE_MIN_HISTORY`` adaydan azsa tarama dar tutulur.
-CMA_CANDIDATES: int = 8
-ARCHIVE_CANDIDATES: int = 4
-DIVERSITY_CANDIDATES: int = 4
+CMA_CANDIDATES: int = 4
+ARCHIVE_CANDIDATES: int = 5
+DIVERSITY_CANDIDATES: int = 1
+CANDIDATES_PER_GENERATION: int = CMA_CANDIDATES + ARCHIVE_CANDIDATES + DIVERSITY_CANDIDATES
+#: Çekirdek aday sayısı; yönlendirilmiş adaylar eklenir (toplam 22). W12.12:
+#: 8/4/4 + 6 → 4/5/1 + 12. W12.11 koşularında CMA ve çeşitlilik 540 adayla tek
+#: terfi verdi; bütçe terfi üreten yönlendirme ve arşive kaydı.
 FINALISTS: int = 4
 ARCHIVE_MAX: int = 24
 ELITE_MUTATION_SIGMA: float = 0.08
@@ -518,6 +523,11 @@ W12_PRESCREEN_SEED_MAX: int = (
 LANDING_SELECT_SEED_BASE: int = 2200
 LANDING_VERIFY_SEED_BASE: int = 3200
 LANDING_SEED_OFFSET_STRIDE: int = 10
+#: W12.12: nesil başına kendi uçuş yasası aranan gövde sayısı ve aramaya
+#: girmek için ortak yasayla gereken en az tam başarı oranı.
+LAW_TARGETS: int = 2
+LAW_MIN_FULL_RATE: float = 0.7
+LAW_CHAMPION: str = "sampiyon"
 #: İniş yasası evrimi tohumları (W12.9): seçim 2200–2686, doğrulama 3200–3686;
 #: sentez, değerlendirme, ön eleme ve onay bantlarıyla çakışmaz.
 
@@ -540,7 +550,7 @@ W12_GENE_KEYS: tuple[str, ...] = (
 
 W12_GENE_BOUNDS: dict[str, tuple[float, float]] = {
     "wingspan_m": (9.0, 16.0),
-    "wing_area_m2": (22.0, 36.0),
+    "wing_area_m2": (20.0, 36.0),
     "sweep_deg": (28.0, 44.0),
     "taper": (0.40, 0.95),
     "tip_twist_deg": (-4.0, 1.5),
@@ -558,7 +568,8 @@ W12_GENE_BOUNDS: dict[str, tuple[float, float]] = {
 #: (0'a yakın örnekleme yok: 40° taban, düşük süpürme için geniş alt yön);
 #: taper/twist/camber/thickness MorphGenes güvenli bantlarını kapsar; cg
 #: 0,29–0,37 statik marj penceresi; cs 0,80–1,30 kumanda yetkisi bandı; motor
-#: itkisi 45–90 kN (alt sınır tek motorla kalkış ölçümünden, W12.9).
+#: itkisi 45–90 kN (alt sınır tek motorla kalkış ölçümünden, W12.9); kanat alanı
+#: alt sınırı 22 → 20 m² (W12.12: iki şampiyon da 22'ye dayanmıştı).
 #: ``propose_airframe`` ayrıca her geni adım bandına (b/S ±%10) ve kendi sabit
 #: sınırlarına kırpar; kutu yalnız arama uzayını tanımlar.
 
@@ -990,16 +1001,22 @@ def _diversity_samples(
     return [[float(value) for value in item] for item in chosen]
 
 
+def _new_cma(mean: Sequence[float]) -> W12CmaEs:
+    return W12CmaEs(
+        mean, sigma=CMA_SIGMA0, lam=CMA_CANDIDATES, mu=max(1, CMA_CANDIDATES // 2)
+    )
+
+
 def _sample_candidate_genomes(
     cma: W12CmaEs,
     archive: Sequence[Mapping[str, Any]],
     generation: int,
     base_seed: int,
 ) -> list[dict[str, Any]]:
-    """Nesilin 16 aday genomunu üretir: 8 CMA + 4 arşiv/elit + 4 çeşitlilik.
+    """Nesilin çekirdek aday genomlarını üretir: CMA + arşiv/elit + çeşitlilik.
 
     Deterministik: CMA tohumu ``derive_seed(base_seed, g, "cma")``, elit
-    ``"elite"``, çeşitlilik ``"diversity"``. Arşiv boşsa (ya da 4'ten azsa)
+    ``"elite"``, çeşitlilik ``"diversity"``. Arşivde yeterli gövde yoksa
     eksik elit adaylar CMA dağılımından doldurulur (``archive_fill="cma"``).
     """
     rng_cma = random.Random(derive_seed(base_seed, generation, "cma"))
@@ -2115,9 +2132,10 @@ class _W12Loop:
         self.cruise_speedup = float(cruise_speedup)
         self.guided_pool = int(guided_pool)
         self.landing_evolution = bool(landing_evolution)
+        #: Uçuş yasası ayarlarının ölçülmüş etkileri (``landing_evolution``);
+        #: bir kez ölçülür, sonraki nesillerin aramaları bunu kullanır.
+        self.law_effects: list[list[float]] | None = None
         #: W12.9 iniş yasası: evrimin güncel ve bir önceki kabul edilen ayarı.
-        self.landing_law: dict[str, float] | None = None
-        self.landing_law_previous: dict[str, float] | None = None
         self._propose_fn_arg = propose_fn
         self._screen_fn_arg = screen_fn
         self.synthesize_fn = synthesize_fn
@@ -2151,7 +2169,7 @@ class _W12Loop:
         self.safety_finalists_total = 0
         self.safety_finalists_passed = 0
         self.stopped_reason = ""
-        self.cma: W12CmaEs = W12CmaEs([0.5] * CMA_DIM)
+        self.cma: W12CmaEs = _new_cma([0.5] * CMA_DIM)
         if resume:
             self._load_state()
         else:
@@ -2206,7 +2224,7 @@ class _W12Loop:
                 "empty_kg": self.champion["empty_kg"],
             }
         ]
-        self.cma = W12CmaEs(x, sigma=CMA_SIGMA0)
+        self.cma = _new_cma(x)
 
     def _load_state(self) -> None:
         """``w12_state.json``'dan durumu geri kurar; bozuk/eksik → açık hata."""
@@ -2372,9 +2390,7 @@ class _W12Loop:
             setattr(self, key, [str(item) for item in value])
         self.safety_finalists_total = int(payload.get("safety_finalists_total", 0))
         self.safety_finalists_passed = int(payload.get("safety_finalists_passed", 0))
-        for key in ("landing_law", "landing_law_previous"):
-            law = payload.get(key)
-            setattr(self, key, _json_clone(law) if isinstance(law, dict) else None)
+        self.law_effects = payload.get("law_effects")
         elapsed = payload.get("elapsed_s", 0.0)
         elapsed_value = _finite(elapsed)
         if elapsed_value is None or elapsed_value < 0.0:
@@ -2475,8 +2491,7 @@ class _W12Loop:
             "distinct_airframes_flown": list(self.distinct_airframes_flown),
             "safety_finalists_total": int(self.safety_finalists_total),
             "safety_finalists_passed": int(self.safety_finalists_passed),
-            "landing_law": _json_clone(self.landing_law),
-            "landing_law_previous": _json_clone(self.landing_law_previous),
+            "law_effects": _json_clone(self.law_effects),
             "stopped_reason": str(self.stopped_reason),
             "elapsed_s": float(self._elapsed_now()),
             "niches": {
@@ -2853,6 +2868,11 @@ class _W12Loop:
         candidate_id = str(selected["candidate_id"])
         cand_def = selected["aircraft_def"]
         cand_auto = selected["autopilot_def"]
+        # W12.12: kendi yasasını taşıyan aday bir gövde + otopilot çiftidir ve
+        # şampiyonun kendi çiftiyle yarışır; yasa başka gövdeye uymak zorunda değil.
+        own_law = bool((selected.get("law") or {}).get("accepted"))
+        champ_auto = self.champion["autopilot_def"] if own_law else cand_auto
+        baseline = "champion_pair" if own_law else "fair_incumbent"
         cand_meta = _promotion_meta(cand_def)
         inc_meta = _promotion_meta(champ_def)
         confirm_seed = confirm_seed_for(generation, self.base_seed)
@@ -2875,7 +2895,7 @@ class _W12Loop:
                     "seed": str(seed),
                     "n_pairs": str(W12_CONFIRM_PAIRS),
                     "flights": str(2 * W12_CONFIRM_PAIRS),
-                    "baseline": "fair_incumbent",
+                    "baseline": baseline,
                 },
             )
             cand_run = self._run_config(
@@ -2889,7 +2909,8 @@ class _W12Loop:
                 aircraft_def=cand_def,
                 autopilot_def=cand_auto,
             )
-            # Adil taban: ŞAMPİYON GÖVDE + ADAYIN SENTEZLİ AP'Sİ (aynı otopilot).
+            # Taban: şampiyon gövde + adayın otopilotu; adayın kendi yasası varsa
+            # şampiyonun kendi otopilotu.
             inc_run = self._run_config(
                 stage=f"{stage}_fair_incumbent",
                 config_id=f"{candidate_id}-{stage}-fair-incumbent",
@@ -2899,7 +2920,7 @@ class _W12Loop:
                 count=W12_CONFIRM_PAIRS,
                 scenarios=scenarios,
                 aircraft_def=champ_def,
-                autopilot_def=cand_auto,
+                autopilot_def=champ_auto,
             )
             if not (cand_run["ok"] and inc_run["ok"]):
                 for run, role in (
@@ -2972,7 +2993,7 @@ class _W12Loop:
                 {
                     "stage": "confirm250",
                     "seed": confirm_seed,
-                    "baseline": "fair_incumbent",
+                    "baseline": baseline,
                     "result": summary1,
                 }
             )
@@ -2995,7 +3016,7 @@ class _W12Loop:
                         {
                             "stage": "confirm500",
                             "seed": confirm_seed2,
-                            "baseline": "fair_incumbent",
+                            "baseline": baseline,
                             "result": summary2,
                         }
                     )
@@ -3071,7 +3092,7 @@ class _W12Loop:
         confirmation = {
             "candidate_id": candidate_id,
             "trigger": "best_promising",
-            "baseline": "fair_incumbent_same_autopilot",
+            "baseline": baseline if own_law else "fair_incumbent_same_autopilot",
             "pools": pools,
             "final": final_summary,
             "anchor": anchor,
@@ -3084,47 +3105,56 @@ class _W12Loop:
 
     # -------------------------------------------------------------- nesil akışı
 
-    def _evolve_landing(
+    def _tune_laws(
         self,
         generation: int,
         base_aircraft: Mapping[str, Any],
-        synthesis_result: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Tırmanış ve iniş yasasını bir nesil geliştirir (W12.9/W12.10; ``landing_evolution``).
+        finalists: Sequence[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """En iyi iki finaliste kendi uçuş yasasını arar (W12.12; ``landing_evolution``).
 
-        Güncel yasa neslin ortak otopilotuna her zaman yazılır. Yeni yasa kabul
-        edilirse şampiyonun otopilotuna da yazılır: doğrulama uçuşları şampiyon
-        gövdesini kendi otopilotuyla içerir, yani uçacak çift birebir sınanmıştır.
-        Şampiyon hâlâ başlangıç gövdesiyse kendi otopilotuyla uçmadığı için yazılmaz.
+        Verimli gövde ortak yasayla inişte kalabildiği için hedefler güvenliğe
+        değil yakıta göre seçilir; kabul için yasanın görülmemiş 100 uçuşta
+        güvenli çıkması gerekir. İki finalist yoksa boş yer şampiyonundur.
         """
         from . import landing_evolution as landing
 
-        shared = synthesis_result["autopilot_def"]
-        if self.landing_law is None:
-            self.landing_law = landing.landing_law_of(shared)
+        def fuel_change(item: Mapping[str, Any]) -> float:
+            change = _finite((item.get("screening") or {}).get("fuel_rel_delta"))
+            return math.inf if change is None else change
+
         champion = self.champion
-        # Ayarlar uçacak gövdede aranır: şampiyon ve arşivin en iyi başka gövdesi.
-        # Taban gövde yalnız henüz terfi yokken kullanılır.
-        base_fingerprint = aircraft_fingerprint(base_aircraft)
-        evolved = champion["fingerprint"] != base_fingerprint
-        if evolved:
-            airframes = [
-                ("sampiyon", champion["aircraft_def"], champion["autopilot_def"])
-            ]
-            other = next(
-                (
-                    entry
-                    for entry in self.archive
-                    if entry.get("fingerprint")
-                    not in (champion["fingerprint"], base_fingerprint)
-                    and isinstance(entry.get("aircraft_def"), Mapping)
-                ),
-                None,
+        chosen = sorted(
+            (
+                item
+                for item in finalists
+                if item["stage"] == STAGE_FLOWN
+                and fuel_change(item) < 0.0
+                and ((item.get("eval_rows_summary") or {}).get("full_rate") or 0.0)
+                >= LAW_MIN_FULL_RATE
+            ),
+            key=lambda item: (fuel_change(item), int(item["index"])),
+        )[:LAW_TARGETS]
+        targets = [
+            {
+                "name": item["candidate_id"],
+                "aircraft_def": item["aircraft_def"],
+                "autopilot_def": item["autopilot_def"],
+                "starts": self._nearest_laws(item["x"]),
+            }
+            for item in chosen
+        ]
+        evolved = champion["fingerprint"] != aircraft_fingerprint(base_aircraft)
+        if evolved and len(targets) < LAW_TARGETS:
+            targets.append(
+                {
+                    "name": LAW_CHAMPION,
+                    "aircraft_def": champion["aircraft_def"],
+                    "autopilot_def": champion["autopilot_def"],
+                }
             )
-            if other is not None:
-                airframes.append(("arsiv", other["aircraft_def"], shared))
-        else:
-            airframes = [("taban", base_aircraft, shared)]
+        if not targets:
+            return None
 
         def fly(configs: Any, scenarios: Any) -> dict[str, list[dict[str, Any]]]:
             return _prescreen_candidates(
@@ -3135,26 +3165,27 @@ class _W12Loop:
             )
 
         offset = seed_offset_for(self.base_seed) * LANDING_SEED_OFFSET_STRIDE
-        result = landing.evolve_landing_law(
-            self.landing_law,
-            self.landing_law_previous,
-            airframes,
+        result = landing.evolve_laws(
+            targets,
             (base_aircraft, _default_autopilot_def()),
-            seed=derive_seed(self.base_seed, generation, "landing"),
-            select_seed=LANDING_SELECT_SEED_BASE + generation + offset,
+            search_seed=LANDING_SELECT_SEED_BASE + generation + offset,
             verify_seed=LANDING_VERIFY_SEED_BASE + generation + offset,
             fly=fly,
+            effects=self.law_effects,
         )
-        if result["accepted"]:
-            self.landing_law_previous = self.landing_law
-            self.landing_law = dict(result["law"])
-            if evolved:
-                champion["autopilot_def"] = landing.apply_landing_law(
-                    champion["autopilot_def"], self.landing_law
+        self.law_effects = result["effects"]
+        for item in chosen:
+            law = result["laws"][item["candidate_id"]]
+            item["law"] = law
+            if law["accepted"]:
+                item["autopilot_def"] = landing.apply_landing_law(
+                    item["autopilot_def"], law["law"]
                 )
-        synthesis_result["autopilot_def"] = landing.apply_landing_law(
-            shared, self.landing_law
-        )
+        own = result["laws"].get(LAW_CHAMPION)
+        if own and own["accepted"]:
+            champion["autopilot_def"] = landing.apply_landing_law(
+                champion["autopilot_def"], own["law"]
+            )
         self.flights_total += int(result["flights"])
         self.flight_budget += int(result["budget"])
         self.budget_breakdown["landing"] += int(result["budget"])
@@ -3167,23 +3198,34 @@ class _W12Loop:
                     "error": "; ".join(result["infra_reasons"]),
                 }
             )
-        verify = result["verify"] or {}
-        self._emit(
-            "landing_law_evolved",
-            {
-                "generation": f"{generation:03d}",
-                "accepted": str(result["accepted"]),
-                "selected": str(result["selected"] or "-"),
-                "airframes": str(len(airframes)),
-                "flights": str(result["flights"]),
-                "fuel_pct": f"{verify['fuel_pct']:.3f}" if "fuel_pct" in verify else "-",
-                "g_p90_change": (
-                    f"{verify['g_p90_change']:.3f}" if "g_p90_change" in verify else "-"
-                ),
-                "reasons": ",".join(verify.get("reasons") or []) or "-",
-            },
-        )
+        for name, law in result["laws"].items():
+            fuel = law["fuel_pct"]
+            self._emit(
+                "landing_law_evolved",
+                {
+                    "generation": f"{generation:03d}",
+                    "airframe": str(name),
+                    "accepted": str(law["accepted"]),
+                    "full": f"{law['current']['full']}->{law['verify']['full']}",
+                    "fuel_pct": "-" if fuel is None else f"{fuel:.3f}",
+                    "vetoes": ",".join(law["verify"]["vetoes"]) or "-",
+                },
+            )
         return result
+
+    def _nearest_laws(self, x: Sequence[float]) -> list[dict[str, float]]:
+        """Arşivde ``x``'e en yakın gövdenin uçuş yasası (aramanın ikinci başlangıcı)."""
+        from .landing_evolution import landing_law_of
+
+        entries = [
+            entry
+            for entry in self.archive
+            if isinstance(entry.get("autopilot_def"), Mapping) and entry.get("x")
+        ]
+        if not entries:
+            return []
+        nearest = min(entries, key=lambda entry: math.dist(entry["x"], x))
+        return [landing_law_of(nearest["autopilot_def"])]
 
     def _run_generation(self, generation: int) -> dict[str, Any]:
         """Tek nesli yürütür ve rapor kaydını döndürür (durumu günceller)."""
@@ -3224,7 +3266,7 @@ class _W12Loop:
             },
         )
 
-        # ---- 1) 16 aday genomu (CMA 8 + arşiv 4 + çeşitlilik 4) --------------
+        # ---- 1) çekirdek aday genomları (CMA + arşiv + çeşitlilik) ------------
         specs = _sample_candidate_genomes(
             self.cma, self.archive, generation, self.base_seed
         )
@@ -3476,11 +3518,18 @@ class _W12Loop:
             )
         timings["synth_s"] = time.perf_counter() - t_phase
         landing_record: dict[str, Any] | None = None
-        if self.landing_evolution and synthesis_result and synthesis_result.get("ok"):
-            t_phase = time.perf_counter()
-            landing_record = self._evolve_landing(generation, base_aircraft, synthesis_result)
-            timings["landing_s"] = time.perf_counter() - t_phase
-            champ_auto = self.champion["autopilot_def"]
+        if (
+            self.landing_evolution
+            and synthesis_result
+            and synthesis_result.get("ok")
+            and champ_before["fingerprint"] != aircraft_fingerprint(base_aircraft)
+        ):
+            # Ortak yasa şampiyonunkidir: adaylar ona yakın gövdelerdir.
+            from .landing_evolution import apply_landing_law, landing_law_of
+
+            synthesis_result["autopilot_def"] = apply_landing_law(
+                synthesis_result["autopilot_def"], landing_law_of(champ_auto)
+            )
         synth_ok = 0
         synth_failed = 0
         shared_synthesis: dict[str, Any] | None = None
@@ -3964,6 +4013,12 @@ class _W12Loop:
             else:
                 candidate["attribution"] = None
 
+        if self.landing_evolution:
+            t_phase = time.perf_counter()
+            landing_record = self._tune_laws(generation, base_aircraft, finalist_cands)
+            timings["landing_s"] = time.perf_counter() - t_phase
+            selected = _best_pair(finalist_cands)
+
         confirmation: dict[str, Any] | None = None
         promoted = False
         if selected is not None:
@@ -3992,7 +4047,7 @@ class _W12Loop:
                 "fuel_ci95": final.get("fuel_ci95"),
                 "n_pairs": final.get("n_pairs"),
                 "confirm_seed": int(confirm_seed_for(generation, self.base_seed)),
-                "baseline": "fair_incumbent_same_autopilot",
+                "baseline": (confirmation or {}).get("baseline"),
                 "score_version": SCORE_VERSION,
             }
             new_champion = {
@@ -4087,7 +4142,9 @@ class _W12Loop:
             if candidate["stage"] != STAGE_FLOWN or not isinstance(screening, Mapping):
                 continue
             safety = screening.get("safety") or {}
-            if not safety.get("ok") or screening.get("veto_reasons"):
+            law = candidate.get("law")
+            unsafe = not safety.get("ok") or bool(screening.get("veto_reasons"))
+            if not (law["accepted"] or law["current"]["ok"]) if law else unsafe:
                 continue
             rows_summary = candidate.get("eval_rows_summary") or {}
             self._archive_add(
@@ -4110,14 +4167,14 @@ class _W12Loop:
                 }
             )
 
-        # ---- 7) CMA-ES güncellemesi (yalnız kendi 8 örneği) -------------------
+        # ---- 7) CMA-ES güncellemesi (yalnız kendi örnekleri) ------------------
         fitness_by_index = {
             int(item["index"]): float(item.get("fitness", W12_FITNESS_PROPOSE_FAILED))
             for item in candidates
         }
         cma_samples = [item for item in candidates if item["source"] == SOURCE_CMA]
         cma_info: dict[str, Any] | None = None
-        if len(cma_samples) >= 4:
+        if len(cma_samples) >= self.cma.mu:
             cma_info = self.cma.tell(
                 [[float(value) for value in item["x"]] for item in cma_samples],
                 [fitness_by_index[int(item["index"])] for item in cma_samples],
@@ -4379,6 +4436,7 @@ def _candidate_record(candidate: Mapping[str, Any]) -> dict[str, Any]:
         "promising": bool(candidate.get("promising", False)),
         "confirm": candidate.get("confirm"),
         "attribution": candidate.get("attribution"),
+        "law": candidate.get("law"),
         "fitness": candidate.get("fitness"),
     }
 
@@ -4436,6 +4494,28 @@ def _best_promising(
         )
 
     return min(promising, key=key)  # type: ignore[return-value]
+
+
+def _best_pair(finalists: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """Onaya gidecek gövde + otopilot çifti: beklenen yakıt farkı en düşük olan.
+
+    Yasası aranmış finalistte 100 uçuşluk doğrulama belirleyicidir: ne kendi ne
+    ortak yasayla güvenli çıkan gövde 250 çiftlik onaya gönderilmez.
+    """
+
+    def expected(item: Mapping[str, Any]) -> float:
+        change = _finite((item.get("screening") or {}).get("fuel_rel_delta"))
+        law = item.get("law")
+        if change is None:
+            return math.inf
+        if law is None:
+            return change if item.get("promising") else math.inf
+        if law["accepted"]:
+            return (1.0 + change) * (1.0 + (law["fuel_pct"] or 0.0) / 100.0) - 1.0
+        return change if law["current"]["ok"] else math.inf
+
+    best = min(finalists, key=lambda item: (expected(item), int(item["index"])), default=None)
+    return best if best is not None and expected(best) < 0.0 else None
 
 
 def _best_finalist(
