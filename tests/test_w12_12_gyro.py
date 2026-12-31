@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import math
 import random
+from typing import Any
 
 import pytest
 
 from px4_twin.controller import PX4Twin
+from runner_jsbsim import flight
 from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF, run_flight
 from scenarios.mission import gen_mission_scenarios
 
@@ -74,6 +76,16 @@ def test_invalid_gyro_falls_back_to_differences(bad: object) -> None:
     twin.step(state, DT)
 
 
+def test_noisy_channel_with_invalid_gyro_equals_no_gyro() -> None:
+    rng = random.Random(3)
+    plain, broken = _twin(), _twin()
+    for i in range(1, 600):
+        t = i * DT
+        theta = 0.1 * math.sin(2.5 * t) + rng.gauss(0.0, 0.01)
+        gyro = {"gyro_p": 0.0, "gyro_q": math.nan, "gyro_r": 0.0}
+        assert plain.step(_state(t, theta), DT) == broken.step(_state(t, theta, **gyro), DT)
+
+
 def test_gyro_rates_are_euler_rates() -> None:
     twin = _twin()
     roll, pitch = 0.4, 0.2
@@ -86,11 +98,25 @@ def test_gyro_rates_are_euler_rates() -> None:
     assert rates["p"] == pytest.approx(p + math.sin(pitch) * yaw)
 
 
-def test_noisy_flight_is_deterministic_and_lands() -> None:
-    scenario = next(
+def _noisy_scenario() -> dict[str, Any]:
+    return next(
         s for s in gen_mission_scenarios(20, seed=7961)
         if s["failure"]["type"] == "sensor_noise"
     )
+
+
+def test_gyro_noise_does_not_shift_the_other_sensors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Jiroskop okunmazsa, gürültüsünün çekilip çekilmemesi uçuşu değiştirmemeli."""
+    monkeypatch.setattr(PX4Twin, "_read_gyro", lambda *_: None)
+    drawn = run_flight(_noisy_scenario(), DEFAULT_AUTOPILOT_DEF, use_twin_commands=True)
+    monkeypatch.setattr(flight, "NOISE_SCALE_GYRO_RPS", 0.0)
+    silent = run_flight(_noisy_scenario(), DEFAULT_AUTOPILOT_DEF, use_twin_commands=True)
+    keys = ("outcome", "max_g_land", "fuel_used_kg", "td_speed_error_kt")
+    assert {k: drawn[k] for k in keys} == {k: silent[k] for k in keys}
+
+
+def test_noisy_flight_is_deterministic_and_lands() -> None:
+    scenario = _noisy_scenario()
     first = run_flight(scenario, DEFAULT_AUTOPILOT_DEF, use_twin_commands=True)
     second = run_flight(scenario, DEFAULT_AUTOPILOT_DEF, use_twin_commands=True)
     keys = ("outcome", "max_g_land", "fuel_used_kg", "td_speed_error_kt")

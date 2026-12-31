@@ -168,6 +168,58 @@ def test_missing_exam_flights_are_reported() -> None:
     assert result["infra_reasons"] == ["a:eksik_ucus"]
 
 
+def _exam(change: Any, *, search: Any = None) -> dict[str, Any]:
+    """Uçuş satırlarını bozarak arar: ``change`` sınavda, ``search`` aramada çalışır."""
+    base = _fly([])
+
+    def fly(configs: Any, scenarios: Any, **_: Any) -> dict[str, list[dict[str, Any]]]:
+        out = base(configs, scenarios)
+        edit = change if len(scenarios) == landing.VERIFY_SCENARIOS else search
+        return {key: edit(key, rows) if edit else rows for key, rows in out.items()}
+
+    return _evolve(fly)
+
+
+def test_current_law_is_kept_when_its_exam_flights_are_missing() -> None:
+    result = _exam(lambda key, rows: rows[1:] if key == "a|0" else rows)
+    law = result["laws"]["a"]
+    assert law["changes"] and law["verify"]["ok"]
+    assert not law["accepted"] and law["law"] == _law()
+    assert result["infra_reasons"] == ["a:eksik_ucus"]
+
+
+def test_exam_needs_the_same_scenarios_and_measured_fuel() -> None:
+    def foreign(key: str, rows: Any) -> Any:
+        if key != "a|1":
+            return rows
+        return [
+            {**row, "scenario_id": f"yabanci-{i}"} if i % 2 else row for i, row in enumerate(rows)
+        ]
+
+    def no_fuel(key: str, rows: Any) -> Any:
+        return [{**row, "fuel_route_kg": None} for row in rows] if key == "a|1" else rows
+
+    for change in (foreign, no_fuel):
+        law = _exam(change)["laws"]["a"]
+        assert not law["verify"]["ok"] and not law["accepted"]
+
+
+def test_safe_law_without_a_real_gain_is_rejected() -> None:
+    def neutral(key: str, rows: Any) -> Any:
+        return [{**row, "speed_track_rms_kt": 80.0, "fuel_route_kg": 900.0} for row in rows]
+
+    law = _exam(neutral)["laws"]["a"]
+    assert law["current"]["ok"] and law["verify"]["ok"] and law["changes"]
+    assert not law["accepted"]
+
+
+def test_missing_search_flights_are_reported() -> None:
+    result = _exam(None, search=lambda _key, _rows: [])
+    assert not result["laws"]["a"]["accepted"]
+    assert result["flights"] < result["budget"]
+    assert result["infra_reasons"] == ["arama:eksik_ucus"]
+
+
 def _pair(index: int, change: float, *, promising: bool = True, law: Any = None) -> dict[str, Any]:
     return {
         "index": index, "promising": promising, "law": law,

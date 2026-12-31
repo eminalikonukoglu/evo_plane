@@ -260,12 +260,16 @@ class _Center:
 def _verdict(rows: Rows, reference: Rows, expected: int) -> dict[str, Any]:
     safety = evaluate_safety(rows, reference)
     full = sum(row.get("outcome") == "full_success" for row in rows)
-    complete = len(_by_scenario(rows)) == len(_by_scenario(reference)) == expected
+    flown = set(_by_scenario(rows))
+    complete = len(flown) == expected and flown == set(_by_scenario(reference))
+    score = score_law(rows, reference, expected)
     return {
-        "ok": bool(complete and safety["ok"] and full >= MIN_FULL_RATE * expected),
+        "ok": bool(
+            complete and safety["ok"] and full >= MIN_FULL_RATE * expected and score < NO_SCORE
+        ),
         "vetoes": list(safety["vetoes"]) if complete else [MISSING_FLIGHTS],
         "full": full,
-        "score": score_law(rows, reference, expected),
+        "score": score,
     }
 
 
@@ -406,14 +410,16 @@ def evolve_laws(
         old_rows, new_rows = rows[name]
         old = _verdict(old_rows, start_rows, len(verify_pool))
         new = _verdict(new_rows, start_rows, len(verify_pool))
-        if MISSING_FLIGHTS in (*old["vetoes"], *new["vetoes"]):
+        # Uçuşu eksik ayar kıyaslanamaz: mevcut ayar korunur, hata yazılır.
+        comparable = MISSING_FLIGHTS not in (*old["vetoes"], *new["vetoes"])
+        if not comparable:
             infra.add(f"{name}:{MISSING_FLIGHTS}")
         law = best[name][1]
         changed = law != current[name]
         better = not old["ok"] or (
             new["full"] >= old["full"] and new["score"] <= old["score"] - MIN_GAIN
         )
-        accepted = bool(changed and new["ok"] and better)
+        accepted = bool(changed and comparable and new["ok"] and better)
         results[name] = {
             "accepted": accepted,
             "law": dict(law if accepted else current[name]),
@@ -427,6 +433,8 @@ def evolve_laws(
             "verify": new,
             "fuel_pct": _fuel_change_pct(new_rows, old_rows),
         }
+    if flights < budget and not infra:
+        infra.add(f"arama:{MISSING_FLIGHTS}")
     return {
         "laws": results,
         "effects": None if effects is None else np.asarray(effects).tolist(),
