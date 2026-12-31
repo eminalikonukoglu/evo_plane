@@ -127,6 +127,9 @@ _THR_MIL: float = 0.5
 _BANK_LIMIT: float = 0.20
 _RATE_SP_LIMIT: float = 0.60
 _YAW_SP_LIMIT: float = 0.30
+_GYRO_MIN_COS_PITCH: float = 0.1
+#: Jiroskop → Euler hızı dönüşümünde cos(theta) tabanı (|theta| ≈ 84°).
+
 _RATE_FILTER_TAU: float = 0.12
 #: Rate tahmini 1. derece alçak geçiren zaman sabiti (sn); 100 Hz örneklemede
 #: sensör gürültüsünün türev kaynaklı sallasını bastırır. 0.20'den 0.12'ye
@@ -1349,7 +1352,42 @@ class PX4Twin:
         self._prev_dt = None
         self._prev_t = t
 
-    def _update_rate_estimate(self, phi: float, theta: float, psi: float, t: float) -> None:
+    def _read_gyro(self, state: dict, phi: float, theta: float) -> dict[str, float] | None:
+        """Opsiyonel jiroskop (``gyro_p/q/r``, rad/s) → tutum açılarının değişim hızları.
+
+        Gövde hızları süzülmüş tutumla Euler hızlarına çevrilir; dönüş kanal adları
+        ``p``/``q``/``r`` = phi/theta/psi hızıdır (``_rate_est`` ile aynı anlam).
+        Anahtar yoksa ya da değer sonlu sayı değilse ``None``: rate'ler eskisi gibi
+        açı farkından türetilir (``cross_m`` gibi asla yükseltmez).
+        """
+        rates: list[float] = []
+        for key in ("gyro_p", "gyro_q", "gyro_r"):
+            raw = state.get(key)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                return None
+            if not math.isfinite(raw):
+                return None
+            rates.append(float(raw))
+        p, q, r = rates
+        roll = self._att_filt.get("phi", phi)
+        pitch = self._att_filt.get("theta", theta)
+        # Dik tutumda (|theta| → 90°) Euler hızları tanımsızdır; cos tabanı sınırlar.
+        cos_pitch = max(_GYRO_MIN_COS_PITCH, math.cos(pitch))
+        yaw_rate = q * math.sin(roll) + r * math.cos(roll)
+        return {
+            "p": p + math.sin(pitch) / cos_pitch * yaw_rate,
+            "q": q * math.cos(roll) - r * math.sin(roll),
+            "r": yaw_rate / cos_pitch,
+        }
+
+    def _update_rate_estimate(
+        self,
+        phi: float,
+        theta: float,
+        psi: float,
+        t: float,
+        gyro: dict[str, float] | None = None,
+    ) -> None:
         """Tutum açılarının filtreli sonlu farkıyla gövde hızlarını tahmin eder.
 
         Durum sözlüğünde p/q/r gelmediği için rate'ler türetilir; geçen gerçek
@@ -1371,6 +1409,12 @@ class PX4Twin:
         iner (∼100×). ``_att_filt`` temiz yolda ham açıya birebir eşittir;
         ``step`` tutum hatalarında bu kanalı kullanır (gürültüde theta
         ölçüm gürültüsü de süzülür, temizde bit-eşit).
+
+        W12.12: ön-süzgeç gürültüde ``w·0,35 sn`` gecikme ekliyordu; palyede
+        burun ±10° salınıyor, onayda düşen 63 uçuşun 51'i ``sensor_noise``
+        çıkıyordu. ``gyro`` verilmişse gürültülü kanalda açı jiroskopla
+        öngörülüp ölçümle yavaşça düzeltilir (tamamlayıcı süzgeç, gecikmesiz)
+        ve rate doğrudan jiroskoptan okunur. Temiz yol değişmez.
         """
         prev_t = self._prev_t
         if prev_t is None or not self._prev_att:
@@ -1407,6 +1451,12 @@ class PX4Twin:
                 # Temiz yol: ön-süzgeç kapalı — eski sonlu fark birebir.
                 self._att_filt[key] = raw[key]
                 raw_rates[channel] = diffs[key] / dt_true
+                continue
+            if gyro is not None:
+                predicted = self._att_filt.get(key, self._prev_att[key]) + gyro[channel] * dt_true
+                gain = dt_true / (_RATE_NOISE_TAU + dt_true)
+                self._att_filt[key] = predicted + gain * _wrap_pi(raw[key] - predicted)
+                raw_rates[channel] = gyro[channel]
                 continue
             weight = saturation(
                 (ema - _NOISE_D2_MIN) / (_NOISE_D2_FULL - _NOISE_D2_MIN), 0.0, 1.0
@@ -2585,7 +2635,9 @@ class PX4Twin:
                 theta, psi, phase). İsteğe bağlı ``cross_m`` (enine-iz
                 hatası, m; sağ pozitif) gelirse enine-iz PD devreye girer;
                 gelmezse ya da tür/değer bozuksa sessizce düşer (asla
-                yükseltmez — twin_fault kilidi koruması). Bilinmeyen diğer
+                yükseltmez — twin_fault kilidi koruması). İsteğe bağlı
+                ``gyro_p``/``gyro_q``/``gyro_r`` (rad/s) gelirse gürültülü
+                tutum kanalları jiroskopla süzülür. Bilinmeyen diğer
                 anahtarlar yoksayılır.
             dt: Adım süresi (saniye; 0 < dt <= 0.5).
 
@@ -2636,7 +2688,7 @@ class PX4Twin:
             self._was_airborne = True
         self._on_ground_edge(on_ground)
 
-        self._update_rate_estimate(phi, theta, psi, t)
+        self._update_rate_estimate(phi, theta, psi, t, self._read_gyro(state, phi, theta))
         p_est = self._rate_est["p"]
         q_est = self._rate_est["q"]
         r_est = self._rate_est["r"]

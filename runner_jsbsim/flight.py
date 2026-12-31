@@ -582,6 +582,9 @@ NOISE_SCALE_BARO_FT: float = 15.0
 NOISE_SCALE_AIRSPEED_KT: float = 2.0
 #: Hız (pitot-statik) gürültü ölçeği (kt, sigma = ölçek × severity).
 
+NOISE_SCALE_GYRO_RPS: float = 0.01
+#: Jiroskop p/r gürültü ölçeği (rad/s, sigma = ölçek × severity); q ile aynı.
+
 _DRIVABLE_SET: frozenset[str] = frozenset(DRIVABLE_FCS_CHANNELS)
 
 _ONSET_PHASE_INDEX: dict[str, int] = {
@@ -3694,6 +3697,18 @@ def run_flight(
     reader = _StateReader(fdm)
     failure_def = scenario["failure"]
     sensor_noise_mode = failure_def.get("type") == "sensor_noise"
+    # W12.12: jiroskop p/r gürültüsü (q ile aynı ölçek). Ayrı akış: ``rng``
+    # çekiliş sırası, dolayısıyla eski senaryoların gürültüsü değişmez.
+    gyro_rng = random.Random(f"gyro:{scenario['scenario_id']}:{scenario['seed']}")
+    gyro_sigma = (
+        NOISE_SCALE_GYRO_RPS * float(failure_def.get("severity", 0.0))
+        if sensor_noise_mode
+        else 0.0
+    )
+
+    def gyro_noise() -> float:
+        return gyro_rng.gauss(0.0, gyro_sigma) if gyro_sigma > 0.0 else 0.0
+
     cos_lat0 = math.cos(math.radians(lat0))
     grace_dt: float | None = None
     grace_alpha = 0.0
@@ -3912,6 +3927,11 @@ def run_flight(
                                 "engine_out": 1.0
                                 if ap.thr_cap < ENGINE_OUT_CAPACITY * THR_MIL
                                 else 0.0,
+                                # W12.12 jiroskop: q durum okumasında zaten
+                                # gürültülüdür; p/r gürültüsü ayrı akıştan gelir.
+                                "gyro_p": s["p"] + gyro_noise(),
+                                "gyro_q": s["q"],
+                                "gyro_r": s["r"] + gyro_noise(),
                             },
                             dt_eff,
                         )
