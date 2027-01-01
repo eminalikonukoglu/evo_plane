@@ -82,7 +82,15 @@ from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF, LEGACY_AUTOPILOT_DEF
 REPO_ROOT: Path = Path(__file__).resolve().parents[1]
 AUTOPILOT_SCHEMA = REPO_ROOT / "contracts" / "schemas" / "autopilot_def.schema.json"
 
-FAKE_A = [[0.0, 1.0, 0.0, 0.0], [-0.35, -1.2, 0.0, 0.0], [0.02, 0.0, -0.05, 0.0], [0.0, 0.0, 1.0, 0.0]]
+# Alt satırındaki çok küçük sönüm bilinçli: Alt' = Vt iken gaz integrali irtifayla aynı
+# bilgiyi taşır, kapalı çevrimin bir özdeğeri tam 0 olur ve "kararlı" sonucu işlemcinin
+# yuvarlamasına kalır (CI'da kalma sebebi). Terim özdeğeri 0'ın altına taşır, marjları değiştirmez.
+FAKE_A = [
+    [0.0, 1.0, 0.0, 0.0],
+    [-0.35, -1.2, 0.0, 0.0],
+    [0.02, 0.0, -0.05, 0.0],
+    [0.0, 0.0, 1.0, -1e-9],
+]
 FAKE_B = [[0.0, 0.0], [-3.0, 0.0], [0.0, 30.0], [0.0, 0.0]]
 FAKE_X_NAMES = ["Theta", "Q", "Vt", "Alt"]
 FAKE_U_NAMES = ["fcs/elevator-cmd-norm", "fcs/throttle-cmd-norm"]
