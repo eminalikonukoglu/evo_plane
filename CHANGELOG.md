@@ -2,6 +2,21 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/) · Sürümleme: [SemVer](https://semver.org/)
 
+## [Unreleased] — W12.12 (2027-01-01, jiroskop + gövdeye özel otopilot; KAPI 4 GEÇTİ: 4/4 şart, yakıt −%18,7; sürüm yok)
+
+Ayrıntı ve ölçümler: `docs/w12_12_duzeltme_raporu.md`. Uçuştaki güvenlik sınırları ve kapı eşikleri değiştirilmedi.
+
+### Added
+- Otopilot ölçülen dönme hızlarını kullanır; sensör gürültüsünde iniş bozulmaz. Gürültüsüz uçuş aynı kaldı.
+- Her nesilde iki finaliste kendi uçuş yasası aranır ve görülmemiş 100 senaryoda sınanır.
+
+### Changed
+- Uçmadan önceki kararlılık elemesi JSBSim uçuş modelinden ölçülür.
+- Aday dağılımı CMA 4, arşiv 5, çeşitlilik 1, yönlendirmeli 12; kanat alanı alt sınırı 20 m².
+
+### Fixed
+- Uçuşu eksik kalan uçuş yasası kıyaslanamaz: mevcut yasa korunur, eksik arama uçuşu hata listesine yazılır.
+
 ## [Unreleased] — W12.11 (2026-12-31, hız payı ve son yaklaşma; KAPI 4 GEÇTİ: 4/4 şart, yakıt −%15,5; sürüm yok)
 
 Ayrıntı ve ölçümler: `docs/w12_11_duzeltme_raporu.md`. Kapı eşikleri ve güvenlik kuralları değiştirilmedi.
