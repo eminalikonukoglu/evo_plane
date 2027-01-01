@@ -658,6 +658,7 @@ def test_segment_score_fuel_route_weight_off_vs_on() -> None:
     assert _segment_score(without, weights_on)[0] == pytest.approx(0.0)
 
 
+@pytest.mark.sim
 def test_loop_margins_canary_and_lqr_for_point_invalid() -> None:
     # Kapalı çevrimsiz tek durum: L(s) = 1/(s+1) → |L| < 1 hiç 0 dB'yi geçmez,
     # faz −180'i hiç kesmez → her iki marj sentinel (100 dB, 180°).
@@ -751,6 +752,7 @@ def test_structured_point_margins_throttle_pm_and_repair_helpers() -> None:
     assert "doğrusallaştırma noktası yok" in empty["reason"]
 
 
+@pytest.mark.sim
 def test_fake_structured_selection_budget_pool_and_no_mutation(fake_sim) -> None:
     from px4_twin.controller import _LOOP_DEFAULTS
 
@@ -997,6 +999,7 @@ def test_fake_structured_selection_budget_pool_and_no_mutation(fake_sim) -> None
     assert s1["objective"] <= s1["base_objective"] + 1e-9
 
 
+@pytest.mark.sim
 def test_fake_lqr_evaluated_but_not_selected_when_search_disabled(fake_sim) -> None:
     """W12.7: LQR aynı havuzda daha iyi amaç alsa bile ``_PARAM_SEARCH_ENABLED=False`` → seçilmez."""
     fake = fake_sim(lqr_penalty=-5.0)  # LQR adayı aynı havuzda Aşama 1'i amaçça kesin geçer
@@ -1044,6 +1047,7 @@ def test_fake_lqr_evaluated_but_not_selected_when_search_disabled(fake_sim) -> N
     assert result["margins"]["worst_gain_margin_db"] >= MARGIN_GM_MIN_DB
 
 
+@pytest.mark.sim
 def test_fake_lqr_not_selected_when_margins_fail(fake_sim) -> None:
     """W12.1 anlamı: unstable A'da LQR marjı düşer → structured seçilir, ok=True."""
     fake = fake_sim(lqr_penalty=-5.0, unstable=True)  # LQR marj şartı geçmez
@@ -1111,6 +1115,7 @@ def test_fake_linearize_all_points_fail_gives_ok_false(fake_sim) -> None:
     assert result["autopilot_def"]["energy_guidance"]["mode"] == "w12"
 
 
+@pytest.mark.sim
 def test_fake_partial_linearize_failure_skips_point(fake_sim) -> None:
     fake = fake_sim(lqr_penalty=-5.0, fail_first_point=True)
     result = synthesize_autopilot(

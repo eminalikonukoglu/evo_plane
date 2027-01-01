@@ -590,6 +590,7 @@ def test_constants_seed_bands_and_helpers() -> None:
     }
 
 
+@pytest.mark.sim
 def test_two_generation_flow_report_state_events(tmp_path: Path) -> None:
     report, _calls = run_fake(
         tmp_path / "flow", n_generations=2, count=20, base_seed=43, max_minutes=0.0,
@@ -1564,6 +1565,7 @@ def test_budget_and_flights_consistency_with_missing_prescreen_rows(tmp_path: Pa
     )
 
 
+@pytest.mark.sim
 def test_resume_old_state_without_prescreen_breakdown_loads_zero(tmp_path: Path) -> None:
     """Eski (D3.1 öncesi) state: breakdown'da prescreen + fair_incumbent 0 yüklenir; gen 1 eklenir."""
     root = tmp_path / "old_state"
@@ -1634,6 +1636,7 @@ def test_resume_old_state_without_prescreen_breakdown_loads_zero(tmp_path: Path)
     assert gen1["confirmation"]["decision"] == "held"
 
 
+@pytest.mark.sim
 def test_common_synth_seed_per_generation(tmp_path: Path) -> None:
     """Ortak sentez tohumu: gen 0'da tüm adaylar 1000, gen 1'de 1001 (aynı ayar havuzu)."""
     synth_calls: list[int] = []
@@ -2732,6 +2735,8 @@ def test_parameter_validation_errors(tmp_path: Path) -> None:
 
 
 def test_resolve_workers_and_synth_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Boş bellek payı ayrı testte (test_w12_5_infra); burada yalnız CPU/ortam kuralı ölçülür.
+    monkeypatch.setattr("orchestrator.workers.available_memory_mb", lambda: None)
     monkeypatch.delenv(EVO_WORKERS_ENV, raising=False)
     monkeypatch.delenv(w12_loop.W12_SYNTH_WORKERS_ENV, raising=False)
     monkeypatch.setattr(os, "cpu_count", lambda: 28)

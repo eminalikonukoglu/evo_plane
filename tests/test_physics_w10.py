@@ -815,6 +815,7 @@ def test_control_tail_defaults_noop_and_single_factor(tmp_path: Path) -> None:
             )
 
 
+@pytest.mark.sim
 def test_tailless_tail_ratio_zero_clamps_tail_derivatives(tmp_path: Path) -> None:
     """ratio=0 (tailless) → kuyruk türevleri sıfıra kırpılır; CLDh δe farkı 0."""
     stock_root = xml_export._parse_preserving(locate_f16_xml()).getroot()

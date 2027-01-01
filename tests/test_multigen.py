@@ -340,6 +340,7 @@ def test_promotion_event_score_formatting(
 # ----------------------------------------------------------- HOLD/tekrar-sarma
 
 
+@pytest.mark.sim
 def test_hold_rewraps_from_champion_and_boost_resets_to_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

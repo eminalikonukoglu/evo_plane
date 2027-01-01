@@ -350,6 +350,7 @@ def test_prepare_aircraft_variant_legacy_path_unchanged(
     assert "engine_patch_skip_reason" not in second
 
 
+@pytest.mark.sim
 @pytest.mark.parametrize("layout", ["conventional", "flying_wing"])
 def test_prepare_aircraft_variant_generated_path_and_cache(
     layout: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -17,6 +17,7 @@ def _definition(**geometry: float) -> dict:
     return data
 
 
+@pytest.mark.sim
 def test_baseline_passes_and_measurement_repeats() -> None:
     first = stability.measure_pitch_stability(_definition())
     assert first == stability.measure_pitch_stability(_definition())
@@ -24,6 +25,7 @@ def test_baseline_passes_and_measurement_repeats() -> None:
     assert not stability.pitch_stability_reasons(first)
 
 
+@pytest.mark.sim
 def test_aft_cg_and_small_tail_lower_the_score() -> None:
     base = stability.measure_pitch_stability(_definition())
     small_tail = stability.measure_pitch_stability(_definition(tail_volume_ratio=0.45))
@@ -34,6 +36,7 @@ def test_aft_cg_and_small_tail_lower_the_score() -> None:
     assert "flight_stability" in stability.pitch_stability_reasons(aft)[0]
 
 
+@pytest.mark.sim
 def test_measurement_failure_rejects_candidate(monkeypatch: pytest.MonkeyPatch) -> None:
     def broken(_: object) -> dict:
         raise RuntimeError("ölçülemedi")
@@ -44,6 +47,7 @@ def test_measurement_failure_rejects_candidate(monkeypatch: pytest.MonkeyPatch) 
     assert result["raised"] is True
 
 
+@pytest.mark.sim
 def test_loop_screen_records_and_applies_score(monkeypatch: pytest.MonkeyPatch) -> None:
     screen = w12_loop._resolve_screen_fn(None)
     passed = w12_loop._screen_candidate(screen, _definition())

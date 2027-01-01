@@ -17,6 +17,7 @@ from runner_jsbsim.flight import DEFAULT_AUTOPILOT_DEF
 # ------------------------------------------------------------- motor itkisi geni
 
 
+@pytest.mark.sim
 def test_engine_gene_changes_mass_and_fuel_within_step() -> None:
     """Küçük motor uçağı hafifletir ve yakıtı düşürür; nesil adımı ±%20'dir."""
     base = AircraftDefinition.example().to_dict()
@@ -68,6 +69,7 @@ def test_engine_out_flag_is_defensive(raw: Any) -> None:
     assert PX4Twin._read_flag({"engine_out": raw}, "engine_out") is False
 
 
+@pytest.mark.sim
 def test_real_flight_reports_engine_out_to_autopilot(monkeypatch: pytest.MonkeyPatch) -> None:
     """Gerçek uçuş: bayrak motor arızası başlayana kadar 0, sonra hep 1'dir."""
     from runner_jsbsim.runner import worker_entry

@@ -63,6 +63,7 @@ def _pointmass_summary(root: ET.Element) -> list[dict[str, Any]]:
 # ------------------------------------------------------------------ A3: XML cg_trim
 
 
+@pytest.mark.sim
 def test_generated_xml_cg_trim_first_verify_and_determinism(tmp_path: Path) -> None:
     """Generated XML: cg_trim ilk pointmass (0 lb, 0,0,0); payload sonra; bayt-eşit."""
     sys.path.insert(0, str(TESTS_DIR))
@@ -114,6 +115,7 @@ def test_generated_xml_cg_trim_first_verify_and_determinism(tmp_path: Path) -> N
             ).read_bytes(), relative
 
 
+@pytest.mark.sim
 def test_legacy_export_cg_trim_first_verify_and_determinism(tmp_path: Path) -> None:
     """Legacy ``export_f16_variant``: cg_trim ilk pointmass; payload sonra; bayt-eşit."""
     from airframe import xml_export

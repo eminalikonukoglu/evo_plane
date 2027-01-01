@@ -493,6 +493,7 @@ def _function_value_nodes(xml_path: Path, function_name: str) -> list[float]:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.sim
 def test_export_builds_complete_fdm_config_and_report(tmp_path: Path) -> None:
     """Tam ``fdm_config`` blokları + rapor alanları (plan §2.4)."""
     defn = _make_def("conventional")
@@ -653,6 +654,7 @@ def test_export_builds_complete_fdm_config_and_report(tmp_path: Path) -> None:
         assert any(fn.get("name") == function_name for fn in aero_el.iter("function"))
 
 
+@pytest.mark.sim
 def test_verify_variant_generated_branch_and_tampering(tmp_path: Path) -> None:
     """``verify_variant`` generated dalı True döner; bozulmalar yakalanır."""
     report = _export_synthetic(tmp_path, "conventional")
@@ -721,6 +723,7 @@ def test_verify_variant_generated_branch_and_tampering(tmp_path: Path) -> None:
         verify_generated_variant({"kind": "legacy", "out_dir": str(tmp_path), "sha256": {}})
 
 
+@pytest.mark.sim
 def test_determinism_two_directories_byte_equal(tmp_path: Path) -> None:
     """İki ayrı dizine aynı girdi → bayt-eşit XML'ler ve aynı sha256 haritası."""
     defn = _make_def("flying_wing")
@@ -746,6 +749,7 @@ def test_determinism_two_directories_byte_equal(tmp_path: Path) -> None:
     ) == (tmp_path / "b" / report_b["files"]["aircraft_xml"]).read_text(encoding="utf-8")
 
 
+@pytest.mark.sim
 def test_payload_pointmass_and_reset_property(tmp_path: Path) -> None:
     """Payload: ``emptywt = empty_kg − payload``; pointmass + reset property."""
     report = _export_synthetic(
@@ -785,6 +789,7 @@ def test_payload_pointmass_and_reset_property(tmp_path: Path) -> None:
                           payload_station_m=float("nan"))
 
 
+@pytest.mark.sim
 def test_mass_balance_block_precedence_and_kg_fallback(tmp_path: Path) -> None:
     """``definition.mass_balance`` atalet/CG önceliği; ``mass.inertia`` kg·m² yedeği."""
     defn = _make_def("conventional")
@@ -839,6 +844,7 @@ def test_mass_balance_block_precedence_and_kg_fallback(tmp_path: Path) -> None:
     assert xml_export.verify_variant(report_kg) is True
 
 
+@pytest.mark.sim
 def test_engine_count_tanks_and_multi_engine_throttle_outputs(tmp_path: Path) -> None:
     """``engine.count=2``: 2 motor + simetrik thruster + ölçekli tank + indeksli gaz."""
     defn = _make_def("conventional")
@@ -888,6 +894,7 @@ def test_engine_count_tanks_and_multi_engine_throttle_outputs(tmp_path: Path) ->
     assert xml_export.verify_variant(report) is True
 
 
+@pytest.mark.sim
 def test_controls_signs_normalization_and_tables(tmp_path: Path) -> None:
     """İşaret normalizasyonu: aero δ ekseni tersken de XML'de + = burun-aşağı."""
     # conventional: ham aero işareti +1 → çevirme yok
@@ -974,6 +981,7 @@ def test_controls_signs_normalization_and_tables(tmp_path: Path) -> None:
     assert xml_export.verify_variant(report_flip) is True
 
 
+@pytest.mark.sim
 def test_lateral_beta_derivatives_alpha_table_beta_slope_and_const(
     tmp_path: Path,
 ) -> None:
@@ -1034,6 +1042,7 @@ def test_lateral_beta_derivatives_alpha_table_beta_slope_and_const(
     assert none_report["aero_model"]["derivatives"]["lateral_beta"]["Clb"]["source"] == "yok (0)"
 
 
+@pytest.mark.sim
 def test_linear_fallback_without_grid(tmp_path: Path) -> None:
     """``grid`` yoksa doğrusal türev fallback'i (CL0+CLa·α+CLδe·δe) yazılır."""
     report = _export_synthetic(
@@ -1060,6 +1069,7 @@ def test_linear_fallback_without_grid(tmp_path: Path) -> None:
     assert xml_export.verify_variant(report) is True
 
 
+@pytest.mark.sim
 def test_export_jsbsim_xml_delegation_with_synthetic_modules(tmp_path: Path) -> None:
     """``xml_export.export_jsbsim_xml`` aircraft_xml'e delege eder (stub değil)."""
     defn = _make_def("conventional", aircraft_id="jet delegasyon g000")
@@ -1173,6 +1183,7 @@ def test_input_validation_errors(tmp_path: Path) -> None:
         export_jsbsim_aircraft(123, tmp_path / "r10", aero=aero, mass=mass)
 
 
+@pytest.mark.sim
 def test_aircraft_definition_object_input_equivalent(tmp_path: Path) -> None:
     """``AircraftDefinition`` nesnesi ile sözlük aynı XML'i üretir."""
     defn = _make_def("canard")
@@ -1187,6 +1198,7 @@ def test_aircraft_definition_object_input_equivalent(tmp_path: Path) -> None:
     assert xml_export.verify_variant(report_obj) is True
 
 
+@pytest.mark.sim
 def test_tailless_metrics_tails_zero_and_tail_volume_derivation(tmp_path: Path) -> None:
     """Tailless → htail/vtail 0; tails/fuselage yoksa türetim (tvr + L_fus)."""
     fw = _export_synthetic(tmp_path, "flying_wing")
@@ -1240,6 +1252,7 @@ def test_tailless_metrics_tails_zero_and_tail_volume_derivation(tmp_path: Path) 
     assert xml_export.verify_variant(canard_report) is True
 
 
+@pytest.mark.sim
 def test_tail_volume_zero_geometry_suppresses_tail_even_with_tails_block(
     tmp_path: Path,
 ) -> None:
@@ -1255,6 +1268,7 @@ def test_tail_volume_zero_geometry_suppresses_tail_even_with_tails_block(
     assert xml_export.verify_variant(report) is True
 
 
+@pytest.mark.sim
 def test_flight_control_ranges_follow_mixer_and_defaults(tmp_path: Path) -> None:
     """FCS kanal ``range`` sınırları mixer ``max_deg``'den (rad) gelir; boş kanal varsayılanı."""
     # flying_wing: elevonlar 25° → elevator/aileron ±25°; rudder boş kanal →

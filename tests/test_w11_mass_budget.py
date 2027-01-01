@@ -221,6 +221,7 @@ def _weighted_x(components: list[dict]) -> float:
 # ------------------------------------------------------------------ example()
 
 
+@pytest.mark.sim
 def test_example_budget_contract_values_and_components() -> None:
     """Örnek tanım: anahtarlar, makul boş kütle, CG ~0.25–0.40, bileşen toplamı."""
     definition = AircraftDefinition.example()
@@ -258,6 +259,7 @@ def test_example_budget_contract_values_and_components() -> None:
     assert x_le_mac < 0.0
 
 
+@pytest.mark.sim
 def test_example_inertia_positive_definite_and_unit_conversion() -> None:
     """Atalet pozitif tanımlı; kg·m² → slug·ft² tek sabitle (1.35581795) tutarlı."""
     budget = mb.estimate_mass_budget(AircraftDefinition.example())
@@ -277,6 +279,7 @@ def test_example_inertia_positive_definite_and_unit_conversion() -> None:
     assert inertia["izz"] > 1.0e3
 
 
+@pytest.mark.sim
 def test_example_deterministic_and_warm_call_fast() -> None:
     """İki çağrı birebir eşit; ısınmış çağrı < 20 ms (hedef)."""
     definition = AircraftDefinition.example()
@@ -295,6 +298,7 @@ def test_example_deterministic_and_warm_call_fast() -> None:
 # ------------------------------------------------------------------ v2 uçan kanat
 
 
+@pytest.mark.sim
 def test_flying_wing_v2_budget_and_mass_balance_inputs() -> None:
     """v2 uçan kanat: istasyon alanı, wing_kg_m2, items, fixed_systems, gövde."""
     definition = _flying_wing_definition()
@@ -349,6 +353,7 @@ def test_flying_wing_v2_budget_and_mass_balance_inputs() -> None:
     assert fuselage_wetted == pytest.approx(22.8, abs=0.5)  # bölüm entegrasyonu
 
 
+@pytest.mark.sim
 def test_flying_wing_without_mass_balance_uses_formula_and_residual() -> None:
     """mass_balance yokken wing_kg_m2 formülü (40–150) ve artık sabit sistemler."""
     definition = _flying_wing_definition()
@@ -367,6 +372,7 @@ def test_flying_wing_without_mass_balance_uses_formula_and_residual() -> None:
     assert wing["mass_kg"] == pytest.approx(budget["wing_kg_m2"] * 51.1, rel=1e-9)
 
 
+@pytest.mark.sim
 def test_mass_balance_block_keys_values_and_items() -> None:
     """mass_balance_block: anahtarlar, bütçeyle tutarlılık, motor+payload items."""
     definition = _flying_wing_definition()
@@ -410,6 +416,7 @@ def test_mass_balance_block_keys_values_and_items() -> None:
     assert block_zero == mb.mass_balance_block(definition)
 
 
+@pytest.mark.sim
 def test_span_increase_monotonic_wing_mass_and_inertia() -> None:
     """Span 10→14→18 m: kanat kütlesi, kg/m² ve Ixx/Iyy/Izz kesin artar."""
     rows = []
@@ -440,6 +447,7 @@ def test_span_increase_monotonic_wing_mass_and_inertia() -> None:
 # ------------------------------------------------------------------ payload
 
 
+@pytest.mark.sim
 def test_payload_shifts_cg_and_adds_component() -> None:
     """payload_kg > 0: payload bileşeni eklenir, CG öne kayar, boş kütle değişmez."""
     definition = AircraftDefinition.example()
@@ -478,6 +486,7 @@ def test_payload_shifts_cg_and_adds_component() -> None:
 # ------------------------------------------------------------------ mass_balance
 
 
+@pytest.mark.sim
 def test_mass_balance_cg_override_and_given_inertia_warnings() -> None:
     """cg_fraction verilmişse raporlanır, ham bileşenler kalır, fark uyarılır."""
     definition = _span_definition(10.0)
@@ -512,6 +521,7 @@ def test_mass_balance_cg_override_and_given_inertia_warnings() -> None:
     assert budget["inertia"]["ixx"] == pytest.approx(raw["inertia"]["ixx"], rel=1e-9)
 
 
+@pytest.mark.sim
 def test_empty_mass_mismatch_and_underdeclared_warnings() -> None:
     """Açık sabit sistemler bütçeyi bağımsız kılar; fark ve aşım uyarılır."""
     explicit = _span_definition(12.0)
@@ -536,6 +546,7 @@ def test_empty_mass_mismatch_and_underdeclared_warnings() -> None:
 # ------------------------------------------------------------------ AeroSandbox kanıtı
 
 
+@pytest.mark.sim
 def test_aerosandbox_mass_properties_really_called(monkeypatch: pytest.MonkeyPatch) -> None:
     """Sayaçlı sarmalayıcı: MassProperties, __add__, prism ve ellipsoid çağrıldı."""
     api = mb._asb_mass_api()
@@ -588,6 +599,7 @@ def test_aerosandbox_mass_properties_really_called(monkeypatch: pytest.MonkeyPat
     assert calls["prism"] > calls_before["prism"]
 
 
+@pytest.mark.sim
 def test_wing_strip_mass_properties_conserves_mass() -> None:
     """Kanat şerit entegrasyonu toplam kanat kütlesini korur (çift sayım yok)."""
     api = mb._asb_mass_api()
@@ -698,6 +710,7 @@ def test_invalid_definitions_raise_value_error() -> None:
 # ------------------------------------------------------------------ örnek v1.2
 
 
+@pytest.mark.sim
 def test_v120_contract_sample_if_present() -> None:
     """Sözleşme v1.2 örnek JSON'u (varsa) bütçeden geçer: override CG + wing_kg_m2."""
     path = Path(__file__).resolve().parent / "data" / "aircraft_def_v120_sample.json"

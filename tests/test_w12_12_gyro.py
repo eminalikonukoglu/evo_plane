@@ -105,6 +105,7 @@ def _noisy_scenario() -> dict[str, Any]:
     )
 
 
+@pytest.mark.sim
 def test_gyro_noise_does_not_shift_the_other_sensors(monkeypatch: pytest.MonkeyPatch) -> None:
     """Jiroskop okunmazsa, gürültüsünün çekilip çekilmemesi uçuşu değiştirmemeli."""
     monkeypatch.setattr(PX4Twin, "_read_gyro", lambda *_: None)
@@ -115,6 +116,7 @@ def test_gyro_noise_does_not_shift_the_other_sensors(monkeypatch: pytest.MonkeyP
     assert {k: drawn[k] for k in keys} == {k: silent[k] for k in keys}
 
 
+@pytest.mark.sim
 def test_noisy_flight_is_deterministic_and_lands() -> None:
     scenario = _noisy_scenario()
     first = run_flight(scenario, DEFAULT_AUTOPILOT_DEF, use_twin_commands=True)

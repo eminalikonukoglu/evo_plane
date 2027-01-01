@@ -266,6 +266,7 @@ def _plain_definition() -> AircraftDefinition:
     )
 
 
+@pytest.mark.sim
 def test_morph_step_proposals_select_genes_and_report() -> None:
     definition = _plain_definition()
     planform_def, planform_rep = morphology.morph_step(definition, proposal="planform")

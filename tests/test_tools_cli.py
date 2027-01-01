@@ -86,6 +86,7 @@ def _json_out(capsys: pytest.CaptureFixture[str]) -> Any:
 # --------------------------------------------------------------- doctor (G01)
 
 
+@pytest.mark.sim
 def test_doctor_fresh_queue_json_and_text(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
